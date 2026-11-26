@@ -767,7 +767,9 @@ typed:
 than by the task — `task.pendingWork` reads the workspace; `hasDiff` counts **uncommitted** files only,
 because an unlanded commit is already safe on the branch. The two are **independent**, and both can be
 drawn at once — see `settleControls`. Then *Resolve & retry* and *Retry landing* after a failed landing
-(Resolve & retry hands the repair to the worker the pills name), and one short `.decide-note` each for
+(Resolve & retry hands the repair to the worker the pills name; all four settle buttons disable while
+`task.landing` is true as well as during local `busy` RPCs so navigating back or background landings
+leave them unclickable until landing settles), and one short `.decide-note` each for
 what protects work: the uncommitted-file count Complete would release (*⚠️ 3 uncommitted files — press
 Complete again to complete anyway* once armed), a workspace that could not be read, a refused commit or
 landing, and how many tasks wait on this one. Each button's full explanation is its `title`. ⛔ **The

@@ -172,7 +172,11 @@ export function Decide({
             <button
               key={decision}
               className={`m-btn${PRIMARY.has(decision) ? ' m-btn--primary' : ''}`}
-              disabled={busy}
+              disabled={
+                busy ||
+                (Boolean(task.landing) &&
+                  (decision === 'reland' || decision === 'retry' || decision === 'commit' || decision === 'resolve'))
+              }
               onClick={() => press(decision)}
             >
               {LABEL[decision]}

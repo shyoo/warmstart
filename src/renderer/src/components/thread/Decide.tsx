@@ -471,10 +471,11 @@ export function usePendingWork(task: Task, enabled: boolean): PendingWorkState {
     }
   }, [task.id, task.projectId, enabled])
   // ⚠️ Re-read when the task moves, because every settle action changes the tree: a commit empties
-  // it, a reply can fill it again. `updatedAt` is the cheapest honest trigger.
+  // it, a reply can fill it again. `updatedAt` and `task.landing` together keep the strip current
+  // if a landing settles without bumping `updatedAt`, while still reading on mount mid-landing.
   useEffect(() => {
     void reread()
-  }, [reread, task.updatedAt])
+  }, [reread, task.updatedAt, task.landing])
   // ⛔ **Which controls are drawn is a decision, so it lives where a test can reach it** —
   // `settleControls`, which carries why Land no longer waits for a pristine tree (t581).
   const controls = settleControls(task.kind === 'conversation', pending)
@@ -557,6 +558,11 @@ export function Decide({
 }): React.JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [commitError, setCommitError] = useState<string | null>(null)
+  const landing = Boolean(task.landing)
+  // ⛔ Disable on `task.landing` as well as local `busy`: navigating away and back, or a landing
+  // started from another client/background path, remounts `Decide` with `busy = false` while the
+  // daemon is still rebasing, checking, or merging the branch (t1453).
+  const actionDisabled = busy || landing
   const conversation = task.kind === 'conversation'
   const { pending, controls, confirmFinish } = work
   const uncommittedNow = controls.uncommitted
@@ -725,6 +731,7 @@ export function Decide({
       ? null
       : `${blocking === 1 ? '1 task waits' : `${blocking} tasks wait`} on this one — Complete releases ${blocking === 1 ? 'it' : 'them'}; Stop keeps ${blocking === 1 ? 'it' : 'them'} blocked.`
 
+  const withLandingNote = (text: string): string => (landing ? `Landing is already in progress. ${text}` : text)
   const anyAction = controls.commit || unlandedNow || resolveCauses.length > 0 || (canReland && !unlandedNow)
   if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine) return null
 
@@ -738,8 +745,8 @@ export function Decide({
               label="Commit"
               tone="warn"
               value={commitLevel}
-              disabled={busy}
-              title={commitTitle}
+              disabled={actionDisabled}
+              title={withLandingNote(commitTitle)}
               ariaLabel="Commit this conversation"
               menuAriaLabel="Landing strategy for this commit"
               options={commitOffered.map((level) => ({
@@ -758,8 +765,8 @@ export function Decide({
               label="Land"
               tone="primary"
               value={landLevel}
-              disabled={busy}
-              title={landTitle}
+              disabled={actionDisabled}
+              title={withLandingNote(landTitle)}
               ariaLabel={conversation ? 'Land this conversation' : 'Land this task'}
               menuAriaLabel="Landing strategy for this branch"
               options={landOffered.map((level) => ({
@@ -771,13 +778,13 @@ export function Decide({
           )}
 
           {resolveCauses.length > 0 && (
-            <button className="btn btn--primary" title={resolveTitle} disabled={busy} onClick={() => void handleResolveRetry()}>
+            <button className="btn btn--primary" title={withLandingNote(resolveTitle)} disabled={actionDisabled} onClick={() => void handleResolveRetry()}>
               Resolve &amp; retry
             </button>
           )}
 
           {canReland && !unlandedNow && (
-            <button className="btn btn--primary" title={relandTitle} disabled={busy} onClick={() => void handleReland()}>
+            <button className="btn btn--primary" title={withLandingNote(relandTitle)} disabled={actionDisabled} onClick={() => void handleReland()}>
               Retry landing
             </button>
           )}

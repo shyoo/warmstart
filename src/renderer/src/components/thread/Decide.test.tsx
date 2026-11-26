@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { Task } from '@shared/tasks'
 import type { FleetEntry } from '../../lib/daemon'
-import { QuotaDecide } from './Decide'
+import { Decide, QuotaDecide, type PendingWorkState } from './Decide'
 import type { ReassignChoice } from './Reassign'
 
 const fleet = [
@@ -98,5 +98,111 @@ describe('quota hold: reassigning is the composer job', () => {
     const markup = render(held('ready', gate), true)
     expect(markup).toContain('data-armed="true"')
     expect(markup).toContain('Reassign is ready')
+  })
+})
+
+describe('settle strip disables actions while task.landing is true (t1453)', () => {
+  const workState = (land: boolean, commit = false): PendingWorkState => ({
+    pending: {
+      supported: true,
+      reason: '',
+      branch: 'warmstart/t1438.3-status',
+      unclaimed: false,
+      dirtyFiles: commit ? 1 : 0,
+      untrackedFiles: 0,
+      unlandedCommits: land ? 1 : 0,
+      hasDiff: commit
+    },
+    reread: async () => {},
+    controls: { commit, land, cannotLook: false, uncommitted: commit },
+    confirmFinish: false,
+    setConfirmFinish: () => {}
+  })
+
+  const settleTask = (over: Partial<Task> = {}): Task =>
+    ({
+      id: 't1438',
+      seq: 1438,
+      kind: 'conversation',
+      status: 'awaiting_human',
+      branch: 'warmstart/t1438.3-status',
+      finishPolicy: 'inherit',
+      workspaceMode: 'inherit',
+      holdReason: null,
+      landing: false,
+      ...over
+    }) as Task
+
+  const buttonTag = (markup: string, ariaOrText: string): string => {
+    const buttons = markup.match(/<button\b[^>]*>.*?<\/button>/g) ?? []
+    return buttons.find((b) => b.includes(ariaOrText)) ?? ''
+  }
+
+  it('disables both halves of Land and prefixes its tooltip when task.landing is true', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={settleTask({ landing: true })}
+        blocking={0}
+        work={workState(true, true)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    const landMain = buttonTag(markup, 'aria-label="Land this conversation"')
+    const landMenu = buttonTag(markup, 'aria-label="Landing strategy for this branch"')
+    const commitMain = buttonTag(markup, 'aria-label="Commit this conversation"')
+    const commitMenu = buttonTag(markup, 'aria-label="Landing strategy for this commit"')
+    expect(landMain).toContain('disabled=""')
+    expect(landMenu).toContain('disabled=""')
+    expect(commitMain).toContain('disabled=""')
+    expect(commitMenu).toContain('disabled=""')
+    expect(landMain).toContain('Landing is already in progress.')
+  })
+
+  it('keeps Land and Commit enabled when task.landing is false', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={settleTask({ landing: false })}
+        blocking={0}
+        work={workState(true, true)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(buttonTag(markup, 'aria-label="Land this conversation"')).not.toContain('disabled')
+    expect(buttonTag(markup, 'aria-label="Landing strategy for this branch"')).not.toContain('disabled')
+    expect(buttonTag(markup, 'aria-label="Commit this conversation"')).not.toContain('disabled')
+  })
+
+  it('disables Retry landing and Resolve & retry during task.landing', () => {
+    const relandMarkup = renderToStaticMarkup(
+      <Decide
+        task={settleTask({
+          kind: 'work',
+          landing: true,
+          holdReason: 'landing failed: trunk was busy'
+        })}
+        blocking={0}
+        work={workState(false, false)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(buttonTag(relandMarkup, 'Retry landing')).toContain('disabled=""')
+
+    const resolveMarkup = renderToStaticMarkup(
+      <Decide
+        task={settleTask({
+          kind: 'work',
+          landing: true,
+          holdReason: 'Landing failed: Project checks failed'
+        })}
+        blocking={0}
+        work={workState(false, false)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(buttonTag(resolveMarkup, 'Resolve &amp; retry')).toContain('disabled=""')
   })
 })
