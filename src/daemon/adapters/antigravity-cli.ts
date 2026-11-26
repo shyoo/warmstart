@@ -1156,13 +1156,21 @@ export function parseUsageScreenIdentity(screen: string): {
   }
 }
 
-/** `Refreshes in 138h 0m` → an absolute instant. Anything else, including `Quota available`, is null. */
+/**
+ * `Refreshes in 138h 0m` or `Refreshes in 6d 9h 0m` → an absolute instant. Anything else, including
+ * `Quota available`, is null.
+ *
+ * ⛔ Measured 2026-11-26 (t1454) on agy 1.5.18: the weekly row now counts days — `Refreshes in 6d 9h
+ * 0m` — where every build through 1.4.12 wrote `167h 17m`. The hours-only pattern matched nothing at
+ * the `d`, so every weekly reset since the upgrade was stored as null and the fleet card drew `--`.
+ */
 function readReset(line: string, now: number): number | null {
-  const found = /Refreshes in\s+(?:(\d+)h)?\s*(?:(\d+)m)?/.exec(line)
-  if (!found || (!found[1] && !found[2])) return null
-  const hours = Number.parseInt(found[1] ?? '0', 10)
-  const minutes = Number.parseInt(found[2] ?? '0', 10)
-  return now + (hours * 60 + minutes) * 60_000
+  const found = /Refreshes in\s+(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?/.exec(line)
+  if (!found || (!found[1] && !found[2] && !found[3])) return null
+  const days = Number.parseInt(found[1] ?? '0', 10)
+  const hours = Number.parseInt(found[2] ?? '0', 10)
+  const minutes = Number.parseInt(found[3] ?? '0', 10)
+  return now + ((days * 24 + hours) * 60 + minutes) * 60_000
 }
 
 function formatGroupLabel(heading: string): string {

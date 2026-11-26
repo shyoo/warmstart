@@ -709,6 +709,11 @@ Live reading, 2026-08-27, agy 1.1.22, Google AI Pro: Gemini weekly 5.48% used ·
   something is glued to one, so the 1.1.22 fixture is untouched. Capture: `__fixtures__/agy-usage-screen-1.3.5.txt`. ⚠️ The same build now
   opens with a dismissible *"Verbosity now defaults to medium"* notice. In two live captures the
   panel drew anyway.
+- ⛔ **The weekly reset counts days since agy 1.5.x.** t1454, 2026-11-26: on agy 1.5.18 the weekly
+  row reads `Refreshes in 6d 9h 0m` where 1.4.12 wrote `167h 17m`. The hours-only reader matched
+  nothing at the `d`, so `quota_samples` held `resets_at = null` for every `weekly:*` window from
+  09:35 local that day (last non-null 09:30) and the fleet card drew `--`. `readReset` now takes an
+  optional days field. Capture: `__fixtures__/agy-usage-screen-1.5.18.txt`.
 
 **Argon quota unified into Gemini Pro/Flash (Windows, agy 1.4.12, 2026-11-05).** In agy 1.4.7
 (2026-10-24), a temporary separate `GEMINI 4 ARGON` section reported `Gemini 4 Argon Weekly Limit`

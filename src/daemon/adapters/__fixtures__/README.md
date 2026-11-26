@@ -23,6 +23,10 @@ Verbatim captures from real CLIs, used by tests that parse rendered output.
 - `agy-usage-screen-1.4.12.txt` — Antigravity's `/usage` panel, captured 2026-11-05 from `agy` 1.4.12
   with Argon unified into regular Gemini Pro/Flash quota. Redacted.
 
+- `agy-usage-screen-1.5.18.txt` — Antigravity's `/usage` panel, captured 2026-11-26 (t1454) from `agy`
+  1.5.18 in a real PTY at 120×100, `/usage` typed at 6s, ANSI stripped by the `stripAnsi` pattern. The
+  weekly reset counts days (`Refreshes in 6d 9h 0m`). Redacted: account address and user name in paths.
+
 - `codex-rollout-tail.jsonl` — the three `event_msg` records from a real `codex exec` turn, captured
   2026-08-29 from codex-cli 0.151.0 on a **free** ChatGPT account. The middle one is `token_count`,
   which is where `rate_limits` lives — the **fallback** quota level, used when `codex app-server`'s

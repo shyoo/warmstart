@@ -235,6 +235,36 @@ describe('the /usage panel as agy 1.3.5 draws it (rows by cursor address)', () =
   })
 })
 
+/**
+ * Live agy 1.5.18 /usage capture, Windows, 2026-11-26 (t1454); account and user name redacted. The
+ * weekly reset now counts days (`Refreshes in 6d 9h 0m`), which the hours-only reader stored as null
+ * and the fleet card drew as `--`.
+ */
+describe('the /usage panel as agy 1.5.18 draws it (weekly reset in days)', () => {
+  const screen = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '__fixtures__', 'agy-usage-screen-1.5.18.txt'),
+    'utf8'
+  )
+
+  it('reads all four windows', () => {
+    expect(parseUsageScreen(screen, NOW)?.map((w) => [w.label, w.percent])).toEqual([
+      ['Gemini 5h', 43.19],
+      ['Gemini 7d', 19.64],
+      ['Claude/GPT 5h', 7.39],
+      ['Claude/GPT 7d', 4.01]
+    ])
+  })
+
+  it('reads a weekly reset written in days, hours and minutes', () => {
+    const windows = parseUsageScreen(screen, NOW)
+    const at = (label: string): number | null | undefined => windows?.find((w) => w.label === label)?.resetsAt
+    expect(at('Gemini 7d')).toBe(NOW + ((6 * 24 + 9) * 60 + 0) * 60_000)
+    expect(at('Gemini 5h')).toBe(NOW + (1 * 60 + 4) * 60_000)
+    expect(at('Claude/GPT 7d')).toBe(NOW + ((6 * 24 + 23) * 60 + 58) * 60_000)
+    expect(at('Claude/GPT 5h')).toBe(NOW + (4 * 60 + 58) * 60_000)
+  })
+})
+
 /** Live agy 1.4.12 /usage capture, Windows, 2026-11-05; account address anonymized. Argon unified into Gemini quota. */
 describe('the /usage panel as agy 1.4.12 draws it (Argon unified into regular Gemini quota)', () => {
   const unifiedScreen = readFileSync(
