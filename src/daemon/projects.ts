@@ -800,7 +800,10 @@ export interface ProjectPolicy {
   /** Optional copy-on-write slot cloning config (`workspaces.cow`). */
   cow: CowCloneConfig | null
   prepare: string[]
+  /** Flattened check commands from `checkStages` (`checkGroups` when provided, else `check`). */
   check: string[]
+  /** Normalized staged check commands (`checkGroups` when provided, else `check` as singletons). */
+  checkStages: string[][]
   postLanding: string[]
   /** See `ProjectConfig.quota`. */
   quotaAutoResume: boolean
@@ -908,8 +911,38 @@ export function readPruneOnRelease(raw: unknown): string[] {
   return out
 }
 
+/**
+ * Staged check commands: non-empty `checkGroups` arrays when supplied, otherwise each non-empty
+ * `check` command in its own sequential singleton stage.
+ */
+export function readCheckStages(checkGroups: unknown, check: string[]): string[][] {
+  if (Array.isArray(checkGroups)) {
+    const stages: string[][] = []
+    for (const group of checkGroups) {
+      if (!Array.isArray(group)) continue
+      const cmds: string[] = []
+      for (const item of group) {
+        if (typeof item !== 'string') continue
+        const trimmed = item.trim()
+        if (trimmed) cmds.push(trimmed)
+      }
+      if (cmds.length > 0) stages.push(cmds)
+    }
+    if (stages.length > 0) return stages
+  }
+  return check
+    .map((cmd) => (typeof cmd === 'string' ? cmd.trim() : ''))
+    .filter(Boolean)
+    .map((cmd) => [cmd])
+}
+
+export function checkCommandsFor(project: Pick<Project, 'config'>): string[] {
+  return readCheckStages(project.config.checkGroups, project.config.check ?? []).flat()
+}
+
 export function policyFor(project: Project): ProjectPolicy {
   const c = project.config
+  const checkStages = readCheckStages(c.checkGroups, c.check ?? [])
   return {
     // A non-git project is a pool of one over its own directory - no special case anywhere else.
     // ⛔ A git pool may be zero (trunk-only); only the fallback default is at least one, and the
@@ -930,7 +963,8 @@ export function policyFor(project: Project): ProjectPolicy {
     dependencyStore: readDependencyStoreConfig(c.workspaces?.dependencyStore),
     cow: readCowCloneConfig(c.workspaces?.cow),
     prepare: c.prepare ?? [],
-    check: c.check ?? [],
+    check: checkStages.flat(),
+    checkStages,
     postLanding: c.postLanding ?? [],
     quotaAutoResume: c.quota?.autoResume !== false,
     landingStrategy: c.landing?.strategy ?? DEFAULTS.landingStrategy,

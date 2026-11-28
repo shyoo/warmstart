@@ -468,3 +468,26 @@ describe('workspaces.cow', () => {
     }
   })
 })
+
+describe('checkGroups and checkStages', () => {
+  it('flattens checkGroups into policy.check and checkCommandsFor even when check is omitted', () => {
+    const project = makeProject({
+      checkGroups: [
+        ['  npm run typecheck ', 'npm run lint'],
+        ['', '   '],
+        ['npm test']
+      ]
+    })
+    const policy = projects.policyFor(project)
+    expect(policy.checkStages).toEqual([['npm run typecheck', 'npm run lint'], ['npm test']])
+    expect(policy.check).toEqual(['npm run typecheck', 'npm run lint', 'npm test'])
+    expect(projects.checkCommandsFor(project)).toEqual(['npm run typecheck', 'npm run lint', 'npm test'])
+  })
+
+  it('falls back to singleton stages from check when checkGroups is absent or empty', () => {
+    const project = makeProject({ check: ['npm run typecheck', '  ', 'npm test'], checkGroups: [[], ['  ']] })
+    const policy = projects.policyFor(project)
+    expect(policy.checkStages).toEqual([['npm run typecheck'], ['npm test']])
+    expect(policy.check).toEqual(['npm run typecheck', 'npm test'])
+  })
+})

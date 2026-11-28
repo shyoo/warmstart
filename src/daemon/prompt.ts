@@ -4,7 +4,7 @@ import { isOpenConversation, policyVerifies, resolveWorkspaceMode } from '@share
 import { resolveCompletionMode } from '@shared/policy.js'
 import { describeAttachment, grantedDirsFor } from './attachments.js'
 import { adapter } from './adapters/index.js'
-import { getProject, landingTargetFor, policyFor } from './projects.js'
+import { checkCommandsFor, getProject, landingTargetFor, policyFor } from './projects.js'
 import { coldStartBlock } from './orientation.js'
 import { isIntegrationParent, markDelivered, messagesFor, projectUsesGitBranches, runsFor } from './tasks.js'
 import { delegateCommandPrompt, delegationClause, delegationRefusal } from './delegation.js'
@@ -1045,7 +1045,7 @@ export function promptFor(
   // project refuses to make. What changes is that the operator is told *why* the hand-off is
   // structural rather than being left to read it as the agent having failed.
   const { policy } = resolveFinishPolicy(task, project)
-  const checks = policyVerifies(policy) ? (project?.config?.check ?? []) : []
+  const checks = policyVerifies(policy) && project ? checkCommandsFor(project) : []
   // Keep a task branch reviewable and cheap to rebase. This is conditional: a branch can legitimately
   // carry separate commits when it contains independently useful work, and the agent must never
   // rewrite anything that is already on the landing target.
@@ -1321,7 +1321,7 @@ export function promptFor(
     // ⚠️ Only when the policy actually verifies *and* commands are declared. On any other level, or
     // an empty list, nothing runs them afterwards and telling the agent otherwise would be a lie
     // that talks it out of the only checking anybody does.
-    const checks = policyVerifies(policy) ? (project?.config?.check ?? []) : []
+    const checks = policyVerifies(policy) && project ? checkCommandsFor(project) : []
     if (checks.length > 0) {
       parts.push(
         'You do not have to run this project’s checks yourself: after you commit, the tool runs ' +

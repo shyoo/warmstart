@@ -217,6 +217,10 @@ export const gitDriver: VcsDriver = {
     base: string,
     opts?: { keepOnConflict?: boolean }
   ): Promise<VcsRebaseResult> {
+    // ⛔ Already based on `base`: skip spawning `git rebase` when `base` is already an
+    // ancestor of HEAD, saving worktree lock + index rewrite time on clean fast-forwards.
+    const alreadyBased = await tryGit(workspacePath, ['merge-base', '--is-ancestor', base, 'HEAD'])
+    if (alreadyBased !== null) return { ok: true }
     try {
       await git(workspacePath, ['rebase', base])
       return { ok: true }

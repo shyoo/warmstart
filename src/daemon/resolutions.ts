@@ -13,7 +13,7 @@ import {
 import type { Project, Task } from '@shared/tasks.js'
 import { createFolderAttachment, grantedDirsFor } from './attachments.js'
 import { samePath } from './fspath.js'
-import { getProject, landingTargetFor, policyFor, reloadProjectIfPresent } from './projects.js'
+import { checkCommandsFor, getProject, landingTargetFor, policyFor, reloadProjectIfPresent } from './projects.js'
 import { decideFinish, landingLevel, resolveFinishPolicy } from './finish.js'
 import { landingBaseFor, hasRemote, landTask, localBaseNote, trunkNotReady, trunkOccupiedBy } from './landing.js'
 import {
@@ -128,7 +128,7 @@ export async function resolveConflictOnTask(
   const level = landingLevel(task, project)
   const base = landingBaseFor(project, level, await hasRemote(project.root), task)
   const autoSnapshot = Boolean(driverFor(project)?.capabilities.autoSnapshot)
-  const checks = policyVerifies(level) ? (project.config.check ?? []) : []
+  const checks = policyVerifies(level) ? checkCommandsFor(project) : []
   const checkStep =
     checks.length > 0
       ? `Run every project check (${checks.map((check) => `\`${check}\``).join(', ')}) after the final commit state is ready, and fix any failure before reporting complete. `
@@ -185,7 +185,7 @@ export async function resolveChecksOnTask(
   const msgs = messagesFor(task.id)
   const lastSystem = [...msgs].reverse().find((m) => m.role === 'system' && /landing failed|checks failed/i.test(messageBody(m)))
   const failureDetail = lastSystem ? messageBody(lastSystem) : (task.holdReason ?? 'Project checks failed')
-  const checks = project.config.check ?? []
+  const checks = checkCommandsFor(project)
   // ⚠️ Said in full, because the shortcut is real: t347's agent reported *"focused daemon tests"*
   // green and complete, and the landing's own run of `npm test` was red on a file it had not
   // opened. The exact commands, run in full, are the bar — the same bar the landing applies.
@@ -297,7 +297,7 @@ export async function resolveTrunkMovedOnTask(
   const level = landingLevel(task, project)
   const base = landingBaseFor(project, level, await hasRemote(project.root), task)
   const autoSnapshot = Boolean(driverFor(project)?.capabilities.autoSnapshot)
-  const checks = policyVerifies(level) ? (project.config.check ?? []) : []
+  const checks = policyVerifies(level) ? checkCommandsFor(project) : []
   const checkStep =
     checks.length > 0
       ? `Run every project check (${checks.map((check) => `\`${check}\``).join(', ')}) after the final commit state is ready, and fix any failure before reporting complete. `
@@ -359,7 +359,7 @@ export async function resolveTrunkBlockedOnTask(
   const autoSnapshot = Boolean(driverFor(project)?.capabilities.autoSnapshot)
   const inTrunk = resolveWorkspaceMode(task, project).mode === 'trunk'
   const branch = task.branch
-  const checks = policyVerifies(level) ? (project.config.check ?? []) : []
+  const checks = policyVerifies(level) ? checkCommandsFor(project) : []
 
   const liveIssue = await trunkNotReady(project.root, target, project)
   const msgs = messagesFor(task.id)
@@ -665,7 +665,7 @@ export async function commitConversation(
   const instruction = commitConversationInstruction({
     policy,
     branch,
-    checks: policyVerifies(policy) ? (project.config.check ?? []) : [],
+    checks: policyVerifies(policy) ? checkCommandsFor(project) : [],
     canLand,
     inTrunk: trunk !== null,
     target: landingTargetFor(task, project)

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type {
@@ -643,6 +644,64 @@ async function commitsAhead(cwd: string, branch: string, base: string): Promise<
   }
 }
 
+const MAX_CHECK_CACHE_ENTRIES = 64
+const CHECK_CACHE_TTL_MS = 30 * 60 * 1000
+
+interface CachedCheckEntry {
+  result: { ok: true; output: string; passed: number }
+  cachedAt: number
+}
+
+const checkResultCache = new Map<string, CachedCheckEntry>()
+
+/** Clear the in-memory Tree-SHA passing-check cache (used by tests). */
+export function clearCheckCache(): void {
+  checkResultCache.clear()
+}
+
+async function readCheckCacheKey(
+  project: Project,
+  cwd: string,
+  stages: string[][],
+  env: Record<string, string | number>
+): Promise<string | null> {
+  if (project.vcs !== 'git') return null
+  const status = await tryGit(cwd, ['status', '--porcelain'])
+  if (status === null || status.length > 0) return null
+  const treeSha = await tryGit(cwd, ['rev-parse', 'HEAD^{tree}'])
+  if (!treeSha) return null
+  const sortedEnv = Object.entries(env).sort(([a], [b]) => a.localeCompare(b))
+  return createHash('sha256')
+    .update(JSON.stringify({ projectId: project.id, treeSha, stages, env: sortedEnv }))
+    .digest('hex')
+}
+
+function getCachedCheckResult(key: string): { ok: true; output: string; passed: number } | null {
+  const entry = checkResultCache.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.cachedAt > CHECK_CACHE_TTL_MS) {
+    checkResultCache.delete(key)
+    return null
+  }
+  // Touch LRU order.
+  checkResultCache.delete(key)
+  checkResultCache.set(key, entry)
+  return entry.result
+}
+
+function setCachedCheckResult(
+  key: string,
+  result: { ok: true; output: string; passed: number }
+): void {
+  if (checkResultCache.has(key)) checkResultCache.delete(key)
+  while (checkResultCache.size >= MAX_CHECK_CACHE_ENTRIES) {
+    const oldest = checkResultCache.keys().next().value
+    if (oldest === undefined) break
+    checkResultCache.delete(oldest)
+  }
+  checkResultCache.set(key, { result, cachedAt: Date.now() })
+}
+
 /**
  * Run the project's own checks. A project that declares none has consented to landing unchecked.
  *
@@ -655,7 +714,16 @@ async function runChecks(
   project: Project,
   cwd: string
 ): Promise<{ ok: boolean; output: string; passed: number }> {
-  if (policyFor(project).check.length === 0) return runChecksNow(project, cwd)
+  const policy = policyFor(project)
+  if (policy.checkStages.length === 0) return { ok: true, output: '', passed: 0 }
+  const cacheKey = await readCheckCacheKey(project, cwd, policy.checkStages, policy.env)
+  if (cacheKey) {
+    const cached = getCachedCheckResult(cacheKey)
+    if (cached) {
+      log.info(`${project.name}: checks hit Tree-SHA cache`)
+      return cached
+    }
+  }
   const waitingOn = checksInFlight
   let done!: () => void
   checksInFlight = new Promise<void>((resolve) => (done = resolve))
@@ -687,7 +755,19 @@ async function runChecksNow(
   cwd: string
 ): Promise<{ ok: boolean; output: string; passed: number }> {
   const policy = policyFor(project)
-  const commands = policy.check
+  const stages = policy.checkStages
+  if (stages.length === 0) return { ok: true, output: '', passed: 0 }
+
+  // Re-check after acquiring the queue slot in case an earlier queued landing cached this tree.
+  const cacheKey = await readCheckCacheKey(project, cwd, stages, policy.env)
+  if (cacheKey) {
+    const cached = getCachedCheckResult(cacheKey)
+    if (cached) {
+      log.info(`${project.name}: checks hit Tree-SHA cache after queue wait`)
+      return cached
+    }
+  }
+
   let output = ''
   let passed = 0
   // ⛔ **No colour, asked for twice.** A check's output is read by a person in the thread and by an
@@ -702,24 +782,51 @@ async function runChecksNow(
   for (const [k, v] of Object.entries(policy.env)) {
     env[k] = String(v)
   }
-  for (const command of commands) {
-    try {
-      const result = await spawn.run(command, {
-        cwd,
-        env,
-        shell: true,
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 30 * 60 * 1000
-      } as never)
-      output += `$ ${command}\n${stripAnsi(result.stdout)}${stripAnsi(result.stderr)}\n`
-      passed += 1
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string }
-      output += `$ ${command}\n${stripAnsi(e.stdout ?? '')}${stripAnsi(e.stderr ?? '')}${e.message ?? ''}\n`
+  for (const stage of stages) {
+    const outcomes = await Promise.all(
+      stage.map(async (command) => {
+        const startedAt = Date.now()
+        try {
+          const result = await spawn.run(command, {
+            cwd,
+            env,
+            shell: true,
+            maxBuffer: 8 * 1024 * 1024,
+            timeout: 30 * 60 * 1000
+          } as never)
+          const elapsedMs = Date.now() - startedAt
+          log.info(`${project.name}: check "${command}" passed in ${elapsedMs}ms`)
+          return {
+            ok: true as const,
+            segment: `$ ${command}\n${stripAnsi(result.stdout)}${stripAnsi(result.stderr)}\n`
+          }
+        } catch (err) {
+          const elapsedMs = Date.now() - startedAt
+          const e = err as { stdout?: string; stderr?: string; message?: string }
+          log.info(`${project.name}: check "${command}" failed in ${elapsedMs}ms`)
+          return {
+            ok: false as const,
+            segment: `$ ${command}\n${stripAnsi(e.stdout ?? '')}${stripAnsi(e.stderr ?? '')}${e.message ?? ''}\n`
+          }
+        }
+      })
+    )
+    let stageFailed = false
+    for (const outcome of outcomes) {
+      output += outcome.segment
+      if (outcome.ok) {
+        passed += 1
+      } else {
+        stageFailed = true
+      }
+    }
+    if (stageFailed) {
       return { ok: false, output: output.slice(-8000), passed }
     }
   }
-  return { ok: true, output: output.slice(-8000), passed }
+  const finalResult = { ok: true as const, output: output.slice(-8000), passed }
+  if (cacheKey) setCachedCheckResult(cacheKey, finalResult)
+  return finalResult
 }
 
 /**
@@ -791,7 +898,7 @@ export const verifyOnly: LandingStrategy = {
   },
 
   async land(ctx): Promise<LandingResult> {
-    if (policyFor(ctx.project).check.length === 0) {
+    if (policyFor(ctx.project).checkStages.length === 0) {
       return {
         strategy: 'verify-only',
         ok: true,
@@ -2006,7 +2113,7 @@ export const trunkLanding: LandingStrategy = {
     try {
       const commit = await resolveBranchTip(ctx.project.root, target)
       const checks =
-        policyFor(ctx.project).check.length > 0
+        policyFor(ctx.project).checkStages.length > 0
           ? await runChecks(ctx.project, ctx.project.root)
           : { ok: true, output: '', passed: 0 }
       if (!checks.ok) {

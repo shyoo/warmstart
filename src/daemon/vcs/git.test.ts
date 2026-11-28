@@ -217,3 +217,62 @@ describe('gitDriver agreement with worktrees.ts and diffs/files', () => {
     expect(await gitDriver.refreshTarget(project, 'main')).toBe(false)
   })
 })
+
+describe('gitDriver rebaseBranch', () => {
+  it('skips rebase as a no-op when base is already an ancestor of HEAD', async () => {
+    const project = makeProject({ dir: repoDir, name: 'rebase-noop' })
+    const wsPath = join(repoDir, 'rebase-noop-ws')
+    await gitDriver.addWorkspace(project, wsPath, 'main')
+    await gitDriver.switchBranch(wsPath, 'task/noop', 'main')
+    writeFileSync(join(wsPath, 'work.txt'), 'task commit\n')
+    git(wsPath, 'add', 'work.txt')
+    git(wsPath, 'commit', '-m', 'task work')
+    const headBefore = git(wsPath, 'rev-parse', 'HEAD')
+
+    const res = await gitDriver.rebaseBranch(wsPath, 'task/noop', 'main')
+
+    expect(res).toEqual({ ok: true })
+    expect(git(wsPath, 'rev-parse', 'HEAD')).toBe(headBefore)
+
+    await gitDriver.removeWorkspace(project, wsPath, { prune: true })
+  })
+
+  it('rebases cleanly onto an advanced non-conflicting base and reports conflicts otherwise', async () => {
+    const project = makeProject({ dir: repoDir, name: 'rebase-real' })
+    const wsPath = join(repoDir, 'rebase-real-ws')
+    await gitDriver.addWorkspace(project, wsPath, 'main')
+    await gitDriver.switchBranch(wsPath, 'task/clean', 'main')
+    writeFileSync(join(wsPath, 'branch-only.txt'), 'branch line\n')
+    git(wsPath, 'add', 'branch-only.txt')
+    git(wsPath, 'commit', '-m', 'branch change')
+
+    // Advance main cleanly on trunk
+    writeFileSync(join(project.root, 'trunk-only.txt'), 'trunk line\n')
+    git(project.root, 'add', 'trunk-only.txt')
+    git(project.root, 'commit', '-m', 'trunk advance')
+    const mainSha = git(project.root, 'rev-parse', 'main')
+
+    const cleanRes = await gitDriver.rebaseBranch(wsPath, 'task/clean', 'main')
+    expect(cleanRes).toEqual({ ok: true })
+    expect(git(wsPath, 'merge-base', '--is-ancestor', mainSha, 'HEAD')).toBe('')
+
+    // Conflicting change on main to the same file
+    await gitDriver.switchBranch(wsPath, 'task/conflict', 'main')
+    writeFileSync(join(wsPath, 'shared.txt'), 'from branch\n')
+    git(wsPath, 'add', 'shared.txt')
+    git(wsPath, 'commit', '-m', 'branch shared')
+
+    writeFileSync(join(project.root, 'shared.txt'), 'from main\n')
+    git(project.root, 'add', 'shared.txt')
+    git(project.root, 'commit', '-m', 'main shared')
+
+    const conflictRes = await gitDriver.rebaseBranch(wsPath, 'task/conflict', 'main')
+    if (conflictRes.ok) throw new Error('expected rebaseBranch to fail with conflict')
+    expect(conflictRes.conflicted).toBe(true)
+    expect(conflictRes.conflictedPaths).toEqual(['shared.txt'])
+    // Default omits keepOnConflict, so rebase is aborted cleanly.
+    expect(git(wsPath, 'status', '--porcelain')).toBe('')
+
+    await gitDriver.removeWorkspace(project, wsPath, { prune: true })
+  })
+})

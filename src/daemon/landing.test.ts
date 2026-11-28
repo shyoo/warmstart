@@ -98,6 +98,10 @@ beforeAll(async () => {
   db.openDb(join(dir, 'landing.db'))
 })
 
+beforeEach(() => {
+  landing.clearCheckCache()
+})
+
 afterAll(() => {
   db.closeDb()
   try {
@@ -534,6 +538,163 @@ describe('landing without a remote', () => {
     // ⚠️ `custom` is the one that still falls through to the project's own field: the tool is
     // tidying up behind an instruction the agent was given.
     expect(landing.strategyFor(project, 'custom').id).toBe('auto-land')
+  })
+
+  it('caches passing checks by clean Tree SHA and invalidates on dirty tree, new tree commit, config change, and failures', async () => {
+    const branch = 'warmstart/t90-cache'
+    const { project, taskId, ws, root } = seedLocal(branch)
+    const counter = join(dir, 'cache-count.log').replace(/\\/g, '/')
+    const tick = `require('fs').appendFileSync(process.argv[1],'run\\n')`
+    writeFileSync(
+      join(root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'cache',
+        vcs: 'git',
+        check: [`node -e "${tick}" "${counter}"`],
+        landing: { target: 'main' }
+      })
+    )
+    const reloaded = projects.reloadProject(project.id) ?? project
+
+    // First clean run executes command and populates cache.
+    const first = await land(reloaded, taskId, ws, branch, 'commit-and-verify')
+    expect(first.ok).toBe(true)
+    expect(first.checksPassed).toBe(1)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run'])
+
+    // Second run on identical clean Tree SHA skips re-executing the check command.
+    const second = await land(reloaded, taskId, ws, branch, 'commit-and-verify')
+    expect(second.ok).toBe(true)
+    expect(second.checksPassed).toBe(1)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run'])
+
+    // Dirty tree (untracked file permitted by keepsWorkspace) bypasses the clean-tree cache.
+    const untracked = join(ws, 'untracked-cache-test.tmp')
+    writeFileSync(untracked, 'dirty\n')
+    const dirtyRes = await landing.landTask({
+      project: reloaded,
+      task: tasks.requireTask(taskId),
+      workspacePath: ws,
+      branch,
+      policy: 'commit-and-verify',
+      keepsWorkspace: true
+    })
+    expect(dirtyRes.ok).toBe(true)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run', 'run'])
+    rmSync(untracked, { force: true })
+
+    // Restoring clean tree hits the original cached Tree-SHA entry again.
+    const cleanAgain = await land(reloaded, taskId, ws, branch, 'commit-and-verify')
+    expect(cleanAgain.ok).toBe(true)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run', 'run'])
+
+    // Changing env invalidates cache key.
+    writeFileSync(
+      join(root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'cache',
+        vcs: 'git',
+        check: [`node -e "${tick}" "${counter}"`],
+        env: { EXTRA_FLAG: '1' },
+        landing: { target: 'main' }
+      })
+    )
+    const envChanged = projects.reloadProject(project.id) ?? project
+    const third = await land(envChanged, taskId, ws, branch, 'commit-and-verify')
+    expect(third.ok).toBe(true)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run', 'run', 'run'])
+
+    // New commit changing Tree SHA invalidates cache key.
+    writeFileSync(join(ws, 'work.txt'), 'updated agent work\n')
+    git(ws, 'add', 'work.txt')
+    git(ws, 'commit', '-m', 'second commit changes tree')
+    const fourth = await land(envChanged, taskId, ws, branch, 'commit-and-verify')
+    expect(fourth.ok).toBe(true)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual(['run', 'run', 'run', 'run'])
+
+    // Failing check is never cached.
+    writeFileSync(
+      join(root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'cache-fail',
+        vcs: 'git',
+        check: [`node -e "${tick};process.exit(1)" "${counter}"`],
+        landing: { target: 'main' }
+      })
+    )
+    const failingProj = projects.reloadProject(project.id) ?? project
+    const fail1 = await land(failingProj, taskId, ws, branch, 'commit-and-verify')
+    const fail2 = await land(failingProj, taskId, ws, branch, 'commit-and-verify')
+    expect(fail1.ok).toBe(false)
+    expect(fail2.ok).toBe(false)
+    expect(readFileSync(counter, 'utf8').split('\n').filter(Boolean)).toEqual([
+      'run',
+      'run',
+      'run',
+      'run',
+      'run',
+      'run'
+    ])
+  })
+
+  it('runs checkGroups stages concurrently within each stage and halts on first failing stage', async () => {
+    const branch = 'warmstart/t91-stages'
+    const { project, taskId, ws, root } = seedLocal(branch)
+    const trace = join(dir, 'stages-trace.log').replace(/\\/g, '/')
+    const aStarted = join(dir, 'stage1-a.started').replace(/\\/g, '/')
+    const bStarted = join(dir, 'stage1-b.started').replace(/\\/g, '/')
+    const barrier =
+      `const f=require('fs'),[t,me,peer,s,e]=process.argv.slice(1);` +
+      `f.appendFileSync(t,s+'\\n');f.writeFileSync(me,'1');` +
+      `const end=Date.now()+5000;` +
+      `const id=setInterval(()=>{if(f.existsSync(peer)){clearInterval(id);f.appendFileSync(t,e+'\\n');}else if(Date.now()>end){clearInterval(id);process.exit(2);}},20)`
+    const stage1 = [
+      `node -e "${barrier}" "${trace}" "${aStarted}" "${bStarted}" a1 a2`,
+      `node -e "${barrier}" "${trace}" "${bStarted}" "${aStarted}" b1 b2`
+    ]
+    const stage2 = [`node -e "require('fs').appendFileSync(process.argv[1],'stage2\\n')" "${trace}"`]
+    writeFileSync(
+      join(root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'stages-ok',
+        vcs: 'git',
+        checkGroups: [stage1, stage2],
+        landing: { target: 'main' }
+      })
+    )
+    const okProj = projects.reloadProject(project.id) ?? project
+    const okRes = await land(okProj, taskId, ws, branch, 'commit-and-verify')
+    expect(okRes.ok).toBe(true)
+    expect(okRes.checksPassed).toBe(3)
+    const lines = readFileSync(trace, 'utf8').split('\n').filter(Boolean)
+    expect(lines.length).toBe(5)
+    expect(lines.at(-1)).toBe('stage2')
+    // Both stage 1 commands started before either finished (concurrent inside stage 1).
+    expect(lines.slice(0, 2).sort()).toEqual(['a1', 'b1'])
+
+    // Failing stage 1 prevents stage 2 from running.
+    const failTrace = join(dir, 'stages-fail.log').replace(/\\/g, '/')
+    writeFileSync(
+      join(root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'stages-fail',
+        vcs: 'git',
+        checkGroups: [
+          [`node -e "require('fs').appendFileSync(process.argv[1],'s1\\n');process.exit(1)" "${failTrace}"`],
+          [`node -e "require('fs').appendFileSync(process.argv[1],'s2\\n')" "${failTrace}"`]
+        ],
+        landing: { target: 'main' }
+      })
+    )
+    const failProj = projects.reloadProject(project.id) ?? project
+    const failRes = await land(failProj, taskId, ws, branch, 'commit-and-verify')
+    expect(failRes.ok).toBe(false)
+    expect(readFileSync(failTrace, 'utf8').split('\n').filter(Boolean)).toEqual(['s1'])
   })
 })
 

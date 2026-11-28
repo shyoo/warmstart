@@ -221,8 +221,21 @@ so they are the ones with a bar. All of these must hold:
    ever having been told its name. The check-fix instruction now also says the bar in full: the
    named failure first, then every `check` command exactly as written and in full, because *"focused
    daemon tests"* green is what t347 reported over a suite the landing found red.
-5. **The rebase onto the target applies.** If it does not, the task is not stopped — the agent is
-   asked to resolve it, once. See [below](#when-the-branch-will-not-rebase).
+   - **Staged checks (`checkGroups`), timings & Tree-SHA cache (`src/daemon/landing.ts`, `src/daemon/projects.ts`):**
+     Projects may declare optional `checkGroups: string[][]` alongside or instead of `check: string[]`
+     (`readCheckStages` falls back to singleton stages from `check` when `checkGroups` is absent or
+     empty, and `policy.check` / `checkCommandsFor` flatten `checkStages` so `decideFinish`, prompts,
+     and retry instructions see the same commands). Stages run sequentially and stop after the first
+     stage with any failure; commands within a stage run concurrently with elapsed timings logged per
+     command (`$ <cmd>` output segments stay ordered). For clean `git` working trees (`git status
+     --porcelain` empty), passing check results are cached in memory by `(projectId, HEAD^{tree},
+     stages, sorted env)` (bounded 64-entry LRU, 30-minute TTL; cleared by `clearCheckCache` in
+     tests). Failing runs and dirty trees are never cached, and warm hits bypass waiting behind
+     another landing's check slot.
+5. **The rebase onto the target applies.** If `base` is already an ancestor of `HEAD` (`git merge-base
+   --is-ancestor <base> HEAD`), `gitDriver.rebaseBranch` skips spawning `git rebase` as a no-op. If
+   a real rebase does not apply, the task is not stopped — the agent is asked to resolve it, once.
+   See [below](#when-the-branch-will-not-rebase).
 6. **The branch tip is not a rescue** — not a `wip:` commit the tool itself made of work an
    interrupted run left uncommitted. ⚠️ Only the tip: a rescue the resumed run built on top of is
    ordinary history, and 4 is what judges the result.

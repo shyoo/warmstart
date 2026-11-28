@@ -65,6 +65,12 @@ export interface ProjectConfig {
   prepare?: string[]
   check?: string[]
   /**
+   * Optional staged check commands: stages run sequentially, while commands inside a stage run
+   * concurrently and the run stops after the first stage with any failure. Absent or empty falls
+   * back to `check`, with one command per stage.
+   */
+  checkGroups?: string[][]
+  /**
    * Shell commands run in the trunk checkout after a merge lands, in order, stopping at the
    * first failure — e.g. a deploy script. Absent or empty runs nothing. A red step is reported
    * on the thread; the landing already happened and is never undone by it.
