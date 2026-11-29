@@ -253,25 +253,38 @@ export class DaemonClient extends EventEmitter {
   async rpc<M extends RpcMethod>(method: M, params?: RpcParams<M>): Promise<RpcResult<M>> {
     if (!this.endpoint) throw new Error('orchestratord is not connected')
     const startedAt = Date.now()
+    const payload = JSON.stringify({ id: this.nextId++, method, params })
     let res: Response
-    try {
-      res = await fetch(`http://127.0.0.1:${this.endpoint.port}/rpc`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.endpoint.token}`
-        },
-        body: JSON.stringify({ id: this.nextId++, method, params })
-      })
-    } catch (err) {
-      // ⛔ **`fetch` reports every transport fault as the same three words**, and the renderer showed
-      // them raw: *"Error invoking remote method 'daemon:rpc': TypeError: fetch failed"* told an
-      // operator neither which call broke nor whether the daemon was down, slow or had dropped the
-      // socket — three problems with three different answers. The cause is one property away and
-      // was being discarded. See `applyLoopbackTimeouts` for the fault this was hiding.
-      throw new Error(transportFailure(method, err, Date.now() - startedAt), { cause: err })
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetch(`http://127.0.0.1:${this.endpoint.port}/rpc`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.endpoint.token}`
+          },
+          body: payload
+        })
+        break
+      } catch (err) {
+        // An unbound attachment upload is safe to retry once if a keep-alive loopback socket reset
+        // transiently mid-flight (`ECONNRESET` / `UND_ERR_SOCKET`). Other writes may have landed.
+        if (attempt === 0 && method === 'attachment.create' && !this.disposed && isTransientSocketReset(err)) {
+          continue
+        }
+        // ⛔ **`fetch` reports every transport fault as the same three words**, and the renderer showed
+        // them raw: *"Error invoking remote method 'daemon:rpc': TypeError: fetch failed"* told an
+        // operator neither which call broke nor whether the daemon was down, slow or had dropped the
+        // socket — three problems with three different answers. The cause is one property away and
+        // was being discarded. See `applyLoopbackTimeouts` for the fault this was hiding.
+        throw new Error(transportFailure(method, err, Date.now() - startedAt), { cause: err })
+      }
     }
-    if (!res.ok) throw new Error(`orchestratord returned HTTP ${res.status}`)
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: unknown } | null
+      const msg = typeof errBody?.error === 'string' && errBody.error ? errBody.error : `orchestratord returned HTTP ${res.status}`
+      throw new Error(msg)
+    }
     const body = (await res.json()) as RpcResponse
     if (!body.ok) throw new Error(body.error.message)
     return body.result as RpcResult<M>
@@ -300,13 +313,23 @@ function delay(ms: number): Promise<void> {
  * ⛔ Never invents a diagnosis: an error whose cause carries no `code` is reported by its message,
  * and one that carries neither is reported as unexplained rather than guessed at.
  */
-export function transportFailure(method: string, err: unknown, elapsedMs: number): string {
+function unwrapCause(err: unknown): { code?: unknown; inner: unknown } {
   const cause = (err as { cause?: unknown })?.cause
   // undici nests: `TypeError: fetch failed` → cause `Error { code }`, or an `AggregateError` whose
   // `errors[0]` carries the code (that is the shape a refused connect arrives in).
   const inner =
     cause instanceof AggregateError ? (cause.errors[0] as unknown) : cause
-  const code = (inner as { code?: unknown })?.code
+  return { code: (inner as { code?: unknown })?.code, inner }
+}
+
+/** True when `fetch` failed because a socket dropped mid-request rather than refused connection. */
+export function isTransientSocketReset(err: unknown): boolean {
+  const { code } = unwrapCause(err)
+  return code === 'ECONNRESET' || code === 'UND_ERR_SOCKET'
+}
+
+export function transportFailure(method: string, err: unknown, elapsedMs: number): string {
+  const { code, inner } = unwrapCause(err)
   const detail =
     typeof code === 'string' && code
       ? code

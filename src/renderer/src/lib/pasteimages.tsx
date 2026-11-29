@@ -12,17 +12,56 @@ import { PaperclipIcon } from '../components/UiIcons'
  * and 4k input tokens on every run that carries it — paid again on each re-delivery after a
  * preemption. A screenshot is also the one attachment nobody ever needs at native resolution.
  *
- * ⛔ **One image per upload call.** `MAX_BODY_BYTES` on the daemon is 4 MB and stays 4 MB; eight
- * pasted screenshots are eight requests of ~2 MB rather than one of 16.
+ * ⛔ **One image per upload call.** `MAX_BODY_BYTES` on the loopback daemon is 16 MB (`remote` stays
+ * 4 MB); eight pasted screenshots are eight requests rather than one oversized batch, and images
+ * are kept under `MAX_UPLOAD_IMAGE_BYTES` so every screenshot/photo fits comfortably in one call.
  */
 
 /** The longest edge we will send. The vendor's own number, not a guess. */
 export const MAX_EDGE = 1568
 
+/** Target ceiling for re-encoded pasted/dropped images (~3.3 MB in base64 JSON, well under 4 MB). */
+export const MAX_UPLOAD_IMAGE_BYTES = 2_500_000
+
+/** Raw non-image file ceiling, matching `MAX_BYTES` in `src/daemon/attachments.ts`. */
+export const MAX_FILE_BYTES = 10 * 1024 * 1024
+
 /** Per message, matching the daemon's own limit so the refusal happens where somebody can read it. */
 export const MAX_ATTACHMENTS = 8
 /** @deprecated Use MAX_ATTACHMENTS; retained for existing image-only callers. */
 export const MAX_IMAGES = MAX_ATTACHMENTS
+
+export type EncodedImageType = 'image/png' | 'image/jpeg'
+
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i
+
+/** True when a clipboard/dropped/selected file is an image, including empty-MIME Explorer pastes. */
+export function isImageFile(file: Pick<File, 'type' | 'name'>): boolean {
+  return file.type.startsWith('image/') || (!file.type && IMAGE_FILE_EXT_RE.test(file.name))
+}
+
+/**
+ * Extract pasted image files from a ClipboardEvent payload.
+ *
+ * ⛔ Prefers `clipboardData.items` via `getAsFile()` over `clipboardData.files`: screenshots copied
+ * from a browser or snipping tool arrive as items with no entry in `.files` on some platforms, while
+ * copied Explorer files may arrive with an empty `item.type` or only in `.files`.
+ */
+export function extractClipboardImages(
+  clipboardData: {
+    items?: ArrayLike<{ kind: string; type: string; getAsFile(): File | null }>
+    files?: ArrayLike<File>
+  } | null | undefined
+): File[] {
+  const fromItems = Array.from(clipboardData?.items ?? [])
+    .filter((i) => i.kind === 'file')
+    .map((i) => ({ itemType: i.type, file: i.getAsFile() }))
+    .filter((entry): entry is { itemType: string; file: File } => entry.file !== null)
+    .filter(({ itemType, file }) => itemType.startsWith('image/') || isImageFile(file))
+    .map(({ file }) => file)
+  if (fromItems.length > 0) return fromItems
+  return Array.from(clipboardData?.files ?? []).filter(isImageFile)
+}
 
 export interface PastedImage {
   /** The attachment row's id, which is what `task.create` and `task.message` are given. */
@@ -36,28 +75,65 @@ export interface PastedImage {
 }
 
 /**
- * Shrink to `MAX_EDGE` on the longest side and re-encode as PNG.
+ * Shrink to `MAX_EDGE` on the longest side and encode within `maxBytes`.
  *
- * ⚠️ Always PNG, whatever came in. A screenshot is flat colour and text, where PNG is both smaller
- * and sharper than a re-encoded JPEG, and one output format means one magic number for the daemon to
- * check. An image already inside the limit is still re-encoded, which is what strips whatever
- * metadata the source put on it.
+ * ⚠️ Keeps crisp lossless PNG whenever it fits (`<= maxBytes`, which covers normal UI/text
+ * screenshots and small test fixtures). Photo-heavy screenshots or pasted photos whose lossless PNG
+ * would exceed the RPC upload budget fall back to high-quality JPEG so they never hit 413/reset.
  */
-async function downscale(file: File): Promise<{ blob: Blob; width: number; height: number }> {
+export async function encodeImageWithinBudget(
+  bitmap: { width: number; height: number },
+  render: (
+    width: number,
+    height: number,
+    mediaType: EncodedImageType,
+    quality?: number
+  ) => Promise<Blob | null>,
+  maxBytes = MAX_UPLOAD_IMAGE_BYTES
+): Promise<{ blob: Blob; mediaType: EncodedImageType; width: number; height: number }> {
+  const baseScale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height))
+  const width = Math.max(1, Math.round(bitmap.width * baseScale))
+  const height = Math.max(1, Math.round(bitmap.height * baseScale))
+
+  const png = await render(width, height, 'image/png')
+  if (!png) throw new Error('the image could not be re-encoded')
+  if (png.size <= maxBytes) return { blob: png, mediaType: 'image/png', width, height }
+
+  for (const quality of [0.92, 0.85, 0.75, 0.6]) {
+    const jpeg = await render(width, height, 'image/jpeg', quality)
+    if (jpeg && jpeg.size <= maxBytes) return { blob: jpeg, mediaType: 'image/jpeg', width, height }
+  }
+
+  for (const factor of [0.75, 0.5, 0.35]) {
+    const w = Math.max(1, Math.round(width * factor))
+    const h = Math.max(1, Math.round(height * factor))
+    for (const quality of [0.8, 0.65]) {
+      const jpeg = await render(w, h, 'image/jpeg', quality)
+      if (jpeg && jpeg.size <= maxBytes) return { blob: jpeg, mediaType: 'image/jpeg', width: w, height: h }
+    }
+  }
+
+  throw new Error('the image is too large to upload even after compression')
+}
+
+async function downscale(
+  file: File
+): Promise<{ blob: Blob; mediaType: EncodedImageType; width: number; height: number }> {
   const bitmap = await createImageBitmap(file)
   try {
-    const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height))
-    const width = Math.max(1, Math.round(bitmap.width * scale))
-    const height = Math.max(1, Math.round(bitmap.height * scale))
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('this window cannot draw to a canvas, so an image cannot be resized')
-    ctx.drawImage(bitmap, 0, 0, width, height)
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
-    if (!blob) throw new Error('the image could not be re-encoded')
-    return { blob, width, height }
+    return await encodeImageWithinBudget(bitmap, async (width, height, mediaType, quality) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('this window cannot draw to a canvas, so an image cannot be resized')
+      if (mediaType === 'image/jpeg') {
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, width, height)
+      }
+      ctx.drawImage(bitmap, 0, 0, width, height)
+      return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mediaType, quality))
+    })
   } finally {
     bitmap.close()
   }
@@ -120,7 +196,7 @@ export function usePastedImages(
   const count = useRef(initial.length)
 
   const accept = useCallback(async (files: File[]) => {
-    const pictures = files.filter((f) => f.type.startsWith('image/'))
+    const pictures = files.filter(isImageFile)
     if (pictures.length === 0) return
     setError(null)
     setBusy(true)
@@ -130,11 +206,11 @@ export function usePastedImages(
           setError(`${MAX_ATTACHMENTS} attachments is the limit for one message`)
           break
         }
-        const { blob, width, height } = await downscale(file)
+        const { blob, mediaType, width, height } = await downscale(file)
         const dataBase64 = toBase64(await blob.arrayBuffer())
         const attachment = await rpc('attachment.create', {
           dataBase64,
-          mediaType: 'image/png',
+          mediaType,
           width,
           height
         })
@@ -143,7 +219,7 @@ export function usePastedImages(
           ...current,
           {
             id: attachment.id,
-            preview: `data:image/png;base64,${dataBase64}`,
+            preview: `data:${mediaType};base64,${dataBase64}`,
             width,
             height,
             bytes: attachment.bytes
@@ -159,14 +235,7 @@ export function usePastedImages(
 
   const onPaste = useCallback(
     (e: React.ClipboardEvent) => {
-      // ⛔ `getAsFile()` over items of kind `file`, not `clipboardData.files`. A screenshot copied
-      // from a browser or a snipping tool arrives as an item with no entry in `files` on some
-      // platforms, which is precisely the paste this exists to catch.
-      const items = [...(e.clipboardData?.items ?? [])]
-      const files = items
-        .filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
-        .map((i) => i.getAsFile())
-        .filter((f): f is File => f !== null)
+      const files = extractClipboardImages(e.clipboardData)
       if (files.length === 0) return
       // ⚠️ Only when there is an image. A paste that is text must go on behaving exactly as it did;
       // preventing the default on every paste would break typing into the box.
@@ -191,12 +260,17 @@ export function usePastedImages(
     setBusy(true)
     try {
       for (const file of files) {
-        if (file.type.startsWith('image/')) {
+        if (isImageFile(file)) {
           await accept([file])
           continue
         }
         if (count.current >= MAX_ATTACHMENTS) {
           throw new Error(`${MAX_ATTACHMENTS} attachments is the limit for one message`)
+        }
+        if (file.size > MAX_FILE_BYTES) {
+          throw new Error(
+            `that file is ${(file.size / 1024 / 1024).toFixed(1)} MB and the limit is ${MAX_FILE_BYTES / 1024 / 1024} MB`
+          )
         }
         const attachment = await rpc('attachment.create', {
           dataBase64: toBase64(await file.arrayBuffer()),

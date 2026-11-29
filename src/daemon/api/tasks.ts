@@ -261,9 +261,9 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
     /**
      * One pasted image, onto disk.
      *
-     * ⛔ One per call, so that `MAX_BODY_BYTES` can stay at 4 MB. Eight screenshots are eight
-     * requests of ~2 MB rather than one of 16; raising a limit to fit a payload that can be
-     * split is how a limit stops meaning anything.
+     * ⛔ One per call, so that `MAX_BODY_BYTES` stays bounded (16 MB loopback, matching the 10 MB
+     * attachment limit in base64; 4 MB remote). Eight screenshots are eight requests rather than
+     * one oversized batch.
      *
      * ⛔ The bytes decide what this is, not `mediaType` — see `createAttachment`. The row
      * comes back unbound, and becomes part of a thread only when a message carrying its id is

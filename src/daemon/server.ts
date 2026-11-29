@@ -29,7 +29,9 @@ import { runForSession } from './tasks.js'
  * a service that can spawn processes.
  */
 
-const MAX_BODY_BYTES = 4 * 1024 * 1024
+export const MAX_BODY_BYTES = 16 * 1024 * 1024
+/** Hard drain ceiling so a 413 response still reaches the client cleanly without buffering unbounded bytes. */
+const MAX_DRAIN_BYTES = 64 * 1024 * 1024
 
 export interface DaemonServer {
   server: Server
@@ -72,51 +74,38 @@ export async function startServer(token: string, ctx: Omit<ApiContext, 'port'>):
     }
     if (req.method !== 'POST' || req.url !== '/rpc') return send(404, { error: 'not found' })
 
-    const chunks: Buffer[] = []
-    let size = 0
-    req.on('data', (c: Buffer) => {
-      size += c.length
-      if (size > MAX_BODY_BYTES) {
-        send(413, { error: 'request too large' })
-        req.destroy()
-        return
+    readJsonBody(
+      req,
+      (status, error) => send(status, { error }),
+      (request) => {
+        void (async () => {
+          const handler = (api as Record<string, (p: unknown) => unknown>)[request.method]
+          if (typeof handler !== 'function') {
+            return send(404, {
+              id: request.id,
+              ok: false,
+              error: { message: `unknown method '${request.method}'` }
+            } satisfies RpcResponse)
+          }
+          method = String(request.method)
+          const finish = daemonTimings.begin(`RPC total ${method}`)
+          try {
+            const start = performance.now()
+            let pending: unknown
+            try { pending = handler(request.params) }
+            finally { daemonTimings.record(`RPC sync ${method}`, performance.now() - start) }
+            const result = await pending
+            const bytes = send(200, { id: request.id, ok: true, result } satisfies RpcResponse)
+            finish(false, bytes)
+          } catch (err) {
+            const message = errorMessage(err)
+            log.warn(`rpc ${request.method} failed: ${message}`)
+            const bytes = send(200, { id: request.id, ok: false, error: { message } } satisfies RpcResponse)
+            finish(true, bytes)
+          }
+        })()
       }
-      chunks.push(c)
-    })
-    req.on('end', () => {
-      void (async () => {
-        let request: RpcRequest
-        try {
-          request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RpcRequest
-        } catch {
-          return send(400, { error: 'malformed json' })
-        }
-        const handler = (api as Record<string, (p: unknown) => unknown>)[request.method]
-        if (typeof handler !== 'function') {
-          return send(404, {
-            id: request.id,
-            ok: false,
-            error: { message: `unknown method '${request.method}'` }
-          } satisfies RpcResponse)
-        }
-        method = String(request.method)
-        const finish = daemonTimings.begin(`RPC total ${method}`)
-        try {
-          const start = performance.now()
-          let pending: unknown
-          try { pending = handler(request.params) }
-          finally { daemonTimings.record(`RPC sync ${method}`, performance.now() - start) }
-          const result = await pending
-          const bytes = send(200, { id: request.id, ok: true, result } satisfies RpcResponse)
-          finish(false, bytes)
-        } catch (err) {
-          const message = errorMessage(err)
-          log.warn(`rpc ${request.method} failed: ${message}`)
-          const bytes = send(200, { id: request.id, ok: false, error: { message } } satisfies RpcResponse)
-          finish(true, bytes)
-        }
-      })()
-    })
+    )
   })
 
   const wss = new WebSocketServer({ noServer: true })
@@ -245,55 +234,89 @@ function serveAgent(
     )
   }
 
+  readJsonBody(
+    req,
+    (status, message) => refuse(null, message, status),
+    (request) => {
+      void (async () => {
+        const method = String(request.method) as RpcMethod
+        if (!AGENT_METHODS.has(method)) {
+          return refuse(request.id, `${method} is not a worker tool and is not reachable from ${AGENT_CLI_COMMAND}.`)
+        }
+        if (!runForSession(sessionId)) {
+          return refuse(
+            request.id,
+            'This session has no open run, so there is nothing to act for: the run already ended — by ' +
+              'task_complete, await_human, or a question filed for a person. STOP HERE; you will be started ' +
+              'again if there is more to do.'
+          )
+        }
+        const params: Record<string, unknown> = { ...((request.params ?? {}) as Record<string, unknown>), sessionId }
+        if (method === 'question.ask' && !AGENT_ASK_ORIGINS.has(String(params.origin))) {
+          return refuse(request.id, `A question from ${AGENT_CLI_COMMAND} may only be an ask_human or a checkpoint.`)
+        }
+        const limited = rateLimitRefusal(sessionId)
+        if (limited) return refuse(request.id, limited)
+
+        const handler = (api as Record<string, (p: unknown) => unknown>)[method]
+        if (typeof handler !== 'function') return refuse(request.id, `unknown method '${method}'`, 404)
+        try {
+          const result = await runAsHelper(sessionId, () => handler(params))
+          send(200, { id: request.id, ok: true, result } satisfies RpcResponse)
+        } catch (err) {
+          const message = errorMessage(err)
+          log.warn(`agent rpc ${method} failed: ${message}`)
+          send(200, { id: request.id, ok: false, error: { message } } satisfies RpcResponse)
+        }
+      })()
+    }
+  )
+}
+
+/**
+ * Buffer and parse one JSON RPC body within `MAX_BODY_BYTES`.
+ *
+ * ⛔ Never calls `req.destroy()` synchronously when `MAX_BODY_BYTES` is crossed: destroying the
+ * socket while Electron `fetch` (`undici`) is still writing the request body discards the HTTP 413
+ * response and surfaces as `ECONNRESET`. Instead, discard further chunks in memory until `'end'`
+ * (bounded by `MAX_DRAIN_BYTES`) and answer 413 cleanly so the caller reads the error message.
+ */
+function readJsonBody(
+  req: IncomingMessage,
+  fail: (status: number, message: string) => void,
+  onBody: (request: RpcRequest) => void
+): void {
   const chunks: Buffer[] = []
   let size = 0
+  let tooLarge = false
   req.on('data', (c: Buffer) => {
     size += c.length
+    if (tooLarge) {
+      if (size > MAX_DRAIN_BYTES) req.destroy()
+      return
+    }
     if (size > MAX_BODY_BYTES) {
-      send(413, { error: 'request too large' })
-      req.destroy()
+      tooLarge = true
+      chunks.length = 0
       return
     }
     chunks.push(c)
   })
   req.on('end', () => {
-    void (async () => {
-      let request: RpcRequest
-      try {
-        request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RpcRequest
-      } catch {
-        return refuse(null, 'malformed json', 400)
-      }
-      const method = String(request.method) as RpcMethod
-      if (!AGENT_METHODS.has(method)) {
-        return refuse(request.id, `${method} is not a worker tool and is not reachable from ${AGENT_CLI_COMMAND}.`)
-      }
-      if (!runForSession(sessionId)) {
-        return refuse(
-          request.id,
-          'This session has no open run, so there is nothing to act for: the run already ended — by ' +
-            'task_complete, await_human, or a question filed for a person. STOP HERE; you will be started ' +
-            'again if there is more to do.'
-        )
-      }
-      const params: Record<string, unknown> = { ...((request.params ?? {}) as Record<string, unknown>), sessionId }
-      if (method === 'question.ask' && !AGENT_ASK_ORIGINS.has(String(params.origin))) {
-        return refuse(request.id, `A question from ${AGENT_CLI_COMMAND} may only be an ask_human or a checkpoint.`)
-      }
-      const limited = rateLimitRefusal(sessionId)
-      if (limited) return refuse(request.id, limited)
-
-      const handler = (api as Record<string, (p: unknown) => unknown>)[method]
-      if (typeof handler !== 'function') return refuse(request.id, `unknown method '${method}'`, 404)
-      try {
-        const result = await runAsHelper(sessionId, () => handler(params))
-        send(200, { id: request.id, ok: true, result } satisfies RpcResponse)
-      } catch (err) {
-        const message = errorMessage(err)
-        log.warn(`agent rpc ${method} failed: ${message}`)
-        send(200, { id: request.id, ok: false, error: { message } } satisfies RpcResponse)
-      }
-    })()
+    if (tooLarge) {
+      const limitMb = Math.round(MAX_BODY_BYTES / (1024 * 1024))
+      log.warn(`rpc body rejected (${(size / (1024 * 1024)).toFixed(1)} MB > ${limitMb} MB limit)`)
+      fail(413, `request too large (limit is ${limitMb} MB)`)
+      return
+    }
+    let request: RpcRequest
+    try {
+      request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RpcRequest
+    } catch {
+      fail(400, 'malformed json')
+      return
+    }
+    onBody(request)
   })
 }
 

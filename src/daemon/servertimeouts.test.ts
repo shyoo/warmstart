@@ -1,6 +1,9 @@
 import { createServer } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { applyLoopbackTimeouts } from './server.js'
+import { applyLoopbackTimeouts, MAX_BODY_BYTES } from './server.js'
 
 /**
  * The loopback listener's socket reapers.
@@ -51,5 +54,47 @@ describe('the loopback listener’s timeouts', () => {
       fs.readFileSync(new URL('./remote/server.ts', import.meta.url), 'utf8')
     )
     expect(source).not.toContain('applyLoopbackTimeouts')
+  })
+})
+
+describe('loopback RPC body limit and 413 handling', () => {
+  it('accepts a 5 MB attachment upload without hitting the old 4 MB socket reset, and answers > MAX_BODY_BYTES with 413 JSON instead of ECONNRESET', async () => {
+    const prevDataDir = process.env.WARMSTART_DATA_DIR
+    const dir = mkdtempSync(join(tmpdir(), 'agentyard-serverbody-'))
+    process.env.WARMSTART_DATA_DIR = dir
+    const db = await import('./db.js')
+    const { startServer } = await import('./server.js')
+    db.openDb(join(dir, 'serverbody.db'))
+    const token = 'test-loopback-token'
+    const daemon = await startServer(token, { version: 'test', startedAt: Date.now() })
+    try {
+      // 1. A 5 MB JSON payload (previously > 4 MB -> req.destroy() -> ECONNRESET) parses cleanly.
+      const fiveMbRes = await fetch(`http://127.0.0.1:${daemon.port}/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ id: 1, method: 'attachment.create', params: { dataBase64: 'A'.repeat(5 * 1024 * 1024), mediaType: 'image/png' } })
+      })
+      expect(fiveMbRes.status).toBe(200)
+      const fiveMbBody = (await fiveMbRes.json()) as { ok: boolean; error?: { message: string } }
+      // Base64 of 'AAAA...' fails PNG/bytes magic or succeeds as file, either way the RPC reached the handler.
+      expect(typeof fiveMbBody.ok).toBe('boolean')
+
+      // 2. An oversized body past MAX_BODY_BYTES returns HTTP 413 JSON cleanly rather than ECONNRESET.
+      const overRes = await fetch(`http://127.0.0.1:${daemon.port}/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ id: 2, method: 'attachment.create', params: { dataBase64: 'A'.repeat(MAX_BODY_BYTES + 4096), mediaType: 'image/png' } })
+      })
+      expect(overRes.status).toBe(413)
+      const overBody = (await overRes.json()) as { error?: string }
+      expect(overBody.error).toContain('request too large')
+    } finally {
+      daemon.server.closeAllConnections()
+      await daemon.close()
+      db.closeDb()
+      if (prevDataDir === undefined) delete process.env.WARMSTART_DATA_DIR
+      else process.env.WARMSTART_DATA_DIR = prevDataDir
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* Windows file locks */ }
+    }
   })
 })

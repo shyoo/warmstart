@@ -2134,6 +2134,62 @@ try {
   check('and it can be taken off again before the task is filed', paste.removable === true, pasted)
   check('nothing was refused on the way', paste.error === null, pasted)
 
+  // Empty-MIME image paste (e.g. file copied from Windows Explorer) and a dense noisy image whose
+  // lossless 1568px PNG would exceed the RPC upload ceiling both attach cleanly without ECONNRESET.
+  const largePaste = await evaluate(`
+    (async () => {
+      const ta = document.querySelector('textarea.ask-input');
+      if (!ta) return JSON.stringify({ missing: true });
+      const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const tiny = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      const emptyMime = new File([tiny], 'explorer-shot.png', { type: '' });
+      const dt1 = new DataTransfer();
+      dt1.items.add(emptyMime);
+      ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt1, bubbles: true, cancelable: true }));
+      for (let i = 0; i < 40 && document.querySelectorAll('.chip-thumb').length < 2; i++) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 1600;
+      canvas.height = 1200;
+      const ctx = canvas.getContext('2d');
+      const img = ctx.createImageData(1600, 1200);
+      let seed = 1337;
+      for (let i = 0; i < img.data.length; i += 4) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        img.data[i] = seed & 255;
+        img.data[i + 1] = (seed >>> 8) & 255;
+        img.data[i + 2] = (seed >>> 16) & 255;
+        img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      const noisyBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      const noisyFile = new File([noisyBlob], 'photo-grid.png', { type: 'image/png' });
+      const dt2 = new DataTransfer();
+      dt2.items.add(noisyFile);
+      ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt2, bubbles: true, cancelable: true }));
+      for (let i = 0; i < 80 && document.querySelectorAll('.chip-thumb').length < 3; i++) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      const srcs = [...document.querySelectorAll('.chip-thumb')].map((el) => el.getAttribute('src') ?? '');
+      // Remove the two extra test attachments so the composer state matches the checks below.
+      for (let i = 0; i < 2; i++) {
+        const xs = document.querySelectorAll('.chip-x');
+        xs[xs.length - 1]?.click();
+      }
+      return JSON.stringify({
+        chipsAfter: srcs.length,
+        noisyPngBytes: noisyBlob.size,
+        thirdIsJpeg: (srcs[2] ?? '').startsWith('data:image/jpeg;base64,'),
+        error: document.querySelector('.chip-note--bad')?.innerText ?? null
+      });
+    })()
+  `)
+  const largeResult = JSON.parse(largePaste)
+  check('pasting an empty-MIME image file and a >2.5 MB noisy PNG both attach cleanly', largeResult.chipsAfter === 3 && largeResult.error === null, largePaste)
+  check('a dense photo-grid PNG exceeding the upload budget automatically re-encodes as JPEG', largeResult.noisyPngBytes > 2_500_000 && largeResult.thirdIsJpeg === true, largePaste)
+
   // ⛔ And the whole way through: an uploaded image, onto a task, into the prompt an agent is given.
   // The chip above proves the renderer; this proves the thing the renderer was for.
   const carried = await evaluate(`

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { transportFailure } from './daemon.js'
+import { afterEach, describe, expect, it } from 'vitest'
+import { DaemonClient, isTransientSocketReset, transportFailure } from './daemon.js'
 
 /**
  * What the operator is told when an RPC never got an answer.
@@ -50,5 +50,94 @@ describe('a daemon call that never reached an answer', () => {
     expect(transportFailure('task.list', odd, 900)).toContain('socket hang up')
     // Nothing to unwrap at all: report the throw itself rather than guessing at a code.
     expect(transportFailure('task.list', new TypeError('fetch failed'), 900)).toContain('fetch failed')
+  })
+
+  it('recognises transient socket resets apart from connection refusals', () => {
+    expect(isTransientSocketReset(reset())).toBe(true)
+    expect(
+      isTransientSocketReset(
+        Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+        })
+      )
+    ).toBe(true)
+    expect(
+      isTransientSocketReset(
+        Object.assign(new TypeError('fetch failed'), {
+          cause: new AggregateError([Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })])
+        })
+      )
+    ).toBe(false)
+    expect(isTransientSocketReset(new Error('plain error'))).toBe(false)
+  })
+})
+
+describe('DaemonClient attachment retry and HTTP error reporting', () => {
+  const realFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  function clientWithStubFetch(impl: () => Promise<Response>): DaemonClient {
+    globalThis.fetch = impl
+    const client = new DaemonClient()
+    ;(client as unknown as { endpoint: { pid: number; port: number; token: string; version: string; startedAt: number } }).endpoint = {
+      pid: 1,
+      port: 9999,
+      token: 'tok',
+      version: 'test',
+      startedAt: 0
+    }
+    return client
+  }
+
+  it('retries attachment.create once after a transient ECONNRESET and succeeds', async () => {
+    let calls = 0
+    const client = clientWithStubFetch(async () => {
+      calls += 1
+      if (calls === 1) {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+        })
+      }
+      return new Response(JSON.stringify({ id: 1, ok: true, result: { id: 'att-1', bytes: 4 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    })
+
+    const result = await client.rpc('attachment.create', { dataBase64: 'AAAA', mediaType: 'image/png' })
+    expect(calls).toBe(2)
+    expect(result).toEqual({ id: 'att-1', bytes: 4 })
+  })
+
+  it('does not retry non-idempotent task mutations after ECONNRESET', async () => {
+    let calls = 0
+    const client = clientWithStubFetch(async () => {
+      calls += 1
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+      })
+    })
+
+    await expect(client.rpc('task.create', { title: 'x' })).rejects.toThrow(/ECONNRESET/)
+    expect(calls).toBe(1)
+  })
+
+  it('surfaces the daemon JSON error message on HTTP 413 instead of throwing bare status text', async () => {
+    let calls = 0
+    const client = clientWithStubFetch(async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: 'request too large (limit is 16 MB)' }), {
+        status: 413,
+        headers: { 'content-type': 'application/json' }
+      })
+    })
+
+    await expect(client.rpc('attachment.create', { dataBase64: 'AAAA', mediaType: 'image/png' })).rejects.toThrow(
+      'request too large (limit is 16 MB)'
+    )
+    expect(calls).toBe(1)
   })
 })

@@ -1069,7 +1069,7 @@ list. Logic extracted into a pure function under `lib/` is provable at L1 instea
 | `newproject.ts` | the add-project wizard's step blockers, its creation plan, the template signature, and what a finished clone decides (`applyClone`) |
 | `prefs.ts` | saved views, fleet collapse and density (wide/narrow/single, t1136), page size, **which page of the list you were reading**, and which diff layout you read patches in (localStorage) |
 | `uisettings.ts` `zoom.ts` | tray/Enter behaviour, colour theme, **keep-awake** and zoom, mirrored from main's `ui-settings.json` |
-| `pasteimages.tsx` | paste-to-attach; downscales to 1568px and uploads one image per call |
+| `pasteimages.tsx` | paste-to-attach; downscales to 1568px (PNG, falling back to JPEG when needed to stay under 2.5 MB), handles empty-MIME file pastes, and uploads one attachment per call |
 | `composerprefs.ts` | what the composer was last set to — ⛔ **last-selected beats inherited**, and model/effort are keyed **per account** |
 | `scratchpad.ts` `mdhighlight.ts` | the scratchpad as cards — parse/serialize (round-trip exact, separators ignored inside fences), the card operations, `* New` / `* Filed t###` / `* Sent t###` tags and what is folded — and markdown source as coloured tokens whose texts concatenate back to the line |
 | `replydraft.ts` | what is still half-written in a task thread's reply box, per task id (t979) — same rules as the scratch |

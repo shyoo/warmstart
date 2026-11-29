@@ -2391,9 +2391,8 @@ export interface RpcMap {
   /**
    * Take one image off the operator's clipboard and put it on disk.
    *
-   * ⛔ **One image per call, and `MAX_BODY_BYTES` stays 4 MB.** Eight pasted screenshots are eight
-   * requests of ~2 MB rather than one of 16 MB. Raising a limit to fit a payload that can be split
-   * is how a limit stops meaning anything.
+   * ⛔ **One image per call, so `MAX_BODY_BYTES` stays bounded** (16 MB loopback for 10 MB files
+   * in base64; 4 MB remote). Eight pasted screenshots are eight requests rather than one giant batch.
    *
    * ⛔ `mediaType` is checked against the file's own magic number, never trusted. The renderer's
    * `File.type` comes from the clipboard and is whatever the source said it was.
