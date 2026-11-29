@@ -46,9 +46,10 @@
       "Antigravity conversation DBs (2026-11-23): pre-context median 261,349 (min 256,609, max 663,449),",
       "summary output median 4,500 (min 1,358, max 22,279), next-turn post-context median 17,234 (min",
       "13,253, max 30,298). Live agy 1.5.10 --print=/compact probe on 15,795 tokens took 20,387 ms.",
-      "Cache remains unpriced (read_multiplier: null), so costOfCompact() returns null and TTL moves",
-      "stay off; breakeven/growth thresholds below are conservative inferred guards above the ~17.2k",
-      "post-compact baseline so resume compaction shrinks large histories without looping."
+      "Cache remains unpriced (read_multiplier: null), so costOfCompact() returns null and all",
+      "automatic compaction moves (TTL moves 4/7 and compactOnResume) stay off rather than firing",
+      "without a warmth/lapse gate (t1458). Antigravity's own auto-compaction still runs and is",
+      "recorded via checkpoint stream events."
     ],
     "available": true,
     "summary_output_tokens": 4500,

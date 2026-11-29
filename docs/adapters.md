@@ -25,7 +25,7 @@ first spawn.** That is the whole reason `AdapterInfo.verification` exists.
 | **Accounts per machine** | **unlimited** (`CLAUDE_CONFIG_DIR`) | ⛔ **1** (OS keyring) | **unlimited** (`CODEX_HOME`) | **unlimited** (by endpoint URL) | **unlimited** (`XDG_CONFIG_HOME`/`XDG_DATA_HOME`) |
 | Credential lives in | a directory | ⛔ the OS keyring | a directory | ⛔ none (local HTTP) | a directory (`config/muse/auth.json`) |
 | Metered from | ⛔ transcript, **by choice** (exact, survives a restart; its stream carries usage too) | **its live stream** | **its live stream** | **its live stream** | ⛔ **its session log** — its stream carries no usage at all |
-| Can compact | ✔ (`stream`) — preemption interrupts the active stream turn, preserves its `aborted_tools` acknowledgement, then sends `/compact` | ✔ (`compactTransport: 'print'`) — one-shot `--conversation <id> --print=/compact` on resume only; stdin `/compact` goes to the LLM as text and preemption stays `handoff` | ⛔ *(conservative)* | ⛔ | ⛔ *(automatic thresholds only; no slash command)* |
+| Can compact | ✔ (`stream`) — preemption interrupts the active stream turn, preserves its `aborted_tools` acknowledgement, then sends `/compact` | ✔ (`compactTransport: 'print'`) — one-shot `--conversation <id> --print=/compact` for closed-conversation compaction when cache-priced (automatic moves stay off while `google.antigravity.2026-08` has `cache.kind: 'unpriced'`, `t1458`); stdin `/compact` goes to the LLM as text and preemption stays `handoff` | ⛔ *(conservative)* | ⛔ | ⛔ *(automatic thresholds only; no slash command)* |
 | **Unattended authority** (`policy.headlessAuthority`) | ⛔ **full-user** (`bypassPermissions`) | ⛔ **full-user** (`--dangerously-skip-permissions`) | ⚠️ **sandboxed** (`--sandbox workspace-write`, widened by `grants.ts` to the shared `.git` and to a granted repository’s own) | ⛔ **full-user** *(unverified; conservative)* | ⛔ **full-user** (`--yolo` when the worker is set to Full user authority, else `--approval-mode never` + `--disable-sandbox`) |
 | Classifier reviews actions | ⚠️ `auto`, **interactive only** — unattended work runs `bypassPermissions` | ⛔ | ⛔ | ⛔ | ⚠️ `--approval-judge` — interactive only; unattended runs `--approval-mode never` |
 | Approvals | `permission_prompt_tool` | settings rules | settings rules | ⛔ none | ⛔ flags on the process, before it starts |
@@ -487,9 +487,12 @@ behaviour falls out of it:
   catch. It now hands off and closes.
 - **`compactTransport: 'print'`** (default `'stream'` when omitted) → `/compact` cannot be
   injected down `--input-format stream-json` stdin, so live-session clock moves (4, 5, 5b) stay off
-  and active-turn quota preemption keeps `wrapUpProtocol: 'handoff'`; `compactOnResume` compacts a
-  closed conversation via a standalone `--print=/compact` spawn before spawning the resumed stream
-  session. Verified 2026-11-23 on `agy 1.5.10`: `stream-json` stdin forwards `"/compact"` directly
+  and active-turn quota preemption keeps `wrapUpProtocol: 'handoff'`; `compactOnResume` /
+  `reviveAndCompact` compact a closed conversation via a standalone `--print=/compact` spawn before
+  spawning the resumed stream session, **only when the provider's cache is priced**
+  (`costOfCompact !== null`, `t1458`: while `google.antigravity.2026-08` has `cache.kind: 'unpriced'`,
+  `cacheExpiresAt` is always `null`, so bypassing `cost === null` disabled both the warmth and lapse
+  gates and compacted on every resume including mid-turn reply interrupts). Verified 2026-11-23 on `agy 1.5.10`: `stream-json` stdin forwards `"/compact"` directly
   to the LLM (14,427 in / 326 out, no compaction) and `--print=/compact` + `--input-format
   stream-json` exits 2, while `--conversation <id> --print=/compact --output-format stream-json`
   runs an in-place `checkpoint` step (`step_type: "checkpoint"`, `state: "DONE"`, decoded to

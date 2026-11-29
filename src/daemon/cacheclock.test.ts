@@ -588,12 +588,17 @@ describe('a conversation carried across runs is compacted before the next one sp
     expect(plan.reason).toContain('compact')
   })
 
-  it('compacts a print-compact adapter past its breakeven with null estimatedCost', () => {
+  it('⛔ declines resume compaction when cache pricing is unpriced (t1458)', () => {
+    // Antigravity declares `manualCompact: true` + `compactTransport: 'print'`, but its cost model
+    // has `cache.kind: 'unpriced'` (so `cacheExpiresAt` is always null and `costOfCompact` is null).
+    // Without a priced cache TTL, both the warm gate and the lapsed gate are bypassed and resume
+    // compaction would fire on every single resume — including mid-turn reply interrupts.
     const plan = clock.compactOnResume(
       t92({ adapterId: 'antigravity-cli', contextTokens: 150_000, tokensSinceCompact: 60_000, cacheExpiresAt: null }),
       settings.DEFAULT_SETTINGS
     )
-    expect(plan.compact).toBe(true)
+    expect(plan.compact).toBe(false)
+    expect(plan.reason).toContain('cannot price')
     expect(plan.estimatedCost).toBeNull()
   })
 

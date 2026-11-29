@@ -540,21 +540,23 @@ describe('compacting at the moment a run resumes into a conversation', () => {
     expect(plan.compact).toBe(false)
   })
 
-  it('honours task autoCompact override on print-compact adapters past breakeven', () => {
+  it('⛔ task autoCompact override does not bypass unpriced-cache refusal on resume (t1458)', () => {
+    // A task override is a permission, not an instruction: a provider with `cache.kind: 'unpriced'`
+    // still cannot price compaction or gate warm/lapsed resumes, so `compactOnResume` declines it.
     owner('on')
-    const yes = clock.compactOnResume(
+    const unpriced = clock.compactOnResume(
       carried({ adapterId: 'antigravity-cli', contextTokens: 150_000, cacheExpiresAt: null }),
       fleetOff()
     )
-    expect(yes.compact).toBe(true)
-    expect(yes.estimatedCost).toBeNull()
+    expect(unpriced.compact).toBe(false)
+    expect(unpriced.reason).toContain('cannot price')
 
     owner('off')
-    const no = clock.compactOnResume(
+    const off = clock.compactOnResume(
       carried({ adapterId: 'antigravity-cli', contextTokens: 150_000, cacheExpiresAt: null }),
       settings.DEFAULT_SETTINGS
     )
-    expect(no.compact).toBe(false)
-    expect(no.reason).toContain('this task is set never to compact')
+    expect(off.compact).toBe(false)
+    expect(off.reason).toContain('this task is set never to compact')
   })
 })

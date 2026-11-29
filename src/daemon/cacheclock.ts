@@ -568,9 +568,14 @@ export function compactOnResume(
 
   if (!model.canCompact()) return no('this cost model does not support compaction')
   const cost = model.costOfCompact(session)
-  // For providers whose compaction is measurable (e.g. --print=/compact) while their cache remains
-  // unpriced, costOfCompact returns null honestly; resume compaction still proceeds on context size.
-  if (cost === null && model.canPriceCache()) {
+  // ⛔ An unpriced-cache provider (`canPriceCache() === false`, e.g. `google.antigravity.2026-08`)
+  // has no cache TTL and always carries `cacheExpiresAt === null`, which bypasses both the warm
+  // gate and the lapsed gate above. Letting `cost === null` through caused `compactOnResume` to
+  // fire on *every* resume past breakeven — including 17–30s mid-turn reply interrupts under
+  // `promptDuringTurn: 'queued'` (t1458, measured 2026-11-29: 55 clock compactions in 6 days,
+  // 8 within <1m of the previous run ending). Automatic resume compaction requires a priced cache
+  // TTL, matching `decide()` and `decideRevive()`.
+  if (cost === null) {
     return no('this cost model cannot price a compaction')
   }
 
@@ -580,7 +585,7 @@ export function compactOnResume(
       `resuming a conversation carrying ${session.contextTokens ?? 0} tokens of context, ` +
       `${session.tokensSinceCompact} of it since the last compaction - every turn of this run ` +
       'would read that prefix',
-    estimatedCost: cost === null ? null : Math.round(cost)
+    estimatedCost: Math.round(cost)
   }
 }
 
