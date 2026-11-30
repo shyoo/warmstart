@@ -411,8 +411,11 @@ describe('promptFor prompt construction', () => {
     expect(tasks.isSplitWork(created1)).toBe(false)
     expect(tasks.plannerBranchFor(projB, created1)).toBeNull()
     const risk = judgment.riskOf(created1)
-    expect(risk.gate).toBe('controller')
+    expect(risk.gate).toBe('draft')
     expect(risk.why).toContain('targets another project')
+    const crossConsults = db.db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(created1.id)
+    expect(crossConsults).toHaveLength(0)
+    expect(tasks.promoteDraft(created1.id).status).toBe('ready')
     expect(judgment.gateQuestion(created1, 'targets another project')).toContain('photo_keeper')
 
     // Resolves by root path (case variant on Windows via samePath) and by UUID,
@@ -440,6 +443,43 @@ describe('promptFor prompt construction', () => {
     })
     expect(dupInTarget.ok).toBe(true)
     expect(dupInTarget.seq).toBe(byPath.seq)
+
+    // Empty, ambiguous case-insensitive, deleted, and invalid priority inputs fail clearly,
+    // and `agent.taskRead` remains strictly scoped to the caller's own project.
+    const emptyProj = await handlers['agent.createTask']({ sessionId, title: 'Empty proj', project: '   ' })
+    expect(emptyProj.ok).toBe(false)
+    expect(emptyProj.reason).toMatch(/empty/)
+
+    const badPriority = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Bad prio',
+      project: 'photo_keeper',
+      priority: 'P9' as unknown as 'P2'
+    })
+    expect(badPriority.ok).toBe(false)
+    expect(badPriority.reason).toMatch(/P0, P1, P2, P3/)
+
+    const amb1Root = join(dir, 'ambig-1')
+    const amb2Root = join(dir, 'ambig-2')
+    const delRoot = join(dir, 'deleted-repo')
+    mkdirSync(amb1Root, { recursive: true })
+    mkdirSync(amb2Root, { recursive: true })
+    mkdirSync(delRoot, { recursive: true })
+    projects.addProject({ root: amb1Root, name: 'MediaApp', vcs: 'none' })
+    projects.addProject({ root: amb2Root, name: 'mediaapp', vcs: 'none' })
+    const delProj = projects.addProject({ root: delRoot, name: 'deleted_repo', vcs: 'none' })
+    projects.deleteProject(delProj.id)
+
+    const ambiguous = await handlers['agent.createTask']({ sessionId, title: 'Ambig', project: 'MEDIAAPP' })
+    expect(ambiguous.ok).toBe(false)
+    expect(ambiguous.reason).toMatch(/multiple projects/)
+
+    const deletedErr = await handlers['agent.createTask']({ sessionId, title: 'Deleted', project: 'deleted_repo' })
+    expect(deletedErr.ok).toBe(false)
+    expect(deletedErr.reason).toMatch(/no active project/)
+
+    await expect(handlers['agent.taskRead']({ sessionId, task: `t${created1.seq}` })).rejects.toThrow(/another project/)
+    expect(await handlers['agent.projectList']({ sessionId: '00000000-0000-0000-0000-000000009999' })).toEqual([])
 
     // Explicit mandate.projectIds allowlist restricts both project_list and createTask.
     const restricted = tasks.createTask({

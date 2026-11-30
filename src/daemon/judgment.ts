@@ -590,6 +590,18 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
     return { gate: 'human', why: `three agent generations from anything a person asked for` }
   }
   const parent = task.parentTaskId ? getTask(task.parentTaskId) : null
+  // ⛔ Cross-project filings stay as `draft` for the operator rather than entering the controller
+  // gate: the controller lacks the originating project's conversation context and has rejected
+  // legitimate user-requested cross-project work as "scope creep" (t1466). Keeping them as drafts
+  // neither dispatches unchecked work across repositories nor lets a gate consult cancel them.
+  if (parent && parent.projectId !== task.projectId) {
+    const fromName = parent.projectId ? (getProject(parent.projectId)?.name ?? 'another project') : 'no project'
+    const toName = project?.name ?? 'no project'
+    return {
+      gate: 'draft',
+      why: `targets another project (${toName}, filed from t${parent.seq} in ${fromName})`
+    }
+  }
   const remaining = parent ? Math.max(0, parent.budget.grantedTokens - parent.budget.spentTokens) : 0
   // ⛔ Estimated against the most expensive agent the fleet has measured, not the fleet's middle.
   // Nothing has chosen a worker at this point, and the two answers differ by 81x on this install's
@@ -606,14 +618,6 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
       gate: 'controller',
       why:
         `estimated ${costPhrase(estimated)} against ${remaining} left in its parent's budget`
-    }
-  }
-  if (parent && parent.projectId !== task.projectId) {
-    const fromName = parent.projectId ? (getProject(parent.projectId)?.name ?? 'another project') : 'no project'
-    const toName = project?.name ?? 'no project'
-    return {
-      gate: 'controller',
-      why: `targets another project (${toName}, filed from ${fromName})`
     }
   }
   if (task.mandate.allowed.includes('push') && task.lineageDepth > gateAboveDepth) {
@@ -638,10 +642,15 @@ export function gateQuestion(task: Task, why: string): string {
     .slice(0, 30)
     .map((t) => `- t${t.seq} (${t.status}): ${t.title}`)
 
+  const fromConversation = parent?.kind === 'conversation'
   return [
-    'You are the controller for Warmstart. An agent filed this task while working on something else.',
-    'Decide whether it should exist, and in what form. Cheap to reject; expensive to let a fleet',
-    'generate its own work unchecked.',
+    fromConversation
+      ? 'You are the controller for Warmstart. A follow-up task was filed from an interactive conversation with the operator.'
+      : 'You are the controller for Warmstart. An agent filed this task while working on something else.',
+    fromConversation
+      ? 'Decide whether it should be admitted or handed to the operator rather than rejecting user-directed follow-ups lightly.'
+      : 'Decide whether it should exist, and in what form. Cheap to reject; expensive to let a fleet',
+    ...(fromConversation ? [] : ['generate its own work unchecked.']),
     '',
     `# Filed task t${task.seq}`,
     task.title,
@@ -652,8 +661,10 @@ export function gateQuestion(task: Task, why: string): string {
       .join('\n'),
     '',
     `# Why it reached you\n${why}`,
-    `# Provenance\nlineage depth ${task.lineageDepth}, filed by an agent working on ` +
-      (parent ? `t${parent.seq} "${parent.title}"` : 'an unknown task') +
+    `# Provenance\nlineage depth ${task.lineageDepth}, ` +
+      (parent
+        ? `${fromConversation ? 'filed during interactive conversation' : 'filed by an agent working on'} t${parent.seq} "${parent.title}"`
+        : 'filed by an agent working on an unknown task') +
       crossProjectNote,
     `# Authority it would run under\n${task.mandate.allowed.join(', ')}`,
     `# Estimated cost\n${costPhrase(estimateTask(task, pessimisticOn()))} ` +

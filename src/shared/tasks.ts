@@ -2609,8 +2609,8 @@ export interface Consult {
   endedAt: number | null
 }
 
-/** Whether an agent-filed task is admitted, reviewed by the controller, or handed to a person. §7.2. */
-export type RiskGate = 'auto' | 'controller' | 'human'
+/** Whether an agent-filed task is admitted, reviewed by the controller, held as a draft, or handed to a person. §7.2. */
+export type RiskGate = 'auto' | 'controller' | 'human' | 'draft'
 
 export interface ChatMessage {
   id: number

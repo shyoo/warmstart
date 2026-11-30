@@ -155,6 +155,50 @@ describe('calling through', () => {
     await tool('task_split').handler({ approval: '0123abcd' })
     expect(sent).toEqual([{ method: 'agent.split', params: { sessionId: '', approval: '0123abcd', pieces: [] } }])
   })
+
+  it('forwards project_list and cross-project task_create and formats their answers', async () => {
+    const mockIo: WorkerToolIo = {
+      sessionId: 'sess-1',
+      rpc: async (method, params) => {
+        if (method === 'agent.projectList') {
+          return [{ id: 'p2', name: 'photo_keeper', root: 'C:\\Dev\\photo_keeper', vcs: 'git', current: false }] as never
+        }
+        if (method === 'agent.createTask') {
+          const p = params as { title: string; project?: string; priority?: string }
+          if (p.project === 'bad') {
+            return { ok: false, reason: 'no active project matches "bad".' } as never
+          }
+          if (p.project === 'boom') {
+            throw new Error('daemon unavailable')
+          }
+          return { ok: true, seq: 1466, projectName: 'photo_keeper', status: 'draft' } as never
+        }
+        return { ok: true } as never
+      },
+      held: async () => ({ ok: true, reply: 'ok' }) as never
+    }
+    const localTools = workerTools(mockIo)
+    const listTool = toolNamed(localTools, 'project_list')!
+    const createTool = toolNamed(localTools, 'task_create')!
+
+    const listed = await listTool.handler({})
+    expect(listed.content[0]?.text).toContain('photo_keeper')
+
+    const filed = await createTool.handler({
+      title: 'Fix EXIF crash',
+      project: 'photo_keeper',
+      priority: 'P1',
+      prompt: 'Details'
+    })
+    expect(filed.content[0]?.text).toBe('Filed as t1466 in photo_keeper (draft).')
+
+    const refused = await createTool.handler({ title: 'X', project: 'bad' })
+    expect(refused.content[0]?.text).toContain('Not filed: no active project matches "bad"')
+
+    const errored = await createTool.handler({ title: 'X', project: 'boom' })
+    expect(errored.isError).toBe(true)
+    expect(errored.content[0]?.text).toContain('daemon unavailable')
+  })
 })
 
 describe('help', () => {

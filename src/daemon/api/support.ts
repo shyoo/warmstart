@@ -76,6 +76,12 @@ export function admitAgentTask(taskId: string): void {
     })
     return
   }
+  if (risk.gate === 'draft') {
+    addMessage(task.id, 'system', 'Held as a draft for review', null, [], {
+      detail: `${risk.why}. Review and file the task when ready.`
+    })
+    return
+  }
 
   addMessage(task.id, 'system', 'Held for the controller to review', null, [], { detail: `${risk.why}.` })
   // ⚠️ It stays a draft while the question is open. A draft dispatches nothing and holds nothing, so

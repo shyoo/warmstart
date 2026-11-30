@@ -746,9 +746,13 @@ try {
     // suite died with `ReferenceError: child is not defined` *after* the skips it was meant to make
     // harmless — measured by forcing the run closed locally, which is the only way to reach it.
     let child = null
+    let crossChild = null
+    let crossAdded = null
+    const crossProjectDir = join(tmpdir(), `agentyard-cross-${process.pid}`)
     if (!runIsOpen(agentRun)) {
       skip('an agent can file a follow-up and learns its number', NO_OPEN_RUN)
       skip('an empty title is refused with the reason, not a throw', NO_OPEN_RUN)
+      skip('an agent can list projects and file a cross-project draft without a controller consult', NO_OPEN_RUN)
     } else {
       child = await daemon.rpc('agent.createTask', {
         sessionId: agentSession.id,
@@ -765,6 +769,66 @@ try {
         'an empty title is refused with the reason, not a throw',
         noTitle.ok === false && /title/.test(noTitle.reason ?? ''),
         noTitle.reason
+      )
+
+      makeProject(crossProjectDir)
+      crossAdded = await daemon.rpc('project.add', { root: crossProjectDir, name: 'cross_target' })
+      const projectRows = await daemon.rpc('agent.projectList', { sessionId: agentSession.id })
+      check(
+        'agent.projectList shows active projects with current marker',
+        projectRows.some((p) => p.id === added.id && p.current === true) &&
+          projectRows.some((p) => p.id === crossAdded.id && p.current === false),
+        JSON.stringify(projectRows.map((p) => p.name))
+      )
+      crossChild = await daemon.rpc('agent.createTask', {
+        sessionId: agentSession.id,
+        title: 'fix cross repo bug',
+        project: 'cross_target',
+        priority: 'P1',
+        prompt: 'filed across projects'
+      })
+      const crossView = crossChild.ok ? await daemon.rpc('task.get', { id: String(crossChild.seq) }).catch(() => null) : null
+      const crossTask = crossChild.ok
+        ? (await daemon.rpc('task.list', {})).find((t) => t.seq === crossChild.seq) ?? null
+        : null
+      const crossDetail = crossTask ? await daemon.rpc('task.get', { id: crossTask.id }) : null
+      const crossConsults = crossTask
+        ? agentDb.prepare("select * from consults where subject_id = ? and kind = 'gate'").all(crossTask.id)
+        : []
+      check(
+        'cross-project task_create lands as draft in target project with zero gate consults',
+        crossChild.ok === true &&
+          crossChild.projectId === crossAdded.id &&
+          crossChild.status === 'draft' &&
+          crossDetail?.task.priority === 'P1' &&
+          crossDetail?.task.landingTarget === null &&
+          crossDetail?.messages.some((m) => m.text === 'Held as a draft for review') === true &&
+          crossConsults.length === 0,
+        JSON.stringify({ crossChild, consults: crossConsults.length, view: Boolean(crossView) })
+      )
+      if (crossTask) {
+        const promotedCross = await daemon.rpc('task.promote', { id: crossTask.id })
+        check('a cross-project draft promotes cleanly via task.promote', promotedCross.status === 'ready', promotedCross.status)
+      }
+      const crossBadAgg = await daemon.rpc('agent.createTask', {
+        sessionId: agentSession.id,
+        title: 'bad cross aggregate',
+        project: crossProjectDir,
+        aggregate: true
+      })
+      check(
+        'cross-project aggregate is refused over live RPC',
+        crossBadAgg.ok === false && /another project/.test(crossBadAgg.reason ?? ''),
+        crossBadAgg.reason
+      )
+      const cliHelp = execFileSync(electronBinary(), [join(REPO, 'out/main/warmstart-agent.js'), 'help', 'task_create'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf8'
+      })
+      check(
+        'built warmstart-agent bundle documents --project and --priority flags',
+        cliHelp.includes('--project') && cliHelp.includes('--priority'),
+        cliHelp
       )
     }
     const noRun = await daemon.rpc('agent.createTask', { sessionId: 'no-such-session', title: 'x' })
@@ -963,10 +1027,18 @@ try {
     // ⛔ Not the finished one: cancelling a completed task is refused, and it holds nothing.
     const ownIds = new Set([agentTask.id, planTask.id])
     for (const t of listed.filter(
-      (t) => ownIds.has(t.id) || t.seq === child?.seq || splitSeqs.some((s) => s === t.seq)
+      (t) =>
+        ownIds.has(t.id) ||
+        t.seq === child?.seq ||
+        t.seq === crossChild?.seq ||
+        splitSeqs.some((s) => s === t.seq)
     )) {
       await daemon.rpc('task.cancel', { id: t.id, restingState: 'cancelled' })
     }
+    if (crossAdded) {
+      await daemon.rpc('project.delete', { id: crossAdded.id })
+    }
+    destroyProject(crossProjectDir)
     // The filed follow-up waited on a gate consult, and cancelling it does not settle the row —
     // the drain answers nothing with no controller available. Delete this section's own row, by
     // subject, so the controller section below starts from the empty queue it asserts from. This

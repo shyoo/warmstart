@@ -3,18 +3,22 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Consult } from '@shared/tasks.js'
-import { closeDb, openDb } from './db.js'
+import { closeDb, db, openDb } from './db.js'
 import {
   applyConsult,
   fallbackFor,
+  gateQuestion,
   MAX_TITLE_SUMMARY,
   questionStillStands,
+  riskOf,
   TITLE_SUMMARY_THRESHOLD,
   titleQuestion,
   validateRoute,
   validateTitleSummary
 } from './judgment.js'
-import { createTask, getTask, listTasks, messagesFor, setStatus, updateTask } from './tasks.js'
+import { addProject } from './projects.js'
+import { admitAgentTask } from './api/support.js'
+import { createTask, getTask, listTasks, messagesFor, promoteDraft, setStatus, updateTask } from './tasks.js'
 
 /**
  * What actually happens to the board when the controller answers — and when it does not.
@@ -522,5 +526,70 @@ describe('validateRoute', () => {
       expect(res.value.workerId).toBe('w1')
       expect(res.value.model).toBe('claude-sonnet-5')
     }
+  })
+})
+
+describe('cross-project admission gate (t1466 regression guard)', () => {
+  it('holds cross-project filings as draft with zero controller gate consults, then promotes cleanly', async () => {
+    const { mkdirSync } = await import('node:fs')
+    const rootA = join(dir, 'gate-proj-a')
+    const rootB = join(dir, 'gate-proj-b')
+    mkdirSync(rootA, { recursive: true })
+    mkdirSync(rootB, { recursive: true })
+    const projA = addProject({ root: rootA, name: 'naria_photobook', vcs: 'none' })
+    const projB = addProject({ root: rootB, name: 'photo_keeper', vcs: 'none' })
+
+    const conv = createTask({
+      title: 'Create calendar in Shutterfly',
+      projectId: projA.id,
+      kind: 'conversation',
+      status: 'ready'
+    })
+    const crossTask = createTask({
+      title: 'Add Shutterfly upload to photo_keeper',
+      projectId: projB.id,
+      parentTaskId: conv.id,
+      status: 'draft'
+    })
+
+    // ⛔ Cross-project tasks must never enter the controller gate where an out-of-context
+    // consult can reject and cancel user-requested work (`t1466`).
+    const risk = riskOf(crossTask)
+    expect(risk.gate).toBe('draft')
+    expect(risk.why).toContain('photo_keeper')
+    expect(risk.why).toContain('naria_photobook')
+
+    admitAgentTask(crossTask.id)
+    expect(getTask(crossTask.id)?.status).toBe('draft')
+    expect(messagesFor(crossTask.id).some((m) => m.text === 'Held as a draft for review')).toBe(true)
+    const consults = db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(crossTask.id)
+    expect(consults).toHaveLength(0)
+
+    const promoted = promoteDraft(crossTask.id)
+    expect(promoted.status).toBe('ready')
+  })
+
+  it('keeps lineage depth > 2 at human gate even across projects', async () => {
+    const { mkdirSync } = await import('node:fs')
+    const rootA = join(dir, 'depth-proj-a')
+    const rootB = join(dir, 'depth-proj-b')
+    mkdirSync(rootA, { recursive: true })
+    mkdirSync(rootB, { recursive: true })
+    const projA = addProject({ root: rootA, name: 'depth_a', vcs: 'none' })
+    const projB = addProject({ root: rootB, name: 'depth_b', vcs: 'none' })
+
+    const g0 = createTask({ title: 'gen 0', projectId: projA.id, status: 'ready' })
+    const g1 = createTask({ title: 'gen 1', projectId: projA.id, parentTaskId: g0.id, status: 'ready' })
+    const g2 = createTask({ title: 'gen 2', projectId: projA.id, parentTaskId: g1.id, status: 'ready' })
+    const g3 = createTask({ title: 'gen 3 cross', projectId: projB.id, parentTaskId: g2.id, status: 'draft' })
+    expect(riskOf(g3).gate).toBe('human')
+  })
+
+  it('frames same-project conversation follow-ups accurately in gateQuestion', () => {
+    const conv = createTask({ title: 'Interactive thread', kind: 'conversation', status: 'ready' })
+    const followUp = createTask({ title: 'Small fix in same project', parentTaskId: conv.id, status: 'draft' })
+    const q = gateQuestion(followUp, 'writes to a repository')
+    expect(q).toContain('interactive conversation')
+    expect(q).not.toContain('Cheap to reject')
   })
 })

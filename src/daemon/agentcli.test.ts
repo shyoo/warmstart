@@ -431,3 +431,76 @@ describe('a checkout with no helper bundle', () => {
     expect(agentcli.agentCliEnv('no-bundle', { PATH: '/usr/bin' }, join(dir, 'missing.js'))).toBeNull()
   })
 })
+
+describe('cross-project project_list and task_create over HTTP /agent', () => {
+  it('lists active projects and files cross-project draft tasks over the authenticated /agent door', async () => {
+    const projects = await import('./projects.js')
+    const projARoot = join(dir, 'http-proj-a')
+    const projBRoot = join(dir, 'http-proj-b')
+    mkdirSync(projARoot, { recursive: true })
+    mkdirSync(projBRoot, { recursive: true })
+    const projA = projects.addProject({ root: projARoot, name: 'alpha_http', vcs: 'none' })
+    const projB = projects.addProject({ root: projBRoot, name: 'beta_http', vcs: 'none' })
+
+    const sessionId = `88888888-7777-8888-9999-${String(++seq).padStart(12, '0')}`
+    const parent = tasks.createTask({
+      title: 'Conversation in alpha',
+      projectId: projA.id,
+      kind: 'conversation',
+      status: 'ready'
+    })
+    db.db()
+      .prepare(
+        `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+         values (?, ?, 'antigravity-cli', 'stream', ?, ?, 'live', 'work', ?)`
+      )
+      .run(sessionId, agy.id, projA.id, projARoot, Date.now())
+    const run = tasks.startRun({
+      taskId: parent.id,
+      workerId: agy.id,
+      sessionId,
+      projectId: projA.id,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(parent.id, 'running', { assignee: agy.id })
+    const token = agentcli.mintAgentToken(sessionId)
+
+    const listed = await call(token, 'agent.projectList', { sessionId: 'spoofed' })
+    expect(listed.status).toBe(200)
+    expect(listed.body.ok).toBe(true)
+    const rows = listed.body.result as Array<{ id: string; name: string; root: string; current: boolean }>
+    expect(rows.find((r) => r.id === projA.id)?.current).toBe(true)
+    expect(rows.find((r) => r.id === projB.id)?.current).toBe(false)
+
+    const created = await call(token, 'agent.createTask', {
+      title: 'HTTP cross-project task',
+      project: process.platform === 'win32' ? projBRoot.toLowerCase() : projBRoot,
+      priority: 'P1',
+      prompt: 'Filed from warmstart-agent over /agent'
+    })
+    expect(created.status).toBe(200)
+    expect(created.body.ok).toBe(true)
+    const res = created.body.result as { ok: boolean; seq?: number; projectId?: string; projectName?: string; status?: string }
+    expect(res).toMatchObject({ ok: true, projectId: projB.id, projectName: 'beta_http', status: 'draft' })
+    const stored = tasks.getTaskBySeq(res.seq!)!
+    expect(stored.projectId).toBe(projB.id)
+    expect(stored.parentTaskId).toBe(parent.id)
+    expect(stored.priority).toBe('P1')
+    expect(db.db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(stored.id)).toHaveLength(0)
+
+    const badAgg = await call(token, 'agent.createTask', {
+      title: 'Should refuse aggregate',
+      project: 'beta_http',
+      aggregate: true
+    })
+    expect((badAgg.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((badAgg.body.result as { reason?: string }).reason).toMatch(/another project/)
+
+    // Once the run ends, /agent refuses further cross-project filings.
+    tasks.finishRun(run.id, 'completed', 'done')
+    const afterEnd = await call(token, 'agent.createTask', { title: 'After end', project: 'beta_http' })
+    expect(afterEnd.body.ok).toBe(false)
+    expect(afterEnd.body.error?.message).toMatch(/no open run/)
+  })
+})
