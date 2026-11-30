@@ -608,6 +608,14 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
         `estimated ${costPhrase(estimated)} against ${remaining} left in its parent's budget`
     }
   }
+  if (parent && parent.projectId !== task.projectId) {
+    const fromName = parent.projectId ? (getProject(parent.projectId)?.name ?? 'another project') : 'no project'
+    const toName = project?.name ?? 'no project'
+    return {
+      gate: 'controller',
+      why: `targets another project (${toName}, filed from ${fromName})`
+    }
+  }
   if (task.mandate.allowed.includes('push') && task.lineageDepth > gateAboveDepth) {
     return { gate: 'controller', why: 'can push, and is more than one generation from a person' }
   }
@@ -619,6 +627,12 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
 
 export function gateQuestion(task: Task, why: string): string {
   const parent = task.parentTaskId ? getTask(task.parentTaskId) : null
+  const parentProject = parent?.projectId ? getProject(parent.projectId) : null
+  const targetProject = task.projectId ? getProject(task.projectId) : null
+  const crossProjectNote =
+    parent && parent.projectId !== task.projectId
+      ? ` — targeting project "${targetProject?.name ?? 'none'}" from "${parentProject?.name ?? 'none'}"`
+      : ''
   const siblings = listTasks({ ...(task.projectId ? { projectId: task.projectId } : {}) })
     .filter((t) => t.id !== task.id && !['completed', 'cancelled', 'failed'].includes(t.status))
     .slice(0, 30)
@@ -639,7 +653,8 @@ export function gateQuestion(task: Task, why: string): string {
     '',
     `# Why it reached you\n${why}`,
     `# Provenance\nlineage depth ${task.lineageDepth}, filed by an agent working on ` +
-      (parent ? `t${parent.seq} "${parent.title}"` : 'an unknown task'),
+      (parent ? `t${parent.seq} "${parent.title}"` : 'an unknown task') +
+      crossProjectNote,
     `# Authority it would run under\n${task.mandate.allowed.join(', ')}`,
     `# Estimated cost\n${costPhrase(estimateTask(task, pessimisticOn()))} ` +
       `(${estimateTask(task, pessimisticOn()).basis})`,

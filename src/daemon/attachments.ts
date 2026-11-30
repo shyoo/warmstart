@@ -363,12 +363,15 @@ export function grantedDirsFor(taskId: string): string[] {
   const found = rows<{ file: string }>(
     db()
       .prepare(
-        `with recursive lineage(id, depth) as (
-           select ?, 0
+        `with recursive lineage(id, project_id, depth) as (
+           select id, project_id, 0 from tasks where id = ?
            union all
-           select t.parent_task_id, l.depth + 1 from tasks t
-             join lineage l on t.id = l.id
-            where t.parent_task_id is not null and l.depth < ?
+           select p.id, p.project_id, l.depth + 1 from tasks c
+             join lineage l on c.id = l.id
+             join tasks p on p.id = c.parent_task_id
+            where c.parent_task_id is not null
+              and p.project_id is l.project_id
+              and l.depth < ?
          )
          select distinct a.file as file from attachments a
            join lineage l on a.task_id = l.id

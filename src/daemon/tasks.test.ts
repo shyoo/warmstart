@@ -33,6 +33,23 @@ describe('narrowMandate', () => {
     const child = narrowMandate({ ...ROOT_MANDATE, maxChildren: 2 }, { maxChildren: 50 })
     expect(child.maxChildren).toBe(2)
   })
+
+  it('narrows projectIds allowlists and never widens an explicit one', () => {
+    const narrowed = narrowMandate(ROOT_MANDATE, { projectIds: ['proj-a', 'proj-b'] })
+    expect(narrowed.projectIds).toEqual(['proj-a', 'proj-b'])
+
+    const intersected = narrowMandate(
+      { ...ROOT_MANDATE, projectIds: ['proj-a'] },
+      { projectIds: ['proj-a', 'proj-b'] }
+    )
+    expect(intersected.projectIds).toEqual(['proj-a'])
+
+    const refusedWidening = narrowMandate(
+      { ...ROOT_MANDATE, projectIds: ['proj-a'] },
+      { projectIds: 'creator' }
+    )
+    expect(refusedWidening.projectIds).toEqual(['proj-a'])
+  })
 })
 
 describe('parseRule', () => {

@@ -608,26 +608,59 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
    * lost `spawn_tasks` simply cannot do this, and the refusal comes from the daemon, not from here.
    */
   def(
+    'project_list',
+    {
+      title: 'List registered projects',
+      description:
+        'List the active Warmstart projects (name, id, root directory, VCS, and which one this ' +
+        'task belongs to). Read-only. Use the returned project name, id, or root with ' +
+        '`task_create` (`project` / `--project`) when filing work for another repository.',
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        return text(await io.rpc('agent.projectList', { sessionId: io.sessionId }))
+      } catch (err) {
+        return { content: [{ type: 'text' as const, text: String(err) }], isError: true }
+      }
+    }
+  )
+
+  def(
     'task_create',
     {
       title: 'File a follow-up task',
       description:
         'File work that should not be part of this task. It inherits a narrowed version of this ' +
-        "task's authority and a share of its budget. Pass `aggregate` when you will review and land " +
-        'the piece yourself: it branches off your branch and merges back into it, and nothing ' +
-        'reaches the trunk until you land it. Telling the piece "do not land to main" in its prompt ' +
-        'cannot do this — landing is the daemon\u2019s job, not the agent\u2019s, so the finish policy ' +
+        "task's authority and a share of its budget, and goes through the admission gate. Pass " +
+        '`project` (project name, UUID, or root directory path; see `project_list`) to file the ' +
+        'task into another registered project — omitted, it defaults to this task’s project. ' +
+        'Pass `aggregate` only within the same project when you will review and land the piece ' +
+        'yourself: it branches off your branch and merges back into it, and nothing reaches the ' +
+        'trunk until you land it. Telling the piece "do not land to main" in its prompt cannot ' +
+        'do this — landing is the daemon\u2019s job, not the agent\u2019s, so the finish policy ' +
         'would merge it onto the trunk anyway.',
       inputSchema: {
         title: z.string(),
         prompt: z.string().optional(),
+        project: z
+          .string()
+          .optional()
+          .describe(
+            'Target project by name, UUID, or root directory path (call `project_list` to inspect ' +
+              'registered projects). Omit to file into this task\u2019s project.'
+          ),
+        priority: z
+          .enum(['P0', 'P1', 'P2', 'P3'])
+          .optional()
+          .describe('Priority (`P0` highest through `P3`, default `P2`).'),
         assignee_hint: z.enum(['human', 'any']).optional(),
         aggregate: z
           .boolean()
           .optional()
           .describe(
             'File this as a piece you will aggregate: it lands into your own branch, not the ' +
-              'project\u2019s target. Omit it for standalone work that should land normally.'
+              'project\u2019s target. Same project only; omit it for standalone work.'
           )
       }
     },
@@ -638,15 +671,20 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
           sessionId,
           title: args.title,
           ...(args.prompt ? { prompt: args.prompt } : {}),
+          ...(args.project ? { project: args.project } : {}),
+          ...(args.priority ? { priority: args.priority } : {}),
           ...(args.assignee_hint ? { assigneeHint: args.assignee_hint } : {}),
           ...(args.aggregate ? { aggregate: true } : {})
         })
+        const where = result.projectName ? ` in ${result.projectName}` : ''
+        const state = result.status ? ` (${result.status})` : ''
+        const landing = result.landingTarget ? ` Landing into ${result.landingTarget}.` : ''
         return {
           content: [
             {
               type: 'text' as const,
               text: result.ok
-                ? `Filed as t${result.seq}.` + (result.landingTarget ? ` Landing into ${result.landingTarget}.` : '')
+                ? `Filed as t${result.seq}${where}${state}.${landing}`
                 : `Not filed: ${result.reason}`
             }
           ]

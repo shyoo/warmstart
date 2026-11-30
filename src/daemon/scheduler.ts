@@ -3872,6 +3872,7 @@ function siblingLandedShas(task: Task): string[] {
     .filter(
       (other) =>
         other.id !== task.id &&
+        other.projectId === task.projectId &&
         other.parentTaskId === task.parentTaskId &&
         other.landingTarget === task.landingTarget
     )

@@ -14,6 +14,8 @@ let turnend: typeof import('./turnend.js')
 let prompt: typeof import('./prompt.js')
 let api: typeof import('./api.js')
 let activity: typeof import('./activity.js')
+let projects: typeof import('./projects.js')
+let judgment: typeof import('./judgment.js')
 
 let claude: Worker
 let agy: Worker
@@ -29,6 +31,8 @@ beforeAll(async () => {
   prompt = await import('./prompt.js')
   api = await import('./api.js')
   activity = await import('./activity.js')
+  projects = await import('./projects.js')
+  judgment = await import('./judgment.js')
   db.openDb(join(dir, 'prompt.db'))
   claude = workers.createWorker({ adapterId: 'claude-code', label: 'claude-1', enabled: true })
   agy = workers.createWorker({ adapterId: 'antigravity-cli', label: 'agy-1', enabled: true })
@@ -309,6 +313,166 @@ describe('promptFor prompt construction', () => {
     const refused = await handlers['agent.createTask']({ sessionId, title: 'No branch piece', aggregate: true })
     expect(refused.ok).toBe(false)
     expect(refused.reason).toMatch(/no branch to aggregate into/)
+  })
+
+  it('lists active projects and files cross-project follow-ups via agent.createTask', async () => {
+    const rootA = join(dir, 'naria_photobook')
+    const rootB = join(dir, 'photo_keeper')
+    const rootArchived = join(dir, 'archived_repo')
+    mkdirSync(rootA, { recursive: true })
+    mkdirSync(rootB, { recursive: true })
+    mkdirSync(rootArchived, { recursive: true })
+
+    const projA = projects.addProject({ root: rootA, name: 'naria_photobook', vcs: 'none' })
+    const projB = projects.addProject({ root: rootB, name: 'photo_keeper', vcs: 'none' })
+    const projArchived = projects.addProject({ root: rootArchived, name: 'archived_repo', vcs: 'none' })
+    projects.archiveProject(projArchived.id)
+
+    const parent = tasks.createTask({
+      title: 'Photobook conversation',
+      projectId: projA.id,
+      kind: 'plan',
+      status: 'ready',
+      // Read-only mandate plus spawn_tasks: same-project children auto-admit, cross-project still gates.
+      mandate: { allowed: ['read', 'spawn_tasks'] }
+    })
+    db.db().prepare('update tasks set branch = ? where id = ?').run('warmstart/t-plan-a', parent.id)
+    const sessionId = '00000000-0000-0000-0000-000000001430'
+    db.db()
+      .prepare(
+        `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+         values (?, ?, 'claude-code', 'stream', ?, ?, 'live', 'work', ?)`
+      )
+      .run(sessionId, claude.id, projA.id, rootA, Date.now())
+    tasks.startRun({
+      taskId: parent.id,
+      workerId: claude.id,
+      sessionId,
+      projectId: projA.id,
+      quotaUnverified: true,
+      costModelId: null
+    })
+
+    const handlers = api.buildApi({ version: '1.0.0', port: 1234, startedAt: Date.now() })
+    const listed = await handlers['agent.projectList']({ sessionId })
+    expect(listed.map((p) => p.name)).toContain('naria_photobook')
+    expect(listed.map((p) => p.name)).toContain('photo_keeper')
+    expect(listed.map((p) => p.name)).not.toContain('archived_repo')
+    expect(listed.find((p) => p.id === projA.id)?.current).toBe(true)
+    expect(listed.find((p) => p.id === projB.id)?.current).toBe(false)
+
+    // Cross-project aggregate is refused cleanly.
+    const badAgg = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Bad cross aggregate',
+      project: 'photo_keeper',
+      aggregate: true
+    })
+    expect(badAgg.ok).toBe(false)
+    expect(badAgg.reason).toMatch(/another project/)
+
+    // Archived and unknown targets are refused with helpful guidance.
+    const archivedErr = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Into archived',
+      project: 'archived_repo'
+    })
+    expect(archivedErr.ok).toBe(false)
+    expect(archivedErr.reason).toMatch(/archived/)
+
+    const missingErr = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Into missing',
+      project: 'nonexistent_repo'
+    })
+    expect(missingErr.ok).toBe(false)
+    expect(missingErr.reason).toContain('photo_keeper')
+
+    // Resolves by project name, writes into target project with priority, gates cross-project,
+    // and never inherits parent's integration landingTarget from another project.
+    const byName = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Fix EXIF crash',
+      project: 'photo_keeper',
+      priority: 'P1',
+      prompt: 'Guard missing EXIF table before parsing.'
+    })
+    expect(byName).toMatchObject({
+      ok: true,
+      projectId: projB.id,
+      projectName: 'photo_keeper',
+      status: 'draft'
+    })
+    const created1 = tasks.getTaskBySeq(byName.seq!)!
+    expect(created1.projectId).toBe(projB.id)
+    expect(created1.priority).toBe('P1')
+    expect(created1.parentTaskId).toBe(parent.id)
+    expect(created1.landingTarget).toBeNull()
+    expect(tasks.isSplitWork(created1)).toBe(false)
+    expect(tasks.plannerBranchFor(projB, created1)).toBeNull()
+    const risk = judgment.riskOf(created1)
+    expect(risk.gate).toBe('controller')
+    expect(risk.why).toContain('targets another project')
+    expect(judgment.gateQuestion(created1, 'targets another project')).toContain('photo_keeper')
+
+    // Resolves by root path (case variant on Windows via samePath) and by UUID,
+    // and scopes near-duplicate detection to the target project rather than the parent's.
+    const sameTitleInParent = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Shared health check'
+    })
+    expect(sameTitleInParent.ok).toBe(true)
+    const rootVariant = process.platform === 'win32' ? rootB.toLowerCase() : rootB
+    const byPath = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Shared health check',
+      project: rootVariant
+    })
+    expect(byPath.ok).toBe(true)
+    expect(byPath.seq).not.toBe(sameTitleInParent.seq)
+    expect(tasks.getTaskBySeq(byPath.seq!)?.projectId).toBe(projB.id)
+
+    // Near-duplicate in the SAME target project still merges cleanly.
+    const dupInTarget = await handlers['agent.createTask']({
+      sessionId,
+      title: 'Shared health check',
+      project: projB.id
+    })
+    expect(dupInTarget.ok).toBe(true)
+    expect(dupInTarget.seq).toBe(byPath.seq)
+
+    // Explicit mandate.projectIds allowlist restricts both project_list and createTask.
+    const restricted = tasks.createTask({
+      title: 'Scoped parent',
+      projectId: projA.id,
+      status: 'ready',
+      mandate: { projectIds: [projA.id] }
+    })
+    const scopedSession = '00000000-0000-0000-0000-000000001432'
+    db.db()
+      .prepare(
+        `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+         values (?, ?, 'claude-code', 'stream', ?, ?, 'live', 'work', ?)`
+      )
+      .run(scopedSession, claude.id, projA.id, rootA, Date.now())
+    tasks.startRun({
+      taskId: restricted.id,
+      workerId: claude.id,
+      sessionId: scopedSession,
+      projectId: projA.id,
+      quotaUnverified: true,
+      costModelId: null
+    })
+
+    const scopedList = await handlers['agent.projectList']({ sessionId: scopedSession })
+    expect(scopedList.map((p) => p.id)).toEqual([projA.id])
+    const deniedCross = await handlers['agent.createTask']({
+      sessionId: scopedSession,
+      title: 'Out of scope',
+      project: 'photo_keeper'
+    })
+    expect(deniedCross.ok).toBe(false)
+    expect(deniedCross.reason).toMatch(/no authority/)
   })
 
   /**

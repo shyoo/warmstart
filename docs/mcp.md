@@ -59,7 +59,7 @@ workers on one project get identical configs. Adding a third tier adds a third p
 
 ## 3. Worker tier
 
-Scoped to its own run, its own project, its own mandate and its own budget. ⛔ Deliberately absent:
+Scoped to its own run, its own mandate and its own budget; read/branch tools (`task_read`, `project_settings`, `task_depend`, `land_work`) stay scoped to its own project, while `project_list` and `task_create` (`project`) let a worker file follow-up tasks into another registered project through the gate. ⛔ Deliberately absent:
 raw process spawn, raw SQL, the filesystem outside its project, any way to widen its own mandate, and
 any way to assign work directly to another worker.
 
@@ -92,7 +92,8 @@ any of them — it runs the identical bar and hands the same reason back, verbat
 | `ask_human` | put a question to the operator and **wait** (single choice, multi-checkboxes via `multi_select`, or open text) |
 | `request_directory` | ask for a directory outside the workspace, and get one. ⛔ **The only tool whose *success* ends the run** — a granted directory cannot reach the process that asked for it |
 | `checkpoint` | report a finished phase and wait for the go-ahead. `checkpointed` completion mode |
-| `task_create` | file a follow-up, inheriting a **narrowed** mandate and a share of the budget. With `aggregate` the piece lands into your own branch for you to review and land — the way a split piece lands into its plan branch — instead of onto the trunk (t519: prose saying "do not land to main" cannot do this, because landing is the daemon's job) |
+| `task_create` | file a follow-up, inheriting a **narrowed** mandate and a share of the budget. Optional `project` (project name, UUID, or root directory path; discoverable via `project_list`) targets another active project unless the caller's `mandate.projectIds` restricts it; cross-project filings always go through the `controller` admission gate (staying `draft` when no controller is available), never inherit the parent's folder grants (`grantedDirsFor`) or integration branch (`landingTarget`), and refuse `aggregate`. Optional `priority` (`P0`..`P3`) sets priority. With `aggregate` (same project only) the piece lands into your own branch for you to review and land — the way a split piece lands into its plan branch — instead of onto the trunk (t519: prose saying "do not land to main" cannot do this, because landing is the daemon's job) |
+| `project_list` | read-only list of active registered projects (`id`, `name`, `root`, `vcs`, `current`), filtered by `mandate.projectIds` when present, so a worker can discover target projects for `task_create` (`--project`) without seeing other projects' boards or settings |
 | `handoff` | leave a note for whoever continues; prepended to the next run's prompt |
 | `delegation_status` | look up whether delegation is enabled for this task, the available `(model, effort)` pairs per capability tier (`[tier:high]`, `[tier:med]`, `[tier:low]`, or custom tiers), the allowed delegation tiers and specific models for this session, and the session's delegation `token` (t1322) |
 | `subtask_brief` | return a concise one-line-per-subtask progress summary (status, elapsed time, worker/model, branch/summary, or hold reason) with summary counts and alarm state |
@@ -102,9 +103,10 @@ any of them — it runs the identical bar and hands the same reason back, verbat
 | `debate_round` | ⛔ **a debate organizer's only move, called once per round.** Either `continue` with one brief per seat — the seats are re-queued and the organizer is stopped until they answer — or `converged` with the agreement, the dissent, the confidence and what is unresolved, which raises the five-verdict card and **blocks until a person answers**. ⛔ An empty dissent is refused |
 | `land_work` | ⛔ **conversations only.** Rebase, check and land what this conversation has committed, because the person asked. Refuses anything else, and refuses while a delegated piece is unsettled or a completed one's branch is not in HEAD — `set_aside` names the pieces reviewed and deliberately not merged. Optional `pr_title` and `pr_body` specify public-safe PR details when landing under `pull-request` (t847). Ends nothing — the reply names the branch to keep working on |
 
-⚠️ `task_read` and `project_settings` each changed every worker session's tool-definition prefix.
+⚠️ `task_read`, `project_settings`, and later `project_list` / updated `task_create` (`project`, `priority`) each changed every worker session's tool-definition prefix.
 Existing sessions retain their frozen MCP config until they end; fresh ones pay the new prefix so a
-worker can recover its own recorded context, and its project's landing setup, without database access.
+worker can recover its own recorded context, inspect its project's landing setup, and file cross-project
+follow-ups without database access.
 
 ⛔ **`task_complete` and `await_human` are the only two ways a run can end, and an agent that calls
 neither leaves the task reading `running` for ever.** An ordinary run stays open until completion is

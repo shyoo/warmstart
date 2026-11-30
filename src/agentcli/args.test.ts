@@ -41,6 +41,7 @@ describe('the tools', () => {
         'delegation_status',
         'handoff',
         'land_work',
+        'project_list',
         'project_settings',
         'request_directory',
         'subtask_brief',
@@ -84,6 +85,28 @@ describe('reading a command line', () => {
     const parsed = parseArgs(tool('task_depend'), ['--task', '12', '--depends-on', '11'])
     expect(parsed).toEqual({ ok: true, args: { task: 12, depends_on: 11 } })
     expect(parseArgs(tool('task_depend'), ['--task', 'twelve']).ok).toBe(false)
+  })
+
+  it('parses cross-project flags for task_create', () => {
+    const parsed = parseArgs(tool('task_create'), [
+      'Guard EXIF orientation tag',
+      '--project',
+      'photo_keeper',
+      '--priority',
+      'P1',
+      '--prompt',
+      'Handle empty EXIF map without throwing.'
+    ])
+    expect(parsed).toEqual({
+      ok: true,
+      args: {
+        title: 'Guard EXIF orientation tag',
+        project: 'photo_keeper',
+        priority: 'P1',
+        prompt: 'Handle empty EXIF map without throwing.'
+      }
+    })
+    expect(validateArgs(tool('task_create'), parsed.ok ? parsed.args : {})).toBeNull()
   })
 
   it('takes a nested structure as JSON, and says so when it is not', () => {

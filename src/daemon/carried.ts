@@ -84,7 +84,7 @@ export async function branchVerdicts(
     const task = branch.taskSeq === null ? undefined : tasks.get(branch.taskSeq)
     if (!task || taskIsOpen(task) || branch.ahead <= 0 || branch.contentLanded) continue
     const parent = task.parentTaskId ? byId.get(task.parentTaskId) : undefined
-    if (parent && taskIsOpen(parent)) {
+    if (parent && parent.projectId === task.projectId && taskIsOpen(parent)) {
       verdicts.set(branch.branch, { kind: 'parent-open', parentSeq: parent.seq })
       continue
     }

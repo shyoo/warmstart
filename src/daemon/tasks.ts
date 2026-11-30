@@ -614,9 +614,16 @@ function nextSeq(): number {
  */
 export function narrowMandate(parent: Mandate, requested?: Partial<Mandate>): Mandate {
   const allowed = (requested?.allowed ?? parent.allowed).filter((op) => parent.allowed.includes(op))
+  const projectIds: Mandate['projectIds'] = Array.isArray(parent.projectIds)
+    ? Array.isArray(requested?.projectIds)
+      ? requested.projectIds.filter((id) => parent.projectIds.includes(id))
+      : parent.projectIds
+    : requested?.projectIds !== undefined
+      ? requested.projectIds
+      : parent.projectIds
   return {
     allowed,
-    projectIds: parent.projectIds,
+    projectIds,
     maxLineageDepth: Math.min(requested?.maxLineageDepth ?? parent.maxLineageDepth, parent.maxLineageDepth),
     maxChildren: Math.min(requested?.maxChildren ?? parent.maxChildren, parent.maxChildren)
   }
@@ -743,7 +750,8 @@ export function integratesChildren(
 
 export function isSplitWork(task: Task): boolean {
   if (!task.parentTaskId) return false
-  return isIntegrationParent(getTask(task.parentTaskId))
+  const parent = getTask(task.parentTaskId)
+  return Boolean(parent && parent.projectId === task.projectId && isIntegrationParent(parent))
 }
 
 export function plannerBranchFor(project: Project, task: Task): string | null {
@@ -752,7 +760,7 @@ export function plannerBranchFor(project: Project, task: Task): string | null {
   }
   if (task.parentTaskId) {
     const parent = getTask(task.parentTaskId)
-    if (isIntegrationParent(parent) && parent) {
+    if (parent && parent.projectId === task.projectId && isIntegrationParent(parent)) {
       return parent.branch ?? (projectUsesGitBranches(project) ? branchNameFor(parent.seq, branchTitleFor(project, parent.title), parent.branchUnit) : null)
     }
   }
@@ -765,6 +773,7 @@ export function createTask(input: CreateTaskInput): Task {
 
   const createdBy: Principal = input.createdBy ?? { kind: 'human' }
   const parent = input.parentTaskId ? requireTask(input.parentTaskId) : null
+  const effectiveProjectId = input.projectId ?? parent?.projectId ?? null
 
   let mandate: Mandate
   let budget: Budget
@@ -773,6 +782,11 @@ export function createTask(input: CreateTaskInput): Task {
   if (parent) {
     if (!mandateAllows(parent, 'spawn_tasks')) {
       throw new Error(`task ${parent.seq} has no authority to create tasks`)
+    }
+    if (Array.isArray(parent.mandate.projectIds)) {
+      if (!effectiveProjectId || !parent.mandate.projectIds.includes(effectiveProjectId)) {
+        throw new Error(`task ${parent.seq} has no authority to create tasks in that project`)
+      }
     }
     lineageDepth = parent.lineageDepth + 1
     if (lineageDepth > parent.mandate.maxLineageDepth) {
@@ -819,8 +833,9 @@ export function createTask(input: CreateTaskInput): Task {
   }
 
   // Near-duplicate merge at admission. Agents re-file the same idea; two rows for one intent is
-  // noise, and noise is what makes a task list stop being read.
-  const duplicate = input.mergeDuplicates === false ? null : findNearDuplicate(title, input.projectId ?? null)
+  // noise, and noise is what makes a task list stop being read. Scoped to the target project so
+  // filing the same kind of task into a different project is never collapsed onto the parent's.
+  const duplicate = input.mergeDuplicates === false ? null : findNearDuplicate(title, effectiveProjectId)
   if (duplicate && createdBy.kind !== 'human') {
     log.info(`merged near-duplicate task "${title}" into t${duplicate.seq}`)
     addMessage(duplicate.id, 'system', 'A duplicate of this task was filed and merged', null, [], { detail: `"${title}"` })
@@ -830,7 +845,6 @@ export function createTask(input: CreateTaskInput): Task {
   const id = randomUUID()
   const seq = nextSeq()
   const now = Date.now()
-  const effectiveProjectId = input.projectId ?? parent?.projectId ?? null
   const project = effectiveProjectId ? getProject(effectiveProjectId) : null
   // ⛔ Refused at the door, not held forever at dispatch: a worktree needs a pool member and a
   // trunk-only project has none. `inherit` still resolves through the project default, so only an
@@ -841,10 +855,11 @@ export function createTask(input: CreateTaskInput): Task {
         `raise the workspace pool in Project settings`
     )
   }
+  const sameProjectAsParent = Boolean(parent && parent.projectId === effectiveProjectId)
   const effectiveLandingTarget =
     input.landingTarget ??
-    (parent && integratesChildren(parent)
-      ? (parent.branch ?? (projectUsesGitBranches(project) ? branchNameFor(parent.seq, branchTitleFor(project, parent.title), parent.branchUnit) : null))
+    (sameProjectAsParent && integratesChildren(parent)
+      ? (parent!.branch ?? (projectUsesGitBranches(project) ? branchNameFor(parent!.seq, branchTitleFor(project, parent!.title), parent!.branchUnit) : null))
       : null)
 
   // ⛔ **`task_split` is an MCP tool, and a plan task has no other route to file its pieces.**

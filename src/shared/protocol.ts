@@ -3154,6 +3154,16 @@ export interface RpcMap {
     params: { sessionId: string }
     result: AgentProjectSettings | null
   }
+  /**
+   * Registered active projects, read-only, for targeting cross-project `task_create`.
+   *
+   * Minimal directory of active projects (`id`, `name`, `root`, `vcs`, `current`) — no task
+   * boards, threads, settings, or remote credentials.
+   */
+  'agent.projectList': {
+    params: { sessionId: string }
+    result: Array<{ id: string; name: string; root: string; vcs: Vcs; current: boolean }>
+  }
   /** ⛔ The only signal that a task succeeded. A process exiting says nothing about the work. */
   'agent.complete': {
     params: { sessionId: string; summary: string; prTitle?: string; prBody?: string }
@@ -3164,11 +3174,28 @@ export interface RpcMap {
    *
    * ⛔ `aggregate` is a landing fact, and landing is the daemon's job: prose in the child's prompt
    * cannot hold a branch off the trunk (t519, 2026-09-17). With it the child lands into the
-   * caller's own branch, the way a split piece lands into its plan branch.
+   * caller's own branch, the way a split piece lands into its plan branch; only valid within the
+   * caller's own project.
    */
   'agent.createTask': {
-    params: { sessionId: string; title: string; prompt?: string; assigneeHint?: string; aggregate?: boolean }
-    result: { ok: boolean; seq?: number; reason?: string; landingTarget?: string }
+    params: {
+      sessionId: string
+      title: string
+      prompt?: string
+      project?: string
+      priority?: Priority
+      assigneeHint?: string
+      aggregate?: boolean
+    }
+    result: {
+      ok: boolean
+      seq?: number
+      reason?: string
+      landingTarget?: string
+      projectId?: string | null
+      projectName?: string | null
+      status?: TaskStatus
+    }
   }
   'agent.handoff': { params: { sessionId: string; note: string }; result: { ok: true } }
   /**

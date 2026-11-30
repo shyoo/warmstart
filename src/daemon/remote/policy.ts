@@ -187,6 +187,7 @@ export const REMOTE_METHODS = {
   // impersonate that identity, even to read a task.
   'agent.taskRead': 'deny',
   'agent.projectSettings': 'deny',
+  'agent.projectList': 'deny',
   'agent.delegationStatus': 'deny',
   'agent.subtaskBrief': 'deny',
   'agent.subtaskBriefAlarm': 'deny',

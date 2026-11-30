@@ -253,6 +253,38 @@ describe('directories granted to a task and to what it spawns', () => {
     expect(attachments.grantedDirsFor(planner.id)).toEqual([])
   })
 
+  /** ⛔ Project-scoped: a cross-project follow-up never inherits the parent project’s folders. */
+  it('stops inheriting folder grants at a project boundary', async () => {
+    const projects = await import('./projects.js')
+    const projARoot = join(dir, 'proj-a')
+    const projBRoot = join(dir, 'proj-b')
+    mkdirSync(projARoot, { recursive: true })
+    mkdirSync(projBRoot, { recursive: true })
+    const projA = projects.addProject({ root: projARoot, name: 'Project A', vcs: 'none' })
+    const projB = projects.addProject({ root: projBRoot, name: 'Project B', vcs: 'none' })
+
+    const parent = tasks.createTask({ title: 'Parent in A', projectId: projA.id, status: 'draft' })
+    const childSame = tasks.createTask({
+      title: 'Child in A',
+      projectId: projA.id,
+      parentTaskId: parent.id,
+      status: 'draft'
+    })
+    const childOther = tasks.createTask({
+      title: 'Follow-up in B',
+      projectId: projB.id,
+      parentTaskId: parent.id,
+      status: 'draft'
+    })
+    const folder = join(dir, 'granted-a-only')
+    mkdirSync(folder, { recursive: true })
+    const made = attachments.createFolderAttachment(folder)
+    tasks.addMessage(parent.id, 'human', 'assets for A', null, [made.id])
+
+    expect(attachments.grantedDirsFor(childSame.id)).toEqual([folder])
+    expect(attachments.grantedDirsFor(childOther.id)).toEqual([])
+  })
+
   /**
    * ⛔ Unlike an image, which travels only while its message is undelivered. A grant that expired
    * with the first run would take write access away on every run after it.

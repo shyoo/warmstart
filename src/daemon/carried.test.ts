@@ -115,6 +115,13 @@ describe('a finished piece of a task that is still open', () => {
     expect(found.get(PARENT)).toBeUndefined()
   })
 
+  it('does not hide a branch as parent-open when its open parent belongs to another project', async () => {
+    const crossParent = { ...task(10, 'blocked'), projectId: 'proj-a' }
+    const childInProjB = { ...task(11, 'completed', 10), projectId: 'proj-b' }
+    const found = await verdicts([crossParent, childInProjB], [T11])
+    expect(found.get(T11)).toMatchObject({ kind: 'own' })
+  })
+
   it('reads as not landed again once the parent closes without having merged it', async () => {
     const found = await verdicts(
       [task(10, 'completed'), task(11, 'completed', 10), task(12, 'completed', 10), task(13, 'completed', 10)],

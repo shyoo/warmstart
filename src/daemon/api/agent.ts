@@ -1,5 +1,7 @@
 /** The worker RPCs an agent reaches through MCP, and the only ones it can. */
+import { isAbsolute } from 'node:path'
 import { addMessage, createTask, getTask, getTaskBySeq, messagesFor, projectUsesGitBranches, requireTask, runForSession, runsFor, setTaskHandoff } from '../tasks.js'
+import { samePath } from '../fspath.js'
 import { landConversationWork } from '../conversationland.js'
 import { approvedSplit, askQuestion, markSplitFiled, sameSplitCard } from '../questions.js'
 import { AGENT_CLI_COMMAND } from '../agentcli.js'
@@ -17,7 +19,7 @@ import {
   validateAgreement
 } from '../debate.js'
 import { cancelTask } from '../cancel.js'
-import { getProject } from '../projects.js'
+import { getProject, listProjects } from '../projects.js'
 import { branchNameFor, branchTitleFor } from '../worktrees.js'
 import { requestDirectory } from '../dirgrants.js'
 import { readProjectBrief } from '../projectbrief.js'
@@ -26,7 +28,9 @@ import { updateTask } from '../tasks.js'
 import {
   DEBATE_VERDICT_DETAILS,
   DEBATE_VERDICT_LABELS,
-  DEBATE_VERDICTS
+  DEBATE_VERDICTS,
+  type Priority,
+  type Project
 } from '@shared/tasks.js'
 import { verdictInstruction } from '../prompt.js'
 import { errorMessage } from '@shared/errors.js'
@@ -34,7 +38,7 @@ import type { Api, ApiContext } from './support.js'
 import { admitAgentTask } from './support.js'
 
 type AgentMethod =
-  | 'agent.taskRead' | 'agent.projectSettings' | 'agent.complete' | 'agent.awaitHuman' | 'agent.createTask' | 'agent.split' | 'agent.delegationStatus' | 'agent.subtaskBrief' | 'agent.subtaskBriefAlarm' | 'agent.depend'
+  | 'agent.taskRead' | 'agent.projectSettings' | 'agent.projectList' | 'agent.complete' | 'agent.awaitHuman' | 'agent.createTask' | 'agent.split' | 'agent.delegationStatus' | 'agent.subtaskBrief' | 'agent.subtaskBriefAlarm' | 'agent.depend'
   | 'agent.handoff' | 'agent.land' | 'agent.debateRound' | 'agent.requestDirectory'
 
 /**
@@ -109,6 +113,23 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
     },
     /** Read-only, and only the caller's own task's project. See `projectbrief.ts`. */
     'agent.projectSettings': (p) => readProjectBrief(p.sessionId),
+    'agent.projectList': (p) => {
+      const run = runForSession(p.sessionId)
+      const task = run?.taskId ? getTask(run.taskId) : null
+      if (!task || !run) return []
+      const allowedIds = Array.isArray(task.mandate.projectIds)
+        ? new Set(task.mandate.projectIds)
+        : null
+      return listProjects(false)
+        .filter((proj) => !allowedIds || allowedIds.has(proj.id))
+        .map((proj) => ({
+          id: proj.id,
+          name: proj.name,
+          root: proj.root,
+          vcs: proj.vcs,
+          current: proj.id === task.projectId
+        }))
+    },
     'agent.delegationStatus': (p) => {
       const run = runForSession(p.sessionId)
       const own = run?.taskId ? getTask(run.taskId) : null
@@ -208,6 +229,15 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
       if (!parent || !run) {
         return { ok: false, reason: 'this session is not working on a task' }
       }
+      let targetProject = parent.projectId ? getProject(parent.projectId) : null
+      let targetProjectId = parent.projectId
+      if (p.project !== undefined) {
+        const resolved = resolveTargetProject(p.project)
+        if (!resolved.ok) return resolved
+        targetProject = resolved.project
+        targetProjectId = resolved.project.id
+      }
+      const crossProject = targetProjectId !== (parent.projectId ?? null)
       // ⛔ Aggregation is a landing fact, and landing is the daemon's job — prose in the child's
       // prompt cannot do it. Measured on t519, 2026-09-17: five pieces were each told "commit on
       // your branch, do NOT land to main", the agent obeyed to the letter, and the finish policy
@@ -216,11 +246,18 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
       // piece lands into its plan branch, and nothing reaches the trunk until this task lands it.
       let landingTarget: string | undefined
       if (p.aggregate) {
-        const project = parent.projectId ? getProject(parent.projectId) : null
+        if (crossProject) {
+          return {
+            ok: false,
+            reason:
+              'cannot use `aggregate` when filing into another project: a branch can only ' +
+              'aggregate into a parent in the same project'
+          }
+        }
         const branch =
           parent.branch ??
-          (project && projectUsesGitBranches(project)
-            ? branchNameFor(parent.seq, branchTitleFor(project, parent.title), parent.branchUnit)
+          (targetProject && projectUsesGitBranches(targetProject)
+            ? branchNameFor(parent.seq, branchTitleFor(targetProject, parent.title), parent.branchUnit)
             : null)
         if (!branch) {
           return {
@@ -230,6 +267,10 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
           }
         }
         landingTarget = branch
+      }
+      const validPriorities: ReadonlySet<string> = new Set<Priority>(['P0', 'P1', 'P2', 'P3'])
+      if (p.priority !== undefined && !validPriorities.has(p.priority)) {
+        return { ok: false, reason: `priority must be one of P0, P1, P2, P3 (got "${p.priority}")` }
       }
       const filedAt = Date.now()
       try {
@@ -243,9 +284,10 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
         const task = createTask({
           title: p.title,
           ...(p.prompt ? { prompt: p.prompt } : {}),
-          projectId: parent.projectId,
+          projectId: targetProjectId,
           parentTaskId: parent.id,
           status: 'draft',
+          ...(p.priority ? { priority: p.priority } : {}),
           createdBy: {
             kind: 'agent',
             workerId: run.workerId,
@@ -261,7 +303,14 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
         // ⛔ Read back, not echoed: a merge into a near-duplicate returns the existing task, whose
         // target is whatever it already was rather than what was just asked for.
         const filed = getTask(task.id)
-        return { ok: true, seq: task.seq, ...(filed?.landingTarget ? { landingTarget: filed.landingTarget } : {}) }
+        return {
+          ok: true,
+          seq: task.seq,
+          projectId: filed?.projectId ?? targetProjectId,
+          projectName: targetProject?.name ?? null,
+          ...(filed?.status ? { status: filed.status } : {}),
+          ...(filed?.landingTarget ? { landingTarget: filed.landingTarget } : {})
+        }
       } catch (err) {
         return { ok: false, reason: errorMessage(err) }
       }
@@ -659,4 +708,53 @@ ${p.note}`, run.id)
       return { ok: true as const }
     }
   }
+}
+
+/**
+ * Resolve a target project by id, exact name, filesystem root path (`samePath`), or unique
+ * case-insensitive name. Active projects only — archived or missing ones fail with what IS open.
+ */
+function resolveTargetProject(
+  ref: string
+): { ok: true; project: Project } | { ok: false; reason: string } {
+  const trimmed = ref.trim()
+  if (!trimmed) return { ok: false, reason: 'project cannot be empty' }
+  const active = listProjects(false)
+  const available =
+    active.length > 0
+      ? ` Active projects: ${active.map((proj) => `${proj.name} (${proj.root})`).join(', ')}.`
+      : ' No active projects are registered.'
+  const byId = active.find((proj) => proj.id === trimmed)
+  if (byId) return { ok: true, project: byId }
+  const byExactName = active.find((proj) => proj.name === trimmed)
+  if (byExactName) return { ok: true, project: byExactName }
+  if (isAbsolute(trimmed)) {
+    const byPath = active.find((proj) => samePath(proj.root, trimmed))
+    if (byPath) return { ok: true, project: byPath }
+  }
+  const folded = trimmed.toLowerCase()
+  const byFoldedName = active.filter((proj) => proj.name.toLowerCase() === folded)
+  if (byFoldedName.length === 1) return { ok: true, project: byFoldedName[0]! }
+  if (byFoldedName.length > 1) {
+    return {
+      ok: false,
+      reason:
+        `project name "${trimmed}" matches multiple projects ` +
+        `(${byFoldedName.map((proj) => `${proj.name} [${proj.id}]`).join(', ')}); pass an id or root path`
+    }
+  }
+  const archived = listProjects(true).find(
+    (proj) =>
+      proj.archivedAt !== null &&
+      (proj.id === trimmed ||
+        proj.name.toLowerCase() === folded ||
+        (isAbsolute(trimmed) && samePath(proj.root, trimmed)))
+  )
+  if (archived) {
+    return {
+      ok: false,
+      reason: `project "${archived.name}" is archived and cannot receive new tasks.${available}`
+    }
+  }
+  return { ok: false, reason: `no active project matches "${trimmed}".${available}` }
 }
