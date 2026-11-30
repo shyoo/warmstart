@@ -1,6 +1,11 @@
 import type { MessageRole, Run, TaskMessage } from '@shared/tasks'
 import type { ActivityLine } from './daemon'
 
+/** Whether a thread message is currently queued behind an active turn and awaiting delivery. */
+export function isPendingQueuedMessage(m: Pick<TaskMessage, 'queued' | 'deliveredAt'>): boolean {
+  return Boolean(m.queued) && m.deliveredAt === null
+}
+
 /** Which edge a chat entry occupies. Kept pure so the thread's reading order stays testable. */
 export function bubbleSide(role: MessageRole): 'left' | 'right' {
   return role === 'human' ? 'right' : 'left'
@@ -41,6 +46,7 @@ function anchorFor(messages: TaskMessage[], run: Run, taken: Set<number>): numbe
   const request = messages
     .filter(
       (m, i) =>
+        !isPendingQueuedMessage(m) &&
         m.runId === null &&
         (m.role === 'human' || i === 0) &&
         m.ts <= run.startedAt &&
@@ -83,23 +89,36 @@ export function buildThreadItems(
   activity: ActivityLine[],
   showLive: boolean
 ): ThreadItem[] {
+  // ⛔ Keep still-queued follow-up prompts (`queued && deliveredAt === null`) at the very bottom —
+  // below any completed messages and below the active turn's live activity tail — never interleaved
+  // into or ahead of the turn they are waiting to follow (t1464).
+  const activeMessages: TaskMessage[] = []
+  const queuedMessages: TaskMessage[] = []
+  for (const m of messages) {
+    if (isPendingQueuedMessage(m)) queuedMessages.push(m)
+    else activeMessages.push(m)
+  }
+  const tailQueuedItems: ThreadItem[] = queuedMessages.map((m) => ({ kind: 'message', message: m }))
+
   if (!showLive) {
-    return messages.map((m) => ({ kind: 'message', message: m }))
+    return [...activeMessages.map((m): ThreadItem => ({ kind: 'message', message: m })), ...tailQueuedItems]
   }
 
   if (activity.length === 0) {
-    const items: ThreadItem[] = messages.map((m) => ({ kind: 'message', message: m }))
+    const items: ThreadItem[] = activeMessages.map((m) => ({ kind: 'message', message: m }))
     items.push({ kind: 'activity', id: 'activity-live-tail', lines: [], isLiveTail: true })
-    return items
+    return [...items, ...tailQueuedItems]
   }
 
   const items: ThreadItem[] = []
   let activityIdx = 0
   let chunkIdx = 0
+  let maxIdSoFar = 0
 
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]
+  for (let i = 0; i < activeMessages.length; i++) {
+    const m = activeMessages[i]
     if (!m) continue
+    maxIdSoFar = Math.max(maxIdSoFar, m.id)
     // ⛔ Do not emit activity before the first message of the thread — a task cannot have
     // activity before its opening prompt. For subsequent messages, emit any activity that
     // began before the message was saved ONLY when breaking around mid-flight human replies.
@@ -107,6 +126,7 @@ export function buildThreadItems(
     // already captured in its run activity disclosure; emitting it as a live bubble resurrects
     // past activity above the message.
     if (i > 0) {
+      const boundaryId = maxIdSoFar
       const chunkLines: ActivityLine[] = []
       while (activityIdx < activity.length) {
         const line = activity[activityIdx]
@@ -114,12 +134,12 @@ export function buildThreadItems(
         // Date.now has only millisecond resolution; an equal or shifted timestamp must not put
         // the agent's newest words above the reply it is answering.
         if (!line || (line.afterMessageId !== undefined
-          ? line.afterMessageId >= m.id
+          ? line.afterMessageId >= boundaryId
           : line.ts >= m.ts)) break
         chunkLines.push(line)
         activityIdx++
       }
-      const prev = messages[i - 1]
+      const prev = activeMessages[i - 1]
       const isMidFlightHumanReply = m.role === 'human' && prev?.role === 'human'
       if (isMidFlightHumanReply && chunkLines.length > 0) {
         items.push({
@@ -133,7 +153,7 @@ export function buildThreadItems(
     items.push({ kind: 'message', message: m })
   }
 
-  // Any activity arriving after the last message forms the live tail
+  // Any activity arriving after the last non-queued message forms the live tail
   const remainingLines = activity.slice(activityIdx)
   items.push({
     kind: 'activity',
@@ -142,5 +162,5 @@ export function buildThreadItems(
     isLiveTail: true
   })
 
-  return items
+  return [...items, ...tailQueuedItems]
 }

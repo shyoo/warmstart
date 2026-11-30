@@ -751,8 +751,10 @@ typed:
   active `promptDuringTurn: 'queued'` turn or writing into a live session), while opening the split
   arrow lets the operator pick **Send** or **Queue**. Picking **Queue** calls
   `task.message { delivery: 'queue' }`, leaving any running turn uninterrupted (`deliveredAt: null`),
-  showing a `Queued` badge (`.msg-queued`) in `.msg-meta` on queued follow-ups until delivered, and
-  delivering or requeuing automatically as soon as the active turn completes.
+  showing a `Queued` badge (`.msg-queued`) in `.msg-meta` on queued follow-ups below the active
+  turn (`activity-live`) and any completed reply until delivered (`buildThreadItems`, `task_messages.sort_order`),
+  and delivering or requeuing automatically as soon as the active turn completes (keeping the delivered
+  prompt below the prior turn's reply in thread history).
 - **The send-outcome hint clears itself once it stops being true** (`outcomeHintStale`,
   `lib/composeoutcome.ts`, t673). *Queued — same thread, same session where it can.*, *Queued — waits
   until the current turn finishes.* and *Delivered into the running turn.* used to sit under the composer forever: the requeue they describe resolves

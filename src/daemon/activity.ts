@@ -320,7 +320,10 @@ export function activityFor(taskId: string): Entry[] {
 export function markThreadMessage(taskId: string, messageId: number): void {
   const tail = tails.get(taskId)
   if (tail) closeOpen(taskId, tail, null)
-  messageAnchors.set(taskId, messageId)
+  // ⛔ Never move the anchor backwards: a previously-queued message with an older row id can be
+  // marked delivered after a later turn's reply was already written (t1464).
+  const prev = messageAnchors.get(taskId) ?? 0
+  if (messageId >= prev) messageAnchors.set(taskId, messageId)
 }
 
 /**

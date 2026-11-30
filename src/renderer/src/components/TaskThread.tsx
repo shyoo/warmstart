@@ -1599,7 +1599,7 @@ function MessageText({
 
 // The ledger clock belongs to TaskThread; its ticks must not reparse every old markdown message.
 // Messages, runs and activity change by reference when the thread really does need a new render.
-const Thread = memo(function Thread({
+export const Thread = memo(function Thread({
   messages,
   runs,
   activity,

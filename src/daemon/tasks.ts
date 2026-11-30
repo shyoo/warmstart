@@ -1799,24 +1799,44 @@ export function addMessage(
   attachmentIds: string[] = [],
   options: { event?: MessageEvent; detail?: string; queued?: boolean } = {}
 ): number {
+  const maxOrder = (
+    db()
+      .prepare('select coalesce(max(coalesce(sort_order, id)), 0) as maxOrder from task_messages where task_id = ?')
+      .get(taskId) as { maxOrder: number }
+  ).maxOrder
+  const sortOrder = maxOrder + 1
   const info = db()
-    .prepare('insert into task_messages (task_id, role, text, run_id, event, detail, queued, ts) values (?,?,?,?,?,?,?,?)')
-    .run(taskId, role, text, runId, options.event ?? null, options.detail ?? null, options.queued ? 1 : 0, Date.now())
+    .prepare(
+      'insert into task_messages (task_id, role, text, run_id, event, detail, queued, sort_order, ts) values (?,?,?,?,?,?,?,?,?)'
+    )
+    .run(
+      taskId,
+      role,
+      text,
+      runId,
+      options.event ?? null,
+      options.detail ?? null,
+      options.queued ? 1 : 0,
+      sortOrder,
+      Date.now()
+    )
   const id = Number(info.lastInsertRowid)
   if (attachmentIds.length > 0) bindAttachments(attachmentIds, taskId, id)
-  markThreadMessage(taskId, id)
+  // ⛔ A queued follow-up has not entered the running turn yet, so activity streamed during the
+  // remainder of that turn belongs before it (t1464). `markDelivered` advances the anchor on send.
+  if (!options.queued) markThreadMessage(taskId, id)
   return id
 }
 
 /**
- * A task's thread, in the order it was saved.
+ * A task's thread, in the causal order turns took place.
  *
- * ⛔ **Save order, not stamp order.** Every writer stamps `Date.now()`, so the two agree — until
- * they don't: t696 showed a completion stamped Oct 9 07:13 PM rendered *below* replies stamped
+ * ⛔ **Save/delivery order, not stamp order.** Every writer stamps `Date.now()`, so the two agree —
+ * until they don't: t696 showed a completion stamped Oct 9 07:13 PM rendered *below* replies stamped
  * 07:38 PM, and a clock that steps backwards stamps a new message older than the reply it answers.
- * A message saved later answers what is already on screen, so it stays below it; ordering by the
- * stamp lets a skewed row drift above a reply that was already stored. `id` is the save order and
- * the tiebreak in one.
+ * Follow-up prompts queued mid-turn (`queued = 1`) are inserted before the active turn finishes, so
+ * pending queued rows sit after delivered/turn-end messages and `markDelivered` advances their
+ * `sort_order` behind whatever reply landed while they waited (t1464).
  */
 export function messagesFor(taskId: string): TaskMessage[] {
   const messages = rows<{
@@ -1830,7 +1850,17 @@ export function messagesFor(taskId: string): TaskMessage[] {
     delivered_at: number | null
     queued?: number | null
     ts: number
-  }>(db().prepare('select * from task_messages where task_id = ? order by id').all(taskId))
+  }>(
+    db()
+      .prepare(
+        `select * from task_messages
+         where task_id = ?
+         order by case when queued = 1 and delivered_at is null then 1 else 0 end,
+                  coalesce(sort_order, id),
+                  id`
+      )
+      .all(taskId)
+  )
   // ⚠️ One query for every attachment on the thread, not one per message. This runs on the path
   // that renders a task page, which re-renders on every daemon event.
   const attachments = attachmentsFor(messages.map((r) => r.id))
@@ -1863,8 +1893,35 @@ export function lastMessageId(taskId: string): number | null {
 export function markDelivered(ids: number[]): void {
   if (ids.length === 0) return
   const now = Date.now()
-  const stmt = db().prepare('update task_messages set delivered_at = ?, queued = 0 where id = ?')
-  for (const id of ids) stmt.run(now, id)
+  const readStmt = db().prepare(
+    'select id, task_id, queued, delivered_at, coalesce(sort_order, id) as seq from task_messages where id = ?'
+  )
+  const maxStmt = db().prepare(
+    'select coalesce(max(coalesce(sort_order, id)), 0) as maxOrder from task_messages where task_id = ?'
+  )
+  const deliverStmt = db().prepare('update task_messages set delivered_at = ?, queued = 0 where id = ?')
+  const deliverAfterStmt = db().prepare(
+    'update task_messages set delivered_at = ?, queued = 0, sort_order = ? where id = ?'
+  )
+  const rowsToDeliver = ids
+    .map((id) =>
+      readStmt.get(id) as
+        | { id: number; task_id: string; queued: number; delivered_at: number | null; seq: number }
+        | undefined
+    )
+    .filter((r): r is NonNullable<typeof r> => Boolean(r))
+    // Preserve FIFO order if multiple queued follow-ups are delivered together.
+    .sort((a, b) => a.seq - b.seq || a.id - b.id)
+
+  for (const row of rowsToDeliver) {
+    if (row.queued && row.delivered_at === null) {
+      const nextOrder = (maxStmt.get(row.task_id) as { maxOrder: number }).maxOrder + 1
+      deliverAfterStmt.run(now, nextOrder, row.id)
+      markThreadMessage(row.task_id, row.id)
+    } else {
+      deliverStmt.run(now, row.id)
+    }
+  }
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bubbleSide, buildThreadItems, promptAnchors } from './threadbubble'
+import { bubbleSide, buildThreadItems, isPendingQueuedMessage, promptAnchors } from './threadbubble'
 import type { Run, TaskMessage } from '@shared/tasks'
 
 describe('thread bubbles', () => {
@@ -238,6 +238,92 @@ describe('thread bubbles', () => {
         { kind: 'message', message: answerMsg },
         { kind: 'activity', id: 'activity-live-0', lines: [newStep], isLiveTail: true }
       ])
+    })
+
+    it('keeps a still-queued follow-up below the active live bubble without splitting active turn activity', () => {
+      const queuedMsg = {
+        id: 2,
+        role: 'human',
+        text: 'Do this next',
+        queued: true,
+        deliveredAt: null,
+        ts: 150
+      } as TaskMessage
+      const lines = [
+        { text: 'Working before queue click', ts: 120, afterMessageId: 1 },
+        { text: 'Still working in Turn 1 after queue click', ts: 180, afterMessageId: 1 }
+      ]
+      const items = buildThreadItems([promptMsg, queuedMsg], lines, true)
+      expect(items).toEqual([
+        { kind: 'message', message: promptMsg },
+        { kind: 'activity', id: 'activity-live-0', lines, isLiveTail: true },
+        { kind: 'message', message: queuedMsg }
+      ])
+    })
+
+    it('places still-queued follow-ups in FIFO order below completed replies even if given raw id order', () => {
+      const queued1 = { id: 2, role: 'human', text: 'Queued first', queued: true, deliveredAt: null, ts: 150 } as TaskMessage
+      const queued2 = { id: 3, role: 'human', text: 'Queued second', queued: true, deliveredAt: null, ts: 160 } as TaskMessage
+      const answer1 = { id: 4, role: 'agent', text: 'Turn 1 answer', runId: 'r1', ts: 200 } as TaskMessage
+      const items = buildThreadItems([promptMsg, queued1, queued2, answer1], [], false)
+      expect(items).toEqual([
+        { kind: 'message', message: promptMsg },
+        { kind: 'message', message: answer1 },
+        { kind: 'message', message: queued1 },
+        { kind: 'message', message: queued2 }
+      ])
+    })
+
+    it('keeps a delivered follow-up below Turn 1 answer with Turn 2 live activity below it', () => {
+      const answer1 = { id: 3, role: 'agent', text: 'Turn 1 answer', runId: 'r1', ts: 200 } as TaskMessage
+      const deliveredFollowup = {
+        id: 2,
+        role: 'human',
+        text: 'Do this next',
+        queued: false,
+        deliveredAt: 250,
+        ts: 150
+      } as TaskMessage
+      const turn2Line = { text: 'Starting Turn 2 work', ts: 260, afterMessageId: 3 }
+      const items = buildThreadItems([promptMsg, answer1, deliveredFollowup], [turn2Line], true)
+      expect(items).toEqual([
+        { kind: 'message', message: promptMsg },
+        { kind: 'message', message: answer1 },
+        { kind: 'message', message: deliveredFollowup },
+        { kind: 'activity', id: 'activity-live-0', lines: [turn2Line], isLiveTail: true }
+      ])
+    })
+  })
+
+  describe('isPendingQueuedMessage & promptAnchors for queued messages', () => {
+    it('identifies only undelivered queued messages as pending', () => {
+      expect(isPendingQueuedMessage({ queued: true, deliveredAt: null })).toBe(true)
+      expect(isPendingQueuedMessage({ queued: true, deliveredAt: 123 })).toBe(false)
+      expect(isPendingQueuedMessage({ queued: false, deliveredAt: null })).toBe(false)
+      expect(isPendingQueuedMessage({ deliveredAt: null })).toBe(false)
+    })
+
+    it('never anchors a run onto a still-queued undelivered prompt, then anchors once delivered', () => {
+      const messages = [
+        { id: 1, runId: null, role: 'human', ts: 100, deliveredAt: 101 } as TaskMessage,
+        { id: 3, runId: 'r1', role: 'agent', ts: 200, deliveredAt: null } as TaskMessage,
+        { id: 2, runId: null, role: 'human', ts: 150, queued: true, deliveredAt: null } as TaskMessage
+      ]
+      const r1 = { id: 'r1', startedAt: 105 } as Run
+      const r2 = { id: 'r2', startedAt: 250 } as Run
+      expect(promptAnchors(messages, [r1, r2])).toEqual(new Map([[1, 'r1']]))
+
+      const afterDelivery = [
+        messages[0]!,
+        messages[1]!,
+        { ...messages[2]!, queued: false, deliveredAt: 245 }
+      ]
+      expect(promptAnchors(afterDelivery, [r1, r2])).toEqual(
+        new Map([
+          [1, 'r1'],
+          [2, 'r2']
+        ])
+      )
     })
   })
 })

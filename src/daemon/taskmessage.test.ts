@@ -25,6 +25,7 @@ let turnend: typeof import('./turnend.js')
 let attachments: typeof import('./attachments.js')
 let questions: typeof import('./questions.js')
 let promptMod: typeof import('./prompt.js')
+let activityMod: typeof import('./activity.js')
 let seq = 0
 
 function seedSession(workerId: string, adapterId: string): Session {
@@ -55,6 +56,7 @@ beforeAll(async () => {
   attachments = await import('./attachments.js')
   questions = await import('./questions.js')
   promptMod = await import('./prompt.js')
+  activityMod = await import('./activity.js')
   db.openDb(join(dir, 'taskmessage.db'))
 })
 
@@ -193,13 +195,19 @@ describe('task.message', () => {
     expect(tasks.requireRun(run.id).endedAt).not.toBeNull()
     expect(tasks.requireTask(task.id).status).toBe('ready')
     const msgs = tasks.messagesFor(task.id)
-    expect(msgs.some((m) => m.role === 'agent' && m.text.includes('Finished step 1'))).toBe(true)
+    expect(msgs.map((m) => m.text)).toEqual(['Step 1', 'Finished step 1', 'Step 2', 'Step 3'])
     expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Step 2', 'Step 3'])
 
     const nextPrompt = promptMod.promptFor(tasks.requireTask(task.id), 'claude-code', true, { markDelivered: true })
     expect(nextPrompt.text).toContain('Step 2')
     expect(nextPrompt.text).toContain('Step 3')
     expect(tasks.queuedHumanFollowups(task.id)).toEqual([])
+    expect(tasks.messagesFor(task.id).map((m) => [m.text, Boolean(m.queued)])).toEqual([
+      ['Step 1', false],
+      ['Finished step 1', false],
+      ['Step 2', false],
+      ['Step 3', false]
+    ])
   })
 
   it('wakes a conversation turn automatically when a follow-up message was queued mid-turn', async () => {
@@ -287,13 +295,127 @@ describe('task.message', () => {
     expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Check attached folder'])
   })
 
-  it('replays migration 98 (task_messages.queued) safely and persists queued flag across reads', () => {
+  it('orders queued follow-ups after the completed turn response, clears queued on delivery, and preserves causal order forever', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const worker = workers.createWorker({ adapterId: 'claude-code', label: `w-order-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Turn 1 prompt', kind: 'conversation' })
+    const session = seedSession(worker.id, 'claude-code')
+    const run1 = tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    tasks.markDelivered([tasks.messagesFor(task.id)[0]!.id])
+
+    activityMod.noteActivity(task.id, 'Turn 1 step before queue', run1.id, 'message')
+    await handlers['task.message']({ id: task.id, text: 'Queued prompt A', delivery: 'queue' })
+    await handlers['task.message']({ id: task.id, text: 'Queued prompt B', delivery: 'queue' })
+    activityMod.noteActivity(task.id, 'Turn 1 step after queue', run1.id, 'message')
+
+    // Activity emitted after clicking Queue still belongs to Turn 1, not after the queued messages.
+    const openingId = tasks.messagesFor(task.id)[0]!.id
+    expect(activityMod.activityFor(task.id).map((l) => l.afterMessageId)).toEqual([openingId, openingId])
+
+    await scheduler.endConversationTurn(session, run1, tasks.requireTask(task.id), 'Turn 1 answer')
+
+    // After Turn 1 completes (even before Run 2 dispatches), Turn 1 answer precedes the still-queued follow-ups.
+    const betweenTurns = tasks.messagesFor(task.id)
+    expect(betweenTurns.map((m) => [m.text, Boolean(m.queued), m.deliveredAt !== null])).toEqual([
+      ['Turn 1 prompt', false, true],
+      ['Turn 1 answer', false, false],
+      ['Queued prompt A', true, false],
+      ['Queued prompt B', true, false]
+    ])
+
+    // Dispatching Turn 2 delivers both follow-ups, clears queued, and permanently locks their order after Turn 1 answer.
+    const built = promptMod.promptFor(tasks.requireTask(task.id), 'claude-code', true, { markDelivered: true })
+    expect(built.text).toContain('Queued prompt A')
+    expect(built.text).toContain('Queued prompt B')
+    expect(tasks.queuedHumanFollowups(task.id)).toEqual([])
+
+    const run2 = tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.addMessage(task.id, 'agent', 'Turn 2 answer', run2.id)
+
+    const afterTurn2 = tasks.messagesFor(task.id)
+    expect(afterTurn2.map((m) => [m.text, Boolean(m.queued), m.deliveredAt !== null])).toEqual([
+      ['Turn 1 prompt', false, true],
+      ['Turn 1 answer', false, false],
+      ['Queued prompt A', false, true],
+      ['Queued prompt B', false, true],
+      ['Turn 2 answer', false, false]
+    ])
+
+    // Cold recap also sees the true chronological Q&A sequence.
+    const recap = promptMod.recapTurns(task.id, new Set())
+    expect(recap.turns.map((t) => t.message.text)).toEqual([
+      'Turn 1 prompt',
+      'Turn 1 answer',
+      'Queued prompt A',
+      'Queued prompt B',
+      'Turn 2 answer'
+    ])
+  })
+
+  it('orders inline-delivered queued follow-ups after earlier notices and advances activity anchors on flush', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const worker = workers.createWorker({ adapterId: 'claude-code', label: `w-flush-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Work prompt' })
+    const session = seedSession(worker.id, 'claude-code')
+    const run = tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    const openingId = tasks.messagesFor(task.id)[0]!.id
+    tasks.markDelivered([openingId])
+
+    vi.spyOn(sessions, 'sendPrompt').mockImplementation(() => {})
+    await handlers['task.message']({ id: task.id, text: 'Queued work follow-up', delivery: 'queue' })
+    const queuedId = tasks.queuedHumanFollowups(task.id)[0]!.id
+    tasks.addMessage(task.id, 'system', 'Turn 1 interim note', run.id)
+
+    await turnend.onStreamResult(session, { isError: false, text: 'Turn 1 work idle', terminalReason: null })
+
+    const msgs = tasks.messagesFor(task.id)
+    expect(msgs.map((m) => [m.text, Boolean(m.queued), m.deliveredAt !== null])).toEqual([
+      ['Work prompt', false, true],
+      ['Turn 1 interim note', false, false],
+      ['Queued work follow-up', false, true]
+    ])
+
+    // Subsequent activity emitted in the live session stays after the turn's messages.
+    activityMod.noteActivity(task.id, 'Turn 2 after flush', run.id, 'message')
+    const tail = activityMod.activityFor(task.id)
+    expect(tail.at(-1)?.afterMessageId).toBeGreaterThanOrEqual(queuedId)
+  })
+
+  it('replays migration 98 (queued) and migration 100 (sort_order) safely and persists across reads', () => {
     const conn = db.db()
-    const before = db.versionBefore("alter table task_messages add column queued integer not null default 0")
-    conn.exec(`pragma user_version = ${before}`)
+    const before98 = db.versionBefore("alter table task_messages add column queued integer not null default 0")
+    conn.exec(`pragma user_version = ${before98}`)
+    db.openDb(join(dir, 'taskmessage.db'))
+
+    const before100 = db.versionBefore("alter table task_messages add column sort_order integer")
+    conn.exec(`pragma user_version = ${before100}`)
     db.openDb(join(dir, 'taskmessage.db'))
 
     const cols = db.db().prepare("pragma table_info('task_messages')").all() as { name: string }[]
     expect(cols.some((c) => c.name === 'queued')).toBe(true)
+    expect(cols.some((c) => c.name === 'sort_order')).toBe(true)
   })
 })

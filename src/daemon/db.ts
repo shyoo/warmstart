@@ -2574,6 +2574,14 @@ const MIGRATIONS: Migration[] = [
     if (!hasColumn(conn, 'workers', 'orchestrator_presets_json')) {
       conn.exec(`alter table workers add column orchestrator_presets_json text`)
     }
+  },
+  // 100: Keep queued follow-up prompts (`queued = 1`) ordered after the turn they waited behind,
+  // even once `markDelivered` sets `delivered_at` and clears `queued` (t1464).
+  // ⚠️ Guarded by `hasColumn`: `versionBefore` rewinds `user_version` and replays.
+  (conn) => {
+    if (!hasColumn(conn, 'task_messages', 'sort_order')) {
+      conn.exec(`alter table task_messages add column sort_order integer`)
+    }
   }
 ]
 
