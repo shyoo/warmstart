@@ -191,8 +191,11 @@ tokens, and a person clicking *yes* to a permission must not be surprised by a c
 ⚠️ **Nothing under it is new machinery, deliberately.** A granted folder is the same `folder`
 attachment the composer's *Attach a folder* writes, so `grantedDirsFor` re-grants it on every later
 run and down every lineage (t462). The card is an ordinary `Question`, so it draws on the desktop and
-the phone unchanged. The restart is `continueTask`, which is exactly what a person replying to a
-stopped task already does — so the next run is a warm resume and the grant costs a cache read.
+the phone unchanged. Before `continueTask` requeues the task, Warmstart closes the pre-grant live
+session (`closeAndWait` in `resumeWithGrant`, or `closeIdleSessionsForRestart` on a parked
+`question.answer` grant / resting `task.message` folder attachment — `t1469 ← t1438`) and retains
+the workspace on the task, so the next dispatch actually spawns a fresh process carrying `--add-dir`
+and resumes the conversation rather than continuing warm into the pre-grant sandbox.
 
 ⛔ **Only a grant is terminal.** A refusal, a path that is not a directory, a path inside the
 workspace and a directory this task already holds all leave the turn open with a sentence the agent

@@ -9,7 +9,7 @@ import { resolveCompletionMode } from '@shared/policy.js'
 import { adapter } from '../adapters/index.js'
 import { costModel } from '../costmodel.js'
 import { manualReviewsForTask, reviewsForTask } from '../review.js'
-import { attachmentBytes, createAttachment, createFolderAttachment, requireAttachment } from '../attachments.js'
+import { attachmentBytes, createAttachment, createFolderAttachment, getAttachment, requireAttachment } from '../attachments.js'
 import { getWorker, listWorkers, requireWorker } from '../workers.js'
 import { lastQuota, windowExpired } from '../quota.js'
 import { closeAndWait, getSession, hasOpenRun } from '../sessions.js'
@@ -25,7 +25,8 @@ import { answerQuestion, askQuestion, openQuestions, questionsForTask, voidQuest
 import { childrenOf as splitChildrenOf } from '../split.js'
 import { allAvailability } from '../resources.js'
 import { activityFor } from '../activity.js'
-import { continueTask, deliverToLiveSession, liveSessionsOfTask, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
+import { closeIdleSessionsForRestart, continueTask, deliverToLiveSession, liveSessionsOfTask, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
+import { GRANT } from '../dirgrants.js'
 import { commandPromptFor, promptFor } from '../prompt.js'
 import { commitConversation, landConversation, pendingWorkFor, relandTask, resolveChecksOnTask, resolveCommitOnTask, resolveConflictOnTask, resolveRetryOnTask } from '../resolutions.js'
 import { windowResetsAt } from '../quota.js'
@@ -567,7 +568,8 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       const result = await resolveCommitOnTask(p.id)
       return { task: requireTask(p.id), started: result.ok, ...(result.reason ? { reason: result.reason } : {}) }
     },
-    'task.message': (p) => {
+    'task.message': async (p) => {
+      const hasFolder = (p.attachmentIds ?? []).some((id) => getAttachment(id)?.kind === 'folder')
       // ⛔ **A slash command is stored as the message's event, never folded into its text** (t704).
       //    The thread draws the chip from the event; the prompt wraps the text in the command's
       //    instruction. The text stays exactly what the person typed after the command.
@@ -594,6 +596,7 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
           emit({ type: 'task.changed', task: before })
           return { ok: true as const, outcome: 'queued' as const }
         }
+        if (hasFolder) await closeIdleSessionsForRestart(p.id)
         const outcome = continueTask(p.id)
         if (outcome !== 'requeued') {
           const updated = getTask(p.id)
@@ -609,7 +612,16 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       // ⚠️ The id comes back from `addMessage` rather than from `lastMessageId`. This row now
       // binds attachments, and a second insert landing between the two calls would hand this
       // note's delivery — and its images — to somebody else's message.
-      deliverToLiveSession(p.id, id, command ? commandPromptFor(p.id, command.id, p.text) : p.text, true)
+      const beforeSend = getTask(p.id)
+      const activeBeforeSend =
+        beforeSend?.status === 'running' || beforeSend?.status === 'assigned' || beforeSend?.status === 'cancelling'
+      if (hasFolder && !activeBeforeSend) {
+        // ⛔ A new folder grant only reaches the CLI on spawn argv (`--add-dir`); close any idle
+        //    warm session so the next dispatch starts a fresh process instead of continuing warm.
+        await closeIdleSessionsForRestart(p.id)
+      } else {
+        deliverToLiveSession(p.id, id, command ? commandPromptFor(p.id, command.id, p.text) : p.text, true)
+      }
       // ⛔ And a task that had stopped is started again — same task, same thread, a new run. Without
       // this the note reached a live process and produced nothing anybody could see: no run, no
       // metering, no status, no landing. See `continueTask`.
@@ -822,7 +834,7 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       }),
     'question.list': () => openQuestions(),
     'question.forTask': (p) => questionsForTask(p.taskId),
-    'question.answer': (p) => {
+    'question.answer': async (p) => {
       const answered = answerQuestion(p.id, {
         optionIds: p.optionIds ?? [],
         text: p.text ?? null,
@@ -838,7 +850,15 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       // was open has put it somewhere deliberate, and an answer is not a request to overrule that.
       if (answered.parkedAt && answered.taskId) {
         const task = getTask(answered.taskId)
-        if (task?.status === 'awaiting_human') continueTask(task.id)
+        if (task?.status === 'awaiting_human') {
+          const grantedDir =
+            (answered.origin === 'request_directory' && Boolean(answered.answer?.optionIds.includes(GRANT))) ||
+            (p.attachmentIds ?? []).some((id) => getAttachment(id)?.kind === 'folder')
+          // ⛔ A directory grant only takes effect on a freshly spawned process (`--add-dir`), never
+          //    in a warm session started before the grant (t1469 ← t1438).
+          if (grantedDir) await closeIdleSessionsForRestart(task.id)
+          continueTask(task.id)
+        }
       }
       return answered
     },

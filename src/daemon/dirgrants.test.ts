@@ -30,6 +30,10 @@ let tasks: typeof import('./tasks.js')
 let questions: typeof import('./questions.js')
 let attachments: typeof import('./attachments.js')
 let dirgrants: typeof import('./dirgrants.js')
+let sessions: typeof import('./sessions.js')
+let scheduler: typeof import('./scheduler.js')
+let agentcli: typeof import('./agentcli.js')
+let api: typeof import('./api.js')
 
 let claude: Worker
 let seq = 0
@@ -45,6 +49,10 @@ beforeAll(async () => {
   questions = await import('./questions.js')
   attachments = await import('./attachments.js')
   dirgrants = await import('./dirgrants.js')
+  sessions = await import('./sessions.js')
+  scheduler = await import('./scheduler.js')
+  agentcli = await import('./agentcli.js')
+  api = await import('./api.js')
   const { claudeCode } = await import('./adapters/claude-code.js')
   claudeCode.isInstalled = () => true
   db.openDb(join(dir, 'dirgrants.db'))
@@ -265,5 +273,60 @@ describe('an agent asking the operator for a directory', () => {
     expect(grant?.detail).toMatch(/costs tokens/i)
     await answerWith(task.id, 'refuse')
     await asked
+  })
+
+  it('closes the pre-grant live session so the restarted run spawns fresh with --add-dir (t1469 ← t1438)', async () => {
+    const { task, sessionId } = working()
+    const asked = dirgrants.requestDirectory({ sessionId, path: outside, reason: 'to commit there' })
+    await answerWith(task.id, 'grant')
+    expect((await asked).ok).toBe(true)
+
+    expect(sessions.getSession(sessionId)?.state).toBe('closed')
+    expect(scheduler.warmSessionFor(tasks.requireTask(task.id), claude.id)).toBeNull()
+  })
+
+  it('closes the idle live session when a deferred request_directory card is granted, but keeps it warm on refuse', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+
+    // 1. Grant closes the pre-grant live session before requeuing (exact t1438 23:30:37Z path).
+    const granted = working()
+    await agentcli.runAsHelper(granted.sessionId, () =>
+      dirgrants.requestDirectory({ sessionId: granted.sessionId, path: outside, reason: 'read sibling repo' })
+    )
+    const grantCard = questions.questionsForTask(granted.task.id).find((q) => q.origin === 'request_directory')
+    expect(grantCard).toBeDefined()
+    expect(sessions.getSession(granted.sessionId)?.state).toBe('live')
+
+    await handlers['question.answer']({ id: grantCard!.id, optionIds: ['grant'] })
+    expect(tasks.requireTask(granted.task.id).status).toBe('ready')
+    expect(sessions.getSession(granted.sessionId)?.state).toBe('closed')
+    expect(scheduler.warmSessionFor(tasks.requireTask(granted.task.id), claude.id)).toBeNull()
+
+    // 2. Refuse leaves the warm session alive so the follow-up turn does not pay a cold start.
+    const refused = working()
+    await agentcli.runAsHelper(refused.sessionId, () =>
+      dirgrants.requestDirectory({ sessionId: refused.sessionId, path: outside, reason: 'read sibling repo' })
+    )
+    const refuseCard = questions.questionsForTask(refused.task.id).find((q) => q.origin === 'request_directory')
+    expect(refuseCard).toBeDefined()
+
+    await handlers['question.answer']({ id: refuseCard!.id, optionIds: ['refuse'] })
+    expect(tasks.requireTask(refused.task.id).status).toBe('ready')
+    expect(sessions.getSession(refused.sessionId)?.state).toBe('live')
+    expect(scheduler.warmSessionFor(tasks.requireTask(refused.task.id), claude.id)?.id).toBe(refused.sessionId)
+  })
+
+  it('closes an idle live session when a human reply attaches a folder to a resting task', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const { task, sessionId } = working()
+    await scheduler.parkForHuman(sessionId, 'waiting for folder')
+    expect(sessions.getSession(sessionId)?.state).toBe('live')
+
+    const folder = attachments.createFolderAttachment(outside)
+    await handlers['task.message']({ id: task.id, text: 'Here is the repo', attachmentIds: [folder.id] })
+
+    expect(tasks.requireTask(task.id).status).toBe('ready')
+    expect(sessions.getSession(sessionId)?.state).toBe('closed')
+    expect(scheduler.warmSessionFor(tasks.requireTask(task.id), claude.id)).toBeNull()
   })
 })

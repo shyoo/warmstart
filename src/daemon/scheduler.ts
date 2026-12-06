@@ -152,6 +152,7 @@ import {
   invalidateSessionContext,
   interruptSession,
   isHousekeepingTurn,
+  isSessionClosing,
   lastRequestEvidenceAt,
   listSessions,
   markClockMove,
@@ -1171,7 +1172,7 @@ export function warmSessionFor(task: Task, workerId?: string): Session | null {
   const project = task.projectId ? getProject(task.projectId) : null
   const trunkWanted = project !== null && resolveWorkspaceMode(task, project).mode === 'trunk'
   const idle = (session: Session | null): Session | null => {
-    if (!session || sessionEnded(session.state)) return null
+    if (!session || sessionEnded(session.state) || isSessionClosing(session.id)) return null
     // ⛔ Asked per worker, because a conversation belongs to exactly one account and the answer
     // "there is a warm session" is only useful to the candidate that can actually speak in it. This
     // used to be resolved once for the whole fleet and then matched against each worker in the loop,
@@ -1254,7 +1255,7 @@ function borrowCandidates(task: Task, workerId?: string): { offerable: Session[]
     // ⛔ Only a conversation in the kind of tree this task works in. See `warmSessionFor`.
     if ((held.workspace.kind ?? 'worktree') !== mode) continue
     const session = getSession(sessionId)
-    if (!session || sessionEnded(session.state)) continue
+    if (!session || sessionEnded(session.state) || isSessionClosing(session.id)) continue
     if (workerId && session.workerId !== workerId) continue
     const intent = intentFor(task, session)
     if (!intent) continue
@@ -3293,7 +3294,8 @@ async function runWatchdogs(): Promise<void> {
       continue
     }
 
-    // 3. A stall. ⛔ Reported once and never killed; parked if a second reading confirms it.
+    // 3. A stall. ⛔ Reported once without stopping anything; parked with its hung session closed if
+    //    a second reading confirms it (t1469 ← t1438).
     // ⚠️ `quietSince`, not the request clock alone: on a resumed conversation that clock belongs to
     // the previous run and is hours old, which is how t105 was accused of 947 minutes of silence
     // ninety seconds after it was dispatched.
@@ -3330,18 +3332,21 @@ const stallWatch = new Map<string, { lastTurn: number; sample: TreeSample | null
  * Say whether a silent run is stuck or merely slow, with the evidence, and hand it over if it says so
  * twice.
  *
- * ⛔ **Nothing is ever killed here.** `AGENTS.md` has said since M2 that the fleet does not kill a
- * process it cannot prove is its own, and reading a flat CPU total is not that proof. The operator's
- * own move — read the tree, stop the thing that is holding it — stays theirs.
+ * ⛔ **Nothing is stopped on the first verdict, and no external pid is ever killed here.** The first
+ * reading only writes a report because a slow network call burns no CPU either. On the second
+ * confirmed reading (`confirmStall`), Warmstart closes only the live session it itself spawned via
+ * `closeAndWait` so a later reply starts a fresh process instead of writing into a deadlocked stdin
+ * (t1469 ← t1438).
  *
- * ⭐ **The first verdict is a message; the second parks the task** (owner's decision, 2026-09-11,
- * after t366 sat `running` for 32 minutes on a tool call `agy` had backgrounded and then waited on
- * forever). One reading is good enough to ask a person and not good enough to act on, because a run
- * blocked on a slow network call burns no CPU either — but a tree that was flat for a stall window,
- * was told so, and is still flat `STALL_CONFIRM_AFTER_MS` later has had twenty-four minutes to come
- * back and has not. ⚠️ What the second verdict buys is bounded deliberately: `parkForHuman` closes the
- * run as `blocked` and the task rests at `awaiting_human` — nothing is landed, committed, discarded or
- * graded, and the work is exactly as the agent left it. A false positive costs one reply.
+ * ⭐ **The first verdict is a message; the second parks the task and closes the hung session**
+ * (parked since 2026-09-11 after t366; session closed since t1469 ← t1438). One reading is good
+ * enough to ask a person and not good enough to act on, because a run blocked on a slow network call
+ * burns no CPU either — but a tree that was flat for a stall window, was told so, and is still flat
+ * `STALL_CONFIRM_AFTER_MS` later has had twenty-four minutes to come back and has not. ⚠️ What the
+ * second verdict buys is bounded deliberately: `parkForHuman(..., { closeSession: true })` closes
+ * the run as `blocked`, closes Warmstart's hung session, and rests the task at `awaiting_human` —
+ * nothing is landed, committed, discarded or graded, and the work is exactly as the agent left it.
+ * A false positive costs one reply.
  */
 async function judgeStall(task: Task, session: Session, lastTurn: number): Promise<void> {
   const minutes = Math.round((Date.now() - lastTurn) / 60000)
@@ -3391,11 +3396,11 @@ async function judgeStall(task: Task, session: Session, lastTurn: number): Promi
     detail:
       `${headline}. Work burns CPU; a wait on something that will never arrive does not.\n\n` +
       `${describeTree(sample)}\n\n` +
-      '⚠️ Nothing has been stopped — this is a report, and a run blocked on a slow network call ' +
-      'looks the same. If it is stuck, stop the process above that is holding it and this task ' +
-      'will carry on; the fleet will not kill a process it cannot prove is its own. ' +
+      '⚠️ Nothing has been stopped yet — this is a report, and a run blocked on a slow network call ' +
+      'looks the same. If it is stuck, you can stop the process above that is holding it. ' +
       `If the tree is still flat in ${Math.round(STALL_CONFIRM_AFTER_MS / 60000)} minutes the task ` +
-      'will be handed to you rather than left running — still without stopping anything.'
+      'will be handed to you and Warmstart will close the hung session it started so your next reply ' +
+      'starts a fresh process.'
   })
 }
 
@@ -3406,21 +3411,33 @@ async function judgeStall(task: Task, session: Session, lastTurn: number): Promi
  * verdict rather than the first one taken again: the run is being asked what it has done since a
  * person was told it looked stuck.
  *
+ * ⛔ **And a confirmed-stuck session must be closed, never kept warm (t1469 ← t1438).** `confirmStall`
+ * used to leave the hung process live via default `parkForHuman`, misapplying the orphan-reaper rule
+ * (never kill a bare pid from disk) to a live child Warmstart itself owns (`closeAndWait`). Measured
+ * on t1438 (2026-12-05): `agy` hung on a child `pwsh.exe` at step 9643, `confirmStall` parked the
+ * task while keeping session `7f8cd6aa` warm, and both the operator's reply (`run 6197c9ec`) and
+ * Land's commit ask (`run 6c4979f6`) dispatched warm straight back into the deadlocked process — 0
+ * steps, 25 minutes each, three times in a row until Warmstart restarted. Closing the session we
+ * spawned via `closeAndWait` ends the deadlocked tree and ensures the next reply starts a fresh
+ * process; if it refuses to exit within 15s, its workspace stays held and `isSessionClosing` blocks
+ * warm reuse.
+ *
  * ⚠️ An unreadable tree leaves the baseline in place and decides nothing, for the reason the first
  * verdict has always given — not being able to measure is not evidence. ⭐ And a tree that *has*
  * moved replaces the baseline, so the clock starts again: a run that burns a second of CPU every ten
  * minutes is odd, but it is not this.
  */
-async function confirmStall(
+export async function confirmStall(
   task: Task,
   session: Session,
   lastTurn: number,
   reported: TreeSample,
-  minutes: number
+  minutes: number,
+  opts?: { sampleTree?: (pid: number) => Promise<TreeSample | null>; now?: number }
 ): Promise<void> {
   if (!session.pid) return
-  if (Date.now() - reported.at < STALL_CONFIRM_AFTER_MS) return
-  const sample = await sampleProcessTree(session.pid)
+  if ((opts?.now ?? Date.now()) - reported.at < STALL_CONFIRM_AFTER_MS) return
+  const sample = await (opts?.sampleTree ?? sampleProcessTree)(session.pid)
   if (!sample) return
   if (!stallConfirmed(reported, sample)) {
     stallWatch.set(session.id, { lastTurn, sample, reported: true })
@@ -3437,25 +3454,26 @@ async function confirmStall(
     `t${task.seq} is confirmed stuck: no turn for ${minutes}m, and the ${sample.processes.length} ` +
     `process(es) under it have used ${gained.toFixed(1)}s of CPU in the ${overMinutes}m since it was ` +
     'reported'
-  log.warn(`${headline} - handing it to a person`)
+  log.warn(`${headline} - closing the hung session and handing it to a person`)
   // ⛔ The evidence as its own line, before the hand-over, because `parkForHuman` writes the reason
   //    and a process table is not a reason. Same shape as the report above, so the two read as one
   //    thread: what was seen, and then what was decided.
   addMessage(task.id, 'system', `Confirmed stuck: no turn for ${minutes}m, twice measured`, null, [], {
     detail: `${headline}. Work burns CPU; a wait on something that will never arrive does not.\n\n${describeTree(sample)}`
   })
-  // ⚠️ Keyed state dropped: the next run on this session is a different silence, and a baseline from
-  //    this one would accuse it of inheriting the stall.
+  // ⚠️ Keyed state dropped: the next run starts a fresh session, and a baseline from this one must
+  //    never survive.
   stallWatch.delete(session.id)
   await parkForHuman(
     session.id,
     `It has had no turn for ${minutes} minutes and its process tree has used ${gained.toFixed(1)}s of ` +
       `CPU in the ${overMinutes} minutes since that was first reported, so it is stuck rather than ` +
-      'slow. Nothing has been landed, committed, discarded or stopped — the work is exactly as the ' +
-      'agent left it, and the processes are still running, because the fleet will not kill a process ' +
-      'it cannot prove is its own. If the one named in the report above is still holding it, stop that ' +
-      'first: replying here starts a new run, and a reply into a session that is genuinely hung goes ' +
-      'nowhere.'
+      'slow. Nothing has been landed, committed or discarded — the work is exactly as the agent left ' +
+      'it. Warmstart is closing the hung session it started so replying here starts a fresh process ' +
+      'instead of writing into the stuck one.',
+    undefined,
+    undefined,
+    { closeSession: true }
   )
 }
 
@@ -3962,7 +3980,7 @@ async function restartForReply(taskId: string, session: Session, run: Run): Prom
 export function deliverToLiveSession(taskId: string, messageId: number, text: string, restartIfQueued = false): boolean {
   if (restartingForReply.has(taskId)) return false
   const session = sessionOf(taskId)
-  if (!session || (session.state !== 'live' && session.state !== 'idle')) return false
+  if (!session || (session.state !== 'live' && session.state !== 'idle') || isSessionClosing(session.id)) return false
   if (restartIfQueued && adapter(session.adapterId).info.capabilities.promptDuringTurn === 'queued' && idleSinceOf(taskId) === null) {
     const run = runForSession(session.id)
     if (run && getTask(taskId)?.status === 'running' && !completing.has(session.id)) {
@@ -4266,8 +4284,10 @@ export async function parkForHuman(
   /**
    * `quiet`: write no "Over to you" line. ⚠️ For a deferred question (`deferQuestion`), whose card is
    * already on the thread in the agent's own words — saying it twice reads as two asks.
+   * `closeSession`: stop the Warmstart-owned session instead of keeping it warm (for confirmed stalls,
+   * where piping the next reply into the deadlocked process goes nowhere).
    */
-  opts?: { quiet?: boolean }
+  opts?: { quiet?: boolean; closeSession?: boolean }
 ): Promise<{ ok: boolean; reply: string }> {
   const run = runForSession(sessionId)
   if (!run?.taskId || run.outcome) {
@@ -4313,19 +4333,73 @@ ${state.trim()}`, run.id)
   void captureQuotaAfter(requireRun(run.id))
 
   const project = task.projectId ? getProject(task.projectId) : null
+  // ⛔ Release run/task leases *before* transferring the workspace claim to `task.id`. `releaseFor`
+  //    calls `releaseAllFor(task.id)`, which would otherwise release the workspace claim that
+  //    `releaseWorkspaceOf(sessionId, task.id)` just retained on the task.
+  await releaseFor(run.id, task.id, project?.id ?? null)
+
   const session = getSession(sessionId)
-  if (session && !sessionEnded(session.state)) {
+  if (opts?.closeSession) {
+    if (session && !sessionEnded(session.state)) {
+      if (await closeAndWait(sessionId)) {
+        await releaseWorkspaceOf(sessionId, task.id)
+        log.info(`t${task.seq} closed hung session ${sessionId.slice(0, 8)}; next reply will start a fresh process`)
+      } else {
+        log.warn(
+          `t${task.seq}: hung session ${sessionId.slice(0, 8)} did not exit within 15s; ` +
+            'its workspace remains claimed and the session will not be reused'
+        )
+        addMessage(
+          task.id,
+          'system',
+          'Hung session did not exit within 15s — its workspace is still held',
+          null,
+          [],
+          {
+            detail:
+              `Warmstart asked session ${sessionId.slice(0, 8)}` +
+              `${session.pid ? ` (pid ${session.pid})` : ''} to stop, but it did not exit within 15s. ` +
+              'Its workspace stays held until it exits so no other run collides with it, and Warmstart ' +
+              'will not send new replies into this hung session. Stop the process named in the report ' +
+              'above if it is still running.'
+          }
+        )
+      }
+    } else {
+      await releaseWorkspaceOf(sessionId, task.id)
+    }
+  } else if (session && !sessionEnded(session.state)) {
     log.info(`t${task.seq} is waiting on a person - keeping its session warm for the reply`)
   } else {
     await releaseWorkspaceOf(sessionId, task.id)
   }
-  await releaseFor(run.id, task.id, project?.id ?? null)
 
   return {
     ok: true,
     reply:
       `Recorded. t${task.seq} is now waiting for a person and this run is closed. Nothing was ` +
       'landed, committed or discarded. STOP HERE — you will be started again if they reply.'
+  }
+}
+
+/**
+ * Close any idle live session(s) belonging to `taskId` so the next dispatch spawns a fresh
+ * process instead of continuing warm into one that lacks a newly granted directory.
+ *
+ * ⛔ Waits for exit (`closeAndWait`) before transferring the workspace claim to `taskId`; if a
+ * process refuses to exit, its workspace stays claimed and `isSessionClosing` blocks warm reuse.
+ */
+export async function closeIdleSessionsForRestart(taskId: string): Promise<void> {
+  for (const session of liveSessionsOfTask(taskId)) {
+    if (hasOpenRun(session.id)) continue
+    if (await closeAndWait(session.id)) {
+      await releaseWorkspaceOf(session.id, taskId)
+    } else {
+      log.warn(
+        `t${taskId.slice(0, 8)}: idle session ${session.id.slice(0, 8)} did not exit before restart; ` +
+          'its workspace remains claimed and the session will not be reused'
+      )
+    }
   }
 }
 
@@ -4338,11 +4412,12 @@ ${state.trim()}`, run.id)
  * thing this project refuses to do. So a grant is only ever a fact about the *next* process, which
  * is why an approval ends the run instead of returning into it.
  *
- * ⚠️ **The same two moves a person's reply makes, in the same order, and deliberately nothing
- * new.** The run ends `blocked` and rests the task exactly as `parkForHuman` does — nothing landed,
- * nothing committed, the session left warm — and then `continueTask` requeues it, which is what an
- * operator typing into a stopped task already does. The next dispatch revives that conversation, so
- * the grant costs a cache read rather than a rebuild.
+ * ⚠️ **The same two moves a person's reply makes, in the same order, except the pre-grant process
+ * is closed.** The run ends `blocked` and rests the task — nothing landed, nothing committed — the
+ * old live session is closed via `closeAndWait` (retaining its workspace on the task), and then
+ * `continueTask` requeues it. Closing the old process is what makes the next dispatch spawn a fresh
+ * process carrying `--add-dir <granted>` and resume the same conversation rather than continuing
+ * warm into the old sandbox (t1469 ← t1438).
  *
  * ⛔ **The handoff is written before the run ends, not after.** The next run is a *resume*, but a
  * resumed prompt deliberately does not restate the task, so whatever the agent knew that the thread
@@ -4374,9 +4449,22 @@ export async function resumeWithGrant(
   void captureQuotaAfter(requireRun(run.id))
 
   const project = task.projectId ? getProject(task.projectId) : null
-  const session = getSession(sessionId)
-  if (!session || sessionEnded(session.state)) await releaseWorkspaceOf(sessionId, task.id)
   await releaseFor(run.id, task.id, project?.id ?? null)
+  const session = getSession(sessionId)
+  // ⛔ Close the pre-grant session so the requeued run actually spawns a fresh process carrying the
+  //    new `--add-dir` flag instead of continuing warm into the old sandbox (t1469 ← t1438).
+  if (session && !sessionEnded(session.state)) {
+    if (await closeAndWait(sessionId)) {
+      await releaseWorkspaceOf(sessionId, task.id)
+    } else {
+      log.warn(
+        `t${task.seq}: session ${sessionId.slice(0, 8)} did not exit before directory-grant restart; ` +
+          'its workspace remains claimed and the session will not be reused'
+      )
+    }
+  } else {
+    await releaseWorkspaceOf(sessionId, task.id)
+  }
 
   const outcome = continueTask(task.id)
   log.info(`t${task.seq} is restarting to pick up the grant on ${granted} (${outcome})`)

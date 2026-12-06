@@ -34,6 +34,9 @@ let tasks: typeof import('./tasks.js')
 let sessions: typeof import('./sessions.js')
 let scheduler: typeof import('./scheduler.js')
 let prompt: typeof import('./prompt.js')
+let resources: typeof import('./resources.js')
+let turnend: typeof import('./turnend.js')
+let stall: typeof import('./stall.js')
 
 let claude: Worker
 let seq = 0
@@ -47,6 +50,9 @@ beforeAll(async () => {
   sessions = await import('./sessions.js')
   scheduler = await import('./scheduler.js')
   prompt = await import('./prompt.js')
+  resources = await import('./resources.js')
+  turnend = await import('./turnend.js')
+  stall = await import('./stall.js')
   const { claudeCode } = await import('./adapters/claude-code.js')
   claudeCode.isInstalled = () => true
   db.openDb(join(dir, 'awaithuman.db'))
@@ -176,6 +182,102 @@ describe('an agent handing its task back to a person', () => {
     const { task, sessionId } = working()
     await scheduler.parkForHuman(sessionId, '   ')
     expect(tasks.requireTask(task.id).holdReason).toBeTruthy()
+  })
+
+  it('closes the session and retains its workspace on the task when closeSession is true (t1469)', async () => {
+    const { task, runId, sessionId } = working()
+    const poolId = resources.workspacePoolId('proj-stall')
+    resources.upsertResource({ id: poolId, projectId: null, kind: 'counted', label: 'ws', members: [dir] })
+    const wsClaim = resources.claim(poolId, sessionId, 1, dir)
+    expect(wsClaim).not.toBeNull()
+    const leaseId = `session:${sessionId}`
+    resources.upsertResource({ id: leaseId, projectId: null, kind: 'exclusive', label: 'lease' })
+    expect(resources.claim(leaseId, task.id)).not.toBeNull()
+
+    await scheduler.parkForHuman(sessionId, 'confirmed stuck', undefined, undefined, { closeSession: true })
+
+    expect(sessions.getSession(sessionId)?.state).toBe('closed')
+    expect(scheduler.warmSessionFor(tasks.requireTask(task.id), claude.id)).toBeNull()
+    expect(tasks.requireRun(runId).outcome).toBe('blocked')
+    // ⛔ Session lease and run claims are released, while the workspace claim transfers to `task.id`
+    //    and survives `releaseFor` (instead of being wiped by `releaseAllFor(task.id)`).
+    expect(resources.claimsForHolder(runId)).toEqual([])
+    expect(resources.openClaims(leaseId)).toEqual([])
+    expect(resources.claimsForHolder(task.id).map((c) => c.resourceId)).toEqual([poolId])
+  })
+})
+
+describe('confirmStall closes a confirmed-stuck session instead of keeping it warm (t1469 ← t1438)', () => {
+  const tree = (at: number, cpuSeconds: number): import('./stall.js').TreeSample => ({
+    at,
+    cpuSeconds,
+    processes: [
+      { pid: 36812, ppid: 1, name: 'agy.EXE', command: 'agy.EXE --print=', cpuSeconds: cpuSeconds * 0.6 },
+      { pid: 29980, ppid: 36812, name: 'pwsh.exe', command: 'pwsh.exe -Command ...', cpuSeconds: cpuSeconds * 0.4 }
+    ]
+  })
+
+  it('closes the hung session so a reply or retry starts a fresh process instead of piping back into it', async () => {
+    const { task, runId, sessionId } = working()
+    db.db().prepare('update sessions set pid = 36812 where id = ?').run(sessionId)
+    const liveSession = sessions.getSession(sessionId)!
+    const reportedAt = 1_000_000
+    const confirmedAt = reportedAt + stall.STALL_CONFIRM_AFTER_MS + 1_000
+
+    await scheduler.confirmStall(
+      tasks.requireTask(task.id),
+      liveSession,
+      reportedAt - 13 * 60_000,
+      tree(reportedAt, 124.6),
+      25,
+      {
+        now: confirmedAt,
+        // Exact t1438 measurement: 2.1s CPU over 12m across 4 processes (below 0.3s/min idle bar).
+        sampleTree: async () => tree(confirmedAt, 126.7)
+      }
+    )
+
+    const rested = tasks.requireTask(task.id)
+    expect(rested.status).toBe('awaiting_human')
+    expect(rested.assignee).toBe('human')
+    expect(tasks.requireRun(runId).outcome).toBe('blocked')
+    // ⛔ The hung session is closed, so warm continuation refuses it and the next run spawns fresh.
+    expect(sessions.getSession(sessionId)?.state).toBe('closed')
+    expect(scheduler.warmSessionFor(rested, claude.id)).toBeNull()
+    expect(
+      tasks.messagesFor(task.id).some((m) => m.role === 'system' && m.text.includes('Confirmed stuck'))
+    ).toBe(true)
+
+    // ⛔ Late process exit after `confirmStall` must not clobber `awaiting_human` or mark the run failed.
+    const msgCountBeforeExit = tasks.messagesFor(task.id).length
+    await turnend.onSessionExit(sessions.getSession(sessionId)!, 1)
+    expect(tasks.requireTask(task.id).status).toBe('awaiting_human')
+    expect(tasks.requireRun(runId).outcome).toBe('blocked')
+    expect(tasks.messagesFor(task.id).length).toBe(msgCountBeforeExit)
+  })
+
+  it('leaves the session running when CPU advanced past the idle bar since the report', async () => {
+    const { task, runId, sessionId } = working()
+    db.db().prepare('update sessions set pid = 36812 where id = ?').run(sessionId)
+    const liveSession = sessions.getSession(sessionId)!
+    const reportedAt = 1_000_000
+    const checkedAt = reportedAt + stall.STALL_CONFIRM_AFTER_MS + 1_000
+
+    await scheduler.confirmStall(
+      tasks.requireTask(task.id),
+      liveSession,
+      reportedAt - 13 * 60_000,
+      tree(reportedAt, 10),
+      25,
+      {
+        now: checkedAt,
+        sampleTree: async () => tree(checkedAt, 35)
+      }
+    )
+
+    expect(tasks.requireTask(task.id).status).toBe('running')
+    expect(tasks.requireRun(runId).endedAt).toBeNull()
+    expect(sessions.getSession(sessionId)?.state).toBe('live')
   })
 })
 

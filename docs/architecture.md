@@ -204,20 +204,26 @@ silence roughly two minutes old. The same blindness reached `finishReplyOverdue`
 rather than reports: an agent asked to commit answers in one long turn, and a commit taking longer than
 `FINISH_REPLY_AFTER_MS` would have been decided out from under an agent that was doing it.
 
-⭐ **A stall is reported once and acted on twice** (owner's decision, 2026-09-11). The first stuck
-verdict — twelve minutes without a turn, and a process tree that gained under
-`max(1s, 0.3s × minutes between the samples)` of CPU between two samples at least a minute apart
-(`IDLE_CPU_SECONDS_PER_MINUTE`; a flat 1s bar never confirmed an idle tree, which ticks over at
-0.1–0.17 CPU-s a minute — t962, t1007, 2026-10-09) — writes a thread line and changes nothing, because a run blocked on a
-slow network call looks identical. `STALL_CONFIRM_AFTER_MS` (12 min) later, `confirmStall` samples the
-tree again **against the sample the report was written from**; if it is still flat, the task is handed
-over through the same `parkForHuman` a turn that ended without reporting goes through: the run closes
-as `blocked`, the task rests at `awaiting_human` carrying the evidence, and nothing is landed,
-committed, discarded or graded. ⛔ **Still nothing is killed** — the hung processes are left running,
-because the fleet does not kill a process it cannot prove is its own, so the thread line names the one
-holding it and says to stop that before replying. A tree that did real work replaces the baseline and
-the confirmation clock starts over, so the cost of a false positive is one reply, and the cost of being
-right is that t366 stops sitting `running` for 32 minutes.
+⭐ **A stall is reported once and acted on twice** (owner's decision, 2026-09-11; session teardown
+added in `t1469 ← t1438`, 2026-12-05). The first stuck verdict — twelve minutes without a turn, and
+a process tree that gained under `max(1s, 0.3s × minutes between the samples)` of CPU between two
+samples at least a minute apart (`IDLE_CPU_SECONDS_PER_MINUTE`; a flat 1s bar never confirmed an
+idle tree, which ticks over at 0.1–0.17 CPU-s a minute — t962, t1007, 2026-10-09) — writes a thread
+line and changes nothing, because a run blocked on a slow network call looks identical.
+`STALL_CONFIRM_AFTER_MS` (12 min) later, `confirmStall` samples the tree again **against the sample
+the report was written from**; if it is still flat, the task is handed over through
+`parkForHuman(..., { closeSession: true })`: the run closes as `blocked`, the task rests at
+`awaiting_human` carrying the evidence, run/session leases are released, and nothing is landed,
+committed, discarded or graded. ⛔ **Warmstart closes only the live session it itself spawned**
+(`closeAndWait`, then transfers the workspace claim to the task so uncommitted files stay intact),
+never arbitrary external PIDs. Leaving the hung session live caused every subsequent reply or Land
+commit ask to dispatch warm straight back into the deadlocked process (`t1438`: three 25-minute
+stalls in a row on `pid 36812` until Warmstart restarted). If the hung session refuses to exit
+within 15s, its workspace stays held, a warning is posted, and `isSessionClosing` prevents
+`warmSessionFor`, `borrowCandidates`, and `deliverToLiveSession` from reusing it. A tree that did
+real work replaces the baseline and the confirmation clock starts over, so the cost of a false
+positive is one reply, and the cost of being right is that a hung child no longer wedges the task
+across replies.
 
 ### The controller loop
 

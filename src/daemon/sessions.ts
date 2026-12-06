@@ -334,6 +334,11 @@ const endListeners = new Map<string, Set<EndListener>>()
  */
 const closing = new Set<string>()
 
+/** True while Warmstart has asked this live session to stop and its exit has not landed yet. */
+export function isSessionClosing(id: string): boolean {
+  return closing.has(id)
+}
+
 export function onSessionStream(id: string, cb: StreamListener): () => void {
   const set = streamListeners.get(id) ?? new Set<StreamListener>()
   streamListeners.set(id, set)
