@@ -690,12 +690,12 @@ describe('the trunk finish ladder', () => {
     expect(d.kind === 'ask-agent' && d.instruction).toMatch(/rebase is still in progress/)
   })
 
-  it('maps the levels: wait, stop, verify, and push only with checks', () => {
+  it('maps the levels: wait, stop, verify, and merge/push even when no checks are declared (t1481)', () => {
     expect(finish.decideTrunkFinish(base({ policy: 'await-human' })).kind).toBe('await-human')
     expect(finish.decideTrunkFinish(base({ policy: 'commit-only' })).kind).toBe('done')
     expect(finish.decideTrunkFinish(base({ policy: 'commit-and-verify' })).kind).toBe('land')
     expect(finish.decideTrunkFinish(base({ policy: 'commit-and-push' })).kind).toBe('land')
-    expect(finish.decideTrunkFinish(base({ policy: 'commit-and-push', hasChecks: false })).kind).toBe('await-human')
+    expect(finish.decideTrunkFinish(base({ policy: 'commit-and-push', hasChecks: false })).kind).toBe('land')
     expect(finish.decideTrunkFinish(base({ policy: 'pull-request' })).kind).toBe('await-human')
     // ⚠️ Unknown commit count is not "nothing": it still verifies.
     expect(finish.decideTrunkFinish(base({ commitsThisRun: null })).kind).toBe('land')

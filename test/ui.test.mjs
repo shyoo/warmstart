@@ -7367,10 +7367,8 @@ try {
   // seeded repo, the commit row the landing records, and `task.commitDiff` reading `<sha>^!` back out
   // of git afterwards. A fixture would have proved only that the component renders.
   section('the diff of one commit a task landed')
-  // ⛔ **A landing will not merge a project that proves nothing.** `commit-and-merge` refuses where
-  // no check commands are configured — correctly, and it is the fixture's job to give it one rather
-  // than the test's job to pick a level that skips the proof. One trivial command, which is enough for
-  // the verify step to have actually run something.
+  // ⚠️ Give this fixture one explicit check command so the verify step executes a real command on
+  // the branch before merging into main cleanly on a pristine trunk.
   await evaluate(`
     window.agentyard.rpc('project.setChecks', {
       id: ${JSON.stringify(convoProjectId)},

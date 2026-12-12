@@ -125,8 +125,8 @@ export interface FinishInputs {
   task: Task
   project: Project | null
   state: WorkspaceState
-  /** Has the project defined any check commands? ⚠️ Not whether they passed - `land` runs them. */
-  hasChecks: boolean
+  /** Has the project defined any check commands? ⚠️ Informational; optional so early-stage projects without checks may still land. */
+  hasChecks?: boolean
   /**
    * What the trunk's landing target did while this run was in flight.
    *
@@ -221,7 +221,6 @@ export function decideFinish({
   task,
   project,
   state,
-  hasChecks,
   trunk,
   merge,
   siblingLanded = [],
@@ -437,17 +436,9 @@ export function decideFinish({
   if (!mandateAllows(task, 'land')) {
     return { kind: 'await-human', reason: 'this task has no authority to land' }
   }
-  // ⛔ And nothing unverified. A project with no check commands has nothing proving the work builds,
-  // so landing it while nobody is watching is a guess dressed as a policy. Naming the gap is also
-  // the nudge to close it.
-  if (!hasChecks) {
-    return {
-      kind: 'await-human',
-      reason:
-        'this project defines no check commands, so nothing proves the work builds. Add a `check` ' +
-        'array to its project.json to let the fleet land unattended.'
-    }
-  }
+  // Projects without declared check commands (e.g., early-stage or docs-only repos, t1481) are
+  // allowed to land; `landTask` / `landedMessage` report `checksPassed: 0` ("Nothing was verified")
+  // rather than claiming verification passed.
   return landOrResolve(task, state, merge)
 }
 
@@ -475,7 +466,7 @@ export interface TrunkFinishInputs {
    * been committed" rather than as nothing.
    */
   commitsThisRun: number | null
-  hasChecks: boolean
+  hasChecks?: boolean
 }
 
 /**
@@ -609,16 +600,8 @@ export function decideTrunkFinish(input: TrunkFinishInputs): FinishDecision {
   if (conflict) return { kind: 'await-human', reason: conflict }
   if (policy === 'commit-and-push') {
     if (!mandateAllows(task, 'land')) return { kind: 'await-human', reason: 'this task has no authority to push' }
-    if (!input.hasChecks) {
-      return {
-        kind: 'await-human',
-        reason:
-          'this project defines no check commands, so nothing proves the work builds and it was not pushed. ' +
-          'Add a `check` array to its project.json to let a trunk task push unattended.'
-      }
-    }
   }
-  // `commit-and-verify`, `commit-and-merge` and `commit-and-push`: verify in place, push if asked.
+  // `commit-and-verify`, `commit-and-merge` and `commit-and-push`: verify in place (when configured), push if asked.
   return { kind: 'land' }
 }
 

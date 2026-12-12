@@ -74,8 +74,7 @@ commit is unconditional and the **verdict** is what the check decides. A red che
 the output and the commit stays, because destroying committed work is the one thing this tool refuses
 to do.
 
-⚠️ Verification is not named in `commit-and-merge` or `commit-and-push` because **merging always
-verifies** — merging unverified work into a trunk is worse than leaving it on a branch.
+⚠️ Verification runs whenever check commands are declared; if none exist (for example in a new or docs-only repository, `t1481`), landing proceeds and explicitly marks `checksPassed: 0` (*Nothing was verified — this project declares no check commands*) rather than claiming anything was verified.
 
 ⛔ **A `conversation` task answers `await-human` from its kind, above all three tiers.** Not a default
 it starts on — a chat filed into a project set to `commit-and-merge` would otherwise land the
@@ -189,9 +188,11 @@ so they are the ones with a bar. All of these must hold:
 3. **The task's mandate allows `land`.** ⛔ This is authority, not preference: it is inherited down a
    lineage so an agent-spawned subtask cannot grant itself more than its parent had, and **no
    dropdown can widen it**.
-4. **The project defines `check` commands, and they pass.** A project with no checks has nothing
-   proving the work builds, so landing it unattended would be a guess. It stops and tells you to add
-   them. ⛔ **Read from disk at the moment of the decision, never from `projects.config_json`** —
+4. **The project's `check` commands (when declared) pass.** If `check` / `checkGroups` is empty
+   (e.g., an early-stage or docs-only project before code exists, `t1481`), landing still proceeds
+   and records `checksPassed: 0` (*Nothing was verified — this project declares no check commands*).
+   When checks are configured, ⛔ **read from disk at the moment of the decision, never from
+   `projects.config_json`** —
    that column is a *cache* of a file in your own repo, refreshed only on a cold dispatch, so a task
    running all afternoon on one warm conversation would otherwise be judged against a config read
    hours earlier. ⭐ t338, 2026-09-10: the Warmstart rename moved `.multi_agent_controller/project.json`

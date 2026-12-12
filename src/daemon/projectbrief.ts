@@ -69,7 +69,7 @@ function whatHappens(
   inTrunk: boolean,
   instruction: string | null
 ): string {
-  const checkText = checks.length > 0 ? `runs the checks (${checks.map((c) => `\`${c}\``).join(', ')})` : 'finds no check commands declared and stops there for a person'
+  const checkText = checks.length > 0 ? `runs the checks (${checks.map((c) => `\`${c}\``).join(', ')})` : 'skips verification (no check commands are declared)'
   const where = inTrunk ? `Your commits are already on \`${target}\` in the trunk checkout. ` : ''
   switch (level) {
     case 'await-human':
@@ -138,14 +138,12 @@ export function projectBrief(
     return 'not used by Warmstart'
   }
 
-  // ⛔ The same two gates `decideFinish` applies to the levels that move the trunk, in its order:
-  //    authority first, then something proving the work builds.
   const movesTrunk = level === 'commit-and-merge' || level === 'commit-and-push'
   const observations: string[] = []
   if (policyVerifies(level) && policy.check.length === 0) {
     observations.push(
       (movesTrunk
-        ? 'This level lands only verified work, and the project declares no check commands, so every landing will hold for a person. '
+        ? 'This level normally verifies before landing, and the project declares no check commands, so landings proceed unverified. '
         : 'This level verifies with the project’s checks, and none are declared, so nothing will be verified. ') +
         'A person can add them under Project Settings › Checks (`check` in project.json).'
     )

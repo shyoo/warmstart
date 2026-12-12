@@ -209,16 +209,16 @@ describe('landing work that is committed', () => {
     ).toBe('land')
   })
 
-  it('refuses to land a project that defines no checks', () => {
-    // ⛔ Unattended landing of code nothing verified is a guess dressed as a policy.
-    const decision = finish.decideFinish({
-      task: makeTask(),
-      project: projectWith({ finish: 'commit-and-push' }),
-      state: clean(),
-      hasChecks: false
-    })
-    expect(decision.kind).toBe('await-human')
-    expect(decision.kind === 'await-human' && decision.reason).toMatch(/no check commands/i)
+  it('allows landing a project that defines no checks (early-stage or docs-only repos, t1481)', () => {
+    for (const policy of ['commit-and-merge', 'commit-and-push'] as const) {
+      const decision = finish.decideFinish({
+        task: makeTask(),
+        project: projectWith({ finish: policy }),
+        state: clean(),
+        hasChecks: false
+      })
+      expect(decision.kind).toBe('land')
+    }
   })
 
   it('refuses when the task has no authority to land, whatever the policy says', () => {

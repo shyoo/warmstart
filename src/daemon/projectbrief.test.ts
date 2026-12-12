@@ -101,8 +101,9 @@ describe('project_settings (t906)', () => {
 
     const result = brief.projectBrief(noLand, project, [])
 
-    expect(result.observations.join('\n')).toContain('declares no check commands, so every landing will hold')
+    expect(result.observations.join('\n')).toContain('declares no check commands, so landings proceed unverified')
     expect(result.observations.join('\n')).toContain('mandate does not include `land`')
+    expect(result.landing.whatHappens).toContain('skips verification (no check commands are declared)')
     expect(result.landing.whatHappens).toContain('fast-forwards the local `main`')
   })
 

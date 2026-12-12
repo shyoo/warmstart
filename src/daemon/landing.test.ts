@@ -1688,6 +1688,69 @@ describe('two tasks landing at once', () => {
     expect(tasks.requireTask(race.aTask).dependsOn).toHaveLength(0)
     expect(said(race.aTask)).not.toContain('Waiting to land')
   })
+
+  it('lands onto local main when no check commands are configured, marking the thread unverified (t1481)', async () => {
+    seq += 1
+    const repo = makeRepo(`no-checks-land-${seq}`)
+    const project = projects.addProject({ root: repo, name: `no-checks-land-${seq}` })
+    const task = tasks.createTask({ title: 'Early docs commit', projectId: project.id, finishPolicy: 'commit-and-merge' })
+    const ws = join(dir, `ws-no-checks-${seq}`)
+    const branch = `warmstart/t${task.seq}-docs`
+    git(repo, 'worktree', 'add', '-b', branch, ws, 'main')
+    writeFileSync(join(ws, 'PLAN.md'), '# Early stage plan\n')
+    git(ws, 'add', 'PLAN.md')
+    git(ws, 'commit', '-q', '-m', 'Add architecture plan before code exists')
+
+    const result = await landing.landTask({
+      project,
+      task,
+      workspacePath: ws,
+      branch,
+      policy: 'commit-and-merge'
+    })
+
+    expect(result.ok, result.reason).toBe(true)
+    expect(result.checksPassed).toBe(0)
+    expect(git(repo, 'show', 'main:PLAN.md').trim()).toBe('# Early stage plan')
+    expect(said(task.id)).toContain('Nothing was verified')
+    expect(said(task.id)).toContain('declares no check commands')
+    expect(said(task.id)).not.toContain('Verified first')
+  })
+
+  it('does not claim verification when post-check merge fails on a project with no checks (t1481)', async () => {
+    seq += 1
+    const repo = makeRepo(`no-checks-merge-fail-${seq}`)
+    const project = projects.addProject({ root: repo, name: `no-checks-merge-fail-${seq}` })
+    const planner = tasks.createTask({ title: 'Planner', projectId: project.id, kind: 'plan' })
+    const planBranch = `warmstart/t${planner.seq}-planner`
+    const planWs = join(dir, `ws-plan-hold-${seq}`)
+    git(repo, 'worktree', 'add', '-b', planBranch, planWs, 'main')
+    const child = tasks.createTask({
+      title: 'Child without checks',
+      projectId: project.id,
+      parentTaskId: planner.id,
+      landingTarget: planBranch
+    })
+    const ws = join(dir, `ws-child-no-checks-${seq}`)
+    const childBranch = `warmstart/t${child.seq}-child`
+    git(repo, 'worktree', 'add', '-b', childBranch, ws, planBranch)
+    writeFileSync(join(ws, 'DOC.md'), 'doc\n')
+    git(ws, 'add', 'DOC.md')
+    git(ws, 'commit', '-q', '-m', 'Add DOC')
+
+    // Because `planBranch` is still checked out in `planWs`, merge-branch refuses after checks (skipped).
+    const result = await landing.landTask({
+      project,
+      task: child,
+      workspacePath: ws,
+      branch: childBranch,
+      policy: 'commit-and-merge'
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('(nothing verified)')
+    expect(result.reason).not.toContain('committed and verified')
+  })
 })
 
 /**

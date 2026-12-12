@@ -793,8 +793,7 @@ describe('a conversation whose workspace went back to the pool', () => {
    * (t578). The guard is here so the next non-conflict failure does not find the hole.
    */
   it('⛔ retries a conversation’s landing without ending the conversation', async () => {
-    // ⚠️ Its own repository, because this one has to *land*: `decideFinish` refuses an unattended
-    //    landing in a project that declares no checks, and `abandonedOn` declares none.
+    // ⚠️ Its own repository with a quick explicit check command so this tests check-verified retry.
     repoSeq += 1
     const root = join(dir, `convo-reland${repoSeq}`)
     mkdirSync(join(root, '.warmstart'), { recursive: true })
@@ -856,6 +855,27 @@ describe('a conversation whose workspace went back to the pool', () => {
     expect(answer.hasDiff).toBe(false)
     expect(answer.unlandedCommits).toBe(0)
     expect(answer.branch).toBe(branch)
+  })
+
+  it('lands a conversation via Land when the project defines no check commands (t1481)', async () => {
+    // ⛔ The t1478 case: early-stage planning/docs before any code or check commands exist.
+    const { taskId, branch, workspace } = await abandonedOn('early-stage-no-checks', () => {})
+    mkdirSync(join(workspace, 'transient_docs'), { recursive: true })
+    writeFileSync(join(workspace, 'transient_docs', 'architecture-plan.md'), '# Plan\n')
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-q', '-m', 'Write early architecture plan')
+    tasks.setStatus(taskId, 'awaiting_human', { branch })
+
+    const answer = await resolutions.landConversation(taskId, 'commit-and-merge')
+    expect(answer.ok, answer.reason).toBe(true)
+
+    const after = tasks.requireTask(taskId)
+    expect(after.status).not.toBe('completed')
+    expect(after.branch).toContain('.2-')
+    expect(git(workspace, 'show', 'main:transient_docs/architecture-plan.md').trim()).toBe('# Plan')
+    const landed = tasks.messagesFor(taskId).find((m) => m.event === 'landing.landed')
+    expect(landed?.detail).toContain('Nothing was verified')
+    expect(landed?.detail).toContain('declares no check commands')
   })
 })
 

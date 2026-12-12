@@ -829,6 +829,12 @@ async function runChecksNow(
   return finalResult
 }
 
+function committedStateLabel(branch: string, checksPassed: number): string {
+  return checksPassed > 0
+    ? `committed and verified on \`${branch}\``
+    : `committed on \`${branch}\` (nothing verified)`
+}
+
 /**
  * Run the project's post-landing commands in its trunk checkout, once per merged landing.
  *
@@ -1083,7 +1089,7 @@ export const mergeLocal: LandingStrategy = {
             commit,
             reason: isError
               ? blocked
-              : `committed and verified on \`${ctx.branch}\`, but not merged: ${blocked}. ` +
+              : `${committedStateLabel(ctx.branch, checks.passed)}, but not merged: ${blocked}. ` +
                 'The branch is intact — merge it when the trunk is free.'
           }
         }
@@ -1097,7 +1103,7 @@ export const mergeLocal: LandingStrategy = {
             branch: ctx.branch,
             commit,
             reason:
-              `committed and verified on \`${ctx.branch}\`, but the trunk would not fast-forward: ` +
+              `${committedStateLabel(ctx.branch, checks.passed)}, but the trunk would not fast-forward: ` +
               (errorMessage(err))
           }
         }
@@ -1113,7 +1119,7 @@ export const mergeLocal: LandingStrategy = {
             branch: ctx.branch,
             commit,
             reason:
-              `committed and verified on \`${ctx.branch}\`, but could not update \`${target}\`: ` +
+              `${committedStateLabel(ctx.branch, checks.passed)}, but could not update \`${target}\`: ` +
               (errorMessage(err))
           }
         }
@@ -1268,7 +1274,7 @@ export const mergeBranch: LandingStrategy = {
           branch: ctx.branch,
           commit,
           reason:
-            `committed and verified on \`${ctx.branch}\`, but not merged: \`${target}\` is ` +
+            `${committedStateLabel(ctx.branch, checks.passed)}, but not merged: \`${target}\` is ` +
             `checked out at ${heldBy}, and moving a branch a worktree holds is what git refuses ` +
             'outright. The branch is intact.'
         }
@@ -1284,7 +1290,7 @@ export const mergeBranch: LandingStrategy = {
           branch: ctx.branch,
           commit,
           reason:
-            `committed and verified on \`${ctx.branch}\`, but \`${target}\` moved to a commit ` +
+            `${committedStateLabel(ctx.branch, checks.passed)}, but \`${target}\` moved to a commit ` +
             'this branch does not contain, so the merge would not be a fast-forward. The branch is intact.'
         }
       }
@@ -1300,7 +1306,7 @@ export const mergeBranch: LandingStrategy = {
           branch: ctx.branch,
           commit,
           reason:
-            `committed and verified on \`${ctx.branch}\`, but \`${target}\` would not ` +
+            `${committedStateLabel(ctx.branch, checks.passed)}, but \`${target}\` would not ` +
             `fast-forward: ${errorMessage(err)}`
         }
       }
@@ -2134,13 +2140,14 @@ export const trunkLanding: LandingStrategy = {
             await git(ctx.project.root, ['push', 'origin', `${target}:${target}`])
           }
         } catch (err) {
+          const trunkState = checks.passed > 0 ? 'verified in the trunk' : 'committed in the trunk (nothing verified)'
           return {
             strategy: 'trunk',
             ok: false,
             branch: target,
             commit,
             reason:
-              `verified in the trunk, but \`git push origin ${target}\` was refused: ${errorMessage(err)}. ` +
+              `${trunkState}, but \`git push origin ${target}\` was refused: ${errorMessage(err)}. ` +
               `If \`origin/${target}\` moved, pull it into the trunk and push again`
           }
         }
