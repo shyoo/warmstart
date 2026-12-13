@@ -209,7 +209,11 @@ added in `t1469 ← t1438`, 2026-12-05). The first stuck verdict — twelve minu
 a process tree that gained under `max(1s, 0.3s × minutes between the samples)` of CPU between two
 samples at least a minute apart (`IDLE_CPU_SECONDS_PER_MINUTE`; a flat 1s bar never confirmed an
 idle tree, which ticks over at 0.1–0.17 CPU-s a minute — t962, t1007, 2026-10-09) — writes a thread
-line and changes nothing, because a run blocked on a slow network call looks identical.
+line and changes nothing, because a run blocked on a slow network call looks identical. CPU gain is
+computed per-PID (`treeCpuGain`) and any process-tree turnover (`treeProcessTurnover` — a child
+exiting or a new child spawning) counts as forward progress (`t1488 ← t1482`, 2026-12-13: sequential
+LLM-calling subprocesses exited and spawned new PIDs while mostly waiting on network I/O, so
+subtracting raw tree sums hid real CPU gain and falsely confirmed two healthy runs as stuck).
 `STALL_CONFIRM_AFTER_MS` (12 min) later, `confirmStall` samples the tree again **against the sample
 the report was written from**; if it is still flat, the task is handed over through
 `parkForHuman(..., { closeSession: true })`: the run closes as `blocked`, the task rests at

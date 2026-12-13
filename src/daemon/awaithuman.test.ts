@@ -279,6 +279,44 @@ describe('confirmStall closes a confirmed-stuck session instead of keeping it wa
     expect(tasks.requireRun(runId).endedAt).toBeNull()
     expect(sessions.getSession(sessionId)?.state).toBe('live')
   })
+
+  it('leaves the session running when a child process finished and a new child spawned (t1488 ← t1482)', async () => {
+    const { task, runId, sessionId } = working()
+    db.db().prepare('update sessions set pid = 44316 where id = ?').run(sessionId)
+    const liveSession = sessions.getSession(sessionId)!
+    const reportedAt = 1_000_000
+    const checkedAt = reportedAt + stall.STALL_CONFIRM_AFTER_MS + 1_000
+
+    await scheduler.confirmStall(
+      tasks.requireTask(task.id),
+      liveSession,
+      reportedAt - 13 * 60_000,
+      {
+        at: reportedAt,
+        cpuSeconds: 6.7,
+        processes: [
+          { pid: 44316, ppid: 1, name: 'agy.EXE', command: 'agy.EXE --print=', cpuSeconds: 5.3 },
+          { pid: 49816, ppid: 44316, name: 'agy.EXE', command: 'agy.EXE --model gemini-4-neon', cpuSeconds: 1.4 }
+        ]
+      },
+      25,
+      {
+        now: checkedAt,
+        sampleTree: async () => ({
+          at: checkedAt,
+          cpuSeconds: 8.5,
+          processes: [
+            { pid: 44316, ppid: 1, name: 'agy.EXE', command: 'agy.EXE --print=', cpuSeconds: 7.6 },
+            { pid: 35080, ppid: 44316, name: 'agy.EXE', command: 'agy.EXE --model gemini-4-neon', cpuSeconds: 0.9 }
+          ]
+        })
+      }
+    )
+
+    expect(tasks.requireTask(task.id).status).toBe('running')
+    expect(tasks.requireRun(runId).endedAt).toBeNull()
+    expect(sessions.getSession(sessionId)?.state).toBe('live')
+  })
 })
 
 describe('the agent is told the tool exists', () => {

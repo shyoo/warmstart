@@ -57,11 +57,54 @@ export const MIN_PROGRESS_CPU_SECONDS = 1
 export const IDLE_CPU_SECONDS_PER_MINUTE = 0.3
 
 /**
+ * Lower bound on CPU seconds burned by `current` since `previous`, computed per-PID.
+ *
+ * ⛔ **Never subtract raw tree totals (`current.cpuSeconds - previous.cpuSeconds`).** When a
+ * long-running pipeline finishes child A and spawns child B, child A's CPU disappears from
+ * `current.cpuSeconds` while `previous.cpuSeconds` still carries it, hiding both surviving-process
+ * work and child B's work. Measured on t1482 (2026-12-13, runs `70d34eb7` and `6144f491`):
+ * `ghostwriter.cli` finished one `agy.EXE` subprocess and spawned the next; raw totals dropped from
+ * `4.7s` / `4.2s` of actual CPU down to `2.8s` / `1.7s`, falsely tripping `stallConfirmed` twice in
+ * a row and closing healthy sessions.
+ */
+export function treeCpuGain(previous: TreeSample, current: TreeSample): number {
+  const prevByPid = new Map(previous.processes.map((p) => [p.pid, p.cpuSeconds]))
+  let gained = 0
+  for (const proc of current.processes) {
+    const prevCpu = prevByPid.get(proc.pid)
+    if (prevCpu === undefined || proc.cpuSeconds < prevCpu) {
+      gained += proc.cpuSeconds
+    } else {
+      gained += proc.cpuSeconds - prevCpu
+    }
+  }
+  return gained
+}
+
+/**
+ * Whether any process entered or left the tree between `previous` and `current`.
+ *
+ * ⭐ A child exiting or a new child spawning is direct evidence that the tree is advancing through
+ * work rather than deadlocked — even when each child spends most of its wall clock waiting on
+ * remote network/LLM I/O (t1488 ← t1482, 2026-12-13).
+ */
+export function treeProcessTurnover(previous: TreeSample, current: TreeSample): boolean {
+  if (previous.processes.length !== current.processes.length) return true
+  const prevPids = new Set(previous.processes.map((p) => p.pid))
+  for (const proc of current.processes) {
+    if (!prevPids.has(proc.pid)) return true
+  }
+  return false
+}
+
+/**
  * Has this tree done anything since the last look?
  *
- * ⚠️ **A drop is progress, not a stall.** The total only covers processes that are still alive, so a
- * child finishing makes it fall. Reading that as "no progress" would report a stall at the exact
- * moment a long tool call completed — the one moment it is certainly working.
+ * ⚠️ **A drop or child turnover is progress, not a stall.** The total only covers processes that are
+ * still alive, so a child finishing makes it fall, and a child finishing while the next child
+ * spawns changes the PID set while keeping the raw sum deceptively low (t1488 ← t1482). Reading
+ * either as "no progress" would report a stall at the exact moment a long tool call or pipeline
+ * stage completed — the one moment it is certainly working.
  */
 export function looksStuck(
   previous: TreeSample | null,
@@ -76,10 +119,11 @@ export function looksStuck(
   if (current.processes.length === 0) return false
   if (current.at - previous.at < minGapMs) return false
   if (current.cpuSeconds < previous.cpuSeconds) return false
+  if (treeProcessTurnover(previous, current)) return false
   const minCpuSeconds =
     opts.minCpuSeconds ??
     Math.max(MIN_PROGRESS_CPU_SECONDS, (IDLE_CPU_SECONDS_PER_MINUTE * (current.at - previous.at)) / 60_000)
-  return current.cpuSeconds - previous.cpuSeconds < minCpuSeconds
+  return treeCpuGain(previous, current) < minCpuSeconds
 }
 
 /**

@@ -178,6 +178,8 @@ import {
   quietSince,
   sampleProcessTree,
   stallConfirmed,
+  treeCpuGain,
+  treeProcessTurnover,
   idleTreeVerdict,
   MIN_SAMPLE_GAP_MS,
   STALL_CONFIRM_AFTER_MS,
@@ -3386,7 +3388,7 @@ async function judgeStall(task: Task, session: Session, lastTurn: number): Promi
   }
 
   const idleFor = Math.round((sample.at - (history?.sample?.at ?? sample.at)) / 1000)
-  const gained = sample.cpuSeconds - (history?.sample?.cpuSeconds ?? sample.cpuSeconds)
+  const gained = history?.sample ? treeCpuGain(history.sample, sample) : 0
   const headline =
     `t${task.seq} looks stuck rather than slow: no turn for ${minutes}m, and the ` +
     `${sample.processes.length} process(es) under it have used ${gained.toFixed(1)}s of CPU in the ` +
@@ -3439,17 +3441,21 @@ export async function confirmStall(
   if ((opts?.now ?? Date.now()) - reported.at < STALL_CONFIRM_AFTER_MS) return
   const sample = await (opts?.sampleTree ?? sampleProcessTree)(session.pid)
   if (!sample) return
+  const gained = treeCpuGain(reported, sample)
   if (!stallConfirmed(reported, sample)) {
     stallWatch.set(session.id, { lastTurn, sample, reported: true })
+    const turnedOver = treeProcessTurnover(reported, sample)
     log.info(
-      `t${task.seq} still has had no turn for ${minutes}m, but its tree has used ` +
-        `${(sample.cpuSeconds - reported.cpuSeconds).toFixed(1)}s of CPU since the report - not parking it`
+      `t${task.seq} still has had no turn for ${minutes}m, but ` +
+        (turnedOver
+          ? `its process tree changed (${gained.toFixed(1)}s of CPU since the report)`
+          : `its tree has used ${gained.toFixed(1)}s of CPU since the report`) +
+        ' - not parking it'
     )
     return
   }
 
   const overMinutes = Math.round((sample.at - reported.at) / 60_000)
-  const gained = sample.cpuSeconds - reported.cpuSeconds
   const headline =
     `t${task.seq} is confirmed stuck: no turn for ${minutes}m, and the ${sample.processes.length} ` +
     `process(es) under it have used ${gained.toFixed(1)}s of CPU in the ${overMinutes}m since it was ` +

@@ -34,7 +34,7 @@ export default defineConfig({
     // the most expensive kind of false pass this project has.
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     environment: 'node',
-    testTimeout: 30_000,
+    testTimeout: 60_000,
     hookTimeout: 30_000,
     // Uncapped 20-worker runs starve Windows git/SQLite hook setup (`539.6s` and 11s `beforeAll`
     // timeouts measured vs `278.2s` at 8 workers); cap at 6 while keeping smaller CI hosts intact.

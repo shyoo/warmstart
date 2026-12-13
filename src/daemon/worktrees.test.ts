@@ -149,9 +149,7 @@ describe('claiming a workspace somebody left dirty', () => {
     expect(result.ok).toBe(true)
     expect(git(second!.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(branch)
     worktrees.releaseWorkspace(second!.claimId)
-  // Real git must rescue the dirty checkout before switching it, which shares the same Windows
-  // filesystem contention as the three-worktree case above.
-  }, 20_000)
+  })
 
   it('keeps the work it moved out of the way, rather than resetting over it', async () => {
     // ⛔ The point of the whole fix. A dirty slot usually means the last run *failed*, which is

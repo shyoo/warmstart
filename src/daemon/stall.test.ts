@@ -12,6 +12,8 @@ import {
   parseWindowsProcesses,
   sampleProcessTree,
   stallConfirmed,
+  treeCpuGain,
+  treeProcessTurnover,
   STALL_CONFIRM_AFTER_MS,
   type ProcessRow,
   type TreeSample
@@ -148,6 +150,41 @@ describe('confirming a stall that has already been reported', () => {
     const drifted = sample(STALL_CONFIRM_AFTER_MS, 11)
     expect(stallConfirmed(reported, drifted)).toBe(false)
     expect(stallConfirmed(reported, drifted, { minCpuSeconds: 7 })).toBe(true)
+  })
+
+  it('⭐ clears a tree whose child processes turned over while running sequential network stages (t1488 ← t1482)', () => {
+    // Exact t1482 run `6144f491` measurement (2026-12-13 00:55:42Z -> 01:07:51Z):
+    // `ghostwriter.cli` finished child `agy.EXE` pid 49816 (+ MCP pid 47084) and spawned child
+    // `agy.EXE` pid 35080 (+ MCP pid 42888). Raw sum delta was only 1.7s (< 3.6s bar), hiding
+    // 4.2s of per-PID CPU gain and clear child turnover.
+    const reported: TreeSample = {
+      at: 0,
+      cpuSeconds: 9.4,
+      processes: [
+        { pid: 44316, ppid: 1, name: 'agy.EXE', command: 'agy.EXE --print=', cpuSeconds: 5.3 },
+        { pid: 49816, ppid: 24148, name: 'agy.EXE', command: 'agy.EXE --model gemini-4-neon', cpuSeconds: 1.4 },
+        { pid: 47084, ppid: 49816, name: 'python.exe', command: 'python gemini_asset_mcp.py', cpuSeconds: 1.0 },
+        { pid: 5516, ppid: 44316, name: 'python.exe', command: 'python gemini_asset_mcp.py', cpuSeconds: 0.9 },
+        { pid: 24148, ppid: 43372, name: 'python.exe', command: 'python -u -m ghostwriter.cli', cpuSeconds: 0.6 },
+        { pid: 43372, ppid: 44316, name: 'pwsh.exe', command: 'pwsh.exe', cpuSeconds: 0.2 }
+      ]
+    }
+    const confirmed: TreeSample = {
+      at: STALL_CONFIRM_AFTER_MS,
+      cpuSeconds: 11.2,
+      processes: [
+        { pid: 44316, ppid: 1, name: 'agy.EXE', command: 'agy.EXE --print=', cpuSeconds: 7.6 },
+        { pid: 5516, ppid: 44316, name: 'python.exe', command: 'python gemini_asset_mcp.py', cpuSeconds: 0.9 },
+        { pid: 35080, ppid: 24148, name: 'agy.EXE', command: 'agy.EXE --model gemini-4-neon', cpuSeconds: 0.9 },
+        { pid: 24148, ppid: 43372, name: 'python.exe', command: 'python -u -m ghostwriter.cli', cpuSeconds: 0.8 },
+        { pid: 42888, ppid: 35080, name: 'python.exe', command: 'python gemini_asset_mcp.py', cpuSeconds: 0.8 },
+        { pid: 43372, ppid: 44316, name: 'pwsh.exe', command: 'pwsh.exe', cpuSeconds: 0.2 }
+      ]
+    }
+    expect(treeProcessTurnover(reported, confirmed)).toBe(true)
+    expect(treeCpuGain(reported, confirmed)).toBeCloseTo(4.2, 5)
+    expect(looksStuck(reported, confirmed)).toBe(false)
+    expect(stallConfirmed(reported, confirmed)).toBe(false)
   })
 })
 
