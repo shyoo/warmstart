@@ -84,6 +84,7 @@ export function FleetSettings(): React.JSX.Element {
   const autoRunawayStop = settings?.autoRunawayStop ?? false
   const summariseTitles = settings?.summariseTitles ?? false
   const autoWarmUsage = settings?.autoWarmUsage ?? true
+  const autoResolveRetry = settings?.autoResolveRetry ?? true
   const modelExploration = settings?.modelExploration ?? false
   const modelExplorationRate = settings?.modelExplorationRate ?? 0.1
   const liveNarration = settings?.liveNarration ?? 'summary'
@@ -192,6 +193,23 @@ export function FleetSettings(): React.JSX.Element {
                 </option>
               ))}
             </select>
+          }
+        />
+
+        <SettingRow
+          title="Auto resolve & retry failed landings"
+          description={
+            autoResolveRetry
+              ? 'When landing fails for a resolvable reason (conflicts, failing checks, uncommitted changes, or a blocked trunk), Warmstart automatically asks an agent once to resolve it and retry landing. A second failure waits for your review.'
+              : 'Failed landings pause immediately for your review without starting an automatic recovery run. You can still trigger Resolve & retry manually on any task.'
+          }
+          control={
+            <SettingSwitch
+              label="Auto resolve & retry failed landings"
+              on={autoResolveRetry}
+              busy={disabled}
+              onToggle={() => void save({ autoResolveRetry: !autoResolveRetry })}
+            />
           }
         />
 

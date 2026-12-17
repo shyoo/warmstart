@@ -202,6 +202,14 @@ export interface Settings {
    */
   autoWarmUsage: boolean
   /**
+   * May Warmstart automatically ask an agent once to resolve a failed landing (conflicts, failing
+   * checks, uncommitted changes, moved or blocked trunk) and retry landing? Default **true** (t1505).
+   *
+   * ⛔ Gates automatic recovery only (`resolveRetryOnTask(taskId, true)`). The operator's manual
+   * **Resolve & retry** button always works regardless of this switch.
+   */
+  autoResolveRetry: boolean
+  /**
    * What finishing a task means, fleet-wide, for every project that has not said otherwise.
    *
    * ⚠️ The odd one out in this interface, and deliberately so. The three switches above gate an

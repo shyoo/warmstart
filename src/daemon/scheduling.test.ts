@@ -367,4 +367,37 @@ describe('automatic resolve and retry', () => {
     expect(tasks.requireTask(task.id).status).toBe('awaiting_human')
     expect(tasks.messagesFor(task.id).filter((m) => /Retrying once automatically/.test(m.text))).toHaveLength(1)
   })
+
+  it('skips automatic resolve-and-retry when Settings.autoResolveRetry is off, while keeping manual retry working (t1505)', async () => {
+    const settingsMod = await import('./settings.js')
+    expect(settingsMod.DEFAULT_SETTINGS.autoResolveRetry).toBe(true)
+
+    const task = tasks.createTask({ title: 'respect autoResolveRetry toggle', projectId })
+    db.db()
+      .prepare('update tasks set status = ?, assignee = ?, hold_reason = ?, branch = ? where id = ?')
+      .run(
+        'awaiting_human',
+        'human',
+        'landing failed: the project checks failed after rebase',
+        'warmstart/t2-respect-auto-resolve-retry',
+        task.id
+      )
+
+    settingsMod.setSetting('autoResolveRetry', false)
+    try {
+      const autoResult = await resolutions.resolveRetryOnTask(task.id, true)
+      expect(autoResult.ok).toBe(false)
+      expect(autoResult.reason).toMatch(/turned off/)
+      const untouched = tasks.requireTask(task.id)
+      expect(untouched.status).toBe('awaiting_human')
+      expect(untouched.resolveRetryAskedAt).toBeNull()
+      expect(tasks.messagesFor(task.id).filter((m) => /Retrying once automatically/.test(m.text))).toHaveLength(0)
+
+      // Manual Resolve & retry remains available even while the automatic setting is off.
+      expect(await resolutions.resolveRetryOnTask(task.id, false)).toEqual({ ok: true })
+      expect(tasks.requireTask(task.id).status).toBe('ready')
+    } finally {
+      settingsMod.setSetting('autoResolveRetry', true)
+    }
+  })
 })

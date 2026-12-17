@@ -307,6 +307,11 @@ In the UI, you can:
 - **Stop**, then **Complete** (both beside Send) — if you inspected the commits in trunk and accept
   them as the finished work.
 - **Resolve & retry** — sends the branch back to an agent to rebase onto the moved trunk, ensure all
+  checks pass, and commit. Controlled automatically by **`Settings.autoResolveRetry`** (default `true`,
+  t1505, `Settings › Global → Auto resolve & retry failed landings`): when on, failed landings (including
+  queued landings that fail after the trunk frees in `retryQueuedLandings`) automatically call
+  `resolveRetryOnTask(taskId, true)` at most once per task; when off, failed landings pause immediately
+  at `awaiting_human` while the manual **Resolve & retry** button remains available.
   intended changes are committed and verified on the task branch, and report complete. One button
   however many causes match: a landing that failed two ways (conflict plus failing checks, e.g.)
   stacks every matching explanation under it instead of asking the same question twice.

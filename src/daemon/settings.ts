@@ -100,6 +100,16 @@ export const DEFAULT_SETTINGS: Settings = {
   autoWarmUsage: true,
 
   /**
+   * Whether Warmstart may automatically ask an agent once to resolve a failed landing and retry
+   * landing (`resolveRetryOnTask(taskId, true)`, t1505).
+   *
+   * ⚠️ Default **on** (matches prior built-in one-shot recovery behaviour). Turning it off pauses
+   * failed landings immediately at `awaiting_human` without spending an automatic recovery run; the
+   * operator's manual **Resolve & retry** button always remains available.
+   */
+  autoResolveRetry: true,
+
+  /**
    * What finishing a task means when nothing more specific says otherwise.
    *
    * ⚠️ `agent-lands` matches what the project default has always effectively been, so this is not a

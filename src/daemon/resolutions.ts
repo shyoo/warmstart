@@ -31,6 +31,7 @@ import {
   workspaceState
 } from './worktrees.js'
 import { releaseAllFor, landResourceId, openClaims } from './resources.js'
+import { settings } from './settings.js'
 import { isTaskLanding } from './landingstate.js'
 import {
   addMessage,
@@ -431,6 +432,9 @@ export async function resolveRetryOnTask(
 ): Promise<{ ok: boolean; reason?: string }> {
   const task = getTask(taskId)
   if (!task) return { ok: false, reason: 'no such task' }
+  if (automatic && !settings().autoResolveRetry) {
+    return { ok: false, reason: 'automatic resolve-and-retry is turned off in Settings › Global' }
+  }
   if (automatic && task.resolveRetryAskedAt !== null) {
     return { ok: false, reason: 'automatic resolve-and-retry was already attempted; review this failure' }
   }
@@ -1286,6 +1290,14 @@ export async function retryQueuedLandings(now = Date.now()): Promise<number> {
     setHoldReason(task.id, null)
     log.info(`t${task.seq}: the trunk is free — landing the queued branch`)
     void relandTask(task.id)
+      .then(async (res) => {
+        if (!res.ok) {
+          const after = getTask(task.id)
+          if (after && after.status === 'awaiting_human') {
+            await resolveRetryOnTask(task.id, true)
+          }
+        }
+      })
       .catch((err) => log.warn(`queued landing of t${task.seq} failed:`, err))
       .finally(() => {
         queuedInFlight.delete(task.id)

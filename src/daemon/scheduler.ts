@@ -5048,7 +5048,8 @@ async function landCompletion(
   }
   await releaseFor(run.id, task.id, project?.id ?? null)
   if (automaticRetry) {
-    const retried = await resolveRetryOnTask(task.id, true)
+    const autoEnabled = settings().autoResolveRetry
+    const retried = autoEnabled ? await resolveRetryOnTask(task.id, true) : { ok: false, reason: 'disabled' }
     const afterRetry = getTask(task.id)
     if (
       !retried.ok &&
@@ -5062,16 +5063,19 @@ async function landCompletion(
           ''
         )
         .trim()
+      const note = autoEnabled
+        ? 'Automatic recovery was already attempted'
+        : 'Automatic resolve & retry is turned off in Settings › Global'
       addMessage(task.id, 'system', `Waiting on the trunk checkout: ${oneLine(cleaned)}`, null, [], {
         event: 'landing.failed',
         detail:
-          `${cleaned} Automatic recovery was already attempted; sort the trunk out and press ` +
-          '**Retry landing**, or press **Resolve & retry** to ask an agent again.'
+          `${cleaned} ${note}; sort the trunk out and press ` +
+          '**Retry landing**, or press **Resolve & retry** to ask an agent.'
       })
       setStatus(task.id, 'awaiting_human', {
         assignee: 'human',
         holdReason:
-          `${cleaned} Automatic recovery was already attempted — sort the trunk out and press ` +
+          `${cleaned} ${note} — sort the trunk out and press ` +
           'Retry landing, or press Resolve & retry.'
       })
     }
