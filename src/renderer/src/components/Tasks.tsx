@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Project, PullRequestDelivery, Task, TaskSort, TaskView } from '@shared/tasks'
 import { hasPendingSchedule, TASK_VIEW_ORDER, TASK_VIEWS, taskTypeLabel } from '@shared/tasks'
 import type { ModelOptions } from '@shared/protocol'
@@ -267,11 +267,15 @@ export function Tasks({
   const { activity } = useActivity()
   const now = useNow(1000)
 
+  const presetKey = useMemo(
+    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify(e.worker.orchestratorPresets ?? null)}`).join('|'),
+    [fleet]
+  )
   useEffect(() => {
     void rpc('model.options')
       .then(setModelOptions)
       .catch(() => setModelOptions([]))
-  }, [])
+  }, [presetKey])
 
   useEffect(() => {
     if (!menuTaskId) return

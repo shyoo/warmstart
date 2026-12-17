@@ -659,4 +659,32 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(spyPickWorkerModel).toHaveBeenCalledWith('w-codex', 'gpt-6-sol')
     expect(spyClose).toHaveBeenCalledTimes(2)
   })
+
+  it('shows the renamed custom orchestrator preset label on the thread pill instead of the old slug (t1492)', () => {
+    const renamed = pillLabels({
+      workerId: 'w-agy',
+      model: 'orchestrator:carbon-high-orchestrator',
+      effort: '',
+      changed: false,
+      worker: { label: 'Antigravity', defaultEffort: null },
+      inheritedLabel: 'Hydrogen High',
+      current: { workerId: 'w-agy', model: 'orchestrator:carbon-high-orchestrator', effort: null },
+      currentWorkerLabel: 'Antigravity',
+      modelName: (id) => (id === 'orchestrator:carbon-high-orchestrator' ? 'Neon + Sonnet' : null)
+    })
+    expect(renamed.modelLabel).toBe('Neon + Sonnet')
+
+    const onCurrent = pillLabels({
+      workerId: '',
+      model: '',
+      effort: '',
+      changed: false,
+      worker: null,
+      inheritedLabel: 'CLI default model',
+      current: { workerId: 'w-agy', model: 'orchestrator:carbon-high-orchestrator', effort: null },
+      currentWorkerLabel: 'Antigravity',
+      modelName: (id) => (id === 'orchestrator:carbon-high-orchestrator' ? 'Neon + Sonnet' : null)
+    })
+    expect(onCurrent.modelLabel).toBe('Neon + Sonnet')
+  })
 })

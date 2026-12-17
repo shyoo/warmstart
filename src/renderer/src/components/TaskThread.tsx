@@ -423,11 +423,15 @@ function TaskDetail({
   // ⛔ Served, never compiled in — the renderer holds no cost models, and the capability flags that
   // decide whether an effort control exists at all live with the adapter, not here.
   const [modelOptions, setModelOptions] = useState<ModelOptions[]>([])
+  const presetKey = useMemo(
+    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify(e.worker.orchestratorPresets ?? null)}`).join('|'),
+    [fleet]
+  )
   useEffect(() => {
     void rpc('model.options')
       .then(setModelOptions)
       .catch(() => setModelOptions([]))
-  }, [])
+  }, [presetKey])
   // ⚠️ One read, beside the one above: the Delegate hint needs the next-dispatch worker's
   // adapter MCP capability, which neither the fleet entries nor the model options carry.
   const [adapters, setAdapters] = useState<AdapterInfo[]>([])

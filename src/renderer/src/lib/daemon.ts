@@ -14,6 +14,7 @@ import { errorMessage } from '@shared/errors.js'
 import type { WorkerStatusFacts } from '@shared/workerstatus'
 import { currentTargetId } from './target'
 import { uiTimings } from './performance'
+import { syncOrchestratorPresetLabels } from './modelname'
 
 /**
  * The renderer's view of the fleet.
@@ -148,12 +149,15 @@ export function useFleet(connected: boolean): {
   const fleetRef = useRef<FleetEntry[]>(fleet)
   useEffect(() => {
     fleetRef.current = fleet
+    syncOrchestratorPresetLabels(fleet.map((e) => e.worker))
   }, [fleet])
 
   const refresh = useCallback(async () => {
     if (!connected) return
     try {
-      setFleet(await rpc('fleet.list'))
+      const next = await rpc('fleet.list')
+      syncOrchestratorPresetLabels(next.map((e) => e.worker))
+      setFleet(next)
       setError(null)
     } catch (err) {
       setError(errorMessage(err))
@@ -161,9 +165,11 @@ export function useFleet(connected: boolean): {
   }, [connected])
 
   const applyWorker = useCallback((worker: Worker) => {
-    setFleet((prev) => prev.map((e) =>
-      e.worker.id === worker.id ? { ...e, worker } : e
-    ))
+    setFleet((prev) => {
+      const next = prev.map((e) => (e.worker.id === worker.id ? { ...e, worker } : e))
+      syncOrchestratorPresetLabels(next.map((e) => e.worker))
+      return next
+    })
   }, [])
 
   useEffect(() => {

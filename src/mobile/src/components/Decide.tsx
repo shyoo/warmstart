@@ -201,11 +201,15 @@ export function Decide({
           <label className="m-field">
             <span>Model</span>
             <select className="m-input" value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-              <option value="">{inherited ? `Worker default — ${inherited}` : 'Worker default'}</option>
+              <option value="">
+                {inherited
+                  ? `Worker default — ${offeredModels.find((m) => m.id === inherited)?.label ?? inherited}`
+                  : 'Worker default'}
+              </option>
               <option value="__auto__">Automatic — pick per run</option>
               {offeredModels.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.id}
+                  {m.label ?? m.id}
                 </option>
               ))}
             </select>

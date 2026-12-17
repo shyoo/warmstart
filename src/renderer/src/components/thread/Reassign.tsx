@@ -104,6 +104,8 @@ export function pillLabels(input: {
   /** The selected Auto tags have no pair on the selected account. */
   invalidAutoTags?: boolean
   tags?: readonly string[]
+  /** Optional model label resolver (e.g. for live renamed custom orchestrator presets). */
+  modelName?: (id: string) => string | null
 }): {
   workerLabel: string
   modelLabel: string
@@ -112,6 +114,7 @@ export function pillLabels(input: {
   selectedWorkerId: string
 } {
   const { workerId, model, effort, worker, current } = input
+  const formatModel = (id: string): string => (input.modelName ?? modelLabel)(id) ?? id
   const onCurrent =
     !input.changed && !!current && (!workerId || workerId === current.workerId)
   const autoModel = !model || model === '__inherit__' || model.startsWith('__auto__')
@@ -129,11 +132,11 @@ export function pillLabels(input: {
         : 'Auto worker',
     modelLabel:
       onCurrent && autoModel && current?.model
-        ? (modelLabel(current.model) ?? current.model)
+        ? formatModel(current.model)
         : input.invalidAutoTags
           ? 'Choose another model'
         : input.invalidConcreteModel
-          ? `Invalid model: ${modelLabel(model) ?? model}`
+          ? `Invalid model: ${formatModel(model)}`
         : model.startsWith('__auto__') || (!workerId && Boolean(input.tags && input.tags.length > 0))
           ? input.tags && input.tags.length > 0
             ? `Auto Model · ${tagsLabel(input.tags)}`
@@ -142,7 +145,7 @@ export function pillLabels(input: {
           ? 'Auto model'
           : !model || model === '__inherit__'
             ? input.inheritedLabel
-            : (modelLabel(model) ?? model),
+            : formatModel(model),
     effortLabel: effort
       ? (effortLabel(effort) ?? effort)
       : currentEffort && current?.effort
@@ -375,7 +378,21 @@ export function useReassignChoice(
     )
   }
 
-  const inheritedLabel = inheritedModel ? (modelLabel(inheritedModel) ?? inheritedModel) : 'CLI default model'
+  // Prefer live `fleet` preset labels first so renaming a custom orchestrator preset updates an
+  // already-open thread pill and menu immediately, even before `model.options` is re-fetched.
+  const resolveName = (id: string): string | null => {
+    const livePreset =
+      worker?.orchestratorPresets?.find((p) => p.id === id)?.label ??
+      fleet.flatMap((e) => e.worker.orchestratorPresets ?? []).find((p) => p.id === id)?.label
+    if (livePreset) return livePreset
+    const optLabel =
+      offeredModels.find((m) => m.id === id)?.label ??
+      options.flatMap((o) => o.models).find((m) => m.id === id)?.label
+    if (optLabel) return optLabel
+    return modelLabel(id)
+  }
+
+  const inheritedLabel = inheritedModel ? (resolveName(inheritedModel) ?? inheritedModel) : 'CLI default model'
   const defaultEffort = worker?.defaultEffort
     ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
     : 'Auto effort'
@@ -392,12 +409,13 @@ export function useReassignChoice(
       : null,
     invalidConcreteModel: isInvalidConcreteModel,
     invalidAutoTags: unavailableTags !== null,
-    tags
+    tags,
+    modelName: resolveName
   })
 
   const concreteModelOptions: PillOption[] = offeredModels.map((m) => ({
     value: m.id,
-    label: m.label ?? modelLabel(m.id) ?? m.id
+    label: resolveName(m.id) ?? m.label ?? m.id
   }))
 
   const fleetModelOptions: FleetModelChoice[] = !workerId
@@ -412,7 +430,11 @@ export function useReassignChoice(
             workerId: e.worker.id,
             workerLabel: e.worker.label,
             modelId: m.id,
-            label: m.label ?? modelLabel(m.id) ?? m.id
+            label:
+              e.worker.orchestratorPresets?.find((p) => p.id === m.id)?.label ??
+              m.label ??
+              modelLabel(m.id) ??
+              m.id
           }))
         })
     : []
@@ -464,7 +486,7 @@ export function useReassignChoice(
     ],
     modelOptions: [
       ...(isInvalidConcreteModel
-        ? [{ value: model, label: `Invalid model: ${modelLabel(model) ?? model}`, hint: `This account cannot run '${model}'. Choose another model.`, disabled: true }]
+        ? [{ value: model, label: `Invalid model: ${resolveName(model) ?? model}`, hint: `This account cannot run '${model}'. Choose another model.`, disabled: true }]
         : []),
       ...(unavailableTags
         ? [{ value: model, label: 'Choose another model', hint: `This account has no Auto Model (${tagsLabel(unavailableTags)}) route.`, disabled: true }]

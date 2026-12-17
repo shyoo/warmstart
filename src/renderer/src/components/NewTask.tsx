@@ -700,7 +700,7 @@ export function NewTask({
       const catalog = options.find((o) => o.workerId === w.id) ?? options.find((o) => o.adapterId === w.adapterId && !o.workerId)
       return (catalog?.models ?? []).map((m) => ({
         value: pinned ? m.id : JSON.stringify([w.id, m.id]),
-        label: m.label ?? modelLabel(m.id) ?? m.id,
+        label: w.orchestratorPresets?.find((p) => p.id === m.id)?.label ?? m.label ?? modelLabel(m.id) ?? m.id,
         hint: pinned ? (m.detail ?? m.id) : `${w.label} · ${m.detail ? `${m.detail} · ` : ''}selects this worker`
       }))
     })

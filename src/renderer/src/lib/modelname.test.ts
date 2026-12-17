@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { compactModelLabel, effortLabel, modelLabel } from './modelname.js'
+import { compactModelLabel, effortLabel, modelLabel, syncOrchestratorPresetLabels } from './modelname.js'
 
 /**
  * ⛔ **Every id here is one this fleet can actually dispatch**, read off the four files in
@@ -127,5 +127,29 @@ describe('compactModelLabel', () => {
     expect(modelLabel('orchestrator:neon-sonnet')).toBe('Orchestrator: Neon Sonnet')
     expect(compactModelLabel('orchestrator:neon-sonnet')).toBe('Orchestrator: Neon Sonnet')
     expect(compactModelLabel(null)).toBeNull()
+  })
+
+  it('uses synced custom orchestrator preset labels after rename instead of the immutable id slug (t1492)', () => {
+    syncOrchestratorPresetLabels([
+      {
+        orchestratorPresets: [
+          {
+            id: 'orchestrator:carbon-high-orchestrator',
+            label: 'Neon + Sonnet',
+            plannerModel: 'gemini-4-neon',
+            plannerEffort: 'high',
+            executorModel: 'claude-sonnet-5-5',
+            executorEffort: 'medium'
+          }
+        ]
+      }
+    ])
+    try {
+      expect(modelLabel('orchestrator:carbon-high-orchestrator')).toBe('Neon + Sonnet')
+      expect(compactModelLabel('orchestrator:carbon-high-orchestrator')).toBe('Neon + Sonnet')
+    } finally {
+      syncOrchestratorPresetLabels([])
+    }
+    expect(modelLabel('orchestrator:carbon-high-orchestrator')).toBe('Orchestrator: Carbon High Orchestrator')
   })
 })

@@ -79,7 +79,7 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
           {models.flatMap((o) =>
             o.models.map((m) => (
               <option key={`${o.adapterId}:${m.id}`} value={m.id}>
-                {o.adapterId} · {m.id}
+                {o.adapterId} · {m.label ?? m.id}
               </option>
             ))
           )}

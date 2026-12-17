@@ -1,5 +1,23 @@
 import { isLocalModelId, localModelLabel } from '@shared/localmodel'
-import { isOrchestratorPresetId, orchestratorPresetLabel } from '@shared/orchestrator'
+import { isOrchestratorPresetId, orchestratorPresetLabel, type OrchestratorPreset } from '@shared/orchestrator'
+
+/**
+ * Live `preset.id -> preset.label` map synced from `useFleet` (`daemon.ts`) so renaming a custom
+ * orchestrator preset updates every `modelLabel(id)` call site across the renderer (t1492) without
+ * changing the preset's stable `orchestrator:<slug>` id.
+ */
+const orchestratorPresetLabels = new Map<string, string>()
+
+export function syncOrchestratorPresetLabels(
+  workers: ReadonlyArray<{ orchestratorPresets?: readonly OrchestratorPreset[] | null }>
+): void {
+  orchestratorPresetLabels.clear()
+  for (const w of workers) {
+    for (const p of w.orchestratorPresets ?? []) {
+      if (p.id && p.label) orchestratorPresetLabels.set(p.id, p.label)
+    }
+  }
+}
 
 /**
  * Model ids, written the way a person says them.
@@ -67,7 +85,9 @@ export function modelLabel(model: string | null | undefined, effort?: string | n
   // ⚠️ Kept as the server spells it otherwise: `Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL` is
   // exact where a title-cased rewrite of it would be a guess at the quant's spelling.
   if (isLocalModelId(model)) return localModelLabel(model)
-  if (isOrchestratorPresetId(model)) return orchestratorPresetLabel(model)
+  if (isOrchestratorPresetId(model)) {
+    return orchestratorPresetLabels.get(model) ?? orchestratorPresetLabel(model)
+  }
   // ⚠️ `org/model` is how an openai-compatible endpoint names one. The org is where the model is
   // being reached, not part of what it is called. ⛔ Split on `/` only — a dot is *inside* a version
   // (`gpt-5.6-terra`), so treating it as a separator would render that model as `6 Terra`.
