@@ -137,12 +137,14 @@ export function pillLabels(input: {
           ? 'Choose another model'
         : input.invalidConcreteModel
           ? `Invalid model: ${formatModel(model)}`
-        : model.startsWith('__auto__') || (!workerId && Boolean(input.tags && input.tags.length > 0))
+        : model.startsWith('__auto__') || (!workerId && !model && Boolean(input.tags && input.tags.length > 0))
           ? input.tags && input.tags.length > 0
             ? `Auto Model · ${tagsLabel(input.tags)}`
             : 'Auto Model'
         : !workerId
-          ? 'Auto model'
+          ? model && model !== '__inherit__'
+            ? formatModel(model)
+            : 'Auto model'
           : !model || model === '__inherit__'
             ? input.inheritedLabel
             : formatModel(model),
@@ -464,7 +466,7 @@ export function useReassignChoice(
       }
     },
     tagOptions: autoTagOptions,
-    showsTags: model.startsWith('__auto__') || !workerId,
+    showsTags: model.startsWith('__auto__') || (!workerId && (!model || model === '__inherit__')),
     setEffort,
     reset,
     apply,
@@ -781,7 +783,7 @@ export function AssignPills({
           disabled={disabled}
           menu={(close) => <ReassignModelMenu choice={choice} close={close} />}
         />
-        {(choice.effortOptions.length > 0 || choice.currentEffort) && (
+        {(choice.effortOptions.length > 0 || choice.currentEffort || Boolean(choice.effort)) && (
           <PillSelect
             className={cls}
             label={choice.effortLabel}

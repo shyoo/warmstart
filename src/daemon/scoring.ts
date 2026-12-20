@@ -14,6 +14,7 @@ import {
   windowResetsAt,
   poolVerdict,
   freshRateLimit,
+  refusalRateLimit,
   isSessionRateWindow,
   type DatedQuota
 } from './quota.js'
@@ -518,6 +519,8 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
     }
 
     const quota = lastQuota(worker.id)
+    const lastKnown = quota && quota.windows.length > 0 ? quota : lastQuotaReading(worker.id)
+    const freshQuota = Boolean(quota && quota.windows.length > 0 && !quota.stale)
 
     // ⭐ **The quota-pool gate is per (worker, model), not per worker.** Antigravity meters Gemini
     // apart from Claude/GPT, so an account can be spent for one pool and untouched for the other;
@@ -541,7 +544,7 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
      */
     const onCredits = spendingCreditsOn(worker, switches.spendCreditsPastLimit)
     for (const { model, effort } of candidateModels) {
-      let trustedWindows: QuotaWindow[] = []
+      let trustedWindows: QuotaWindow[]
       // ⛔ Hoisted out of the `quota` branch below: `prepaid` needs to know which pool this pair draws
       // on even when there is no trusted reading to score against it.
       const pool = poolFor(worker, model)
@@ -551,15 +554,20 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
       // the override branch, which spends a turn the vendor would have served rather than credits.
       let payNowBlocking = false
       let inferredWindowIds: string[] = []
-      if (quota && quota.windows.length > 0) {
-        const verdict = poolVerdict(windowsForPool(quota.windows, pool))
+      if (lastKnown && lastKnown.windows.length > 0) {
+        const verdict = poolVerdict(windowsForPool(lastKnown.windows, pool))
         if (verdict.turnedOver) quotaUnverified = true
         // ⛔ **Only a reading this fleet trusts may *score*.** `trustedWindows` feeds `quotaRisk`,
         // which is a preference over how much room an account has left — and a percentage nobody
         // re-read is not evidence of room. It is, however, still evidence of *no* room, which is
         // why the refusal below reads `verdict` rather than this list.
-        if (quota.stale) quotaUnverified = true
-        else trustedWindows = verdict.active
+        if (freshQuota) {
+          trustedWindows = verdict.active
+        } else {
+          quotaUnverified = true
+          trustedWindows = inferredFreshWindows(worker, pool, quota)
+          inferredWindowIds = trustedWindows.map((w) => w.id)
+        }
 
         if (verdict.blocking) {
           const win = verdict.blocking.window
@@ -595,8 +603,9 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
             // used to skip itself entirely on `quota.stale`, and at 20:33:59Z on 2026-09-07 a
             // reading of CodexFirst's GPT 7d window at 100% crossed fifteen minutes old and the
             // account went from refused, with that percentage on the row, to silently routable.
-            const staleness = quota.stale
-              ? ` (read ${Math.max(1, Math.round(quota.ageMs / 60_000))}m ago; a window that has not reset cannot have refilled)`
+            // A failed/empty probe likewise cannot erase an unexpired blocking window (t1548).
+            const staleness = !freshQuota
+              ? ` (read ${Math.max(1, Math.round(lastKnown.ageMs / 60_000))}m ago; a window that has not reset cannot have refilled)`
               : ''
             const spent = verdict.blocking.exhausted && override ? ', which no override can buy a turn on' : ''
             refuse(
@@ -605,7 +614,7 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
               `${worker.label}${modelSuffix} at ${Math.round(win.percent)}% of its ${label} window${spent}` +
                 `${staleness}${whyCreditsDidNotLift(worker, switches.spendCreditsPastLimit)}`
             )
-            const resetsAt = win.resetsAt ?? windowResetsAt(worker.id)?.at ?? null
+            const resetsAt = win.resetsAt ?? windowResetsAt(worker.id, pool)?.at ?? null
             if (resetsAt && resetsAt > Date.now()) {
               quotaHoldUntil = quotaHoldUntil === null ? resetsAt : Math.min(quotaHoldUntil, resetsAt)
             }
@@ -616,6 +625,35 @@ export function chooseTarget(task: Task, random = Math.random): WorkerChoice {
         quotaUnverified = true
         trustedWindows = inferredFreshWindows(worker, pool, quota)
         inferredWindowIds = trustedWindows.map((w) => w.id)
+      }
+
+      // ⛔ A pool-scoped vendor quota refusal outranks missing/stale readings and overrides alike
+      // (t1548). It clears automatically once its window resets or once a fresh reading strictly
+      // newer than the refusal shows that pool below its gate.
+      const vendorRefused = onCredits ? null : refusalRateLimit(worker.id, Date.now(), pool)
+      if (vendorRefused) {
+        const clearedByNewerReading =
+          freshQuota &&
+          quota !== null &&
+          quota.sampledAt > vendorRefused.sampledAt &&
+          !poolVerdict(windowsForPool(quota.windows, pool)).blocking
+        if (!clearedByNewerReading) {
+          const modelSuffix = namesModel ? ` (${model ?? 'default'})` : ''
+          const poolLabel = pool ? `its ${pool} pool` : `its ${vendorRefused.windowId} window`
+          const spent = override ? ', which no override can buy a turn on' : ''
+          refuse(
+            worker,
+            'quota',
+            `${worker.label}${modelSuffix}: the vendor refused a turn on ${poolLabel}${spent}`
+          )
+          if (vendorRefused.resetsAt && vendorRefused.resetsAt > Date.now()) {
+            quotaHoldUntil =
+              quotaHoldUntil === null
+                ? vendorRefused.resetsAt
+                : Math.min(quotaHoldUntil, vendorRefused.resetsAt)
+          }
+          continue
+        }
       }
 
       // ⛔ A live session's configured model and effort were fixed at spawn; only attach it as

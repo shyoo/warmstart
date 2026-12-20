@@ -34,7 +34,10 @@ import { recordRoutingDecision } from './routingdecisions.js'
 import type { RoutingBasis, RoutingCandidate } from '@shared/routing.js'
 import {
   ensureFreshQuota,
+  hasDiskQuotaCache,
   lastQuota,
+  lastQuotaReading,
+  poolRateLimitWindow,
   probeWorker,
   refreshNow,
   requestUrgentProbe,
@@ -216,12 +219,13 @@ import {
   freshRateLimit,
   isSessionRateWindow,
   parseQuotaResetTime,
+  recordRateLimit,
   refusalRateLimit,
   sessionRateLimit,
   windowResetsAt,
   type LiveRateLimit
 } from './quota.js'
-import { lastSpend } from './spend.js'
+import { lastSpend, probeSpendFor } from './spend.js'
 import { settings } from './settings.js'
 import { overrunFactor } from './estimator.js'
 import type { Objective } from '@shared/tasks.js'
@@ -415,15 +419,17 @@ export function overrunVerdict(
     quotaOverride?: boolean
     /** This run's pool's weekly window, from the same reading as `percent`. See `weeklyWindowOf`. */
     weekly?: { percent: number; resetsAt: number | null } | null
+    /** The model pool this run draws on, so a refusal on one pool does not stop another. */
+    pool?: string | null
   } = {}
 ): { reason: string; resumeAt: number; overridable: boolean } | null {
   const park = (sample: LiveRateLimit | null): number =>
     (sample?.resetsAt && sample.resetsAt > Date.now() ? sample.resetsAt : null) ??
-    windowResetsAt(workerId)?.at ??
+    windowResetsAt(workerId, opts.pool ?? null)?.at ??
     Date.now() + BLIND_PARK_MS
 
-  // A refusal, on any window. The turn did not happen; nothing here gets to talk it down.
-  const refused = refusalRateLimit(workerId)
+  // A refusal, on any window covering this pool. The turn did not happen; nothing here gets to talk it down.
+  const refused = refusalRateLimit(workerId, Date.now(), opts.pool ?? null)
   if (refused) {
     return {
       reason: `vendor refused the turn (${refused.status} on ${refused.windowId})`,
@@ -1032,13 +1038,20 @@ async function captureSpendBefore(run: Run): Promise<void> {
     // ⚠️ Declined is fine and common — something refreshed this account seconds ago, in which case
     // the sample already on the series *is* the opening reading and forcing a second terminal would
     // buy nothing. See `captureQuotaAfter` for the same argument on the closing side.
-    if (!(await refreshNow(run.workerId, 0))) await probeWorker(run.workerId)
+    if (!(await refreshNow(run.workerId, 0))) {
+      const w = getWorker(run.workerId)
+      if (w && hasDiskQuotaCache(w.adapterId)) {
+        await probeWorker(run.workerId)
+      } else {
+        await probeSpendFor(run.workerId)
+      }
+    }
   } catch (err) {
     log.warn(`could not read the opening credit balance for run ${run.id.slice(0, 8)}:`, err)
   }
 }
 
-async function captureQuotaAfter(run: Run): Promise<void> {
+export async function captureQuotaAfter(run: Run): Promise<void> {
   // ⛔ Nothing spent, nothing to measure. A run that produced no metered turn cannot have moved the
   // window, and reading it again would open a terminal for half a minute to confirm a subtraction
   // whose answer is already known - on exactly the workers (dead ones) least able to answer.
@@ -1057,8 +1070,14 @@ async function captureQuotaAfter(run: Run): Promise<void> {
       // ⚠️ Declined, not failed — something refreshed this account seconds ago, or it may not be
       // driven at all. Either way the closing reading must still be *taken*: the free file read is
       // what the vendor's own cache holds, which is better than recording no `after` and calling
-      // the delta unmeasured.
-      await probeWorker(run.workerId)
+      // the delta unmeasured — except on screen-answered / cacheless adapters, where `probeWorker`
+      // would write an empty-window row over the reading we just got (t1548).
+      const w = getWorker(run.workerId)
+      if (w && hasDiskQuotaCache(w.adapterId)) {
+        await probeWorker(run.workerId)
+      } else {
+        await probeSpendFor(run.workerId)
+      }
     }
   } catch (err) {
     log.warn(`could not read the closing quota for run ${run.id.slice(0, 8)}:`, err)
@@ -2898,7 +2917,7 @@ async function warnBeforeQuotaPreempt(
     const pool = worker ? poolFor(worker, session.model) : null
     const blocking = quota ? poolVerdict(windowsForPool(quota.windows, pool)).blocking : null
     const exhausted = blocking?.exhausted && !onCredits
-    const refused = refusalRateLimit(session.workerId) !== null
+    const refused = refusalRateLimit(session.workerId, Date.now(), pool) !== null
     const permitted = mayCompact(session, settings().autoCompact, settings().spendCreditsPastLimit, 'quota').allowed
     const canCompact = protocol === 'compact' && !refused && !exhausted && permitted
     const action = canCompact ? 'compact' : 'handoff'
@@ -3184,9 +3203,10 @@ async function runWatchdogs(): Promise<void> {
 
     // A rejection outranks an earlier caution. The turn has already failed, so leaving a stored
     // boundary warning in front of this check would misleadingly offer a choice for another minute.
+    const runningPool = watchdogWorker ? poolFor(watchdogWorker, runningModel) : null
     const refused =
       switches.autoOverrunPreempt && task.preemptible
-        ? overrunVerdict(run.workerId, null, { quotaOverride: quotaOverridden(task) })
+        ? overrunVerdict(run.workerId, null, { quotaOverride: quotaOverridden(task), pool: runningPool })
         : null
     if (refused && onCredits) {
       noteCreditsStandDown(run, task, 'preempt')
@@ -3252,7 +3272,8 @@ async function runWatchdogs(): Promise<void> {
 
       const verdict = overrunVerdict(run.workerId, percent, {
         quotaOverride: quotaOverridden(task),
-        weekly
+        weekly,
+        pool: runningPool
       })
       if (verdict && onCredits) {
         // ⛔ The window is exhausted and the account is spending credits: this is the case the
@@ -3638,7 +3659,7 @@ async function preempt(
   const pool = worker ? poolFor(worker, session.model) : null
   const blocking = quota ? poolVerdict(windowsForPool(quota.windows, pool)).blocking : null
   const exhausted = blocking?.exhausted && !onCredits
-  const refused = refusalRateLimit(session.workerId) !== null
+  const refused = refusalRateLimit(session.workerId, Date.now(), pool) !== null
   const permitted = mayCompact(session, settings().autoCompact, settings().spendCreditsPastLimit, 'quota').allowed
   const canCompact = info.policy.wrapUpProtocol === 'compact' && !refused && !exhausted && permitted
   const automaticAction = canCompact ? 'compact' : 'handoff'
@@ -5254,6 +5275,15 @@ export async function endUnfinishedRun(
   // vendor refused for want of quota is not a failure of the work; it is the same event the mid-run
   // watchdog handles by parking the task, arriving by a different door. See `quotaFailurePark`.
   const quotaRefusalAt = task && outcome === 'failed' ? quotaFailurePark(session, run, why) : null
+  if (quotaRefusalAt !== null) {
+    const refusedWorker = getWorker(run.workerId)
+    const refusedPool = refusedWorker ? poolFor(refusedWorker, session.model ?? run.model) : null
+    recordRateLimit(run.workerId, session.id, {
+      status: 'rejected',
+      rateLimitType: poolRateLimitWindow(refusedPool),
+      resetsAt: quotaRefusalAt
+    })
+  }
   // ⭐ t828: a quota preemption had already queued /compact when Claude's interrupted turn
   // returned aborted_streaming and the session exited. The partial output contained no refusal
   // wording, so the ordinary failure path handed the task to a person. The active preemption is
@@ -5533,7 +5563,16 @@ function quotaFailurePark(session: Session, run: Run, why: string): number | nul
   // not be parked against the Gemini window's reset (t527, 2026-09-18).
   const worker = getWorker(run.workerId)
   const pool = worker ? poolFor(worker, session.model ?? run.model) : null
-  return windowResetsAt(run.workerId, pool)?.at ?? parseQuotaResetTime(said) ?? Date.now() + BLIND_PARK_MS
+  const reading = lastQuotaReading(run.workerId)
+  const blockingReset = reading
+    ? poolVerdict(windowsForPool(reading.windows, pool)).blocking?.window.resetsAt ?? null
+    : null
+  return (
+    windowResetsAt(run.workerId, pool)?.at ??
+    (blockingReset && blockingReset > Date.now() ? blockingReset : null) ??
+    parseQuotaResetTime(said) ??
+    Date.now() + BLIND_PARK_MS
+  )
 }
 
 

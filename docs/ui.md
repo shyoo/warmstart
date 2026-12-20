@@ -714,7 +714,10 @@ typed:
   session's or run's model, the session's effort — rather than reading *Auto model* under a thread
   that ran on Opus (`pillLabels`, t674). Only while the selection is untouched and the selected
   account is that run's: a reassignment that has not run yet keeps saying Auto, because the previous
-  account's model says nothing about the new one's.
+  account's model says nothing about the new one's. When a task carries an explicit concrete model
+  (and optional effort) pin without a `workerId` — such as a model-only pin filed by `task_split` —
+  `pillLabels` and `AssignPills` show that pinned model and effort beside *Auto worker* rather than
+  hiding it behind *Auto model* (t1548).
   ⭐ **Three pills in the row (`Worker · Model · Effort`), never a bare tier pill (`AssignPills`).**
   Clicking the Model pill opens Auto Model capability tiers (`High`/`Med`/`Low`/custom), optional feature
   tags, Account default (when pinned), and concrete models (across enabled workers when on Auto worker).

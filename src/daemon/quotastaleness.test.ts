@@ -32,6 +32,7 @@ import type { QuotaWindow } from '@shared/protocol.js'
  */
 
 const ADAPTER = 'test-stale-quota'
+const MULTI_POOL_ADAPTER = 'test-multipool-quota'
 
 let dir: string
 let db: typeof import('./db.js')
@@ -109,6 +110,20 @@ beforeAll(async () => {
       version_args: ['--version'],
       isolation_env_var: 'TEST_STALE_QUOTA_HOME',
       cost_model_id: 'anthropic.subscription.2026-08',
+      capabilities: { transports: ['stream', 'pty'] }
+    })
+  )
+  writeFileSync(
+    join(dir, 'adapters', `${MULTI_POOL_ADAPTER}.json`),
+    JSON.stringify({
+      schema_version: 1,
+      id: MULTI_POOL_ADAPTER,
+      label: 'Test Multi-Pool CLI',
+      command: 'node',
+      print_args: ['-e', ''],
+      version_args: ['--version'],
+      isolation_env_var: 'TEST_MULTIPOOL_QUOTA_HOME',
+      cost_model_id: 'google.antigravity.2026-08',
       capabilities: { transports: ['stream', 'pty'] }
     })
   )
@@ -383,5 +398,117 @@ describe('an override buys a turn the vendor would have served, and nothing else
     tasks.setQuotaOverride(task.id, Date.now() + WEEK)
 
     expect(scoring.chooseTarget(tasks.requireTask(task.id)).holdUntil).toBe(weeklyReset)
+  })
+})
+
+describe('t1548: multi-pool protection across empty probes and vendor refusals', () => {
+  const seedMultiPoolWorker = (label = 'MultiPool') => {
+    const w = workers.createWorker({ adapterId: MULTI_POOL_ADAPTER, label, enabled: true })
+    workers.updateWorker(w.id, {
+      modelRoutes: [
+        { model: 'claude-opus-5-5', effort: 'medium', tags: ['Med'], auto: true },
+        { model: 'gemini-4-hydrogen', effort: 'high', tags: ['Med'], auto: true }
+      ]
+    })
+    return workers.requireWorker(w.id)
+  }
+
+  const insertEmptyProbe = (workerId: string, ageMs = 0): void => {
+    db.db()
+      .prepare(
+        `insert into quota_samples (worker_id, window_id, label, percent, resets_at, source, error, sampled_at)
+         values (?,?,?,?,?,?,?,?)`
+      )
+      .run(workerId, '', '', 0, null, 'unknown', 'writes no usage cache', Date.now() - ageMs)
+  }
+
+  it('keeps refusing an unexpired blocking pool after a newer empty probe row, and routes to the healthy pool', () => {
+    const worker = seedMultiPoolWorker()
+    seedReading(
+      worker.id,
+      [
+        { id: '5h', label: 'Gemini 5h', percent: 6, resetsIn: FIVE_HOURS, group: 'gemini' },
+        { id: 'weekly:gemini', label: 'Gemini 7d', percent: 14, resetsIn: WEEK, group: 'gemini' },
+        { id: '5h:claude-and-gpt', label: 'Claude/GPT 5h', percent: 0, resetsIn: null, group: 'claude-and-gpt' },
+        { id: 'weekly:claude-and-gpt', label: 'Claude/GPT 7d', percent: 99.39, resetsIn: 82 * 3600_000, group: 'claude-and-gpt' }
+      ],
+      30_000
+    )
+    // Simulate a bogus empty-window probe row arriving after the valid reading.
+    insertEmptyProbe(worker.id, 1_000)
+
+    expect(quota.lastQuota(worker.id)?.windows).toEqual([])
+    expect(quota.lastQuotaReading(worker.id)?.windows).toHaveLength(4)
+
+    const task = tasks.createTask({
+      title: 'auto task should avoid exhausted claude pool',
+      createdBy: { kind: 'human' },
+      constraints: { adapterId: MULTI_POOL_ADAPTER }
+    })
+    const choice = scoring.chooseTarget(task)
+    expect(choice.worker?.id).toBe(worker.id)
+    expect(choice.model).toBe('gemini-4-hydrogen')
+    expect(choice.refusals?.some((r) => r.why.includes('claude-opus-5-5') && r.why.includes('99%'))).toBe(true)
+  })
+
+  it('stops blocking a pool after its window has expired even when the newest probe is empty', () => {
+    const worker = seedMultiPoolWorker()
+    seedReading(
+      worker.id,
+      [
+        { id: 'weekly:claude-and-gpt', label: 'Claude/GPT 7d', percent: 100, resetsIn: -60_000, group: 'claude-and-gpt' },
+        { id: 'weekly:gemini', label: 'Gemini 7d', percent: 14, resetsIn: WEEK, group: 'gemini' }
+      ],
+      STALE_MS
+    )
+    insertEmptyProbe(worker.id, 1_000)
+
+    const pinnedClaude = tasks.createTask({
+      title: 'claude after reset',
+      createdBy: { kind: 'human' },
+      constraints: { adapterId: MULTI_POOL_ADAPTER, model: 'claude-opus-5-5' }
+    })
+    const choice = scoring.chooseTarget(pinnedClaude)
+    expect(choice.worker?.id).toBe(worker.id)
+    expect(choice.model).toBe('claude-opus-5-5')
+    expect(choice.quotaUnverified).toBe(true)
+  })
+
+  it('scopes vendor quota refusals to the refused pool — refuses Claude (even under override) while routing Auto to Gemini', () => {
+    const worker = seedMultiPoolWorker()
+    const resetsAt = Date.now() + 82 * 3600_000
+    quota.recordRateLimit(worker.id, null, {
+      status: 'rejected',
+      rateLimitType: quota.poolRateLimitWindow('claude'),
+      resetsAt
+    })
+
+    // Auto task routes to Gemini, refusing Claude with no quota sample needed.
+    const autoTask = tasks.createTask({
+      title: 'auto avoids vendor-refused claude pool',
+      createdBy: { kind: 'human' },
+      constraints: { adapterId: MULTI_POOL_ADAPTER }
+    })
+    const autoChoice = scoring.chooseTarget(autoTask)
+    expect(autoChoice.worker?.id).toBe(worker.id)
+    expect(autoChoice.model).toBe('gemini-4-hydrogen')
+    expect(autoChoice.refusals?.some((r) => r.why.includes('claude-opus-5-5') && r.why.includes('vendor refused'))).toBe(true)
+
+    // Even an override cannot buy a turn on the refused Claude pool.
+    const claudeTask = tasks.createTask({
+      title: 'pinned claude stays refused',
+      createdBy: { kind: 'human' },
+      constraints: { adapterId: MULTI_POOL_ADAPTER, model: 'claude-opus-5-5' }
+    })
+    tasks.setQuotaOverride(claudeTask.id, Date.now() + WEEK)
+    const claudeChoice = scoring.chooseTarget(tasks.requireTask(claudeTask.id))
+    expect(claudeChoice.worker).toBeNull()
+    expect(claudeChoice.reason).toContain('no override can buy a turn on')
+    expect(claudeChoice.holdUntil).toBe(resetsAt)
+
+    // A concurrent healthy Gemini run must not be preempted by the Claude refusal.
+    expect(scheduler.overrunVerdict(worker.id, 14, { pool: 'gemini' })).toBeNull()
+    expect(scheduler.overrunVerdict(worker.id, 0, { pool: 'claude' })?.overridable).toBe(false)
+    expect(scheduler.overrunVerdict(worker.id, 0, { pool: null })).toBeNull()
   })
 })

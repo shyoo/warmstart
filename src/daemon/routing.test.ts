@@ -1143,7 +1143,7 @@ describe('quota as a slope rather than a switch', () => {
     expect(prepaid?.value).toBeCloseTo(1, 10)
   })
 
-  it('does not let a fresh allowed_warning re-penalise a forfeiting billing window, but a rejected status still saturates', () => {
+  it('does not let a fresh allowed_warning re-penalise a forfeiting billing window, while a session warning saturates and a rejected status refuses dispatch', () => {
     const now = Date.now()
     const worker = workers.createWorker({ adapterId: 'claude-code', label: 'ClaudeWarned', enabled: true })
     db.db()
@@ -1178,11 +1178,24 @@ describe('quota as a slope rather than a switch', () => {
         `insert into rate_limit_samples (worker_id, session_id, window_id, status, resets_at, sampled_at)
          values (?,?,?,?,?,?)`
       )
+      .run(worker.id, null, 'five_hour', 'allowed_warning', now + 3 * 3600 * 1000, now)
+
+    const sessionWarned = scoring.chooseTarget(task)
+    const quotaRiskSession = sessionWarned.breakdown?.terms.find((t) => t.name === 'quotaRisk')
+    expect(quotaRiskSession?.value).toBe(1)
+
+    db.db().prepare('delete from rate_limit_samples where worker_id = ?').run(worker.id)
+    db.db()
+      .prepare(
+        `insert into rate_limit_samples (worker_id, session_id, window_id, status, resets_at, sampled_at)
+         values (?,?,?,?,?,?)`
+      )
       .run(worker.id, null, 'weekly', 'rejected', now + 10 * 3600 * 1000, now)
 
-    const rejected = scoring.chooseTarget(task)
-    const quotaRiskRejected = rejected.breakdown?.terms.find((t) => t.name === 'quotaRisk')
-    expect(quotaRiskRejected?.value).toBe(1)
+    const rejected = scoring.chooseTarget(tasks.requireTask(task.id))
+    expect(rejected.worker).toBeNull()
+    expect(rejected.reason).toContain('vendor refused')
+    expect(rejected.reason).toContain('no override can buy a turn on')
   })
 
   it('scores prepaid 0 on a local worker and on a subscription worker with no trusted reading', () => {

@@ -215,6 +215,11 @@ function decorate(snapshot: QuotaSnapshot): DatedQuota {
   return { ...snapshot, ageMs, stale: ageMs > STALE_AFTER_MS || snapshot.windows.length === 0 }
 }
 
+export function hasDiskQuotaCache(adapterId: string): boolean {
+  const info = adapter(adapterId).info
+  return info.usageRefresh?.answer !== 'screen' && info.capabilities.quotaProbe !== 'none'
+}
+
 export async function probeWorker(workerId: string): Promise<DatedQuota> {
   const w = requireWorker(workerId)
   const probed = await adapter(w.adapterId).probeQuota(w.isolationRoot)
@@ -373,6 +378,13 @@ async function readUsage(workerId: string, opts: RefreshOptions = {}): Promise<D
   // `failed` for the entirely expected case of probing a disabled account.
   const blocked = whyNoSession(w, 'probe')
   if (blocked) {
+    if (!hasDiskQuotaCache(w.adapterId)) {
+      log.info(`not driving \`${refresh.command}\` on ${w.label}: ${blocked}; no disk cache to fall back to`)
+      return (
+        lastQuota(workerId) ??
+        decorate({ workerId, windows: [], sampledAt: Date.now(), source: 'unknown', error: blocked })
+      )
+    }
     log.info(`not driving \`${refresh.command}\` on ${w.label}: ${blocked}; reading the cache`)
     return probeWorker(workerId)
   }
@@ -987,13 +999,30 @@ export function freshRateLimit(workerId: string, windowId?: string, now = Date.n
  * a `five_hour` refusal makes the refusal invisible to anything that reads only the newest row. A
  * refusal is the strongest thing a vendor says and it has to be found on purpose.
  */
-export function refusalRateLimit(workerId: string, now = Date.now()): LiveRateLimit | null {
-  return pickRateLimit(workerId, { refusalsOnly: true, maxAgeMs: RATE_STATUS_FRESH_MS, now })
+export const POOL_REFUSAL_PREFIX = 'pool:'
+
+export function poolRateLimitWindow(pool: string | null): string {
+  return pool ? `${POOL_REFUSAL_PREFIX}${pool}` : 'quota'
+}
+
+export function refusalRateLimit(
+  workerId: string,
+  now = Date.now(),
+  pool: string | null = null
+): LiveRateLimit | null {
+  return pickRateLimit(workerId, { refusalsOnly: true, maxAgeMs: RATE_STATUS_FRESH_MS, now, pool })
 }
 
 function pickRateLimit(
   workerId: string,
-  opts: { windowId?: string; sessionOnly?: boolean; maxAgeMs?: number; refusalsOnly?: boolean; now?: number }
+  opts: {
+    windowId?: string
+    sessionOnly?: boolean
+    maxAgeMs?: number
+    refusalsOnly?: boolean
+    now?: number
+    pool?: string | null
+  }
 ): LiveRateLimit | null {
   const now = opts.now ?? Date.now()
   const where = ['worker_id = ?', '(resets_at is null or resets_at > ?)']
@@ -1006,6 +1035,13 @@ function pickRateLimit(
     const names = [...SESSION_RATE_WINDOWS]
     where.push(`window_id in (${names.map(() => '?').join(',')})`)
     args.push(...names)
+  }
+  if (opts.pool) {
+    where.push(`(window_id = ? or window_id not like ?)`)
+    args.push(`${POOL_REFUSAL_PREFIX}${opts.pool}`, `${POOL_REFUSAL_PREFIX}%`)
+  } else if (!opts.windowId && !opts.sessionOnly) {
+    where.push(`window_id not like ?`)
+    args.push(`${POOL_REFUSAL_PREFIX}%`)
   }
   if (opts.maxAgeMs !== undefined) {
     where.push('sampled_at >= ?')
@@ -1084,25 +1120,33 @@ export function windowResetsAt(workerId: string, pool: string | null = null): { 
  */
 export function parseQuotaResetTime(text: string, now = Date.now()): number | null {
   if (!text) return null
-  const MAX_FUTURE_MS = 6 * 60 * 60 * 1000
+  const MAX_ABS_FUTURE_MS = 6 * 60 * 60 * 1000
+  const MAX_REL_FUTURE_MS = 14 * 24 * 60 * 60 * 1000
 
-  // 1. Relative duration: "try again in 25m", "resets in 2 hours", "retry after 300s"
-  const rel =
-    /(?:try again in|resets?\s+in|retry\s+after)\s+(\d+)\s*(s(?:ec(?:ond)?)?|m(?:in(?:ute)?)?|h(?:our)?|d(?:ay)?)s?\b/i.exec(
-      text
-    )
-  if (rel && rel[1] && rel[2]) {
-    const val = parseInt(rel[1], 10)
-    const unit = rel[2].toLowerCase()[0]
-    const ms =
-      unit === 's'
-        ? val * 1000
-        : unit === 'm'
-          ? val * 60_000
-          : unit === 'h'
-            ? val * 3_600_000
-            : val * 86_400_000
-    return ms <= MAX_FUTURE_MS ? now + ms : null
+  // 1. Relative duration: single ("try again in 25m", "retry after 300s", "resets in 2 hours")
+  //    or compound ("Resets in 82h6m50s", "resets in 3d 10h 15m", "try again in 1h 30m").
+  const relClause = /(?:try again in|resets?\s+in|retry\s+after)\s+((?:\d+\s*(?:d(?:ays?)?|h(?:(?:ou)?rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)\s*)+)/i.exec(
+    text
+  )
+  if (relClause && relClause[1]) {
+    const partRe = /(\d+)\s*(d(?:ays?)?|h(?:(?:ou)?rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![a-z])/gi
+    let ms = 0
+    let matched = false
+    let part: RegExpExecArray | null
+    while ((part = partRe.exec(relClause[1])) !== null) {
+      const val = parseInt(part[1]!, 10)
+      const unit = part[2]!.toLowerCase()[0]
+      ms +=
+        unit === 's'
+          ? val * 1000
+          : unit === 'm'
+            ? val * 60_000
+            : unit === 'h'
+              ? val * 3_600_000
+              : val * 86_400_000
+      matched = true
+    }
+    if (matched) return ms <= MAX_REL_FUTURE_MS ? now + ms : null
   }
 
   // 2. Absolute time: "try again at 12:03 PM", "resets 4am", "resets at 4:30 PM"
@@ -1123,7 +1167,7 @@ export function parseQuotaResetTime(text: string, now = Date.now()): number | nu
   const d = new Date(now)
   d.setHours(hours, minutes, seconds, 0)
 
-  if (d.getTime() > now && d.getTime() - now <= MAX_FUTURE_MS) {
+  if (d.getTime() > now && d.getTime() - now <= MAX_ABS_FUTURE_MS) {
     return d.getTime()
   }
 
@@ -1135,7 +1179,7 @@ export function parseQuotaResetTime(text: string, now = Date.now()): number | nu
   }
 
   const tomorrow = d.getTime() + 24 * 60 * 60 * 1000
-  if (tomorrow > now && tomorrow - now <= MAX_FUTURE_MS) {
+  if (tomorrow > now && tomorrow - now <= MAX_ABS_FUTURE_MS) {
     return tomorrow
   }
 
@@ -1579,8 +1623,7 @@ export class QuotaPoller {
         // ⛔ An adapter whose usage is screen-answered writes no cache to disk: `probeQuota` returns
         // empty windows with an error. Running it here would wipe out the last successful reading and
         // replace it with `quota unknown` every five minutes.
-        const a = adapter(w.adapterId)
-        if (a.info.usageRefresh?.answer === 'screen' || a.info.capabilities.quotaProbe === 'none') {
+        if (!hasDiskQuotaCache(w.adapterId)) {
           continue
         }
         // ⭐ Free, and not pointless: the vendor rewrites this cache on **any** use of the account,
@@ -1725,6 +1768,11 @@ function endRefresh(workerId: string): void {
 /** Test seam: the attempt ledger is process-local state, and a test that seeds a fleet needs it empty. */
 export function forgetRefreshAttempts(): void {
   refreshAttempts.clear()
+}
+
+/** Test seam: record a recent completed refresh attempt (e.g. to hit MIN_FORCED_GAP_MS). */
+export function noteRefreshAttempt(workerId: string, at: number = Date.now()): void {
+  refreshAttempts.set(workerId, { at, inFlight: false })
 }
 
 /**

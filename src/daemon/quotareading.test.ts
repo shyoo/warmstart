@@ -334,3 +334,92 @@ describe('a window that has already turned over', () => {
     expect(quota.windowExpired({ id: '30d', label: '30d', percent: 37, resetsAt: null })).toBe(false)
   })
 })
+
+describe('screen-answered adapters never fall back to probeWorker (t1548)', () => {
+  const AGY_GUARD = 'cccccccc-0000-4000-8000-000000000010'
+  const AGY_DISABLED = 'cccccccc-0000-4000-8000-000000000011'
+  let scheduler: typeof import('./scheduler.js')
+  let tasks: typeof import('./tasks.js')
+
+  beforeAll(async () => {
+    scheduler = await import('./scheduler.js')
+    tasks = await import('./tasks.js')
+    const now = Date.now()
+    db.db()
+      .prepare(
+        `insert into workers (id, label, adapter_id, isolation_root, enabled, human_occupied,
+                              max_concurrent, role, created_at)
+         values (?,?,?,?,?,?,?,?,?)`
+      )
+      .run(AGY_GUARD, 'agy-guard', 'antigravity-cli', join(dir, 'agy-guard'), 1, 0, 2, 'both', now)
+    db.db()
+      .prepare(
+        `insert into workers (id, label, adapter_id, isolation_root, enabled, human_occupied,
+                              max_concurrent, role, created_at)
+         values (?,?,?,?,?,?,?,?,?)`
+      )
+      .run(AGY_DISABLED, 'agy-disabled', 'antigravity-cli', join(dir, 'agy-disabled'), 0, 0, 2, 'both', now)
+  })
+
+  it('captureQuotaAfter does not overwrite a fresh screen-answered reading when refreshNow declines', async () => {
+    const sampledAt = Date.now() - 8_000
+    const resetsAt = Date.now() + 82 * 3600_000
+    db.db()
+      .prepare(
+        `insert into quota_samples (worker_id, window_id, label, percent, resets_at, source, sampled_at, window_group)
+         values (?,?,?,?,?,?,?,?)`
+      )
+      .run(AGY_GUARD, 'weekly:claude-and-gpt', 'Claude/GPT 7d', 99.39, resetsAt, 'cli', sampledAt, 'claude-and-gpt')
+    db.db()
+      .prepare(
+        `insert into quota_samples (worker_id, window_id, label, percent, resets_at, source, sampled_at, window_group)
+         values (?,?,?,?,?,?,?,?)`
+      )
+      .run(AGY_GUARD, 'weekly:gemini', 'Gemini 7d', 14.06, resetsAt, 'cli', sampledAt, 'gemini')
+
+    // Simulate a refresh having completed 8 seconds ago (inside MIN_FORCED_GAP_MS).
+    quota.noteRefreshAttempt(AGY_GUARD, sampledAt)
+    expect(quota.hasDiskQuotaCache('antigravity-cli')).toBe(false)
+
+    const task = tasks.createTask({ title: 't1548-guard', createdBy: { kind: 'human' } })
+    const runId = 'rrrrrrrr-0000-4000-8000-000000000001'
+    const now = Date.now()
+    db.db()
+      .prepare(
+        `insert into runs (id, task_id, worker_id, adapter_id, model, started_at, ended_at, outcome,
+                           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_model_id)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(runId, task.id, AGY_GUARD, 'antigravity-cli', 'claude-opus-5-5', now - 20_000, now, 'preempted', 34587, 907, 17884, 0, 'google.antigravity.2026-08')
+    const run = tasks.runsFor(task.id).find((r) => r.id === runId)!
+
+    await scheduler.captureQuotaAfter(run)
+
+    const after = quota.lastQuota(AGY_GUARD)
+    expect(after?.sampledAt).toBe(sampledAt)
+    expect(after?.windows).toHaveLength(2)
+    expect(after?.windows.find((w) => w.id === 'weekly:claude-and-gpt')?.percent).toBe(99.39)
+
+    const updated = tasks.runsFor(task.id).find((r) => r.id === runId)!
+    expect(updated.quotaAfter?.windows).toHaveLength(2)
+  })
+
+  it('refreshUsage does not overwrite a screen-answered reading when whyNoSession blocks the probe', async () => {
+    const sampledAt = Date.now() - 30_000
+    db.db()
+      .prepare(
+        `insert into quota_samples (worker_id, window_id, label, percent, resets_at, source, sampled_at, window_group)
+         values (?,?,?,?,?,?,?,?)`
+      )
+      .run(AGY_DISABLED, 'weekly:claude-and-gpt', 'Claude/GPT 7d', 99, Date.now() + 3600_000, 'cli', sampledAt, 'claude-and-gpt')
+
+    const result = await quota.refreshUsage(AGY_DISABLED)
+
+    expect(result.sampledAt).toBe(sampledAt)
+    expect(result.windows).toHaveLength(1)
+    expect(result.windows[0]?.percent).toBe(99)
+    const latest = quota.lastQuota(AGY_DISABLED)
+    expect(latest?.sampledAt).toBe(sampledAt)
+    expect(latest?.windows).toHaveLength(1)
+  })
+})

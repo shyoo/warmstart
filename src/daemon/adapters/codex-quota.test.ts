@@ -463,6 +463,20 @@ describe('parseQuotaResetTime fallback parser', () => {
     expect(parseQuotaResetTime('resets in 2 hours', base)).toBe(base + 2 * 3600 * 1000)
   })
 
+  it('parses compound relative durations like Antigravity resets (t1548)', () => {
+    const base = new Date(2026, 11, 20, 13, 46, 38, 0).getTime()
+    expect(
+      parseQuotaResetTime(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 82h6m50s.',
+        base
+      )
+    ).toBe(base + (82 * 3600 + 6 * 60 + 50) * 1000)
+    expect(parseQuotaResetTime('resets in 3d 10h 15m', base)).toBe(
+      base + (3 * 86400 + 10 * 3600 + 15 * 60) * 1000
+    )
+    expect(parseQuotaResetTime('try again in 1h 30m', base)).toBe(base + (3600 + 30 * 60) * 1000)
+  })
+
   it('returns null for unrelated text or empty string', () => {
     expect(parseQuotaResetTime('')).toBeNull()
     expect(parseQuotaResetTime('A normal failure occurred.')).toBeNull()

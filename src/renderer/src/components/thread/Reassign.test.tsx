@@ -687,4 +687,60 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     })
     expect(onCurrent.modelLabel).toBe('Neon + Sonnet')
   })
+
+  it('shows a concrete model and effort pin even when workerId is Auto worker (t1548)', () => {
+    const labels = pillLabels({
+      ...base,
+      workerId: '',
+      model: 'claude-opus-5-5',
+      effort: 'medium',
+      current: null
+    })
+    expect(labels.workerLabel).toBe('Auto worker')
+    expect(labels.modelLabel).toMatch(/opus/i)
+    expect(labels.modelLabel).not.toBe('Auto model')
+    expect(labels.effortLabel).toBe('Med')
+
+    const splitTask = makeTask({ model: 'claude-opus-5-5', effort: 'medium' })
+    const options: ModelOptions[] = [
+      {
+        adapterId: 'antigravity-cli',
+        costModelId: 'google.antigravity.2026-08',
+        selectableEffort: true,
+        models: [
+          { id: 'claude-opus-5-5', label: 'Opus 5.5', contextWindow: null, effortLevels: ['low', 'medium', 'high'] },
+          { id: 'gemini-4-hydrogen', label: 'Hydrogen', contextWindow: null, effortLevels: ['high'] }
+        ]
+      }
+    ]
+    let captured!: ReassignChoice
+    const html = renderToStaticMarkup(
+      <Harness
+        task={splitTask}
+        fleet={makeFleet()}
+        options={options}
+        current={null}
+        onChoice={(choice) => {
+          captured = choice
+        }}
+      />
+    )
+    expect(captured.workerLabel).toBe('Auto worker')
+    expect(captured.modelLabel).toMatch(/opus/i)
+    expect(captured.effortLabel).toBe('Med')
+    expect(captured.showsTags).toBe(false)
+    expect(html).toContain('Auto worker')
+    expect(html).toContain('Opus 5.5')
+    expect(html).toContain('Med')
+    expect(html).not.toContain('Auto model')
+
+    const autoPayload = reassignApplyPayload({
+      taskId: splitTask.id,
+      workerId: '',
+      model: '__auto__',
+      tags: [],
+      filedEffort: null
+    })
+    expect(autoPayload).toEqual({ id: splitTask.id, workerId: null, modelTags: [] })
+  })
 })

@@ -731,7 +731,8 @@ export function decideRevive(session: Session, ctx: ClockContext): ClockDecision
   const unfit = accountRefusal(worker)
   if (unfit) return nothing(unfit.why)
 
-  const refused = refusalRateLimit(worker.id, now)
+  const pool = poolForModel(worker, session.model)
+  const refused = refusalRateLimit(worker.id, now, pool)
   if (refused) {
     return nothing(
       `worker '${worker.label}' has an active vendor refusal (${refused.status} on ${refused.windowId})`
@@ -753,7 +754,6 @@ export function decideRevive(session: Session, ctx: ClockContext): ClockDecision
   if (!onCredits) {
     const quota = lastQuota(worker.id)
     if (quota && quota.windows.length > 0) {
-      const pool = poolForModel(worker, session.model)
       const verdict = poolVerdict(windowsForPool(quota.windows, pool), now)
       if (verdict.blocking) {
         const override = quotaOverridden(task, now)
