@@ -34,4 +34,11 @@ describe('reading why orchestratord failed to start', () => {
     expect(startupFailureIn('2026-09-16T04:39:02.806Z INFO  orchestratord listening on 127.0.0.1:6177\r\n', 0)).toBeNull()
     expect(startupFailureIn('', 0)).toBeNull()
   })
+
+  it('reads a lock refusal reason logged under orchestratord failed to start', () => {
+    const line = '2026-12-17T16:33:28.131Z ERROR orchestratord failed to start: another orchestratord holds the lock (pid 4696)\n'
+    expect(startupFailureIn(line, Date.parse('2026-12-17T16:33:00Z'))).toBe(
+      'another orchestratord holds the lock (pid 4696)'
+    )
+  })
 })

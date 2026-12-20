@@ -77,8 +77,9 @@ if (process.platform !== 'win32') process.env.PATH = augmentPath(process.env.PAT
  */
 
 async function main(): Promise<void> {
-  if (!acquireLock()) {
-    log.error('another orchestratord holds the lock; exiting')
+  const lock = acquireLock()
+  if (!lock.ok) {
+    log.error(`orchestratord failed to start: ${lock.reason}`)
     process.exit(3)
   }
 

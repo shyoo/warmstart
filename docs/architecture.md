@@ -37,7 +37,7 @@ terminal tabs. `main/daemon.ts` spawns `process.execPath` with `ELECTRON_RUN_AS_
 `detached: true`, and unrefs it — so a packaged app needs no system Node and native modules already
 match Electron's ABI.
 
-**Startup order matters** (`daemon/index.ts` `main()`): acquire the lock → open the DB (runs
+**Startup order matters** (`daemon/index.ts` `main()`): acquire the lock (`daemon/lock.ts` records start time and executable/script metadata alongside the line-1 PID and verifies the holder's creation time and process identity rather than trusting bare `kill(pid, 0)`, recovering from OS PID reuse after forced shutdown/reboot) → open the DB (runs
 migrations) → load cost models → load declarative adapters → log cost factors → reconcile orphans,
 claims, tasks and consults → prune unbound attachments → start the server, poller, scheduler,
 controller and transcript tailers → publish the endpoint file.
@@ -55,7 +55,7 @@ socket was ever opened, so one slow start left the window showing an empty fleet
 quit and relaunched. ⛔ **And a daemon that exits is reported as an exit, with its own reason.**
 The child is spawned with `stdio: 'ignore'` so it can outlive the window, so main never sees its
 stderr — but it still gets the `exit` event, and `daemon/index.ts` writes one `ERROR orchestratord
-failed to start: …` line to the day's log before dying. `main/daemonexit.ts` reads that line back
+failed to start: …` line (including lock refusals before exit code 3) to the day's log before dying. `main/daemonexit.ts` reads that line back
 (today's file and yesterday's, since the spawn time) and it becomes the status message, at once
 rather than after the 20s poll. Measured 2026-09-15 on the first packaged `0.1.0-rc.1` install: the
 daemon refused a v73 database (the build understood v71) five times in two minutes, one actionable
