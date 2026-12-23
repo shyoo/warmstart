@@ -97,7 +97,6 @@ export function Scratchpad({
   const [fading, setFading] = useState<ReadonlySet<number>>(() => new Set())
   const [whole, setWhole] = useState(false)
   const [mode, setMode] = useState<'edit' | 'preview'>('edit')
-  const [flipped, setFlipped] = useState<ReadonlySet<number>>(() => new Set())
   const [focusKey, setFocusKey] = useState<number | null>(null)
   const [tasks, setTasks] = useState<Task[]>([])
   const [pendingRemove, setPendingRemove] = useState<{ key: number; title: string } | null>(null)
@@ -393,12 +392,6 @@ export function Scratchpad({
           .then(() => setNote('Copied.'))
           .catch(() => setNote('Could not copy to the clipboard.'))
       },
-      flip: (key) =>
-        setFlipped((prev) => {
-          const next = new Set(prev)
-          if (!next.delete(key)) next.add(key)
-          return next
-        }),
       file: (key, kind, pasted) => {
         const prompt = promptOf(find(key)?.item.body ?? '')
         if (!prompt) {
@@ -498,7 +491,6 @@ export function Scratchpad({
           value={mode}
           onChange={(value) => {
             setMode(value as 'edit' | 'preview')
-            setFlipped(new Set())
           }}
           options={[
             { value: 'edit', label: 'Markdown', title: 'The source, coloured — edit in place' },
@@ -639,7 +631,7 @@ export function Scratchpad({
                 last={row.index === doc.items.length - 1}
                 above={neighbour(rows, r, -1)}
                 below={neighbour(rows, r, 1)}
-                preview={(mode === 'preview') !== flipped.has(row.item.key)}
+                preview={mode === 'preview'}
                 fading={!showAll && fading.has(row.item.key)}
                 autoFocus={focusKey === row.item.key}
                 tasks={tasks}
@@ -698,7 +690,7 @@ function neighbour(rows: ScratchRow[], r: number, step: -1 | 1): number | undefi
   return undefined
 }
 
-interface CardActions {
+export interface CardActions {
   transfer: (key: number, projectId: string) => Promise<void>
   edit: (key: number, body: string) => void
   /** On blur: a `---` typed into the card splits it there. */
@@ -712,7 +704,6 @@ interface CardActions {
   tag: (key: number, tag: ScratchTag | null) => void
   remove: (key: number) => void
   copy: (key: number) => void
-  flip: (key: number) => void
   /** `pasted` is the card's own pasted images (t1025): they go with the filing or the message. */
   file: (key: number, kind?: 'conversation', pasted?: PasteImages) => void
   send: (key: number, target: Task, pasted?: PasteImages) => Promise<void>
@@ -721,7 +712,7 @@ interface CardActions {
 
 const DRAG_TYPE = 'application/x-warmstart-scratch-card'
 
-const ScratchCard = memo(function ScratchCard({
+export const ScratchCard = memo(function ScratchCard({
   item,
   last,
   above,
@@ -751,6 +742,7 @@ const ScratchCard = memo(function ScratchCard({
   // Images pasted into this card wait here, uploaded already, for File as task… or Send (t1025).
   const pasted = usePastedImages()
   const tag = tagOf(item.body)
+  const completed = tag?.kind === 'done' || tag?.kind === 'filed' || tag?.kind === 'sent'
   const linked = tag && (tag.kind === 'filed' || tag.kind === 'sent') ? taskForRef(tasks, tag.ref) : undefined
   const key = item.key
 
@@ -759,7 +751,7 @@ const ScratchCard = memo(function ScratchCard({
     { value: '', label: 'New conversation…', hint: 'Opens the composer with this prompt, as a Conversation' }
   ]
   const moreOptions: PillOption[] = [
-    { value: 'complete', label: 'Mark completed', disabled: tag?.kind === 'done' || tag?.kind === 'filed' || tag?.kind === 'sent' },
+    { value: 'complete', label: 'Mark completed', disabled: completed },
     { value: 'copy', label: 'Copy prompt' },
     { value: 'below', label: 'New prompt below' },
     { value: 'split', label: 'Split at cursor', hint: 'Cuts this prompt in two where the cursor was last' },
@@ -822,8 +814,14 @@ const ScratchCard = memo(function ScratchCard({
             disabled={pasted.images.length > 0 || pasted.busy}
             title="Move this note to a project's scratchpad. File or remove pasted images first."
           />}
-          <button className="btn btn--quiet" onClick={() => actions.flip(key)}>
-            {preview ? 'Edit' : 'Preview'}
+          <button
+            type="button"
+            className="btn btn--quiet"
+            disabled={completed}
+            title={completed ? 'Already marked completed' : 'Mark completed — moves up with the earlier prompts'}
+            onClick={() => actions.tag(key, { kind: 'done' })}
+          >
+            Complete
           </button>
           <button className="btn btn--primary" onClick={() => actions.file(key, undefined, pasted)}>
             File as task…
@@ -867,7 +865,7 @@ const ScratchCard = memo(function ScratchCard({
         </div>
       </header>
       {preview ? (
-        <div className="scratch-card-preview" onDoubleClick={() => actions.flip(key)}>
+        <div className="scratch-card-preview">
           <Markdown text={promptOf(item.body) || '*Empty prompt*'} />
         </div>
       ) : (

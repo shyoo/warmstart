@@ -5480,16 +5480,25 @@ try {
   )
   const cardHead = await evaluate(`(() => {
     const card = document.querySelector('.scratch-card')
+    const actions = card ? [...card.querySelectorAll('.scratch-card-actions button')].map(b => b.innerText.trim()) : []
     return card ? {
       status: card.querySelector('.scratch-status .pill')?.innerText.trim(),
       title: !!card.querySelector('.scratch-card-title'),
-      editor: card.querySelector('.hl-input')?.value
+      editor: card.querySelector('.hl-input')?.value,
+      actions
     } : null
   })()`)
   check(
     'a card shows its status as a dropdown, no title and no * New line in its text',
     cardHead?.status === 'New ▾' && cardHead.title === false && cardHead.editor === 'Ship the **scratchpad** check.',
     JSON.stringify(cardHead)
+  )
+  const completeAt = cardHead?.actions?.indexOf('Complete') ?? -1
+  const fileAt = cardHead?.actions?.indexOf('File as task…') ?? -1
+  check(
+    'card actions place Complete before File as task… and omit Preview',
+    completeAt >= 0 && fileAt === completeAt + 1 && !cardHead.actions.includes('Preview'),
+    JSON.stringify(cardHead?.actions)
   )
   await evaluate(`[...document.querySelectorAll('.scratch-card button')].find(b => b.innerText.includes('File as task'))?.click()`)
   await waitFor(
@@ -5535,6 +5544,35 @@ try {
     'the completed marker to save in the file'
   )
   check('Mark completed in prompt actions writes the Completed status', true)
+
+  await evaluate(`document.querySelector('.scratchpad-new-bottom')?.click()`)
+  await waitFor(
+    async () => await evaluate(`document.activeElement?.classList.contains('hl-input') && document.activeElement.value === ''`),
+    'a second card for explicit Complete'
+  )
+  await evaluate(`(() => {
+    const box = document.activeElement
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    set.call(box, 'Close me with the Complete button.')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`)
+  await evaluate(`(() => {
+    const card = [...document.querySelectorAll('.scratch-card')].find(c => c.querySelector('.hl-input')?.value === 'Close me with the Complete button.')
+    ;[...card.querySelectorAll('.scratch-card-actions button')].find(b => b.innerText.trim() === 'Complete')?.click()
+  })()`)
+  await waitFor(
+    async () => await evaluate(`(() => {
+      const card = [...document.querySelectorAll('.scratch-card')].find(c => c.querySelector('.hl-input')?.value === 'Close me with the Complete button.')
+      const complete = card && [...card.querySelectorAll('.scratch-card-actions button')].find(b => b.innerText.trim() === 'Complete')
+      return card?.querySelector('.scratch-status .pill')?.innerText.trim() === 'Completed ▾' && !!complete?.disabled
+    })()`),
+    'the explicit Complete button to mark Completed and disable itself'
+  )
+  await waitFor(
+    async () => (await evaluate(`window.agentyard.rpc('scratchpad.get', { projectId: ${JSON.stringify(scratchProject)} })`))?.text?.includes('* Completed\n\nClose me with the Complete button.'),
+    'the explicit Complete button change to save in the file'
+  )
+  check('explicit Complete button marks a prompt Completed and disables once settled', true)
 
   section('scratchpad from anywhere, Global notes and moving to a project')
   await evaluate(`document.querySelector('.titlebar button.titlebar-action:not(.titlebar-new-task):not(.titlebar-power-toggle)')?.click()`)

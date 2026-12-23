@@ -110,9 +110,7 @@ describe('making a workspace pool smaller', () => {
     const next = await worktrees.claimWorkspace(smaller, 'run-6')
     expect(next?.path).toBe(first!.path)
     worktrees.releaseWorkspace(next!.claimId)
-  // This creates and checks out three real worktrees. Under the parallel suite on Windows, the
-  // filesystem work can exceed Vitest's 5s default without indicating a stalled operation.
-  }, 20_000)
+  })
 })
 
 afterAll(() => {
@@ -376,7 +374,7 @@ describe('a workspace left in the middle of a rebase', () => {
     expect(git(ws.path, 'status')).not.toMatch(/rebase in progress/)
     worktrees.releaseWorkspace(ws.claimId)
     worktrees.releaseWorkspace(other!.claimId)
-  }, 20_000)
+  })
 
   it('is parked with its half-finished resolution stashed, not reset away', async () => {
     const project = makeProject()
@@ -868,7 +866,7 @@ describe('a pool member whose .git pointer an agent rewrote', () => {
     expect(git(second!.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(branch)
     expect(existsSync(join(second!.path, 'work.txt'))).toBe(true)
     worktrees.releaseWorkspace(second!.claimId)
-  }, 20_000)
+  })
 
   it('is repaired by prepare too, when the park never ran', async () => {
     const project = makeProject(2)
@@ -886,7 +884,7 @@ describe('a pool member whose .git pointer an agent rewrote', () => {
     expect(git(second!.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(branch)
     expect(git(first!.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD')
     worktrees.releaseWorkspace(second!.claimId)
-  }, 20_000)
+  })
 })
 
 /**
@@ -971,7 +969,7 @@ describe('a trunk whose config a leaked GIT_DIR poisoned', () => {
     expect(git(second!.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(branch)
     expect(config(project.root)).not.toMatch(/worktree = /)
     worktrees.releaseWorkspace(second!.claimId)
-  }, 20_000)
+  })
 
   it('keeps a core.worktree that names the trunk itself, and leaves a trunk that is a worktree alone', async () => {
     const project = makeProject(1)

@@ -1018,27 +1018,32 @@ describe('agent recovery and continuation for blocked trunk landings (t1444)', (
     expect(tasks.requireTask(task.id).status).toBe('ready')
   })
 
-  it('completeTask auto-retries once on trunkNotReady, rests on awaiting_human on repeat, and keeps leases queued', async () => {
+  const insertEndedSession = (id: string, projectId: string, workerId: string, cwd: string): void => {
+    db.db()
+      .prepare(
+        `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at, closed_at, tokens_since_compact)
+         values (?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(id, workerId, 'openai-compatible', 'stream', projectId, cwd, 'ended', 'work', Date.now(), Date.now(), 0)
+  }
+
+  it('completeTask auto-retries once on trunkNotReady and rests on awaiting_human on repeat', async () => {
     const repo = freshRepo()
     mkdirSync(join(repo, '.warmstart'), { recursive: true })
     writeFileSync(
       join(repo, '.warmstart', 'project.json'),
-      JSON.stringify({ schema_version: 1, name: 'trunk-auto-retry', check: ['node -e "process.exit(0)"'] })
+      JSON.stringify({
+        schema_version: 1,
+        name: 'trunk-auto-retry',
+        workspaces: { poolSize: 1 },
+        check: ['node -e "process.exit(0)"']
+      })
     )
     git(repo, 'add', '.warmstart/project.json')
     git(repo, 'commit', '-m', 'configure check')
     const proj = projects.addProject({ root: repo, name: 'trunk-auto-retry' })
     const w = workers.createWorker({ label: 'AutoRetryW', adapterId: 'openai-compatible', enabled: false })
     await worktrees.ensurePool(proj)
-
-    const insertEndedSession = (id: string, cwd: string): void => {
-      db.db()
-        .prepare(
-          `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at, closed_at, tokens_since_compact)
-           values (?,?,?,?,?,?,?,?,?,?,?)`
-        )
-        .run(id, w.id, 'openai-compatible', 'stream', proj.id, cwd, 'ended', 'work', Date.now(), Date.now(), 0)
-    }
 
     // 1. Dirty trunk triggers ONE automatic resolve-and-retry instead of sitting in landing_queued
     const task = tasks.createTask({ title: 'Auto trunk retry', projectId: proj.id, finishPolicy: 'commit-and-merge' })
@@ -1056,7 +1061,7 @@ describe('agent recovery and continuation for blocked trunk landings (t1444)', (
     writeFileSync(join(repo, 'src', 'app.egg-info', 'PKG-INFO'), 'Name: app\n')
 
     const s1Id = '5e550000-0000-4000-8000-000000000101'
-    insertEndedSession(s1Id, ws1!.path)
+    insertEndedSession(s1Id, proj.id, w.id, ws1!.path)
     tasks.setStatus(task.id, 'running', { assignee: w.id })
     const r1 = tasks.startRun({ taskId: task.id, projectId: proj.id, sessionId: s1Id, workerId: w.id, quotaUnverified: false, costModelId: null })
     scheduler.workspaces.set(s1Id, { workspace: ws1!, projectId: proj.id })
@@ -1073,7 +1078,7 @@ describe('agent recovery and continuation for blocked trunk landings (t1444)', (
     expect(ws2).not.toBeNull()
     await worktrees.prepareWorkspace(proj, ws2!, branch, tasks.requireTask(task.id))
     const s2Id = '5e550000-0000-4000-8000-000000000102'
-    insertEndedSession(s2Id, ws2!.path)
+    insertEndedSession(s2Id, proj.id, w.id, ws2!.path)
     tasks.setStatus(task.id, 'running', { assignee: w.id })
     tasks.startRun({ taskId: task.id, projectId: proj.id, sessionId: s2Id, workerId: w.id, quotaUnverified: false, costModelId: null })
     scheduler.workspaces.set(s2Id, { workspace: ws2!, projectId: proj.id })
@@ -1084,9 +1089,27 @@ describe('agent recovery and continuation for blocked trunk landings (t1444)', (
     expect(afterSecond.status).toBe('awaiting_human')
     expect(afterSecond.assignee).toBe('human')
     expect(resolveRetryCauses(afterSecond)).toEqual(['trunkBlocked'])
+  })
 
-    // 3. Contrast: another Warmstart task holding the trunk lease STILL waits quietly in landing_queued
-    rmSync(join(repo, 'src'), { recursive: true, force: true })
+  it('completeTask keeps worktree landings queued behind an active trunk lease', async () => {
+    const repo = freshRepo()
+    mkdirSync(join(repo, '.warmstart'), { recursive: true })
+    writeFileSync(
+      join(repo, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'trunk-lease-queue',
+        workspaces: { poolSize: 1 },
+        check: ['node -e "process.exit(0)"']
+      })
+    )
+    git(repo, 'add', '.warmstart/project.json')
+    git(repo, 'commit', '-m', 'configure check')
+    const proj = projects.addProject({ root: repo, name: 'trunk-lease-queue' })
+    const w = workers.createWorker({ label: 'LeaseQueueW', adapterId: 'openai-compatible', enabled: false })
+    await worktrees.ensurePool(proj)
+
+    // Contrast with dirty-trunk retry: another Warmstart task holding the trunk lease waits quietly in landing_queued
     const holder = tasks.createTask({ title: 'Trunk holder', projectId: proj.id, workspaceMode: 'trunk' })
     worktrees.claimTrunk(proj, holder.id)
     const leaseTask = tasks.createTask({ title: 'Behind lease', projectId: proj.id, finishPolicy: 'commit-and-merge' })
@@ -1099,7 +1122,7 @@ describe('agent recovery and continuation for blocked trunk landings (t1444)', (
     git(ws3!.path, 'add', 'lease.txt')
     git(ws3!.path, 'commit', '-m', 'lease work')
     const s3Id = '5e550000-0000-4000-8000-000000000103'
-    insertEndedSession(s3Id, ws3!.path)
+    insertEndedSession(s3Id, proj.id, w.id, ws3!.path)
     tasks.setStatus(leaseTask.id, 'running', { assignee: w.id })
     tasks.startRun({ taskId: leaseTask.id, projectId: proj.id, sessionId: s3Id, workerId: w.id, quotaUnverified: false, costModelId: null })
     scheduler.workspaces.set(s3Id, { workspace: ws3!, projectId: proj.id })
