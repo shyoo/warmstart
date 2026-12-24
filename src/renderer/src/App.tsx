@@ -85,6 +85,7 @@ import { reorderedProjectIds } from './lib/projectorder'
 import { PowerActionControl } from './components/PowerActionControl'
 import { Scratchpad } from './components/Scratchpad'
 import { PillSelect } from './components/Pill'
+import { SidebarFooter } from './components/SidebarFooter'
 
 /**
  * The shell.
@@ -796,74 +797,12 @@ export function App({
         {/* Utility destinations stay at the foot of a spare sidebar, but remain after the project
             list in normal scroll order when there is not enough vertical space. */}
         <div className="sidebar-bottom">
-          <nav className="nav-group">
-            <h2>Analytics</h2>
-            <NavItem
-              active={route.kind === 'analytics' && route.page === 'routing-model'}
-              onClick={() => setRoute({ kind: 'analytics', page: 'routing-model', tab: 'overview' })}
-            >
-              Routing Model
-            </NavItem>
-            <NavItem
-              active={route.kind === 'analytics' && route.page === 'statistics'}
-              onClick={() => setRoute({ kind: 'analytics', page: 'statistics', tab: 'price' })}
-            >
-              Statistics
-            </NavItem>
-            <NavItem
-              active={route.kind === 'analytics' && route.page === 'quality-review'}
-              onClick={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
-            >
-              Quality Review
-              {qualityBatchRunning && <Working />}
-            </NavItem>
-          </nav>
-
-          <nav className="nav-group">
-            <h2>History</h2>
-            <NavItem
-              active={route.kind === 'history' && route.page === 'conversations'}
-              onClick={() => setRoute({ kind: 'history', page: 'conversations' })}
-            >
-              Conversations
-            </NavItem>
-            <NavItem
-              active={route.kind === 'history' && route.page === 'logs'}
-              onClick={() => setRoute({ kind: 'history', page: 'logs' })}
-            >
-              Logs
-            </NavItem>
-          </nav>
-
-          <nav className="nav-group">
-            <h2>Settings</h2>
-            <NavItem
-              active={route.kind === 'settings' && route.page === 'workers'}
-              onClick={() => setRoute({ kind: 'settings', page: 'workers' })}
-            >
-              Workers
-              <span
-                className="nav-count num"
-                title={
-                  `${counts.running} running · ${counts.active} active · ${counts.total} total worker${counts.total === 1 ? '' : 's'}`
-                }
-              >
-                {counts.running}/{counts.active}/{counts.total}
-              </span>
-            </NavItem>
-            <NavItem
-              active={route.kind === 'settings' && route.page === 'auto-model'}
-              onClick={() => setRoute({ kind: 'settings', page: 'auto-model' })}
-            >
-              Auto model
-            </NavItem>
-            <NavItem
-              active={route.kind === 'settings' && route.page === 'global'}
-              onClick={() => setRoute({ kind: 'settings', page: 'global' })}
-            >
-              Global
-            </NavItem>
-          </nav>
+          <SidebarFooter
+            route={route}
+            counts={counts}
+            qualityBatchRunning={qualityBatchRunning}
+            onNavigate={setRoute}
+          />
         </div>
       </aside>
 

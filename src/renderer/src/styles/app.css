@@ -384,6 +384,80 @@ body {
    it in normal document order when the sidebar must scroll. */
 .sidebar-bottom {
   margin-top: auto;
+  position: sticky;
+  bottom: 0;
+  flex-shrink: 0;
+  background: var(--color-surface);
+  border-top: 1px solid var(--color-border);
+  z-index: 2;
+}
+
+.sidebar-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+}
+
+.sidebar-footer-btn {
+  position: relative;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-dim);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease);
+}
+
+.sidebar-footer-btn:hover,
+.sidebar-footer-btn--open {
+  background: var(--color-surface-2);
+  color: var(--color-text);
+}
+
+.sidebar-footer-btn--open {
+  border-color: var(--color-border-strong);
+}
+
+.sidebar-footer-btn--active {
+  background: var(--color-surface-2);
+  color: var(--color-accent);
+}
+
+.sidebar-footer-indicator {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--state-running);
+}
+
+.sidebar-footer-menu {
+  min-width: 196px;
+  gap: 2px;
+}
+
+.sidebar-footer-menu-head {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text-faint);
+  padding: var(--sp-1) var(--sp-2);
+  user-select: none;
+}
+
+.sidebar-footer-item {
+  justify-content: space-between;
 }
 
 .nav-group h2 {
@@ -4254,6 +4328,7 @@ input:focus-visible,
 select:focus-visible,
 .btn:focus-visible,
 .nav-item:focus-visible,
+.sidebar-footer-btn:focus-visible,
 .tab:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 1px;

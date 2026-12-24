@@ -173,6 +173,48 @@ try {
     if (details) throw new Error(details.exception?.description ?? JSON.stringify(details))
     return res.result?.result?.value
   }
+  const UTILITY_GROUP_FOR = {
+    'Routing Model': 'analytics',
+    Statistics: 'analytics',
+    'Quality Review': 'analytics',
+    Conversations: 'history',
+    Logs: 'history',
+    Workers: 'settings',
+    'Auto model': 'settings',
+    Global: 'settings'
+  }
+  const openUtilityMenu = async (group) => {
+    const btnSel = `.sidebar-footer-btn[data-utility-group="${group}"]`
+    const isOpen = await evaluate(
+      `document.querySelector(${JSON.stringify(btnSel)})?.getAttribute('aria-expanded') === 'true'`
+    )
+    if (!isOpen) {
+      await evaluate(`document.querySelector(${JSON.stringify(btnSel)})?.click()`)
+    }
+    await waitFor(
+      () =>
+        evaluate(
+          `document.querySelector('.sidebar-footer-menu')?.getAttribute('aria-label')?.toLowerCase() === ${JSON.stringify(group)}`
+        ),
+      `the ${group} menu to open`
+    )
+  }
+  const closeUtilityMenu = async () => {
+    const hasMenu = await evaluate(`!!document.querySelector('.sidebar-footer-menu')`)
+    if (!hasMenu) return
+    await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await waitFor(() => evaluate(`!document.querySelector('.sidebar-footer-menu')`), 'the utility menu to close')
+  }
+  const clickUtilityNav = async (label) => {
+    const group = UTILITY_GROUP_FOR[label]
+    if (!group) throw new Error(`unknown utility destination: ${label}`)
+    await openUtilityMenu(group)
+    const clicked = await evaluate(
+      `(() => { const el = [...document.querySelectorAll('.sidebar-footer-menu [role="menuitem"]')].find(b => b.innerText.trim().startsWith(${JSON.stringify(label)})); el?.click(); return !!el })()`
+    )
+    if (!clicked) throw new Error(`missing utility menu item: ${label}`)
+    await waitFor(() => evaluate(`!document.querySelector('.sidebar-footer-menu')`), 'the utility menu to close')
+  }
 
   // ⛔ Before anything else: this suite drives `out/` and does not build it.
   section('shell')
@@ -240,15 +282,34 @@ try {
     )
   }
   const nav = await evaluate('[...document.querySelectorAll(".nav-item")].map(b => b.innerText.trim())')
-  // ⛔ Named, not counted. The sidebar is now Overview (Dashboard, Controller) / one item per project / History (Conversations, Logs) / Settings (Workers, Global), so a count
-  // says nothing: it moves whenever a project is added, and it passed all the way through the
-  // rewrite that removed Cost and Controller as destinations.
   check(
-    'the fixed destinations are reachable',
-    ['Dashboard', 'Controller', 'Routing Model', 'Statistics', 'Quality Review', 'Conversations', 'Logs', 'Workers', 'Global'].every((label) =>
-      nav.some((n) => n.startsWith(label))
-    ),
+    'the top-level overview destinations are reachable',
+    ['Dashboard', 'Controller'].every((label) => nav.some((n) => n.startsWith(label))),
     nav.join(' | ')
+  )
+  // ⛔ t1589: Analytics, History, and Settings live behind three compact pictogram buttons at the
+  // foot of the sidebar. Check the buttons themselves, then open each menu and verify every
+  // destination is present before dismissing with Escape.
+  const utilityGroups = []
+  for (const group of ['analytics', 'history', 'settings']) {
+    await openUtilityMenu(group)
+    const items = await evaluate(
+      `[...document.querySelectorAll('.sidebar-footer-menu [role="menuitem"]')].map(b => b.innerText.trim())`
+    )
+    utilityGroups.push({ group, items })
+  }
+  await closeUtilityMenu()
+  const expectedUtility = {
+    analytics: ['Routing Model', 'Statistics', 'Quality Review'],
+    history: ['Conversations', 'Logs'],
+    settings: ['Workers', 'Auto model', 'Global']
+  }
+  check(
+    'the fixed utility destinations are reachable under the footer menus',
+    utilityGroups.every(({ group, items }) =>
+      expectedUtility[group].every((label) => items.some((item) => item.startsWith(label)))
+    ),
+    JSON.stringify(utilityGroups)
   )
   // ⛔ t419: the computer picker decides what every entry below it is about, so it sits above
   // Overview. A clean profile has nothing paired, so this computer is selected and it is the only one.
@@ -281,19 +342,27 @@ try {
       JSON.stringify((() => {
         const sidebar = document.querySelector('.sidebar')
         const bottom = sidebar?.querySelector('.sidebar-bottom')
-        const headings = [...(bottom?.querySelectorAll('h2') ?? [])].map(h => h.textContent?.trim())
+        const buttons = [...(bottom?.querySelectorAll('.sidebar-footer-btn') ?? [])].map(b => ({
+          label: b.getAttribute('aria-label'),
+          hasCurrentColorSvg: b.querySelector('svg')?.getAttribute('stroke') === 'currentColor'
+        }))
         return {
           anchored: bottom && sidebar
             ? Math.abs(bottom.getBoundingClientRect().bottom - sidebar.getBoundingClientRect().bottom) < 1
             : false,
-          headings
+          height: bottom ? bottom.getBoundingClientRect().height : 0,
+          buttons
         }
       })())
     `)
   )
   check(
-    'utility navigation is bottom-anchored after the top-level project list',
-    sidebarLayout.anchored && JSON.stringify(sidebarLayout.headings) === JSON.stringify(['Analytics', 'History', 'Settings']),
+    'utility navigation is a compact bottom-anchored pictogram bar after the project list',
+    sidebarLayout.anchored &&
+      sidebarLayout.height > 0 &&
+      sidebarLayout.height < 64 &&
+      JSON.stringify(sidebarLayout.buttons.map((b) => b.label)) === JSON.stringify(['Analytics', 'History', 'Settings']) &&
+      sidebarLayout.buttons.every((b) => b.hasCurrentColorSvg),
     JSON.stringify(sidebarLayout)
   )
 
@@ -327,7 +396,7 @@ try {
           const overflowY = getComputedStyle(sidebar).overflowY
           const overflows = sidebar.scrollHeight > sidebar.clientHeight
           sidebar.scrollTop = sidebar.scrollHeight
-          const items = bottom.querySelectorAll('.nav-item')
+          const items = bottom.querySelectorAll('.sidebar-footer-btn')
           const last = items[items.length - 1]
           const lastRect = last.getBoundingClientRect()
           const frame = sidebar.getBoundingClientRect()
@@ -335,7 +404,7 @@ try {
             overflows,
             userScrollable: overflowY === 'auto' || overflowY === 'scroll',
             overflowY,
-            lastLabel: last.innerText.trim(),
+            lastLabel: last.getAttribute('aria-label') ?? '',
             lastReachable: lastRect.top >= frame.top - 1 && lastRect.bottom <= frame.bottom + 1
           }
         } finally {
@@ -350,7 +419,7 @@ try {
     sidebarFull.overflows &&
       sidebarFull.userScrollable &&
       sidebarFull.lastReachable &&
-      sidebarFull.lastLabel === 'Global',
+      sidebarFull.lastLabel === 'Settings',
     JSON.stringify(sidebarFull)
   )
 
@@ -2372,9 +2441,7 @@ try {
   // ⛔ Cost is no longer a sibling of Routing Model in the sidebar — it is the cost axis *of* the
   // routing model and is a tab under it. The page itself is unchanged, so every check below is the
   // one it has always been; only how the page is reached moved.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Routing Model')).click()`
-  )
+  await clickUtilityNav('Routing Model')
   await wait(800)
   await evaluate(
     `[...document.querySelectorAll('.tab')].find(b => b.innerText.trim() === 'Cost').click()`
@@ -2439,9 +2506,7 @@ try {
   )
 
   section('routing model > overview')
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Routing Model')).click()`
-  )
+  await clickUtilityNav('Routing Model')
   await wait(1500)
   const routingTabs = await evaluate('[...document.querySelectorAll(".tab")].map(b => b.innerText.trim())')
   check(
@@ -2711,9 +2776,7 @@ try {
   )
 
   section('statistics')
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Statistics')).click()`
-  )
+  await clickUtilityNav('Statistics')
   await wait(1500)
   const statsTabs = await evaluate('[...document.querySelectorAll(".tab")].map(b => b.innerText.trim())')
   check(
@@ -2816,9 +2879,7 @@ try {
   )
 
   section('quality review')
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Quality Review')).click()`
-  )
+  await clickUtilityNav('Quality Review')
   await wait(1500)
   const reviewPanel = await evaluate('document.querySelector(".content")?.innerText ?? ""')
   check('the quality review view renders', reviewPanel.includes('Quality Review'))
@@ -2877,7 +2938,7 @@ try {
     store.exec('commit')
     await evaluate(`[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Dashboard').click(); localStorage.setItem('warmstart.qualityGradableOnly','true')`)
     const opened = Date.now()
-    await evaluate(`[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Quality Review')).click()`)
+    await clickUtilityNav('Quality Review')
     const drawn = await until(() => evaluate(`document.querySelector('.content')?.innerText.includes('Quality candidate') &&
       [...document.querySelectorAll('.content tbody tr')].some(r => r.innerText.includes('Checking eligibility'))`), 4800)
     check('quality candidates render within five seconds with gradable-only checked', drawn && Date.now() - opened < 5000, `${Date.now() - opened} ms; seeded 60 work tasks`)
@@ -2932,9 +2993,7 @@ try {
   // ⛔ These are the app's own preferences, not the fleet's: they go through the main process rather
   // than the daemon, because whether closing the window stops orchestratord is a decision main has
   // to make when the daemon is NOT answering - which is exactly when it matters.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Global')).click()`
-  )
+  await clickUtilityNav('Global')
   await wait(1500)
   // ⚠️ Global opens on **Fleet settings** since t422 split it into tabs, and the window preferences
   // moved behind **App behavior**. These four checks went red in that commit rather than in the one
@@ -3459,9 +3518,7 @@ try {
   // ⛔ Three tiers resolve into one answer, and the failure this guards is the answer disappearing
   // from the one place a person can change it. The daemon-side resolution is held by
   // finish.test.ts; these checks are that the controls exist and reach the daemon.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Global')?.click()`
-  )
+  await clickUtilityNav('Global')
   await wait(1500)
   // ⚠️ Global remembers the tab it was last on, and the section above leaves it on **App behavior**.
   // Naming the tab is what makes each section independent of the one before it — which is the
@@ -3505,9 +3562,7 @@ try {
   // ⛔ The page exists for two things invisible everywhere else — how many *tasks* have been in one
   // conversation, and in what order the runs inside it happened. These checks are that it reaches
   // the daemon and renders; the join itself is held by conversations.test.ts.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Conversations')?.click()`
-  )
+  await clickUtilityNav('Conversations')
   await wait(1500)
   // ⚠️ `.panel-head`, not `.page-head`. This page was rebuilt on the same furniture the task table
   // uses, which is the whole reason it now looks like the rest of the app.
@@ -3522,9 +3577,7 @@ try {
     'the daemon answers the query behind it',
     Array.isArray(await evaluate(`window.agentyard.rpc('conversation.list', {})`))
   )
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Global')?.click()`
-  )
+  await clickUtilityNav('Global')
   await wait(1200)
 
   section('reusing conversations')
@@ -3651,9 +3704,7 @@ try {
   // ⛔ The daemon has always written a log and nothing ever displayed it, which is the same as not
   // having one: the premise of the product is that it runs while nobody watches. These checks are
   // about the two halves being present — the live buffer, and the files behind it.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Logs')?.click()`
-  )
+  await clickUtilityNav('Logs')
   await wait(1500)
   const logPanel = await evaluate(`document.querySelector('.content')?.innerText ?? ''`)
   const lines = await evaluate(`document.querySelectorAll('.log-line').length`)
@@ -3683,9 +3734,7 @@ try {
   // four milestones as a cleared checkbox in the last column, which is indistinguishable at a
   // glance from a worker that simply had no work — and the fleet strip had been saying `off` on its
   // card since M2, so the two views disagreed about the same fact.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Workers')).click()`
-  )
+  await clickUtilityNav('Workers')
   await wait(1200)
 
   // ---- the shape of the table itself --------------------------------------------------
@@ -4065,9 +4114,7 @@ try {
     { tag: 'High', entries: [{ model: 'gpt-6.1-sol', effort: 'high' }] },
     { tag: 'Med', entries: [] }, { tag: 'Low', entries: [] }
   ] })`)
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Auto model')?.click()`
-  )
+  await clickUtilityNav('Auto model')
   await wait(400)
   check('Auto model renders three tier cards',
     await evaluate(`document.querySelectorAll('.auto-model-tier').length === 3`))
@@ -4111,9 +4158,7 @@ try {
   check('Escape dismisses the add picker and restores focus to its pill',
     await evaluate(`!document.querySelector('.auto-model-tier-add')
       && document.activeElement?.getAttribute('aria-label') === 'Add model to Low tier'`))
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Workers'))?.click()`
-  )
+  await clickUtilityNav('Workers')
   await wait(400)
 
   // ⭐ Ordering the fleet. The strip is a row of cards people learn the shape of, and until
@@ -4195,9 +4240,11 @@ try {
   // none could take a task — signed out, switched off, held out after a failed run all counted the
   // same as ready. ⚠️ This suite's workers have no credentials, so `ready` here is legitimately 0
   // and that is exactly the state the old badge could not express.
+  await openUtilityMenu('settings')
   const badge = await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Workers'))?.querySelector('.nav-count')?.innerText ?? ''`
+    `[...document.querySelectorAll('.sidebar-footer-menu [role="menuitem"]')].find(b => b.innerText.trim().startsWith('Workers'))?.querySelector('.nav-count')?.innerText ?? ''`
   )
+  await closeUtilityMenu()
   check(
     'the Workers badge says running / active / total rather than a bare count',
     /^\d+\/\d+\/\d+$/.test(badge),
@@ -5383,9 +5430,7 @@ try {
 
   // ⛔ The same component, at fleet scope. If History rendered a second table the two would drift
   // about what a conversation is, which is the whole reason there is one of them.
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Conversations'))?.click()`
-  )
+  await clickUtilityNav('Conversations')
   await waitFor(
     async () =>
       await evaluate(
@@ -5619,7 +5664,7 @@ try {
   await evaluate(`document.querySelector('.pill-menu [data-value="${scratchProject}"]')?.click()`)
   await waitFor(async () => await evaluate(`[...document.querySelectorAll('.scratch-card textarea')].some(e => e.value.includes('An independent Global note'))`), 'the moved note in the project editor')
   check('the selector reopens the saved project note', true)
-  await evaluate(`[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim() === 'Global')?.click()`)
+  await clickUtilityNav('Global')
   await evaluate(`document.querySelector('.titlebar button.titlebar-action:not(.titlebar-new-task):not(.titlebar-power-toggle)')?.click()`)
   await waitFor(async () => await evaluate(`document.querySelector('[aria-label="Scratchpad project"]')?.innerText.trim() === 'Global' && /No prompts yet/.test(document.querySelector('.scratchpad .empty-inline')?.innerText ?? '')`), 'scratchpad from outside a project to select Global')
   check('the top-row scratchpad works outside a project and starts at Global', true)
@@ -6231,9 +6276,7 @@ try {
   await evaluate(`window.agentyard.rpc('project.archive', { id: ${JSON.stringify(t901.projectId)} }).catch(() => null)`)
 
   section('global settings')
-  await evaluate(
-    `[...document.querySelectorAll('.nav-item')].find(b => b.innerText.trim().startsWith('Global')).click()`
-  )
+  await clickUtilityNav('Global')
   await wait(800)
   // ⚠️ The Projects table, and the Workspaces column these checks read, moved onto **Status** when
   // t422 split Global into tabs. Naming the tab is what keeps the check about the column rather than

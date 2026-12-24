@@ -613,7 +613,22 @@ export async function launch({ env: extraEnv = {} } = {}) {
     type,
     shot,
     shotElement,
-    nav: (text) => clickText('.nav-item', text),
+    nav: async (text) => {
+      const group = {
+        'Routing Model': 'analytics',
+        Statistics: 'analytics',
+        'Quality Review': 'analytics',
+        Conversations: 'history',
+        Logs: 'history',
+        Workers: 'settings',
+        'Auto model': 'settings',
+        Global: 'settings'
+      }[text]
+      if (!group) return clickText('.nav-item', text)
+      await click(`.sidebar-footer-btn[data-utility-group="${group}"]`)
+      await until(() => evaluate(`!!document.querySelector('.sidebar-footer-menu')`), `the ${group} menu to open`)
+      return clickText('.sidebar-footer-menu [role="menuitem"]', text)
+    },
     tab: (text) => clickText('.tab', text)
   }
 }
