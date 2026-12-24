@@ -12,6 +12,7 @@ import type {
   Run,
   RunQuota,
   Task,
+  TaskMessage,
   TaskStatus
 } from '@shared/tasks.js'
 import {
@@ -4004,7 +4005,20 @@ async function restartForReply(taskId: string, session: Session, run: Run): Prom
  * the successor has to rediscover. Returns false when there is nothing live, in which case the note
  * waits and is prepended to the next run's prompt instead.
  */
-export function deliverToLiveSession(taskId: string, messageId: number, text: string, restartIfQueued = false): boolean {
+function formatFollowupMessage(taskId: string, m: TaskMessage): string {
+  const body = m.event === 'command.delegate' ? commandPromptFor(taskId, 'delegate', m.text) : m.text
+  const named = m.attachments.map(describeAttachment)
+  if (named.length === 0) return body
+  return body ? `${body}\n${named.join('\n')}` : named.join('\n')
+}
+
+export function deliverToLiveSession(
+  taskId: string,
+  messageId: number,
+  text: string,
+  restartIfQueued = false,
+  opts?: { drainQueued?: boolean }
+): boolean {
   if (restartingForReply.has(taskId)) return false
   const session = sessionOf(taskId)
   if (!session || (session.state !== 'live' && session.state !== 'idle') || isSessionClosing(session.id)) return false
@@ -4016,8 +4030,29 @@ export function deliverToLiveSession(taskId: string, messageId: number, text: st
     return false
   }
   try {
-    sendPrompt(session.id, text)
-    markDelivered([messageId])
+    const queued = opts?.drainQueued ? queuedHumanFollowups(taskId).filter((m) => m.id !== messageId) : []
+    const toDrain = queued.some((m) => m.attachments.some((a) => a.kind === 'folder')) ? [] : queued
+    if (toDrain.length > 0) {
+      const caps = adapter(session.adapterId).info.capabilities
+      const currentMessage = messagesFor(taskId).find((m) => m.id === messageId)
+      const currentNamed = currentMessage ? currentMessage.attachments.map(describeAttachment) : []
+      const currentBody =
+        currentNamed.length === 0 ? text : text ? `${text}\n${currentNamed.join('\n')}` : currentNamed.join('\n')
+      const payloadText = [...toDrain.map((m) => formatFollowupMessage(taskId, m)), currentBody]
+        .filter((part) => part.length > 0)
+        .join('\n\n')
+      const inlineImages =
+        caps.imageInput === 'inline'
+          ? [...toDrain, ...(currentMessage ? [currentMessage] : [])].flatMap((m) =>
+              m.attachments.filter((a) => a.kind === 'image')
+            )
+          : []
+      sendPrompt(session.id, payloadText, inlineImages)
+      markDelivered([...toDrain.map((m) => m.id), messageId])
+    } else {
+      sendPrompt(session.id, text)
+      markDelivered([messageId])
+    }
     return true
   } catch (err) {
     log.warn(`could not deliver a note into t${taskId.slice(0, 8)}'s session:`, err)
@@ -4540,6 +4575,7 @@ async function requeueForQueuedFollowup(
   clearActivity(task.id)
   db().prepare('update tasks set not_before = null where id = ?').run(task.id)
   setStatus(task.id, 'ready', { assignee: null })
+  nudgeScheduler()
 }
 
 /**
@@ -4565,12 +4601,7 @@ export async function flushQueuedMessagesAtTurnEnd(
         ? queued.flatMap((m) => m.attachments.filter((a) => a.kind === 'image'))
         : []
     const text = queued
-      .map((m) => {
-        const body = m.event === 'command.delegate' ? commandPromptFor(task.id, 'delegate', m.text) : m.text
-        const named = m.attachments.map(describeAttachment)
-        if (named.length === 0) return body
-        return body ? `${body}\n${named.join('\n')}` : named.join('\n')
-      })
+      .map((m) => formatFollowupMessage(task.id, m))
       .filter((part) => part.length > 0)
       .join('\n\n')
     try {
@@ -5101,6 +5132,26 @@ async function landCompletion(
       })
     }
   }
+  const afterLanding = getTask(task.id)
+  if (
+    afterLanding &&
+    afterLanding.status !== 'cancelling' &&
+    afterLanding.status !== 'cancelled' &&
+    afterLanding.status !== 'ready' &&
+    afterLanding.status !== 'running' &&
+    afterLanding.status !== 'assigned' &&
+    !openQuestions().some((q) => q.taskId === task.id)
+  ) {
+    const lateQueued = queuedHumanFollowups(task.id)
+    if (lateQueued.length > 0) {
+      if (lateQueued.some((m) => m.attachments.some((a) => a.kind === 'folder'))) {
+        await closeIdleSessionsForRestart(task.id)
+      }
+      log.info(`t${task.seq} finished landing with ${lateQueued.length} queued follow-up(s) waiting - requeueing`)
+      continueTask(task.id)
+      nudgeScheduler()
+    }
+  }
   // ⚠️ No `admitDependents` here any more: `setStatus` does it on the transition into `completed`,
   // above, for this path and for the ones that never had a call at all. It lands a moment earlier
   // than it used to — before the workspace is released — which can cost a dependent one tick.
@@ -5259,6 +5310,7 @@ export async function endConversationTurn(
     const afterLand = getTask(task.id)
     if (afterLand && (afterLand.status === 'awaiting_human' || afterLand.status === 'completed')) {
       continueTask(task.id)
+      nudgeScheduler()
     }
   }
 }
@@ -6103,17 +6155,37 @@ async function evictResident(project: { id: string; name: string }, kind: 'workt
 
 let timer: NodeJS.Timeout | null = null
 let running = false
+let nudgePending = false
+
+function runScheduledTick(): void {
+  if (running) return
+  running = true
+  void tick()
+    .catch((err) => log.error('scheduler tick failed:', err))
+    .finally(() => {
+      running = false
+      if (nudgePending && timer) {
+        nudgePending = false
+        runScheduledTick()
+      }
+    })
+}
+
+export function nudgeScheduler(): void {
+  if (!timer) return
+  if (running) {
+    nudgePending = true
+    return
+  }
+  queueMicrotask(() => {
+    if (timer) runScheduledTick()
+  })
+}
 
 export function startScheduler(): void {
   if (timer) return
   timer = setInterval(() => {
-    if (running) return
-    running = true
-    void tick()
-      .catch((err) => log.error('scheduler tick failed:', err))
-      .finally(() => {
-        running = false
-      })
+    runScheduledTick()
   }, TICK_MS)
   timer.unref?.()
   log.info(`scheduler started (tick ${TICK_MS / 1000}s, zero tokens)`)
@@ -6122,6 +6194,7 @@ export function startScheduler(): void {
 export function stopScheduler(): void {
   if (timer) clearInterval(timer)
   timer = null
+  nudgePending = false
 }
 
 /** At startup, tasks left `running` by a dead daemon are lies - their sessions went with it. */

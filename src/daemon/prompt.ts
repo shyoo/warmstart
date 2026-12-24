@@ -944,7 +944,7 @@ export function promptFor(
     recoveryParts.push(recapHeader(recapOmitted, hasMcp))
     recoveryParts.push(...recap.map((turn) => `${recapLabel(turn)}\n${turn.text}`))
   }
-  const newMessages = outstanding.filter((message) => message.id !== opening?.id)
+  const newMessages = outstanding.filter((message) => message.id !== opening?.id).sort((a, b) => a.id - b.id)
   const outcomes = newMessages.filter(
     (message) =>
       message.role === 'system' &&

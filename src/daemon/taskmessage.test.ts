@@ -418,4 +418,166 @@ describe('task.message', () => {
     expect(cols.some((c) => c.name === 'queued')).toBe(true)
     expect(cols.some((c) => c.name === 'sort_order')).toBe(true)
   })
+
+  it('nudges the scheduler immediately on task.resume when running and no-ops when stopped', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const paused = tasks.createTask({ title: 'Paused task to resume' })
+    tasks.setStatus(paused.id, 'paused_user')
+    const due = tasks.createTask({ title: 'Past-due scheduled task' })
+    db.db()
+      .prepare('update tasks set status = ?, not_before = ? where id = ?')
+      .run('scheduled', Date.now() - 1_000, due.id)
+
+    // When stopped, nudgeScheduler is a no-op so tick() does not run.
+    scheduler.stopScheduler()
+    scheduler.nudgeScheduler()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(tasks.requireTask(due.id).status).toBe('scheduled')
+
+    // When started, task.resume wakes the scheduler loop via microtask instead of waiting 10s.
+    scheduler.startScheduler()
+    try {
+      const resumed = await handlers['task.resume']({ id: paused.id })
+      expect(resumed.status).toBe('ready')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(tasks.requireTask(due.id).status).toBe('ready')
+    } finally {
+      scheduler.stopScheduler()
+    }
+  })
+
+  it('marks the live question answer delivered rather than the last queued follow-up', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const worker = workers.createWorker({ adapterId: 'claude-code', label: `w-liveq-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Live question task' })
+    const session = seedSession(worker.id, 'claude-code')
+    tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    tasks.markDelivered([tasks.messagesFor(task.id)[0]!.id])
+
+    // Queue a follow-up while the task is running before the agent opens a live question.
+    await handlers['task.message']({ id: task.id, text: 'Queued before question', delivery: 'queue' })
+
+    const askPromise = questions.askQuestion({
+      sessionId: session.id,
+      origin: 'ask_human',
+      kind: 'text',
+      question: 'Which approach should I take?'
+    })
+    const open = questions.openQuestions().find((q) => q.taskId === task.id)
+    expect(open).toBeDefined()
+
+    questions.answerQuestion(open!.id, { optionIds: [], text: 'Option A' })
+    const resolution = await askPromise
+    expect(resolution.status).toBe('answered')
+
+    const msgs = tasks.messagesFor(task.id)
+    const answerMsg = msgs.find((m) => m.text.includes('Option A'))
+    expect(answerMsg).toBeDefined()
+    expect(answerMsg!.deliveredAt).not.toBeNull()
+    expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Queued before question'])
+  })
+
+  it('requeues follow-ups queued while landCompletion is awaiting closeAndWait', async () => {
+    const worker = workers.createWorker({ adapterId: 'claude-code', label: `w-midland-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Mid-landing queue task' })
+    const session = seedSession(worker.id, 'claude-code')
+    const run = tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    tasks.markDelivered([tasks.messagesFor(task.id)[0]!.id])
+
+    // Simulate a follow-up queued mid-landing while task.status was still 'running' before settlement completed.
+    vi.spyOn(sessions, 'closeAndWait').mockImplementationOnce(async () => {
+      tasks.addMessage(task.id, 'human', 'Late queued follow-up', null, [], { queued: true })
+      return true
+    })
+
+    await scheduler.completeTask(session.id, 'Finished initial work')
+
+    expect(tasks.requireRun(run.id).endedAt).not.toBeNull()
+    expect(tasks.requireTask(task.id).status).toBe('ready')
+    expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Late queued follow-up'])
+  })
+
+  it('drains stacked queued follow-ups together on Send, preserves folder-bearing queued items, and keeps FIFO order on promptFor', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const worker = workers.createWorker({ adapterId: 'claude-code', label: `w-drain-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Initial drain prompt' })
+    const session = seedSession(worker.id, 'claude-code')
+    tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    tasks.markDelivered([tasks.messagesFor(task.id)[0]!.id])
+
+    const sendSpy = vi.spyOn(sessions, 'sendPrompt').mockImplementation(() => {})
+    await handlers['task.message']({ id: task.id, text: 'Q1', delivery: 'queue' })
+    await handlers['task.message']({ id: task.id, text: 'Q2', delivery: 'queue' })
+    await handlers['task.message']({ id: task.id, text: 'M3' })
+
+    expect(sendSpy).toHaveBeenCalledTimes(1)
+    expect(sendSpy.mock.calls[0]?.[1]).toBe('Q1\n\nQ2\n\nM3')
+    expect(tasks.queuedHumanFollowups(task.id)).toEqual([])
+
+    // Folder-bearing queued follow-ups stay queued for a fresh spawn with --add-dir.
+    const folder = attachments.createFolderAttachment(dir)
+    await handlers['task.message']({
+      id: task.id,
+      text: 'Folder queued',
+      attachmentIds: [folder.id],
+      delivery: 'queue'
+    })
+    await handlers['task.message']({ id: task.id, text: 'M4' })
+
+    expect(sendSpy).toHaveBeenCalledTimes(2)
+    expect(sendSpy.mock.calls[1]?.[1]).toBe('M4')
+    expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Folder queued'])
+
+    // FIFO ordering on promptFor when queued follow-ups (queued=1) and Send (queued=0) are all undelivered.
+    const agyWorker = workers.createWorker({ adapterId: 'antigravity-cli', label: `w-fifo-${++seq}`, enabled: false })
+    const fifoTask = tasks.createTask({ title: 'FIFO opening' })
+    const fifoSession = seedSession(agyWorker.id, 'antigravity-cli')
+    tasks.startRun({
+      taskId: fifoTask.id,
+      workerId: agyWorker.id,
+      sessionId: fifoSession.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(fifoTask.id, 'running', { assignee: agyWorker.id })
+    tasks.markDelivered([tasks.messagesFor(fifoTask.id)[0]!.id])
+    tasks.addMessage(fifoTask.id, 'human', 'FIFO Q1', null, [], { queued: true })
+    tasks.addMessage(fifoTask.id, 'human', 'FIFO Q2', null, [], { queued: true })
+    tasks.addMessage(fifoTask.id, 'human', 'FIFO M3', null, [])
+
+    const built = promptMod.promptFor(tasks.requireTask(fifoTask.id), 'antigravity-cli', true, { markDelivered: true })
+    const i1 = built.text.indexOf('FIFO Q1')
+    const i2 = built.text.indexOf('FIFO Q2')
+    const i3 = built.text.indexOf('FIFO M3')
+    expect(i1).toBeGreaterThan(-1)
+    expect(i2).toBeGreaterThan(i1)
+    expect(i3).toBeGreaterThan(i2)
+    expect(tasks.queuedHumanFollowups(fifoTask.id)).toEqual([])
+  })
 })

@@ -179,7 +179,10 @@ runCacheClock()         after dispatch, so a session just chosen counts as move 
 ```
 
 ⚠️ The tick logs only when its conclusion *changes*. A loop running every ten seconds forever would
-otherwise push a day of real events out of the buffer inside six hours.
+otherwise push a day of real events out of the buffer inside six hours. `nudgeScheduler()` wakes the
+running scheduler loop immediately via microtask (or schedules one follow-up pass when a tick is
+already in flight) on `task.resume`, quota-override resumes, and queued follow-up requeues — keeping
+the 10s zero-token idle loop unchanged and remaining a no-op when the loop is stopped.
 
 ### What the watchdogs read as silence
 

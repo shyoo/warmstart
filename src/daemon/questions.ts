@@ -20,7 +20,6 @@ import {
   admit,
   getTask,
   markDelivered,
-  messagesFor,
   onRunStart,
   onTaskSettled,
   runForSession,
@@ -610,7 +609,7 @@ export function answerQuestion(id: string, answer: QuestionAnswer, by: 'human' =
       !consumedLive && answered.origin === 'task_split' && answer.optionIds.includes('approve')
         ? answered.id.slice(0, 8)
         : null
-    addMessage(
+    const answerMessageId = addMessage(
       answered.taskId,
       'human',
       reply,
@@ -619,9 +618,7 @@ export function answerQuestion(id: string, answer: QuestionAnswer, by: 'human' =
       splitCard ? { event: 'split.approved', detail: splitCard } : {}
     )
     if (consumedLive) {
-      const written = messagesFor(answered.taskId)
-      const last = written[written.length - 1]
-      if (last) markDelivered([last.id])
+      markDelivered([answerMessageId])
       // ⛔ Only when the answer was taken by a live waiter. That agent has its reply and is working
       // again, so the label `askQuestion` put on goes back. A **parked** question has no waiter:
       // answering it leaves the task at `awaiting_human` on purpose, because nothing is running

@@ -25,7 +25,7 @@ import { answerQuestion, askQuestion, openQuestions, questionsForTask, voidQuest
 import { childrenOf as splitChildrenOf } from '../split.js'
 import { allAvailability } from '../resources.js'
 import { activityFor } from '../activity.js'
-import { closeIdleSessionsForRestart, continueTask, deliverToLiveSession, liveSessionsOfTask, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
+import { closeIdleSessionsForRestart, continueTask, deliverToLiveSession, liveSessionsOfTask, nudgeScheduler, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
 import { GRANT } from '../dirgrants.js'
 import { commandPromptFor, promptFor } from '../prompt.js'
 import { commitConversation, landConversation, pendingWorkFor, relandTask, resolveChecksOnTask, resolveCommitOnTask, resolveConflictOnTask, resolveRetryOnTask } from '../resolutions.js'
@@ -620,7 +620,7 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
         //    warm session so the next dispatch starts a fresh process instead of continuing warm.
         await closeIdleSessionsForRestart(p.id)
       } else {
-        deliverToLiveSession(p.id, id, command ? commandPromptFor(p.id, command.id, p.text) : p.text, true)
+        deliverToLiveSession(p.id, id, command ? commandPromptFor(p.id, command.id, p.text) : p.text, true, { drainQueued: true })
       }
       // ⛔ And a task that had stopped is started again — same task, same thread, a new run. Without
       // this the note reached a live process and produced nothing anybody could see: no run, no
@@ -646,7 +646,9 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       }),
     'task.resume': (p) => {
       voidQuestionsForTask(p.id, 'task resumed')
-      return resumeTask(p.id)
+      const resumed = resumeTask(p.id)
+      if (resumed.status === 'ready') nudgeScheduler()
+      return resumed
     },
     /**
      * A person overruling the 92% water mark on one task.
@@ -745,6 +747,7 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       let resumed = false
       if (before.status === 'paused_quota') {
         resumeTask(p.id)
+        nudgeScheduler()
         resumed = true
       }
       const applies =
