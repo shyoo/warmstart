@@ -970,6 +970,38 @@ export function permissionModeFor(
   return info.policy.headlessPermissionMode ?? undefined
 }
 
+/**
+ * Re-read identity and refresh quota immediately after a login session ends.
+ *
+ * A login finishing updates credentials, and on live-CLI adapters without a TUI `/usage` command
+ * (e.g. Codex `app-server`) probing also refreshes the on-disk model cache (`models_cache.json`).
+ * For TUI-refreshed adapters, queue an urgent probe on the poller instead of opening a PTY here.
+ */
+export async function refreshAfterLogin(
+  workerId: string,
+  _sessionId: string,
+  exitCode: number | null
+): Promise<void> {
+  const updated = await refreshIdentity(workerId, exitCode === 0)
+  if (updated.retiredAt || updated.identity?.loggedIn === false) return
+  const { hasDiskQuotaCache, probeWorker, requestUrgentProbe } = await import('./quota.js')
+  const adInfo = adapter(updated.adapterId).info
+  if (adInfo.usageRefresh) {
+    if (updated.enabled) requestUrgentProbe(workerId, 'login session completed')
+  } else if (hasDiskQuotaCache(updated.adapterId)) {
+    try {
+      await probeWorker(workerId)
+    } catch (err: unknown) {
+      log.warn(`could not probe quota after login on ${updated.label}:`, err)
+    }
+    try {
+      await refreshIdentity(workerId, false)
+    } catch (err: unknown) {
+      log.warn(`could not refresh identity after post-login probe on ${updated.label}:`, err)
+    }
+  }
+}
+
 export function spawnSession(opts: SpawnOptions): Session {
   const worker = requireWorker(opts.workerId)
   const purpose = opts.purpose ?? 'work'
@@ -1241,8 +1273,8 @@ export function spawnSession(opts: SpawnOptions): Session {
     // that had just finished signing in stayed permanently undispatchable.
     if (purpose === 'login') {
       stopReadinessWatch?.()
-      void refreshIdentity(opts.workerId).catch((err: unknown) => {
-        log.warn(`could not re-read identity after login session ${id.slice(0, 8)}:`, err)
+      void refreshAfterLogin(opts.workerId, id, exitCode).catch((err: unknown) => {
+        log.warn(`could not refresh account after login session ${id.slice(0, 8)}:`, err)
       })
     }
   }

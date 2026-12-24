@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   creditBalance,
+  extractRateLimits,
   formatPlan,
   lastRateLimits,
   openaiCompatible,
@@ -300,6 +301,19 @@ describe('the two levels, and why they are not interchangeable', () => {
       { id: '5h', label: 'GPT 5h', percent: 15, resetsAt: 1788338185 * 1000 },
       { id: '7d', label: 'GPT 7d', percent: 42, resetsAt: 1788924985 * 1000 }
     ])
+  })
+
+  it('extracts rateLimits directly or falls back to rateLimitsByLimitId.codex', () => {
+    const direct = {
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1798159389 },
+      secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: 1798746189 }
+    }
+    expect(extractRateLimits({ rateLimits: direct })).toEqual(direct)
+    expect(extractRateLimits({ rateLimits: null, rateLimitsByLimitId: { codex: direct } })).toEqual(direct)
+    expect(extractRateLimits({ rateLimitsByLimitId: { codex: direct } })).toEqual(direct)
+    expect(extractRateLimits({})).toBeNull()
+    expect(extractRateLimits(null)).toBeNull()
+    expect(extractRateLimits(undefined)).toBeNull()
   })
 })
 

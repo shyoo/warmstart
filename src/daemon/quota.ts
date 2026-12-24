@@ -1689,6 +1689,21 @@ export function mayRefreshUsage(workerId: string): boolean {
   return Boolean(adapter(w.adapterId).info.usageRefresh)
 }
 
+/**
+ * May `claimRefresh` refresh this worker's quota right now?
+ *
+ * Covers both TUI-refreshed adapters (`mayRefreshUsage`) and live CLI quota probes
+ * (`quotaProbe: 'cli'`, e.g. Codex `app-server`), which answer on demand without a PTY.
+ */
+export function canRefreshQuota(workerId: string): boolean {
+  if (mayRefreshUsage(workerId)) return true
+  const w = requireWorker(workerId)
+  if (w.retiredAt || !w.enabled) return false
+  if (w.identity?.loggedIn === false) return false
+  if (w.health?.subscriptionExpired === true) return false
+  return adapter(w.adapterId).info.capabilities.quotaProbe === 'cli'
+}
+
 interface RefreshAttempt {
   at: number
   inFlight: boolean
@@ -1749,7 +1764,7 @@ export async function refreshNow(
 
 /** ⛔ The whole of "may we, and is it worth it?", in one place, for both levels. */
 function claimRefresh(workerId: string, minGapMs: number): 'start' | 'in-flight' | 'too-soon' | 'no' {
-  if (!mayRefreshUsage(workerId)) return 'no'
+  if (!canRefreshQuota(workerId)) return 'no'
   const prior = refreshAttempts.get(workerId)
   if (prior?.inFlight) return 'in-flight'
   if (prior && Date.now() - prior.at < minGapMs) return 'too-soon'

@@ -229,19 +229,18 @@ const info: AdapterInfo = {
   login: { kind: 'cli', argv: ['login'] },
   verification: {
     level: 'measured',
-    asOf: '2026-09-22',
+    asOf: '2026-12-24',
     note:
-      'codex-cli 0.156.0 on Windows. Flag surface, CODEX_HOME and doctor JSON shape; the running CLI ' +
-      'refreshed models_cache.json on 2026-09-22, listing gpt-6-astra (priority 1), gpt-6-sol, and gpt-5.6-sol as visible models. ' +
-      'gpt-6-astra and gpt-6-sol verified working on a ChatGPT Plus account (low through ultra reasoning effort). Quota, the --json event ' +
-      'shapes and the stdin contract re-measured against 0.151.0 on 2026-08-29: exec reads its ' +
-      'prompt from stdin to EOF and blocks until the pipe closes, and turn.completed is both the ' +
-      'usage record and the terminal one. `-c model_reasoning_effort=<level>` re-measured 2026-09-15 ' +
-      'against a signed-in ChatGPT account, on a fresh exec and on exec resume: both echoed the level ' +
-      'back in the rollout turn_context, and an unsupported level failed the turn with the API’s ' +
-      'own enum error rather than being silently dropped. codex-cli 0.162.1 (2026-10-10) lists ' +
-      'gpt-6.1-sol at priority 1 in `codex debug models`, and on 2026-10-28 gpt-6.1-terra at ' +
-      'priority 3; neither has been driven through a turn.'
+      'codex-cli 0.180.0 on Windows. `codex doctor --json`, `codex app-server` (`account/rateLimits/read` ' +
+      'with unchanged `rateLimits`/`rateLimitsByLimitId.codex` schema), `codex exec --help`, and ' +
+      '`codex exec resume --help` verified on a ChatGPT Plus account (`--effort` now exists and `-c` is ' +
+      'marked deprecated; `plan()` still uses `-c model_reasoning_effort=...`). `codex debug models` on ' +
+      '0.180.0 lists `gpt-6.3-astra` (priority 1, including `persistent` effort), `gpt-6.2-astra` (2), ' +
+      'and `gpt-6.2-sol` (3) ahead of `gpt-6.1-terra`/`gpt-6.1-sol`; none of the 0.180.0 additions or ' +
+      '0.162.1 additions have been driven through a turn yet. Prior measurements: flag surface, CODEX_HOME ' +
+      'and doctor JSON (0.156.0, 2026-09-22); `gpt-6-astra`/`gpt-6-sol` live turns; quota, `--json` ' +
+      'events and stdin EOF contract (0.151.0, 2026-08-29); `-c model_reasoning_effort=<level>` echoed ' +
+      'in rollout turn_context (2026-09-15).'
   }
 }
 
@@ -848,14 +847,15 @@ export function readCodexAvailableModels(
       .map((m) => m.slug as string)
     if (slugs.length === 0) return null
 
-    // ⛔ A paid plan (Plus, Pro, Team, Enterprise, Business) offers Sol and Astra.
-    // If models_cache.json lacks 'gpt-6-sol' while the subscription is paid, the cache
+    // ⛔ A paid plan (Plus, Pro, Team, Enterprise, Business) offers Sol, Astra, or Terra models.
+    // If models_cache.json lacks any paid-tier model while the subscription is paid, the cache
     // on disk is stale from a prior Free period. Returning null treats available models
     // as unknown (unconstrained) until the CLI or next probe refreshes the cache.
     const isPaid = Boolean(
       subscriptionType && !/free/i.test(subscriptionType) && subscriptionType !== 'API Key'
     )
-    if (isPaid && !slugs.includes('gpt-6-sol')) {
+    const hasPaidTierModel = slugs.some((s) => /^(?:gpt-6(?:\.\d+)?-(?:sol|astra|terra)|gpt-7)/i.test(s))
+    if (isPaid && !hasPaidTierModel) {
       return null
     }
 
@@ -974,6 +974,17 @@ export function readCodexAuthIdentity(isolationRoot: string): {
   }
 }
 
+/** Extract the `rateLimits` payload from a `codex app-server` `account/rateLimits/read` result. */
+export function extractRateLimits(
+  result: Record<string, unknown> | null | undefined
+): CodexRateLimits | null {
+  if (!result) return null
+  const direct = asRecord(result.rateLimits)
+  if (direct) return direct
+  const byLimitId = asRecord(result.rateLimitsByLimitId)
+  return asRecord(byLimitId?.codex) ?? null
+}
+
 async function readAccountRateLimits(isolationRoot: string): Promise<CodexRateLimits | null> {
   await refreshTokensIfExpired(isolationRoot)
   const resolved = which(info.command)
@@ -1042,9 +1053,13 @@ async function readAccountRateLimits(isolationRoot: string): Promise<CodexRateLi
             )
           }
         } else if (msg.id === 2) {
+          if (msg.error !== undefined) {
+            log.debug('codex app-server account/rateLimits/read error:', msg.error)
+            finish(null)
+            return
+          }
           const result = asRecord(msg.result)
-          const limits = asRecord(result?.rateLimits) as CodexRateLimits | undefined
-          finish(limits ?? null)
+          finish(extractRateLimits(result))
         }
       }
     })

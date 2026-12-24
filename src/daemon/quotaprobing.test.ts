@@ -983,3 +983,176 @@ describe('automatic usage warm-up', () => {
     expect(quota.autoWarmupRefusal(worker)).toContain('declares no warm-up')
   })
 })
+
+describe('live CLI quota probes, post-login refresh, and re-enable probing', () => {
+  beforeEach(() => {
+    quota.forgetRefreshAttempts()
+    quota.clearUrgentProbes()
+  })
+
+  it('distinguishes canRefreshQuota from mayRefreshUsage for live CLI adapters', () => {
+    const codex = seedWorker('codex-cli', 'openai-compatible')
+    expect(quota.mayRefreshUsage(codex)).toBe(false)
+    expect(quota.canRefreshQuota(codex)).toBe(false) // disabled
+
+    enable(codex)
+    expect(quota.mayRefreshUsage(codex)).toBe(false)
+    expect(quota.canRefreshQuota(codex)).toBe(true)
+
+    // Non-expired suspect remains refreshable so quarantine can lift on real windows.
+    db.db()
+      .prepare('update workers set health_json = ? where id = ?')
+      .run(JSON.stringify({ state: 'suspect', reason: 'transient failure' }), codex)
+    expect(quota.canRefreshQuota(codex)).toBe(true)
+
+    // Expired subscription and signed-out accounts stay excluded.
+    db.db()
+      .prepare('update workers set health_json = ? where id = ?')
+      .run(JSON.stringify({ state: 'suspect', reason: 'expired', subscriptionExpired: true }), codex)
+    expect(quota.canRefreshQuota(codex)).toBe(false)
+
+    db.db()
+      .prepare('update workers set health_json = null, identity_json = ? where id = ?')
+      .run(JSON.stringify({ loggedIn: false, checkedAt: Date.now() }), codex)
+    expect(quota.canRefreshQuota(codex)).toBe(false)
+
+    const local = seedWorker('local', 'local-llm')
+    enable(local)
+    expect(quota.canRefreshQuota(local)).toBe(false)
+  })
+
+  it('lets ensureFreshQuota probe a suspect Codex worker and lift quarantine via published windows', async () => {
+    const { openaiCompatible } = await import('./adapters/openai-compatible.js')
+    const codex = seedWorker('suspect-codex', 'openai-compatible')
+    enable(codex)
+    db.db()
+      .prepare('update workers set health_json = ? where id = ?')
+      .run(JSON.stringify({ state: 'suspect', reason: 'dead run' }), codex)
+
+    const origProbeQuota = openaiCompatible.probeQuota
+    const origProbeSpend = openaiCompatible.probeSpend
+    let quotaCalls = 0
+    openaiCompatible.probeQuota = async () => {
+      quotaCalls += 1
+      return {
+        windows: [{ id: '5h', label: 'GPT 5h', percent: 0, resetsAt: Date.now() + 3600_000 }],
+        sampledAt: Date.now(),
+        source: 'cli'
+      }
+    }
+    openaiCompatible.probeSpend = async () => ({
+      meters: [],
+      sampledAt: Date.now(),
+      source: 'unknown'
+    })
+
+    try {
+      expect(quota.ensureFreshQuota(codex)).toBe(true)
+      // Wait for the fire-and-forget refresh promise to settle.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(quotaCalls).toBe(1)
+      expect(workers.requireWorker(codex).health).toBeNull()
+      expect(quota.lastQuotaReading(codex)?.windows[0]?.label).toBe('GPT 5h')
+    } finally {
+      openaiCompatible.probeQuota = origProbeQuota
+      openaiCompatible.probeSpend = origProbeSpend
+    }
+  })
+
+  it('refreshAfterLogin probes quota and re-reads identity on Codex, skips when signed out, and queues urgent probe on TUI adapters', async () => {
+    const { openaiCompatible } = await import('./adapters/openai-compatible.js')
+    const { claudeCode } = await import('./adapters/claude-code.js')
+    const { refreshAfterLogin } = await import('./sessions.js')
+
+    const codex = seedWorker('login-codex', 'openai-compatible')
+    const signedOutCodex = seedWorker('signed-out-codex', 'openai-compatible')
+    const claude = seedWorker('login-claude', 'claude-code')
+    enable(claude)
+
+    const origCodexIdentity = openaiCompatible.probeIdentity
+    const origCodexQuota = openaiCompatible.probeQuota
+    const origCodexSpend = openaiCompatible.probeSpend
+    const origClaudeIdentity = claudeCode.probeIdentity
+
+    const order: string[] = []
+    let codexQuotaCalls = 0
+    let codexIdentCalls = 0
+
+    openaiCompatible.probeIdentity = async (root) => {
+      order.push('identity')
+      codexIdentCalls += 1
+      if (root === workers.requireWorker(signedOutCodex).isolationRoot) {
+        return { loggedIn: false, raw: '{}' }
+      }
+      return {
+        loggedIn: true,
+        account: 'u@example.com',
+        subscriptionType: 'Plus',
+        ...(codexIdentCalls >= 2 ? { availableModels: ['gpt-6.1-sol'] } : {}),
+        raw: '{}'
+      }
+    }
+    openaiCompatible.probeQuota = async () => {
+      order.push('quota')
+      codexQuotaCalls += 1
+      return {
+        windows: [{ id: '5h', label: 'GPT 5h', percent: 3, resetsAt: Date.now() + 3600_000 }],
+        sampledAt: Date.now(),
+        source: 'cli'
+      }
+    }
+    openaiCompatible.probeSpend = async () => ({
+      meters: [],
+      sampledAt: Date.now(),
+      source: 'unknown'
+    })
+    claudeCode.probeIdentity = async () => ({ loggedIn: true, raw: '{}' })
+
+    const heard: string[] = []
+    events.setEventSink((e) => {
+      if (e.type === 'quota.changed') heard.push(e.quota.workerId)
+    })
+
+    try {
+      await refreshAfterLogin(codex, 's1', 0)
+      expect(order).toEqual(['identity', 'quota', 'identity'])
+      expect(codexQuotaCalls).toBe(1)
+      expect(heard).toContain(codex)
+      expect(quota.lastQuotaReading(codex)?.windows[0]?.percent).toBe(3)
+      expect(workers.requireWorker(codex).identity?.availableModels).toEqual(['gpt-6.1-sol'])
+
+      // Signed-out worker must not probe quota.
+      await refreshAfterLogin(signedOutCodex, 's2', 0)
+      expect(codexQuotaCalls).toBe(1)
+
+      // TUI-refreshed adapter queues an urgent probe instead of spawning a PTY here.
+      await refreshAfterLogin(claude, 's3', 0)
+      expect(quota.pendingUrgentProbes().has(claude)).toBe(true)
+    } finally {
+      events.setEventSink(() => {})
+      openaiCompatible.probeIdentity = origCodexIdentity
+      openaiCompatible.probeQuota = origCodexQuota
+      openaiCompatible.probeSpend = origCodexSpend
+      claudeCode.probeIdentity = origClaudeIdentity
+    }
+  })
+
+  it('queues an urgent probe when worker.update enables a disabled worker', async () => {
+    const api = await import('./api.js')
+    const rpc = api.buildApi({ version: 'test', startedAt: Date.now(), port: 0 })
+    const codex = seedWorker('enable-codex', 'openai-compatible')
+
+    await rpc['worker.update']({ id: codex, maxConcurrent: 2 })
+    expect(quota.pendingUrgentProbes().has(codex)).toBe(false)
+
+    await rpc['worker.update']({ id: codex, enabled: true })
+    expect(quota.pendingUrgentProbes().has(codex)).toBe(true)
+
+    quota.clearUrgentProbes()
+    // Updating an already-enabled worker or disabling it does not queue a probe.
+    await rpc['worker.update']({ id: codex, maxConcurrent: 3 })
+    expect(quota.pendingUrgentProbes().has(codex)).toBe(false)
+    await rpc['worker.update']({ id: codex, enabled: false })
+    expect(quota.pendingUrgentProbes().has(codex)).toBe(false)
+  })
+})

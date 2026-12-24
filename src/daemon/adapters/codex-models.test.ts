@@ -61,5 +61,17 @@ describe('readCodexAvailableModels', () => {
     ])
     expect(readCodexAvailableModels(plusRoot, 'Plus')).toEqual(['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'])
     expect(readCodexAvailableModels(plusRoot, 'Pro')).toEqual(['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'])
+
+    // Plus/Pro plan with newer cache lacking legacy gpt-6-sol still passes via gpt-6.1-sol / gpt-6.1-terra / gpt-7*
+    const newerPlusRoot = cache([
+      { slug: 'gpt-6.1-sol', visibility: 'list' },
+      { slug: 'gpt-6.1-terra', visibility: 'list' },
+      { slug: 'gpt-6-luna', visibility: 'list' }
+    ])
+    expect(readCodexAvailableModels(newerPlusRoot, 'Plus')).toEqual([
+      'gpt-6.1-sol',
+      'gpt-6.1-terra',
+      'gpt-6-luna'
+    ])
   })
 })

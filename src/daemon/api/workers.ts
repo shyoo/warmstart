@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs'
 import { adapter, adapters } from '../adapters/index.js'
 import { createWorker, knownModelIds, listWorkers, creditsDiscrepancy, noteCreditsDiscrepancyReported, setWorkerCreditsIntent, refreshIdentity, reorderWorkers, requireWorker, retireWorker, updateWorker } from '../workers.js'
 import { accountUnavailability } from '../eligibility.js'
-import { lastQuota, lastQuotaReading, probeWorker, refreshNow } from '../quota.js'
+import { lastQuota, lastQuotaReading, probeWorker, refreshNow, requestUrgentProbe } from '../quota.js'
 import { checkAccount, probeAsksVendor } from '../accountcheck.js'
 import { emit } from '../events.js'
 import { attachTerminal, backscroll, closeSession, listSessions, resizeSession, sessionsForWorker, sessionsAndWarmConversationsForWorker, spawnSession, streamLog, writeSession } from '../sessions.js'
@@ -167,7 +167,11 @@ export function apiWorkers(ctx: ApiContext): Pick<Api, WorkerMethod> {
           ? { summarisingModel: current.summarisingModel }
           : {})
       })
-      return updateWorker(id, patch)
+      const updated = updateWorker(id, patch)
+      if (!current.enabled && updated.enabled && !updated.retiredAt) {
+        requestUrgentProbe(updated.id, 'worker was enabled')
+      }
+      return updated
     },
     'worker.setCreditsIntent': (p) => setWorkerCreditsIntent(p.id, p.asked),
     'worker.reorder': (p) => reorderWorkers(p.ids),
