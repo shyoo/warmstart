@@ -14,8 +14,7 @@ import { isLocalModelId, localModelLabel } from '@shared/localmodel'
 import { errorMessage } from '@shared/errors.js'
 import { rpc, type FleetEntry } from '../lib/daemon'
 import { effortLabel, modelLabel } from '../lib/modelname'
-import { seedEffort } from '../lib/modeltable'
-import { Pill } from './Pill'
+import { ModelEffortPicker } from './ModelEffortPicker'
 
 /**
  * Fleet-wide capability tiers for Auto Model routing and delegation (t1322).
@@ -40,16 +39,14 @@ export function AutoModelSettings({
 }): React.JSX.Element {
   const [storedTiers, setStoredTiers] = useState<AutoModelTier[] | null>(null)
   const [options, setOptions] = useState<ModelOptions[]>([])
-  const [drafts, setDrafts] = useState<Record<string, { model: string; effort: string | null }>>({})
   const [newTierName, setNewTierName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     try {
-      const [settings, baseOpts] = await Promise.all([rpc('settings.get'), rpc('model.options')])
+      const settings = await rpc('settings.get')
       setStoredTiers(settings.autoModelTiers ?? null)
-      setOptions(baseOpts)
     } catch (err) {
       setError(errorMessage(err))
     }
@@ -58,6 +55,13 @@ export function AutoModelSettings({
   useEffect(() => {
     void load()
   }, [load])
+
+  const catalogKey = JSON.stringify(fleet.map((e) => [e.worker.id, e.worker.orchestratorPresets, e.worker.identity?.discoveredModels, e.worker.identity?.availableModels]))
+  useEffect(() => {
+    let active = true
+    void rpc('model.options').then((value) => { if (active) setOptions(value) }).catch(() => {})
+    return () => { active = false }
+  }, [catalogKey])
 
   const tiers = useMemo<AutoModelTier[]>(
     () => storedTiers ?? tiersFromWorkers(fleet.map((f) => f.worker)),
@@ -91,26 +95,6 @@ export function AutoModelSettings({
     return `${base} ${effortLabel(entry.effort) ?? entry.effort}`
   }
 
-  const levelsFor = useCallback(
-    (modelId: string): string[] => catalog.find((m) => m.id === modelId)?.effortLevels ?? [],
-    [catalog]
-  )
-
-  const draftFor = (tierTag: string): { model: string; effort: string | null } => {
-    const key = tagKey(tierTag)
-    const existing = drafts[key]
-    if (existing && catalog.some((m) => m.id === existing.model)) return existing
-    const firstModel = catalog[0]?.id ?? ''
-    const levels = levelsFor(firstModel)
-    const hintEffort =
-      key === 'high' && levels.includes('high')
-        ? 'high'
-        : key === 'low' && levels.includes('low')
-          ? 'low'
-          : seedEffort(levels, null)
-    return { model: firstModel, effort: hintEffort }
-  }
-
   const saveTiers = async (next: AutoModelTier[]): Promise<void> => {
     setBusy(true)
     setError(null)
@@ -125,8 +109,7 @@ export function AutoModelSettings({
     }
   }
 
-  const addEntry = (tierTag: string): void => {
-    const draft = draftFor(tierTag)
+  const addEntry = (tierTag: string, draft: AutoModelTierEntry): void => {
     if (!draft.model) return
     const key = tagKey(tierTag)
     const next = tiers.map((tier) => {
@@ -189,11 +172,6 @@ export function AutoModelSettings({
           tiers.map((tier) => {
             const heading = tierHeading(tier.tag)
             const slug = tierSlug(tier.tag)
-            const draft = draftFor(tier.tag)
-            const draftLevels = levelsFor(draft.model)
-            const alreadyInTier = Boolean(
-              draft.model && tier.entries.some((e) => samePair(e, draft))
-            )
             return (
               <section
                 key={tagKey(tier.tag)}
@@ -251,77 +229,10 @@ export function AutoModelSettings({
                     </>
                   )}
                   {catalog.length > 0 && (
-                    <Pill
-                      label="+ Add model"
-                      ariaLabel={`Add model to ${heading}`}
-                      disabled={busy}
-                      className="auto-model-add-pill"
-                      menuClassName="auto-model-add-menu"
-                      menu={(close) => (
-                        <form
-                          className="auto-model-tier-add"
-                          aria-label={`Add model to ${heading}`}
-                          onSubmit={(e) => {
-                            e.preventDefault()
-                            if (busy || !draft.model || alreadyInTier) return
-                            addEntry(tier.tag)
-                            close()
-                          }}
-                        >
-                          <select
-                            className="worker-models-select"
-                            value={draft.model}
-                            disabled={busy}
-                            aria-label={`Model to add to ${heading}`}
-                            onChange={(e) => {
-                              const nextModel = e.target.value
-                              const nextLevels = levelsFor(nextModel)
-                              setDrafts((prev) => ({
-                                ...prev,
-                                [tagKey(tier.tag)]: {
-                                  model: nextModel,
-                                  effort: seedEffort(nextLevels, draft.effort)
-                                }
-                              }))
-                            }}
-                          >
-                            {catalog.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {nameOf(m.id)}
-                              </option>
-                            ))}
-                          </select>
-                          {draftLevels.length > 0 && (
-                            <select
-                              className="worker-models-select"
-                              value={draft.effort ?? ''}
-                              disabled={busy}
-                              aria-label={`Effort to add to ${heading}`}
-                              onChange={(e) =>
-                                setDrafts((prev) => ({
-                                  ...prev,
-                                  [tagKey(tier.tag)]: { ...draft, effort: e.target.value }
-                                }))
-                              }
-                            >
-                              {draftLevels.map((lvl) => (
-                                <option key={lvl} value={lvl}>
-                                  {effortLabel(lvl) ?? lvl}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                          <button
-                            type="submit"
-                            className="btn"
-                            disabled={busy || !draft.model || alreadyInTier}
-                            aria-label={`Confirm model for ${heading}`}
-                            title={alreadyInTier ? 'Already in this tier' : `Add to ${heading}`}
-                          >
-                            + Add model
-                          </button>
-                        </form>
-                      )}
+                    <ModelEffortPicker label="+ Add model" ariaLabel={`Add model to ${heading}`}
+                      value="" disabled={busy} defaultEffort={false}
+                      options={catalog.map((m) => ({ value: m.id, label: nameOf(m.id), effortLevels: m.effortLevels }))}
+                      onChange={(model, effort) => addEntry(tier.tag, { model, effort })}
                     />
                   )}
                 </div>

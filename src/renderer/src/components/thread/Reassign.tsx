@@ -1,3 +1,4 @@
+import { ModelEffortMenu, type ModelEffortOption } from '../ModelEffortPicker'
 /**
  * The worker / model / effort a task's next run asks for, chosen from pills under the composer.
  *
@@ -242,10 +243,12 @@ export interface ReassignChoice {
   apply: () => Promise<void>
   workerOptions: PillOption[]
   modelOptions: PillOption[]
-  concreteModelOptions: PillOption[]
+  concreteModelOptions: ModelEffortOption[]
   fleetModelOptions: FleetModelChoice[]
   inheritedModelLabel: string
+  inheritedEfforts?: string[]
   effortOptions: PillOption[]
+  modelEfforts?: Record<string, string[]>
   workerLabel: string
   modelLabel: string
   effortLabel: string
@@ -500,9 +503,14 @@ export function useReassignChoice(
       // ⚠️ The label is written for a person; the value stays the id the CLI and cost model use.
       ...concreteModelOptions
     ],
-    concreteModelOptions,
+    concreteModelOptions: concreteModelOptions.map((o) => ({ ...o, effortLevels: canSetEffort ? offeredModels.find((m) => m.id === o.value)?.effortLevels : [] })),
     fleetModelOptions,
+    modelEfforts: Object.fromEntries(fleet.flatMap(({ worker: w }) => {
+      const catalog = options.find((o) => o.workerId === w.id) ?? options.find((o) => o.adapterId === w.adapterId && !o.workerId)
+      return (catalog?.models ?? []).map((m) => [`${w.id}:${m.id}`, catalog?.selectableEffort ? m.effortLevels : []])
+    })),
     inheritedModelLabel: inheritedLabel,
+    inheritedEfforts: canSetEffort ? offeredModels.find((m) => m.id === inheritedModel)?.effortLevels : [],
     effortOptions: offeredEfforts.length
       ? [
           { value: '', label: defaultEffort },
@@ -652,89 +660,27 @@ export function ReassignModelMenu({
         </div>
       )}
 
-      {choice.workerId && (
-        <>
-          <div className="reassign-model-section-title">Account default</div>
-          <button
-            type="button"
-            role="option"
-            aria-selected={!choice.model || choice.model === '__inherit__'}
-            className={`pill-option${!choice.model || choice.model === '__inherit__' ? ' pill-option--on' : ''}`}
-            onClick={() => {
-              choice.setModel('')
-              close()
-            }}
-          >
-            <span className="pill-option-text">
-              <span className="pill-option-label">
-                {choice.inheritedModelLabel ? `Account default (${choice.inheritedModelLabel})` : 'CLI default model'}
-              </span>
-            </span>
-            {(!choice.model || choice.model === '__inherit__') && (
-              <span className="pill-option-check" aria-hidden="true">
-                ✓
-              </span>
-            )}
-          </button>
-        </>
-      )}
-
-      {(choice.workerId ? choice.concreteModelOptions.length > 0 : choice.fleetModelOptions.length > 0) && (
-        <div className="reassign-model-section-title">Models</div>
-      )}
-
-      {choice.workerId
-        ? choice.concreteModelOptions.map((opt) => {
-            const on = choice.model === opt.value
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="option"
-                aria-selected={on}
-                disabled={opt.disabled}
-                className={`pill-option${on ? ' pill-option--on' : ''}`}
-                onClick={() => {
-                  choice.setModel(opt.value)
-                  close()
-                }}
-              >
-                <span className="pill-option-text">
-                  <span className="pill-option-label">{opt.label}</span>
-                  {opt.hint && <span className="pill-option-hint">{opt.hint}</span>}
-                </span>
-                {on && (
-                  <span className="pill-option-check" aria-hidden="true">
-                    ✓
-                  </span>
-                )}
-              </button>
-            )
-          })
-        : choice.fleetModelOptions.map((opt) => (
-            <button
-              key={`${opt.workerId}:${opt.modelId}`}
-              type="button"
-              role="option"
-              aria-selected={false}
-              className="pill-option"
-              onClick={() => {
-                choice.pickWorkerModel(opt.workerId, opt.modelId)
-                close()
-              }}
-            >
-              <span className="pill-option-text">
-                <span className="pill-option-label">{opt.label}</span>
-                <span className="pill-option-hint">{opt.workerLabel}</span>
-              </span>
-            </button>
-          ))}
+      <ModelEffortMenu ariaLabel="Models" value={choice.workerId ? choice.model : ''} effort={choice.effort}
+        options={choice.workerId ? [
+          { value: '', label: choice.inheritedModelLabel ? `Account default (${choice.inheritedModelLabel})` : 'CLI default model', effortLevels: choice.inheritedEfforts },
+          ...choice.concreteModelOptions
+        ] : choice.fleetModelOptions.map((opt) => ({
+          value: JSON.stringify([opt.workerId, opt.modelId]), label: opt.label, hint: opt.workerLabel,
+          effortLevels: choice.modelEfforts?.[`${opt.workerId}:${opt.modelId}`] ?? []
+        }))}
+        onPick={(value, effort) => {
+          if (choice.workerId) choice.setModel(value)
+          else { const [worker, model] = JSON.parse(value) as [string, string]; choice.pickWorkerModel(worker, model) }
+          choice.setEffort(effort ?? '')
+          close()
+        }}
+      />
     </div>
   )
 }
 
 /**
- * The three pills under the composer. Clicking one opens its list; a pick that differs from the
+ * The worker and combined model/effort pills under the composer. Clicking one opens its list; a pick that differs from the
  * task's pin highlights the row and turns Send into Reassign.
  *
  * ⚠️ Read-only while a run is live: the pin only decides the *next* dispatch, and a Reassign button
@@ -775,27 +721,14 @@ export function AssignPills({
         />
         <Pill
           className={cls}
-          menuClassName="pill-menu--model"
-          label={choice.modelLabel}
+          menuClassName="model-effort-popover"
+          label={`${choice.modelLabel}${choice.effort || choice.currentEffort ? ` · ${choice.effortLabel}` : ''}`}
           ariaLabel="Reassign model"
           title={hint}
           muted={!choice.model || choice.model.startsWith('__auto__')}
           disabled={disabled}
           menu={(close) => <ReassignModelMenu choice={choice} close={close} />}
         />
-        {(choice.effortOptions.length > 0 || choice.currentEffort || Boolean(choice.effort)) && (
-          <PillSelect
-            className={cls}
-            label={choice.effortLabel}
-            value={choice.effort}
-            options={choice.effortOptions}
-            onChange={choice.setEffort}
-            ariaLabel="Reassign effort"
-            title={choice.effortOptions.length > 0 ? hint : 'Pick a worker first — the effort list is that account’s'}
-            muted={!choice.effort}
-            disabled={disabled || choice.effortOptions.length === 0}
-          />
-        )}
         {choice.changed && !disabled && (
           <button type="button" className="compose-assign-reset" onClick={choice.reset}>
             undo

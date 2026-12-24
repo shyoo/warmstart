@@ -2,7 +2,7 @@ import { attachmentDirs } from '../attachments.js'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AdapterDetection, AdapterInfo, QuotaSnapshot, SpendSnapshot } from '@shared/protocol.js'
+import type { AdapterDetection, AdapterInfo, DiscoveredModel, QuotaSnapshot, SpendSnapshot } from '@shared/protocol.js'
 import type {
   AgentAdapter,
   IdentityProbe,
@@ -866,6 +866,35 @@ export function readCodexAvailableModels(
   }
 }
 
+/** Read only picker metadata, never the instructions also carried in the vendor cache. */
+export function parseCodexModels(raw: string): DiscoveredModel[] {
+  const data = JSON.parse(raw) as { models?: unknown }
+  if (!data || !Array.isArray(data.models)) return []
+  const found = new Map<string, DiscoveredModel>()
+  for (const entry of data.models) {
+    const m = asRecord(entry)
+    if (!m || m.visibility !== 'list' || typeof m.slug !== 'string' || !/^[a-zA-Z0-9][\w.:-]*$/.test(m.slug)) continue
+    const levels = Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : []
+    const efforts = levels.map((level) => asRecord(level)?.effort)
+      .filter((level): level is string => typeof level === 'string' && /^[a-z][a-z0-9_-]*$/.test(level))
+    found.set(m.slug, {
+      id: m.slug,
+      label: typeof m.display_name === 'string' ? m.display_name : null,
+      effortLevels: [...new Set(efforts)]
+    })
+  }
+  return [...found.values()]
+}
+
+export function readCodexDiscoveredModels(isolationRoot: string): DiscoveredModel[] | null {
+  try {
+    const models = parseCodexModels(readFileSync(join(isolationRoot, 'models_cache.json'), 'utf8'))
+    return models.length ? models : null
+  } catch {
+    return null
+  }
+}
+
 export interface CodexAuthFile {
   auth_mode?: string
   OPENAI_API_KEY?: string
@@ -1372,10 +1401,33 @@ export const openaiCompatible: AgentAdapter = {
     }
 
     if (authIdent) {
+      const cachedAvailable = readCodexAvailableModels(isolationRoot, authIdent.subscriptionType)
+      let discoveredModels = cachedAvailable ? readCodexDiscoveredModels(isolationRoot) : null
+      let discoveredAt: number | null = null
+      try {
+        if (discoveredModels) discoveredAt = statSync(join(isolationRoot, 'models_cache.json')).mtimeMs
+      } catch { discoveredModels = null /* Cache was replaced between reads. */ }
+      // Metadata-only command: no model turn. Older/offline CLIs retain their last cache.
+      if (resolved && authIdent.loggedIn) {
+        try {
+          const command = launchArgs(resolved, ['debug', 'models'])
+          const { stdout } = await run(command.command, command.args, {
+            timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
+            env: envFor(isolationRoot), windowsHide: true
+          })
+          const models = parseCodexModels(stdout)
+          if (models.length) {
+            discoveredModels = models
+            discoveredAt = Date.now()
+          }
+        } catch (err) {
+          log.debug('codex model discovery unavailable; using cache:', err)
+        }
+      }
       const availableModels = readCodexAvailableModels(isolationRoot, authIdent.subscriptionType)
       return {
         loggedIn: authIdent.loggedIn,
-        ...(availableModels ? { availableModels } : {}),
+        ...(discoveredModels ? { discoveredModels, discoveredAt, availableModels: discoveredModels.map((m) => m.id) } : availableModels ? { availableModels } : {}),
         ...(authIdent.account ? { account: authIdent.account } : {}),
         ...(authIdent.subscriptionType ? { subscriptionType: authIdent.subscriptionType } : {}),
         billing: authIdent.billing ?? null,

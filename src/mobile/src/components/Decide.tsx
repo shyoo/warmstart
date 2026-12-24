@@ -1,3 +1,4 @@
+import { ModelEffortPicker } from '../../../renderer/src/components/ModelEffortPicker'
 import { useEffect, useState } from 'react'
 import type { ModelOptions, RpcResult } from '@shared/protocol'
 import { FINISH_LABELS, resolveModelChoice, type FinishPolicy, type PendingWork, type Task } from '@shared/tasks'
@@ -55,17 +56,10 @@ export function Decide({
   if (decisions.length === 0) return null
 
   const entry = fleet.find((e) => e.worker.id === workerId) ?? null
-  const adapter = modelOptions.find((o) => o.adapterId === entry?.worker.adapterId)
+  const adapter = modelOptions.find((o) => o.workerId === entry?.worker.id) ?? modelOptions.find((o) => o.adapterId === entry?.worker.adapterId && !o.workerId)
   const offeredModels = adapter?.models ?? []
   const canSetEffort = adapter?.selectableEffort ?? false
   const inherited = resolveModelChoice(null, entry?.worker ?? null, canSetEffort, entry?.quota).model
-  // ⚠️ Same fix as the desktop card's: Automatic and worker-default both mean "no pin chosen yet",
-  // so effort levels are read off the model that would actually run, not the literal selection.
-  const effectiveModelForEffort = model && model !== '__auto__' ? model : inherited
-  const offeredEfforts = canSetEffort
-    ? (offeredModels.find((m) => m.id === effectiveModelForEffort)?.effortLevels ?? [])
-    : []
-
   /** A task nothing is currently moving: reassigning one has to dispatch it as well. */
   const resting =
     task.status === 'awaiting_human' ||
@@ -198,35 +192,18 @@ export function Decide({
               ))}
             </select>
           </label>
-          <label className="m-field">
-            <span>Model</span>
-            <select className="m-input" value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-              <option value="">
-                {inherited
-                  ? `Worker default — ${offeredModels.find((m) => m.id === inherited)?.label ?? inherited}`
-                  : 'Worker default'}
-              </option>
-              <option value="__auto__">Automatic — pick per run</option>
-              {offeredModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label ?? m.id}
-                </option>
-              ))}
-            </select>
-          </label>
-          {offeredEfforts.length > 0 && (
-            <label className="m-field">
-              <span>Effort</span>
-              <select className="m-input" value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
-                <option value="">Automatic</option>
-                {offeredEfforts.map((level) => (
-                  <option key={level} value={level}>
-                    {level}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+          <div className="m-field">
+            <span>Model and effort</span>
+            <ModelEffortPicker ariaLabel="Model and effort" value={model} effort={effort} disabled={busy}
+              options={[
+                { value: '', label: inherited ? `Worker default — ${offeredModels.find((m) => m.id === inherited)?.label ?? inherited}` : 'Worker default',
+                  effortLevels: canSetEffort ? offeredModels.find((m) => m.id === inherited)?.effortLevels : [] },
+                { value: '__auto__', label: 'Automatic — pick per run' },
+                ...offeredModels.map((m) => ({ value: m.id, label: m.label ?? m.id, effortLevels: canSetEffort ? m.effortLevels : [] }))
+              ]}
+              onChange={(model, effort) => { setModel(model); setEffort(effort ?? '') }}
+            />
+          </div>
           <button className="m-btn" disabled={busy} onClick={() => press('reassign')}>
             {reassignLabel}
           </button>

@@ -149,6 +149,7 @@ describe('what the daemon does with a discovered model', () => {
 
   afterAll(() => {
     costModel(CM).setDiscovered([])
+    costModel('openai.codex.2026-08').setDiscovered([])
     db.closeDb()
     try {
       rmSync(dir, { recursive: true, force: true })
@@ -208,5 +209,27 @@ describe('what the daemon does with a discovered model', () => {
     worker({ discoveredModels: null })
     workers.syncDiscoveredModels()
     expect(workers.knownModelIds('antigravity-cli')).not.toContain('gemini-4-neon')
+  })
+
+  it('offers new Codex models with CLI efforts and unknown pricing, scoped to the reporting account', async () => {
+    const id = 'aaaaaaaa-0000-4000-8000-000000001591'
+    const models = [
+      { id: 'gpt-6.4-nova', label: 'GPT-6.4-Nova', effortLevels: ['low', 'medium', 'high', 'persistent'] },
+      { id: 'gpt-6.4-sol', label: null, effortLevels: ['low', 'medium', 'high'] }
+    ]
+    db.db().prepare(`insert into workers (id, label, adapter_id, isolation_root, enabled,
+      human_occupied, max_concurrent, role, identity_json, created_at) values (?,?,?,?,1,0,1,'worker',?,?)`)
+      .run(id, 'Codex discovery', 'openai-compatible', dir,
+        JSON.stringify({ loggedIn: true, discoveredModels: models, discoveredAt: Date.now(), availableModels: models.map((m) => m.id) }), Date.now())
+    workers.syncDiscoveredModels()
+    const opts = await api.apiWorkers({ version: '0', startedAt: Date.now(), port: 0 })['model.options']()
+    const mine = opts.find((o) => o.workerId === id)
+    expect(mine?.models.map((m) => m.id).sort()).toEqual(models.map((m) => m.id).sort())
+    expect(mine?.models.find((m) => m.id === 'gpt-6.4-nova')?.effortLevels).toContain('persistent')
+    expect(() => support.checkWorkerDefaults('openai-compatible', { defaultModel: 'gpt-6.4-sol', defaultEffort: 'high' })).not.toThrow()
+    expect(costModel('openai.codex.2026-08').modelSpec('gpt-6.4-nova')).toMatchObject({ input_per_mtok: null, output_per_mtok: null, context_window: null })
+    db.db().prepare('delete from workers where id = ?').run(id)
+    workers.syncDiscoveredModels()
+    expect(workers.knownModelIds('openai-compatible')).not.toContain('gpt-6.4-nova')
   })
 })

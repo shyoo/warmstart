@@ -138,8 +138,7 @@ measurement behind it, in [`docs/architecture.md`](docs/architecture.md) §4. Th
 
 ## Things that will bite
 
-Grouped by the page that explains each in full. Read that page before working in the area.
-
+Read the linked page before working in each area.
 **Tests** — [`docs/testing.md`](docs/testing.md) §§3-4. `npm run coverage` reports L1 only (50% of
 statements, 2026-09-07); a file at 0% there may still be proven at L2 or L3. Every suite below L1
 drives a build product and none of them builds one. A suite that cannot run twice at once is a bug in the suite (hard-coded
@@ -187,7 +186,8 @@ definitions invalidates the whole prompt cache prefix.
 [`docs/external-task-debugging.md`](docs/external-task-debugging.md). Migrations are numbered,
 append-only and replay-safe; `versionBefore` matches text, not number. **MCP** —
 [`docs/mcp.md`](docs/mcp.md): two tiers, and only the daemon writes `WARMSTART_TIER`.
-**Renderer** — [`docs/ui.md`](docs/ui.md): agent output is untrusted **text**. A thread message is
+**Renderer** — [`docs/ui.md`](docs/ui.md): size controls to their content, never stretch standalone
+actions/pickers across desktop cards. Model + effort is one shared submenu picker. Agent output is untrusted **text**. A thread message is
 parsed as a closed markdown subset by [`src/renderer/src/lib/markdown.ts`](src/renderer/src/lib/markdown.ts)
 and drawn as elements this codebase writes; ⛔ no raw HTML, no `dangerouslySetInnerHTML`, and a
 link's `href` is whitelisted at the parse. A person's own typed message is never reinterpreted.

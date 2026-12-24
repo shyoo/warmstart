@@ -263,6 +263,27 @@
       "note": "OpenAI GPT-6 Sol coding/agentic model; positioned between GPT-5.6 Sol (85.77%) and GPT-6 Astra (88.5%)."
     },
     {
+      "id": "gpt-6.3-astra",
+      "agentic": null,
+      "basis": "unknown",
+      "source": null,
+      "note": "GPT-6.3 Astra, listed by codex-cli 0.180.0 on 2026-12-24 (t1591). No index names it, so the prior reads unknown rather than falling to the `gpt-6` stand-in."
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "agentic": null,
+      "basis": "unknown",
+      "source": null,
+      "note": "GPT-6.2 Astra, listed by codex-cli 0.180.0 on 2026-12-24 (t1591). No index names it, so the prior reads unknown rather than falling to the `gpt-6` stand-in."
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "agentic": null,
+      "basis": "unknown",
+      "source": null,
+      "note": "GPT-6.2 Sol, listed by codex-cli 0.180.0 on 2026-12-24 (t1591). No index names it, so the prior reads unknown rather than falling to the `gpt-6` stand-in."
+    },
+    {
       "id": "gpt-6.1-sol",
       "agentic": null,
       "basis": "unknown",

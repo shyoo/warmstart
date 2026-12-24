@@ -2,7 +2,7 @@
 
 Settings → Auto model shows each model/effort pair as a wrapping, full-text pill without
 parentheses, with a visible × button to remove it from that tier. The **+ Add model** pill opens
-a portalled picker for model and effort; Add saves the pair, and Escape or an outside click dismisses it.
+the shared model/effort menu; choosing an effort (or an effortless model) saves the pair, and Escape or an outside click dismisses it.
 
 React 19 under `src/renderer`. What it may and may not do, how it is routed, and where its
 conventions live.
@@ -1184,6 +1184,22 @@ is too large and too varied.
 whose entire design is to be invisible.
 
 ## 6. Conventions
+
+- **Size controls to their content.** Standalone actions and choice buttons must not stretch
+  left-to-right across a desktop card. Use intrinsic width, a sensible viewport cap, and top-aligned
+  sibling controls; reserve full width for content that needs it. Adapted from Tax Return 4 All's
+  `docs/DESIGN.md` §3.5: proportional controls, calm density, and progressive disclosure.
+- **Model and effort are one choice.** Use `ModelEffortPicker` / `ModelEffortMenu` everywhere:
+  worker defaults, orchestrator roles, Auto model tiers, new-task/planner/organizer/piece/seat choices,
+  thread reassignment and next-run settings, handoffs, and mobile. A model with efforts shows **›**;
+  hover, click, or Right arrow opens its effort submenu. Choosing the pair writes once. Models with
+  no efforts select directly and clear effort. Auto routing has no effort override. Up/Down/Home/End
+  move within a menu, Left returns to models, Escape closes and restores focus. The portal is viewport
+  clamped; narrow screens stack the submenu with touch targets. Nested portals retain their owner.
+  Selected model/effort stays on the compact trigger. Disabled options cannot be selected.
+- **Discovery updates open pickers.** Catalogue reads follow changed worker discovery, availability,
+  and custom presets; quota-only updates do not reload the catalogue. Discovery does not opt a new
+  model into a capability tier or change a saved default.
 
 - ⛔ **A quota reading is never shown without its age**, and a stale one is never shown as a current
   number. ⚠️ "Unknown" is not the whole answer either — never probed, no usage cache yet, stale, a

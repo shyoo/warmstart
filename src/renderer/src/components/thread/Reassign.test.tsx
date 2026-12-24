@@ -1,3 +1,4 @@
+import { ModelEffortMenu } from '../ModelEffortPicker'
 import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ModelOptions } from '@shared/protocol'
@@ -436,11 +437,12 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(captured.modelLabel).toBe('Gemini 4 Neon')
     expect(captured.effortLabel).toBe('High')
 
-    // Exactly three closed pills: worker, model, effort — never a separate TagsPill.
+    // Two closed pills: worker and the combined model/effort choice.
     expect(html).not.toContain('aria-label="Reassign tags')
     expect(html).toContain('aria-label="Reassign worker"')
     expect(html).toContain('aria-label="Reassign model"')
-    expect(html).toContain('aria-label="Reassign effort"')
+    expect(html).not.toContain('aria-label="Reassign effort"')
+    expect(html).toContain('Gemini 4 Neon · High')
 
     // Model pill is clickable even on Auto worker (workerId === '').
     const modelBtn = html.match(/<button[^>]*aria-label="Reassign model"[^>]*>/)?.[0]
@@ -653,9 +655,17 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(spyPickTier).toHaveBeenCalledWith('Med')
     expect(spyClose).toHaveBeenCalledTimes(1)
 
-    const solBtn = buttons.find((b) => JSON.stringify(b.props.children).includes('GPT 6 Sol'))
-    expect(solBtn).toBeTruthy()
-    solBtn!.props.onClick!()
+    let modelMenu: { props: { onPick: (value: string, effort: string | null) => void } } | undefined
+    const findMenu = (node: unknown): void => {
+      if (Array.isArray(node)) { node.forEach(findMenu); return }
+      if (!node || typeof node !== 'object') return
+      const el = node as { type?: unknown; props?: { children?: unknown; onPick: (value: string, effort: string | null) => void } }
+      if (el.type === ModelEffortMenu && el.props) modelMenu = { props: el.props }
+      if (el.props?.children) findMenu(el.props.children)
+    }
+    findMenu(menuTree)
+    expect(modelMenu).toBeDefined()
+    modelMenu!.props.onPick(JSON.stringify(['w-codex', 'gpt-6-sol']), 'high')
     expect(spyPickWorkerModel).toHaveBeenCalledWith('w-codex', 'gpt-6-sol')
     expect(spyClose).toHaveBeenCalledTimes(2)
   })

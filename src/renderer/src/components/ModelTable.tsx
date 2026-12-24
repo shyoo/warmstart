@@ -1,9 +1,10 @@
 import { useState } from 'react'
+import { ModelEffortPicker } from './ModelEffortPicker'
 import type { ModelOptions, OrchestratorPreset, RpcParams, Worker } from '@shared/protocol'
 import { modelOffered, notOffered } from '@shared/modelroutes'
 import { isLocalModelId, localModelLabel } from '@shared/localmodel'
 import { isOrchestratorModelId, makeOrchestratorPresetId } from '@shared/orchestrator'
-import { effortLabel, modelLabel } from '../lib/modelname'
+import { modelLabel } from '../lib/modelname'
 import { defaultSelectionPatch, effectiveEffort, effortLevelsFor, seedEffort } from '../lib/modeltable'
 
 /**
@@ -97,13 +98,12 @@ export function ModelTable({
     onPatch({ orchestratorPresets: next.length > 0 ? next : null })
   }
 
-  const plannerLevels = draftPlanner ? effortLevelsFor(options, draftPlanner) : []
-  const executorLevels = draftExecutor ? effortLevelsFor(options, draftExecutor) : []
-
   const currentModel = worker.defaultModel ?? ''
-  const levels = currentModel ? effortLevelsFor(options, currentModel) : []
-  const currentEffort = currentModel ? (effectiveEffort(options, currentModel, worker.defaultEffort) ?? '') : ''
-  const hasStoredUnknown = Boolean(currentModel && !models.some((m) => m.id === currentModel))
+  const pickerOptions = (ids: string[]) => [
+    { value: '', label: 'CLI default' },
+    ...ids.map((id) => ({ value: id, label: name(id), disabled: !modelOffered(worker, id), hint: !modelOffered(worker, id) ? notOffered(worker, id) : undefined,
+      effortLevels: options?.selectableEffort ? effortLevelsFor(options, id) : [] }))
+  ]
 
   return (
     <div className="worker-models">
@@ -119,129 +119,32 @@ export function ModelTable({
             return (
               <div key={pool.id} className="worker-models-default-row">
                 <span className="dim">{pool.label}</span>
-                <select
-                  className="worker-models-select"
-                  value={poolModel}
-                  disabled={busy}
-                  aria-label={`Default ${pool.label} model for ${worker.label}`}
-                  onChange={(e) => {
-                    const nextModel = e.target.value
-                    if (!nextModel) {
+                <ModelEffortPicker
+                  value={poolModel} effort={poolEffort} disabled={busy}
+                  ariaLabel={`Default ${pool.label} model for ${worker.label}`}
+                  options={pickerOptions(pool.models)} defaultEffort={false}
+                  onChange={(model, effort) => {
+                    if (!model) {
                       const nextMap = { ...(worker.defaultModels ?? {}) }
                       delete nextMap[pool.id]
-                      onPatch({
-                        defaultModels: Object.keys(nextMap).length > 0 ? nextMap : null,
-                        ...(worker.defaultModel === poolModel ? { defaultModel: null, defaultEffort: null } : {})
-                      })
-                      return
-                    }
-                    const nextEffort = seedEffort(effortLevelsFor(options, nextModel), worker.defaultEffort)
-                    onPatch(
-                      defaultSelectionPatch(worker, options, {
-                        model: nextModel,
-                        effort: nextEffort,
-                        tags: [],
-                        auto: false
-                      })
-                    )
+                      onPatch({ defaultModels: Object.keys(nextMap).length ? nextMap : null,
+                        ...(worker.defaultModel === poolModel ? { defaultModel: null, defaultEffort: null } : {}) })
+                    } else onPatch(defaultSelectionPatch(worker, options, { model, effort, tags: [], auto: false }))
                   }}
-                >
-                  <option value="">CLI default</option>
-                  {pool.models.map((id) => {
-                    const unoffered = !modelOffered(worker, id)
-                    return (
-                      <option
-                        key={id}
-                        value={id}
-                        disabled={unoffered && id !== poolModel}
-                        title={unoffered ? notOffered(worker, id) : undefined}
-                      >
-                        {name(id)}
-                        {unoffered ? ' · not on this plan' : ''}
-                      </option>
-                    )
-                  })}
-                </select>
-                {poolLevels.length > 0 && (
-                  <select
-                    className="worker-models-select"
-                    value={poolEffort}
-                    disabled={busy}
-                    aria-label={`Effort for ${poolModel} on ${worker.label}`}
-                    onChange={(e) =>
-                      onPatch(
-                        defaultSelectionPatch(worker, options, {
-                          model: poolModel,
-                          effort: e.target.value,
-                          tags: [],
-                          auto: false
-                        })
-                      )
-                    }
-                  >
-                    {poolLevels.map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        {effortLabel(lvl) ?? lvl}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                />
               </div>
             )
           })}
         </div>
       ) : (
         <div className="worker-models-default-row">
-          <select
-            className="worker-models-select"
-            value={currentModel}
+          <ModelEffortPicker value={currentModel}
+            effort={currentModel ? effectiveEffort(options, currentModel, worker.defaultEffort) : null}
             disabled={busy || (models.length === 0 && !currentModel)}
-            aria-label={`Default model for ${worker.label}`}
-            onChange={(e) => {
-              const nextModel = e.target.value
-              if (!nextModel) {
-                onPatch({ defaultModel: null, defaultEffort: null })
-                return
-              }
-              const nextLevels = effortLevelsFor(options, nextModel)
-              const nextEffort = nextLevels.length > 0 ? seedEffort(nextLevels, worker.defaultEffort) : null
-              onPatch({ defaultModel: nextModel, defaultEffort: nextEffort })
-            }}
-          >
-            <option value="">CLI default</option>
-            {hasStoredUnknown && (
-              <option value={currentModel}>{name(currentModel)}</option>
-            )}
-            {models.map((m) => {
-              const unoffered = !modelOffered(worker, m.id)
-              return (
-                <option
-                  key={m.id}
-                  value={m.id}
-                  disabled={unoffered && m.id !== currentModel}
-                  title={unoffered ? notOffered(worker, m.id) : undefined}
-                >
-                  {name(m.id)}
-                  {unoffered ? ' · not on this plan' : ''}
-                </option>
-              )
-            })}
-          </select>
-          {levels.length > 0 && (
-            <select
-              className="worker-models-select"
-              value={currentEffort}
-              disabled={busy}
-              aria-label={`Effort for ${currentModel} on ${worker.label}`}
-              onChange={(e) => onPatch({ defaultModel: currentModel, defaultEffort: e.target.value })}
-            >
-              {levels.map((lvl) => (
-                <option key={lvl} value={lvl}>
-                  {effortLabel(lvl) ?? lvl}
-                </option>
-              ))}
-            </select>
-          )}
+            ariaLabel={`Default model for ${worker.label}`} defaultEffort={false}
+            options={pickerOptions([...new Set([...models.map((m) => m.id), ...(currentModel ? [currentModel] : [])])])}
+            onChange={(model, effort) => onPatch({ defaultModel: model || null, defaultEffort: effort })}
+          />
         </div>
       )}
       {options?.customOrchestrator && (
@@ -310,73 +213,19 @@ export function ModelTable({
               />
               <div className="worker-preset-role-row">
                 <span className="dim worker-preset-role-label">Planner</span>
-                <select
-                  className="worker-models-select"
-                  value={draftPlanner}
-                  disabled={busy}
-                  aria-label="Planner model"
-                  onChange={(e) => {
-                    const next = e.target.value
-                    setDraftPlanner(next)
-                    setDraftPlannerEffort(seedEffort(effortLevelsFor(options, next), draftPlannerEffort ?? 'high'))
-                  }}
-                >
-                  {baseModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {modelLabel(m.id) ?? m.id}
-                    </option>
-                  ))}
-                </select>
-                {plannerLevels.length > 0 && (
-                  <select
-                    className="worker-models-select"
-                    value={draftPlannerEffort ?? ''}
-                    disabled={busy}
-                    aria-label="Planner effort"
-                    onChange={(e) => setDraftPlannerEffort(e.target.value || null)}
-                  >
-                    {plannerLevels.map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        {effortLabel(lvl) ?? lvl}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                <ModelEffortPicker value={draftPlanner} effort={draftPlannerEffort}
+                  disabled={busy} ariaLabel="Planner model" defaultEffort={false}
+                  options={baseModels.map((m) => ({ value: m.id, label: name(m.id), effortLevels: options?.selectableEffort ? m.effortLevels : [] }))}
+                  onChange={(model, effort) => { setDraftPlanner(model); setDraftPlannerEffort(effort) }}
+                />
               </div>
               <div className="worker-preset-role-row">
                 <span className="dim worker-preset-role-label">Executor</span>
-                <select
-                  className="worker-models-select"
-                  value={draftExecutor}
-                  disabled={busy}
-                  aria-label="Executor model"
-                  onChange={(e) => {
-                    const next = e.target.value
-                    setDraftExecutor(next)
-                    setDraftExecutorEffort(seedEffort(effortLevelsFor(options, next), draftExecutorEffort ?? 'high'))
-                  }}
-                >
-                  {baseModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {modelLabel(m.id) ?? m.id}
-                    </option>
-                  ))}
-                </select>
-                {executorLevels.length > 0 && (
-                  <select
-                    className="worker-models-select"
-                    value={draftExecutorEffort ?? ''}
-                    disabled={busy}
-                    aria-label="Executor effort"
-                    onChange={(e) => setDraftExecutorEffort(e.target.value || null)}
-                  >
-                    {executorLevels.map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        {effortLabel(lvl) ?? lvl}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                <ModelEffortPicker value={draftExecutor} effort={draftExecutorEffort}
+                  disabled={busy} ariaLabel="Executor model" defaultEffort={false}
+                  options={baseModels.map((m) => ({ value: m.id, label: name(m.id), effortLevels: options?.selectableEffort ? m.effortLevels : [] }))}
+                  onChange={(model, effort) => { setDraftExecutor(model); setDraftExecutorEffort(effort) }}
+                />
               </div>
               <div className="worker-preset-form-actions">
                 <button

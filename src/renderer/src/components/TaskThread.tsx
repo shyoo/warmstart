@@ -1,3 +1,4 @@
+import { ModelEffortPicker } from './ModelEffortPicker'
 import { sessionEnded } from '@shared/protocol'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
@@ -35,7 +36,6 @@ import { Pill, PillOptions, type PillOption } from './Pill'
 import { SplitButton } from './SplitButton'
 import { TagPicker, TagsPill } from './TagControls'
 import { useIsRemote } from '../lib/target'
-import { SettingButtonSelect } from './SettingButtonSelect'
 import { SettingSwitch } from './SettingRow'
 import { TaskQuestions } from './Questions'
 import { AddDependency, candidatesFor, DependencyList, useTaskCandidates } from './Dependencies'
@@ -49,7 +49,7 @@ import { codeSpans } from '../lib/codespans'
 import { bubbleSide, buildThreadItems, promptAnchors } from '../lib/threadbubble'
 import { duration, tokens, when } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
-import { effortLabel, modelLabel } from '../lib/modelname'
+import { modelLabel } from '../lib/modelname'
 import {
   activeTime,
   activeTimeTitle,
@@ -424,13 +424,13 @@ function TaskDetail({
   // decide whether an effort control exists at all live with the adapter, not here.
   const [modelOptions, setModelOptions] = useState<ModelOptions[]>([])
   const presetKey = useMemo(
-    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify(e.worker.orchestratorPresets ?? null)}`).join('|'),
+    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify([e.worker.orchestratorPresets, e.worker.identity?.discoveredModels, e.worker.identity?.availableModels])}`).join('|'),
     [fleet]
   )
   useEffect(() => {
-    void rpc('model.options')
-      .then(setModelOptions)
-      .catch(() => setModelOptions([]))
+    let active = true
+    void rpc('model.options').then((value) => { if (active) setModelOptions(value) }).catch(() => {})
+    return () => { active = false }
   }, [presetKey])
   // ⚠️ One read, beside the one above: the Delegate hint needs the next-dispatch worker's
   // adapter MCP capability, which neither the fleet entries nor the model options carry.
@@ -534,7 +534,6 @@ function TaskDetail({
   const offered = modelOptions.find((o) => o.adapterId === assigned?.adapterId)?.models ?? []
   const resolvedSpec = offered.find((m) => m.id === (resolved.model ?? '')) ?? null
   // Effort needs both halves: a CLI that takes the flag, and a chosen model that has levels.
-  const taskEfforts = canSetEffort ? (resolvedSpec?.effortLevels ?? []) : []
   /**
    * ⛔ **A worker with a routable-model allowlist has no single predictable model**, so this says so
    * rather than naming one. `resolveModelChoice` answers what the *account* defaults to; once an
@@ -922,9 +921,9 @@ function TaskDetail({
               )}
               {/* ⚠️ Only where the account's CLI has models to offer. A fleet whose cost models failed
                   to load still runs work; it just cannot be re-pointed from here. */}
-              {(offered.length > 0 || taskEfforts.length > 0 || Boolean(task.constraints.model)) && (
+              {(offered.length > 0 || Boolean(task.constraints.model)) && (
                 <div className="model-next">
-                <SettingButtonSelect
+                <ModelEffortPicker
                   value={task.constraints.model ?? (routerChoosesModel(task.constraints) ? '__auto__' : '')}
                   options={[
                     ...(task.constraints.model && !offered.some((m) => m.id === task.constraints.model)
@@ -942,6 +941,7 @@ function TaskDetail({
                       : []),
                     {
                       value: '',
+                      effortLevels: canSetEffort ? offered.find((m) => m.id === assigned?.defaultModel)?.effortLevels : [],
                       label:
                         assigned?.defaultModels && Object.values(assigned.defaultModels).filter(Boolean).length > 1
                           ? 'account default (Auto-balance across pools)'
@@ -949,7 +949,7 @@ function TaskDetail({
                             ? `account default (${modelLabel(assigned.defaultModel)})`
                             : 'CLI default'
                     },
-                    ...offered.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id }))
+                    ...offered.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id, effortLevels: canSetEffort ? m.effortLevels : [] }))
                   ]}
                   ariaLabel="Model"
                   title={
@@ -957,7 +957,7 @@ function TaskDetail({
                     'started with — caches belong to one model, so switching mid-conversation throws ' +
                     'the cached context away.'
                   }
-                  displayLabel={
+                  label={
                     task.constraints.model && !offered.some((m) => m.id === task.constraints.model)
                       ? `Invalid model: ${modelLabel(task.constraints.model) ?? task.constraints.model}`
                       : routerChoosesModel(task.constraints)
@@ -972,7 +972,8 @@ function TaskDetail({
                             : 'CLI default'
                         : undefined
                   }
-                  onChange={(val) => {
+                  effort={task.constraints.effort}
+                  onChange={(val, effort) => {
                     const isAuto = val.startsWith('__auto__')
                     const modelPolicy = isAuto ? 'auto' : !val ? 'inherit' : null
                     const model = isAuto || !val ? null : val
@@ -985,7 +986,7 @@ function TaskDetail({
                       modelTags: isAuto ? (task.constraints.modelTags ?? []) : [],
                       // ⛔ Cleared with the model. A level legal for the old model need not be legal
                       // for the new one, and the daemon refuses the pair rather than storing it.
-                      effort: null
+                      effort
                     }).then(refresh)
                   }}
                 />
@@ -1019,44 +1020,11 @@ function TaskDetail({
                   )}
                 />
               )}
-              {/* ⛔ Not under Auto Model: the level belongs to the model the router picks, and this
-                  list is the account default's — the composer hides it for the same reason (t636). */}
-              {taskEfforts.length > 0 && !routerChoosesModel(task.constraints) && (
-                <SettingButtonSelect
-                  value={task.constraints.effort ?? ''}
-                  options={[
-                    {
-                      value: '',
-                      label: assigned?.defaultEffort
-                        ? `account default (${effortLabel(assigned.defaultEffort)})`
-                        : 'CLI default'
-                    },
-                    ...taskEfforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))
-                  ]}
-                  ariaLabel="Effort"
-                  title="How hard the model thinks on the next run."
-                  displayLabel={
-                    !(task.constraints.effort)
-                      ? assigned?.defaultEffort
-                        ? (effortLabel(assigned.defaultEffort) ?? assigned.defaultEffort)
-                        : 'CLI default'
-                      : undefined
-                  }
-                  onChange={(val) => {
-                    void rpc('task.setModel', {
-                      id: task.id,
-                      model: task.constraints.model ?? null,
-                      modelPolicy: task.constraints.modelPolicy ?? null,
-                      effort: val || null
-                    }).then(refresh)
-                  }}
-                />
-              )}
                   {/* In the row with the pickers it warns about, not wrapped under them. */}
                   <CacheCost session={liveSession ?? null} changing="model" />
                 </div>
               )}
-              {offered.length === 0 && taskEfforts.length === 0 && (
+              {offered.length === 0 && (
                 <CacheCost session={liveSession ?? null} changing="model" />
               )}
             </Fact>

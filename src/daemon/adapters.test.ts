@@ -278,6 +278,38 @@ describe('a cost model may say it does not know', () => {
     // The cache is the CLI's own account-aware model catalogue, so it proves a Codex subscription
     // may select them; the public API catalogue alone would not establish that.
     const codex = costModel('openai.codex.2026-08')
+    // gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol: codex-cli 0.180.0's catalogue, 2026-12-24 (priority 1-3, max_context_window 872000).
+    expect(codex.modelIds()).toContain('gpt-6.3-astra')
+    expect(codex.modelSpec('gpt-6.3-astra')?.context_window).toBe(872000)
+    expect(codex.modelSpec('gpt-6.3-astra')?.effort_levels).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+      'persistent'
+    ])
+    expect(codex.modelIds()).toContain('gpt-6.2-astra')
+    expect(codex.modelSpec('gpt-6.2-astra')?.context_window).toBe(872000)
+    expect(codex.modelSpec('gpt-6.2-astra')?.effort_levels).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra'
+    ])
+    expect(codex.modelIds()).toContain('gpt-6.2-sol')
+    expect(codex.modelSpec('gpt-6.2-sol')?.context_window).toBe(872000)
+    expect(codex.modelSpec('gpt-6.2-sol')?.effort_levels).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra'
+    ])
     // gpt-6.1-sol: codex-cli 0.162.1's catalogue, 2026-10-10 (priority 1, low through ultra, 872000).
     expect(codex.modelIds()).toContain('gpt-6.1-sol')
     expect(codex.modelSpec('gpt-6.1-sol')?.effort_levels).toEqual(codex.modelSpec('gpt-6-sol')?.effort_levels)

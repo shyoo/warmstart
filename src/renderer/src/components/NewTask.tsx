@@ -1,3 +1,4 @@
+import { ModelEffortPicker, type ModelEffortOption } from './ModelEffortPicker'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   FinishPolicyChoice,
@@ -34,7 +35,7 @@ import { ImageChips, usePastedImages, type PastedImage } from '../lib/pasteimage
 import { rpc, type FleetEntry } from '../lib/daemon'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { candidatesFor, useTaskCandidates } from './Dependencies'
-import { effortLabel, modelLabel } from '../lib/modelname'
+import { modelLabel } from '../lib/modelname'
 import { statusLabel, STATUS_TONE, taskLabelShort } from '../lib/taskview'
 import { Pill, PillOptions, PillSelect, SegmentedControl, type PillOption } from './Pill'
 import { DelegateSplitPill } from './thread/DelegatePill'
@@ -530,12 +531,14 @@ export function NewTask({
     [projects]
   )
 
+  const modelCatalogKey = JSON.stringify(fleet.map((e) => [e.worker.id, e.worker.orchestratorPresets, e.worker.identity?.discoveredModels, e.worker.identity?.availableModels]))
   useEffect(() => {
-    void rpc('model.options')
-      .then(setOptions)
-      // A fleet with no priceable model list is still a fleet that can run work. The form falls back
-      // to whatever each CLI defaults to, which is what it did before there was a picker at all.
-      .catch(() => setOptions([]))
+    let active = true
+    void rpc('model.options').then((value) => { if (active) setOptions(value) }).catch(() => {})
+    return () => { active = false }
+  }, [modelCatalogKey])
+
+  useEffect(() => {
     void rpc('adapter.list')
       .then(setAdapters)
       .catch(() => setAdapters([]))
@@ -659,7 +662,6 @@ export function NewTask({
     : hasMultiPoolDefaults
       ? 'Auto-balance'
       : (modelLabel(pinned.defaultModel) ?? 'CLI default')
-  const inheritedEffortLabel = effortLabel(pinned?.defaultEffort) ?? 'CLI default'
 
   /**
    * The model control's three kinds of answer, in one list both rows draw from.
@@ -680,7 +682,7 @@ export function NewTask({
       : modelTags.length > 0
         ? 'Auto Model (tags)'
         : 'Auto Model'
-  const modelPillOptions: PillOption[] = [
+  const modelPillOptions: ModelEffortOption[] = [
     {
       value: MODEL_AUTO,
       label: 'Auto Model',
@@ -691,6 +693,7 @@ export function NewTask({
     {
       value: MODEL_INHERIT,
       label: `Inherit — ${inheritedModelLabel}`,
+      effortLevels: canSetEffort ? forAdapter?.models.find((m) => m.id === resolved.model)?.effortLevels : [],
       hint: pinned
         ? 'Use this account’s configured default model'
         : 'Use default model of the dispatched account'
@@ -700,6 +703,7 @@ export function NewTask({
       const catalog = options.find((o) => o.workerId === w.id) ?? options.find((o) => o.adapterId === w.adapterId && !o.workerId)
       return (catalog?.models ?? []).map((m) => ({
         value: pinned ? m.id : JSON.stringify([w.id, m.id]),
+        effortLevels: catalog?.selectableEffort ? m.effortLevels : [],
         label: w.orchestratorPresets?.find((p) => p.id === m.id)?.label ?? m.label ?? modelLabel(m.id) ?? m.id,
         hint: pinned ? (m.detail ?? m.id) : `${w.label} · ${m.detail ? `${m.detail} · ` : ''}selects this worker`
       }))
@@ -891,7 +895,7 @@ export function NewTask({
     setPrefs({ ...prefs, workerId })
   }
 
-  const chooseModel = (next: string): void => {
+  const chooseModel = (next: string, selectedEffort: string | null = null): void => {
     // ⚠️ Options on this pill that are not models. Picking one clears the pin and records
     // *which* policy/class answer was meant.
     if (next === MODEL_AUTO || next === MODEL_INHERIT) {
@@ -899,7 +903,7 @@ export function NewTask({
       setPrefs(
         rememberModelChoice(prefs, pinId, {
           model: '',
-          effort,
+          effort: selectedEffort ?? '',
           policy,
           // ⚠️ Kept through Inherit and a pin, not cleared: the tags last chosen for this account come
           // back with Auto Model. Hidden is not filed — `filedModelChoice` files them only under Auto.
@@ -911,26 +915,18 @@ export function NewTask({
     if (!pinned) {
       const [workerId, modelId] = JSON.parse(next) as [string, string]
       setPrefs(rememberModelChoice({ ...prefs, workerId }, workerId, {
-        model: modelId, effort: '', policy: 'auto'
+        model: modelId, effort: selectedEffort ?? '', policy: 'auto'
       }))
       return
     }
-    const levels = forAdapter?.models.find((m) => m.id === next)?.effortLevels ?? []
-    // ⚠️ The effort survives a model change only where the new model has that level. Anything else
-    // would send a level the CLI would refuse, or silently keep one the pill has stopped showing.
-    const keptEffort = canSetEffort && levels.includes(effort) ? effort : ''
     setPrefs(
       rememberModelChoice(prefs, pinId, {
         model: next,
-        effort: keptEffort,
+        effort: selectedEffort ?? '',
         policy: modelPolicy,
         ...((remembered.modelTags?.length ?? 0) > 0 ? { modelTags: remembered.modelTags } : {})
       })
     )
-  }
-
-  const chooseEffort = (next: string): void => {
-    setPrefs(rememberModelChoice(prefs, pinId, { model, effort: next, policy: modelPolicy, ...((remembered.modelTags?.length ?? 0) > 0 ? { modelTags: remembered.modelTags } : {}) }))
   }
 
   const submit = async (targetStatus: 'draft' | 'ready'): Promise<void> => {
@@ -1386,31 +1382,17 @@ export function NewTask({
                       options={organizerOptions}
                       onChange={chooseWorker}
                     />
-                    <PillSelect
+                    <ModelEffortPicker
                       ariaLabel="Model"
                       align="right"
-                      menuClassName="pill-menu--model"
                       muted={!model}
                       value={modelPillValue}
+                      effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
                       label={modelPillLabel}
                       options={modelPillOptions}
                       onChange={chooseModel}
                     />
                     {modelTagsPill}
-                    {showEffort && (
-                      <PillSelect
-                        ariaLabel="Effort"
-                        align="right"
-                        muted={!effort}
-                        value={effort}
-                        label={effort ? (effortLabel(effort) ?? effort) : inheritedEffortLabel}
-                        options={[
-                          { value: '', label: `Inherit — ${inheritedEffortLabel}` },
-                          ...efforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))
-                        ]}
-                        onChange={chooseEffort}
-                      />
-                    )}
                   </div>
                 </td>
               </tr>
@@ -1634,10 +1616,9 @@ export function NewTask({
               whatever the account defaults to* are answerable without knowing which account, and
               locking the pill said the opposite — that nothing about the model was decidable yet.
             */}
-            <PillSelect
+            <ModelEffortPicker
               ariaLabel="Model"
               align="right"
-              menuClassName="pill-menu--model"
               title={
                 forAdapter
                   ? 'Only models supported by this account’s cost model are shown for quota and context estimation.'
@@ -1645,6 +1626,7 @@ export function NewTask({
               }
               muted={!model}
               value={modelPillValue}
+              effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
               label={modelPillLabel}
               options={modelPillOptions}
               onChange={chooseModel}
@@ -1653,21 +1635,6 @@ export function NewTask({
 
             {/* Effort appears only where the CLI can be told one *and* the model in effect has
                 levels to offer. A control that cannot be honoured is worse than no control. */}
-            {showEffort && (
-              <PillSelect
-                ariaLabel="Effort"
-                align="right"
-                title="Reasoning effort level passed to the model CLI."
-                muted={!effort}
-                value={effort}
-                label={effort ? (effortLabel(effort) ?? effort) : inheritedEffortLabel}
-                options={[
-                  { value: '', label: `Inherit — ${inheritedEffortLabel}` },
-                  ...efforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))
-                ]}
-                onChange={chooseEffort}
-              />
-            )}
           </>
         ) : (
           <>
@@ -1777,31 +1744,17 @@ export function NewTask({
                         ]}
                         onChange={chooseWorker}
                       />
-                      <PillSelect
+                      <ModelEffortPicker
                         ariaLabel="Model"
                         align="right"
-                        menuClassName="pill-menu--model"
                         muted={!model}
                         value={modelPillValue}
+                        effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
                         label={modelPillLabel}
                         options={modelPillOptions}
                         onChange={chooseModel}
                       />
                       {modelTagsPill}
-                      {showEffort && (
-                        <PillSelect
-                          ariaLabel="Effort"
-                          align="right"
-                          muted={!effort}
-                          value={effort}
-                          label={effort ? (effortLabel(effort) ?? effort) : inheritedEffortLabel}
-                          options={[
-                            { value: '', label: `Inherit — ${inheritedEffortLabel}` },
-                            ...efforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))
-                          ]}
-                          onChange={chooseEffort}
-                        />
-                      )}
                     </div>
                   </td>
                 </tr>
@@ -2120,24 +2073,6 @@ function ExecutorRouting({
     }
   }
 
-  const setWorkerModel = (id: string, model: string, levels: readonly string[]): void => {
-    const nextModels = { ...selectedModels, [id]: model }
-    if (!model) delete nextModels[id]
-    // ⛔ The effort select disappears with a model that has no such level, so the level goes with it:
-    // a value nobody can see is still filed as `effortsByWorker` (t811).
-    const nextEfforts = { ...selectedEfforts }
-    if (nextEfforts[id] && !levels.includes(nextEfforts[id])) delete nextEfforts[id]
-    onPolicyChange(MODEL_INHERIT)
-    onTagsChange([])
-    onChange(selectedWorkerIds.length === 0 ? [id] : selectedWorkerIds, nextModels, nextEfforts)
-  }
-
-  const setWorkerEffort = (id: string, effort: string): void => {
-    const nextEfforts = { ...selectedEfforts, [id]: effort }
-    if (!effort) delete nextEfforts[id]
-    onChange(selectedWorkerIds, selectedModels, nextEfforts)
-  }
-
   const selectAll = (): void => {
     onPolicyChange('')
     onChange([], {}, {})
@@ -2152,10 +2087,7 @@ function ExecutorRouting({
     ? (modelLabel(selectedModels[manual[0]!.id]) ?? selectedModels[manual[0]!.id])
     : manual.length > 0 ? 'Custom models'
     : policy === MODEL_INHERIT ? 'Account default' : tags.length > 0 ? 'Auto Model (tags)' : 'Auto Model'
-  const effortWorkers = candidates.filter((w) => {
-    const catalog = catalogFor(w)
-    return catalog?.selectableEffort && (catalog.models.find((m) => m.id === (selectedModels[w.id] ?? w.defaultModel))?.effortLevels.length ?? 0) > 0
-  })
+
 
   return (
     <>
@@ -2199,31 +2131,33 @@ function ExecutorRouting({
           </div>
         )}
       />
-      <PillSelect
+      <ModelEffortPicker
         ariaLabel="Piece Model"
         align="right"
-        menuClassName="pill-menu--model"
         value={manual.length > 0 ? JSON.stringify([manual[0]!.id, selectedModels[manual[0]!.id]]) : policy}
         label={modelLabelText}
+        effort={manual.length === 1 ? selectedEfforts[manual[0]!.id] : null}
         muted={manual.length === 0}
         options={[
           { value: '', label: 'Auto Model', hint: 'Scheduler selects a model and effort matching the tags' },
           { value: MODEL_INHERIT, label: 'Inherit — account default' },
           ...candidates.flatMap((w) => (catalogFor(w)?.models ?? []).map((m) => ({
-            value: JSON.stringify([w.id, m.id]), label: m.label ?? modelLabel(m.id) ?? m.id,
+            value: JSON.stringify([w.id, m.id]), effortLevels: catalogFor(w)?.selectableEffort ? m.effortLevels : [], label: m.label ?? modelLabel(m.id) ?? m.id,
             hint: `${w.label}${selectedWorkerIds.length === 0 ? ' · selects this worker' : ''}`
           })))
         ]}
-        onChange={(value) => {
+        onChange={(value, effort) => {
           if (value === '' || value === MODEL_INHERIT) {
             onPolicyChange(value)
             onChange(selectedWorkerIds, {}, {})
           } else {
             const [id, model] = JSON.parse(value) as [string, string]
-            const w = workers.find((w) => w.id === id)!
-            const catalog = catalogFor(w)
-            setWorkerModel(id, model, catalog?.selectableEffort
-              ? (catalog.models.find((m) => m.id === model)?.effortLevels ?? []) : [])
+            onPolicyChange(MODEL_INHERIT)
+            onTagsChange([])
+            const nextEfforts = { ...selectedEfforts }
+            if (effort) nextEfforts[id] = effort
+            else delete nextEfforts[id]
+            onChange(selectedWorkerIds.length ? selectedWorkerIds : [id], { ...selectedModels, [id]: model }, nextEfforts)
           }
         }}
       />
@@ -2232,24 +2166,7 @@ function ExecutorRouting({
           title="Tags each piece's model and effort must carry"
           menu={() => <TagPicker label="the pieces" available={tagOptions} selected={tags} onChange={onTagsChange} />}
         />
-      ) : effortWorkers.length > 0 && (
-        <PillSelect ariaLabel="Piece Effort" align="right"
-          value={effortWorkers.length === 1 ? JSON.stringify([effortWorkers[0]!.id, selectedEfforts[effortWorkers[0]!.id] ?? '']) : ''}
-          label={effortWorkers.length === 1
-            ? (effortLabel(selectedEfforts[effortWorkers[0]!.id] || effortWorkers[0]!.defaultEffort) ?? 'Default effort')
-            : 'Efforts'}
-          options={effortWorkers.flatMap((w) => {
-            const levels = catalogFor(w)?.models.find((m) => m.id === (selectedModels[w.id] ?? w.defaultModel))?.effortLevels ?? []
-            return ['', ...levels].map((level) => ({
-              value: JSON.stringify([w.id, level]), label: effortLabel(level) ?? 'Default effort', hint: w.label
-            }))
-          })}
-          onChange={(value) => {
-            const [id, effort] = JSON.parse(value) as [string, string]
-            setWorkerEffort(id, effort)
-          }}
-        />
-      )}
+      ) : null}
     </>
   )
 }
@@ -2314,11 +2231,9 @@ function DebateRoster({
           <div className="workers-menu-list">
             {seats.map((seat, i) => {
               const worker = workers.find((w) => w.id === seat.workerId) ?? null
-              const forAdapter = worker ? (modelOptions.find((o) => o.adapterId === worker.adapterId) ?? null) : null
+              const forAdapter = worker ? (modelOptions.find((o) => o.workerId === worker.id) ?? modelOptions.find((o) => o.adapterId === worker.adapterId && !o.workerId) ?? null) : null
               const models = forAdapter?.models ?? []
               const canEffort = forAdapter?.selectableEffort ?? false
-              const chosenModel = models.find((m) => m.id === (seat.model ?? ''))
-              const effortLevels = canEffort ? (chosenModel?.effortLevels ?? []) : []
               return (
                 <div key={`seat-${i}`} className="workers-menu-item">
                   <div className="workers-menu-worker-row">
@@ -2348,40 +2263,15 @@ function DebateRoster({
                         )
                       })}
                     </select>
-                    {worker && (
-                      <select
-                        aria-label={`Model for seat ${i + 1}`}
-                        className="workers-menu-model-select"
-                        value={seat.model ?? ''}
-                        onChange={(e) => set(i, { model: e.target.value || null, effort: null })}
-                      >
-                        <option value="">
-                          CLI default (
-                          {worker.defaultModel ? (modelLabel(worker.defaultModel) ?? worker.defaultModel) : 'default'}
-                          )
-                        </option>
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label ?? modelLabel(m.id) ?? m.id}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    {effortLevels.length > 0 && (
-                      <select
-                        aria-label={`Effort for seat ${i + 1}`}
-                        className="workers-menu-model-select"
-                        value={seat.effort ?? ''}
-                        onChange={(e) => set(i, { effort: e.target.value || null })}
-                      >
-                        <option value="">Default effort</option>
-                        {effortLevels.map((l) => (
-                          <option key={l} value={l}>
-                            {effortLabel(l) ?? l}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                    {worker && <ModelEffortPicker ariaLabel={`Model for seat ${i + 1}`}
+                      value={seat.model ?? ''} effort={seat.effort}
+                      options={[
+                        { value: '', label: `Account default (${modelLabel(worker.defaultModel) ?? 'CLI default'})`, effortLevels: canEffort ? models.find((m) => m.id === worker.defaultModel)?.effortLevels : [] },
+                        ...models.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id,
+                          effortLevels: canEffort ? m.effortLevels : [] }))
+                      ]}
+                      onChange={(model, effort) => set(i, { model: model || null, effort })}
+                    />}
                   </div>
                   {lensesOffered && worker && (
                     <div className="workers-menu-model-row">

@@ -1639,20 +1639,26 @@ try {
       await evaluate(`
         JSON.stringify((() => {
           const menu = ${menuOf(name)};
-          return [...(menu?.querySelectorAll('[role="option"]') ?? [])].map(o => o.dataset.value);
+          return [...(menu?.querySelectorAll('[role="option"], [data-model-row]') ?? [])].map(o => o.dataset.value ?? o.dataset.modelRow);
         })())
       `)
     )
-  const pickInMenu = async (name, value) => {
+  const pickInMenu = async (name, value, effort = '') => {
     await evaluate(`
       (() => {
         const v = ${JSON.stringify(value)};
         const menu = ${menuOf(name)};
-        const row = [...(menu?.querySelectorAll('[role="option"]') ?? [])].find(o => o.dataset.value === v);
+        const row = [...(menu?.querySelectorAll('[role="option"], [data-model-row]') ?? [])].find(o => (o.dataset.value ?? o.dataset.modelRow) === v);
         row?.click();
         return !!row;
       })()
     `)
+    await wait(100)
+    await evaluate(`(() => {
+      const menu = ${menuOf(name)};
+      const levels = [...(menu?.querySelectorAll('[data-effort-row]') ?? [])];
+      if (levels.length) (levels.find(o => o.dataset.effortRow === ${JSON.stringify(effort)}) ?? levels[0]).click();
+    })()`)
     await wait(400)
   }
   const pillLabel = async (name) =>
@@ -1761,16 +1767,11 @@ try {
     return /opus|gpt/.test(JSON.parse(v)[1])
   }) ?? executorManualValues[0]
   check('the executor model picker offers manual models before a worker is pinned', !!executorManual)
-  await pickInMenu('Piece Model', executorManual)
-  check('manual executor routing reads Worker, Model, Effort and hides Tags',
-    (await executorControls()).join('|') === 'Piece workers|Piece Model|Piece Effort',
+  await pickInMenu('Piece Model', executorManual, 'high')
+  check('manual executor routing combines Model and Effort and hides Tags',
+    (await executorControls()).join('|') === 'Piece workers|Piece Model',
     JSON.stringify(await executorControls()))
-  await openPill('Piece Effort')
-  const executorEfforts = await menuValues('Piece Effort')
-  const chosenExecutorEffort = executorEfforts.find(v => JSON.parse(v)[1])
-  await pickInMenu('Piece Effort', chosenExecutorEffort)
-  check('a manually selected executor effort appears on its own pill',
-    (await pillLabel('Piece Effort')) !== 'Default effort')
+  check('the chosen executor effort appears with its model', (await pillLabel('Piece Model')).includes('High'))
   await openPill('Piece Model')
   await pickInMenu('Piece Model', '')
   check('returning the executor to Auto Model replaces Effort with Tags',
@@ -2095,10 +2096,10 @@ try {
     JSON.stringify(modelPillValues)
   )
   check(
-    'the model picker menu is fully expanded even when an account is pinned',
+    'the model submenu has a bounded width even when an account is pinned',
     await evaluate(`(() => {
       const menu = ${menuOf('Model')};
-      return menu?.classList.contains('pill-menu--model') && menu?.getBoundingClientRect().width === 380;
+      return menu?.classList.contains('model-effort-popover') && menu?.getBoundingClientRect().width <= 480 && menu?.getBoundingClientRect().width > 200;
     })()`)
   )
   check(
@@ -4081,7 +4082,7 @@ try {
   // so it is called out rather than quietly renumbered.
   const modelsCell = `document.querySelector('.tbl-workers > tbody > tr:not(.tbl-row--note) > td:nth-child(9)')`
   const firstWorkerRpc = `window.agentyard.rpc('fleet.list').then(f => f[0]?.worker)`
-  const defaultModelSelect = `${modelsCell}?.querySelector('select[aria-label^="Default model for"]')`
+  const defaultModelSelect = `${modelsCell}?.querySelector('button[aria-label^="Default model for"]')`
   check(
     'each worker row in Settings > Workers shows a simplified Default model control (no per-worker tier matrix)',
     (await evaluate(`!!(${defaultModelSelect}) && !(${modelsCell}?.querySelector('.worker-models-table'))`)) === true
@@ -4090,9 +4091,17 @@ try {
     'the retired role switches are not duplicated beside the worker model control',
     (await evaluate(`String(document.querySelectorAll('.worker-role-checks').length)`)) === '0'
   )
-  await evaluate(
-    `(() => { const el = ${defaultModelSelect}; if (!el) return; const set = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set; set.call(el, 'claude-opus-5-5'); el.dispatchEvent(new Event('change', { bubbles: true })); })()`
-  )
+  await evaluate(`${defaultModelSelect}.click()`)
+  await wait(100)
+  await evaluate(`document.querySelector('[data-model-row="claude-opus-5-5"]').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`)
+  await wait(100)
+  check('hovering a model opens its effort submenu without saving',
+    await evaluate(`!!document.querySelector('[data-effort-row="high"]')`))
+  check('model popup fits the viewport', await evaluate(`(() => {
+    const r = document.querySelector('.model-effort-popover').getBoundingClientRect();
+    return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+  })()`))
+  await evaluate(`document.querySelector('[data-effort-row="high"]').click()`)
   await wait(600)
   const defaultAfter = await evaluate(`${firstWorkerRpc}.then(w => JSON.stringify([w?.defaultModel, w?.defaultEffort]))`)
   check(
@@ -4100,14 +4109,21 @@ try {
     JSON.parse(defaultAfter)[0] === 'claude-opus-5-5' && JSON.parse(defaultAfter)[1] !== null,
     defaultAfter
   )
-  const effortOptions = await evaluate(
-    `[...${modelsCell}?.querySelectorAll('select[aria-label^="Effort for"] option') ?? []].map(o => o.textContent.trim()).join('|')`
-  )
-  check(
-    'no effort control offers "CLI default"',
-    effortOptions.length > 0 && !effortOptions.includes('CLI default'),
-    effortOptions
-  )
+  check('model and effort use one content-sized button', await evaluate(`(() => {
+    const cell = ${modelsCell}; const button = ${defaultModelSelect};
+    return button.textContent.includes('High') && button.getBoundingClientRect().width < cell.getBoundingClientRect().width
+      && !cell.querySelector('select[aria-label^="Effort for"]');
+  })()`))
+  await evaluate(`${defaultModelSelect}.click()`)
+  await wait(100)
+  await evaluate(`document.querySelector('[data-model-row="claude-opus-5-5"]').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`)
+  await wait(100)
+  check('Right arrow enters the effort submenu', await evaluate(`document.activeElement?.hasAttribute('data-effort-row')`))
+  await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))`)
+  check('Left arrow returns to the model', await evaluate(`document.activeElement?.getAttribute('data-model-row') === 'claude-opus-5-5'`))
+  await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+  await wait(100)
+  check('Escape returns focus to the combined picker', await evaluate(`document.activeElement === ${defaultModelSelect}`))
 
   // Auto model pills expose the whole pair and keep editing behind the add pill.
   await evaluate(`window.agentyard.rpc('settings.set', { autoModelTiers: [
@@ -4129,13 +4145,13 @@ try {
         && remove.textContent.trim() === '×' && r.right <= c.right && r.width > 0;
     })()`))
   check('add controls stay hidden until the add pill opens',
-    await evaluate(`!document.querySelector('.auto-model-tier-add')`))
+    await evaluate(`!document.querySelector('.model-effort-popover')`))
   await evaluate(`document.querySelector('[aria-label="Add model to Low tier"]').click()`)
   await wait(100)
-  check('add pill opens model and effort controls',
-    await evaluate(`!!document.querySelector('select[aria-label="Model to add to Low tier"]')
-      && !!document.querySelector('select[aria-label="Effort to add to Low tier"]')`))
-  await evaluate(`document.querySelector('[aria-label="Confirm model for Low tier"]').click()`)
+  check('add pill opens the shared model menu', await evaluate(`!!document.querySelector('[data-model-row="gpt-6.1-sol"]')`))
+  await evaluate(`document.querySelector('[data-model-row="gpt-6.1-sol"]').click()`)
+  await wait(100)
+  await evaluate(`document.querySelector('[data-effort-row="high"]').click()`)
   await wait(600)
   check('adding persists a model and effort and closes the picker',
     await evaluate(`window.agentyard.rpc('settings.get').then(s => {
@@ -4143,7 +4159,7 @@ try {
       const chip = document.querySelector('[data-tier="tier:low"] .auto-model-chip');
       return entries?.length === 1 && !!chip && entries[0].model === chip.dataset.model
         && (entries[0].effort ?? '') === chip.dataset.effort
-        && !document.querySelector('.auto-model-tier-add');
+        && !document.querySelector('.model-effort-popover');
     })`))
   await evaluate(`document.querySelector('[data-tier="tier:low"] .auto-model-chip button')?.click()`)
   await wait(600)
@@ -4156,7 +4172,7 @@ try {
   await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
   await wait(100)
   check('Escape dismisses the add picker and restores focus to its pill',
-    await evaluate(`!document.querySelector('.auto-model-tier-add')
+    await evaluate(`!document.querySelector('.model-effort-popover')
       && document.activeElement?.getAttribute('aria-label') === 'Add model to Low tier'`))
   await clickUtilityNav('Workers')
   await wait(400)
@@ -4563,15 +4579,16 @@ try {
   await wait(400)
   await evaluate(`document.querySelector('.quota-destination [aria-label="Handoff destination model"]')?.click()`)
   await wait(250)
-  await evaluate(`[...document.querySelectorAll('.quota-destination .setting-btn-select-option')].find(o => /GPT|gpt/.test(o.innerText))?.click()`)
+  await evaluate(`[...document.querySelectorAll('[data-model-row]')].find(o => /GPT|gpt/.test(o.innerText))?.click()`)
   await wait(250)
+  await evaluate(`document.querySelector('[data-effort-row="high"]')?.click()`)
   const destinationControls = await evaluate(
-    `JSON.stringify([...document.querySelectorAll('.decide--quota .quota-destination .setting-btn-select')].map(b => b.getAttribute('aria-label')))`
+    `JSON.stringify([...document.querySelectorAll('.decide--quota .quota-destination button[aria-label]')].map(b => b.getAttribute('aria-label')))`
   )
-  check('handoff destination offers worker, model and effort controls',
+  check('handoff destination offers worker and combined model/effort controls',
     destinationControls.includes('Handoff destination worker') &&
     destinationControls.includes('Handoff destination model') &&
-    destinationControls.includes('Handoff destination effort'), destinationControls)
+    !destinationControls.includes('Handoff destination effort'), destinationControls)
   await evaluate(
     `[...document.querySelectorAll('.decide--quota .quota-scheduled button')].find(b => b.innerText.trim() === 'Hand off & reassign')?.click()`
   )

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { menuPosition, type MenuPlacement } from '../lib/menuposition'
 import { CheckIcon } from './UiIcons'
+
+const MenuAncestors = createContext<string[]>([])
 
 /**
  * One setting, drawn as a word you can click.
@@ -77,6 +79,7 @@ export function Pill({
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
+  const ancestors = useContext(MenuAncestors)
 
   const close = useCallback(() => {
     setOpen(false)
@@ -149,10 +152,13 @@ export function Pill({
       const target = e.target as Node
       if (wrapRef.current?.contains(target)) return
       if (menuRef.current?.contains(target)) return
+      // A nested picker is portalled too, so DOM containment alone cannot identify its owner.
+      if (target instanceof Element && target.closest('[data-menu-ancestors]')?.getAttribute('data-menu-ancestors')?.split(' ').includes(menuId)) return
       setOpen(false)
     }
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.target instanceof Element && e.target.closest('[data-menu-ancestors]')?.getAttribute('data-menu-ancestors')?.split(' ').includes(menuId)) return
         e.stopPropagation()
         close()
       }
@@ -163,7 +169,7 @@ export function Pill({
       window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [open, close])
+  }, [open, close, menuId])
 
   // A control that goes away while its menu is open leaves the menu behind otherwise — the effort
   // pill disappears the moment a model with no levels is chosen, and it can be chosen from here.
@@ -194,6 +200,7 @@ export function Pill({
           <div
             ref={menuRef}
             id={menuId}
+            data-menu-ancestors={ancestors.join(' ')}
             className={`pill-menu${menuClassName ? ` ${menuClassName}` : ''}${place ? ` pill-menu--${place.placement}` : ' pill-menu--measuring'}`}
             role="presentation"
             style={
@@ -202,7 +209,7 @@ export function Pill({
                 : { left: 0, top: 0, visibility: 'hidden' }
             }
           >
-            {menu(close)}
+            <MenuAncestors.Provider value={[...ancestors, menuId]}>{menu(close)}</MenuAncestors.Provider>
           </div>,
           document.body
         )}

@@ -1,3 +1,4 @@
+import { ModelEffortPicker } from '../ModelEffortPicker'
 /**
  * The cards that ask the operator for something, above the composer where they cannot be missed.
  *
@@ -38,10 +39,9 @@ import {
   unreadWorkspaceNotes
 } from '../../lib/finishlevel'
 import { duration } from '../../lib/format'
-import { effortLabel, modelLabel } from '../../lib/modelname'
+import { modelLabel } from '../../lib/modelname'
 import {
   canRelandTask,
-  effortLookupModel,
   filedReassignEffort,
   holdLine,
   resolveRetryCauses,
@@ -101,8 +101,7 @@ export function QuotaDecide({
     ? resolveModelChoice(null, preemptWorker, preemptOptions?.selectableEffort ?? false, preemptEntry?.quota).model
     : null
   const preemptEfforts = preemptOptions?.selectableEffort
-    ? preemptModels.find((m) => m.id === effortLookupModel(preemptModel, preemptDefault))?.effortLevels ?? []
-    : []
+    ? preemptModels.find((m) => m.id === (preemptModel || preemptDefault))?.effortLevels ?? [] : []
 
   const isPaused = task.status === 'paused_quota'
   const isQuotaHeld = task.status === 'ready' && /% of its .* window/i.test(task.holdReason ?? '')
@@ -285,16 +284,16 @@ export function QuotaDecide({
                         setPreemptEffort('')
                       }} />
                     {preemptReassignWorkerId && preemptModels.length > 0 && (
-                      <SettingButtonSelect className="reassign-select" value={preemptModel} disabled={busy}
+                      <ModelEffortPicker value={preemptModel} effort={preemptEffort} disabled={busy}
                         ariaLabel="Handoff destination model"
                         options={[
-                          { value: '', label: preemptDefault ? `Account default (${modelLabel(preemptDefault) ?? preemptDefault})` : 'CLI default model' },
+                          { value: '', effortLevels: preemptOptions?.selectableEffort ? preemptModels.find((m) => m.id === preemptDefault)?.effortLevels : [], label: preemptDefault ? `Account default (${modelLabel(preemptDefault) ?? preemptDefault})` : 'CLI default model' },
                           { value: '__auto__', label: 'Auto Model' },
-                          ...preemptModels.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id }))
+                          ...preemptModels.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id, effortLevels: preemptOptions?.selectableEffort ? m.effortLevels : [] }))
                         ]}
-                        onChange={(value) => {
+                        onChange={(value, effort) => {
                           setPreemptModel(value)
-                          setPreemptEffort('')
+                          setPreemptEffort(effort ?? '')
                           if (!value.startsWith('__auto__')) setPreemptTags([])
                         }} />
                     )}
@@ -314,12 +313,7 @@ export function QuotaDecide({
                         )}
                       />
                     )}
-                    {preemptReassignWorkerId && preemptEfforts.length > 0 && (
-                      <SettingButtonSelect className="reassign-select" value={preemptEffort} disabled={busy}
-                        ariaLabel="Handoff destination effort"
-                        options={[{ value: '', label: 'Auto effort' }, ...preemptEfforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))]}
-                        onChange={setPreemptEffort} />
-                    )}
+
                   </div>
                   {needDestination && preemptReassignWorkerId === null && <span role="alert">Choose a destination first.</span>}
                   {handoffReassignActive && !reassignMatchesSelection && <span>Press Hand off & reassign to save this destination.</span>}

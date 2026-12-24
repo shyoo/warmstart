@@ -268,13 +268,13 @@ export function Tasks({
   const now = useNow(1000)
 
   const presetKey = useMemo(
-    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify(e.worker.orchestratorPresets ?? null)}`).join('|'),
+    () => fleet.map((e) => `${e.worker.id}:${JSON.stringify([e.worker.orchestratorPresets, e.worker.identity?.discoveredModels, e.worker.identity?.availableModels])}`).join('|'),
     [fleet]
   )
   useEffect(() => {
-    void rpc('model.options')
-      .then(setModelOptions)
-      .catch(() => setModelOptions([]))
+    let active = true
+    void rpc('model.options').then((value) => { if (active) setModelOptions(value) }).catch(() => {})
+    return () => { active = false }
   }, [presetKey])
 
   useEffect(() => {

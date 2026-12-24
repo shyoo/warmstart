@@ -207,11 +207,16 @@ export function Workers({
   /** Every tag any pair carries, plus Low/Med/High — what each row's Tags picker offers to tick. */
   const allTags = fleetTags(fleet.map((f) => f.worker))
 
+  const modelCatalogKey = JSON.stringify(fleet.map((e) => [e.worker.id, e.worker.orchestratorPresets, e.worker.identity?.discoveredModels, e.worker.identity?.availableModels]))
+  useEffect(() => {
+    let active = true
+    void rpc('model.options').then((value) => { if (active) setModelOptions(value) }).catch(() => {})
+    return () => { active = false }
+  }, [modelCatalogKey])
+
   useEffect(() => {
     void rpc('adapter.list').then(setAdapters)
     void rpc('settings.get').then(setSettings).catch(() => setSettings(null))
-    // A fleet with no priceable model list still runs work; the column falls back to CLI default.
-    void rpc('model.options').then(setModelOptions).catch(() => setModelOptions([]))
     void rpc('adapter.detect').then(setDetections)
   }, [])
 

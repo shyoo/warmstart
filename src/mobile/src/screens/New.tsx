@@ -1,3 +1,4 @@
+import { ModelEffortPicker } from '../../../renderer/src/components/ModelEffortPicker'
 import { useEffect, useState } from 'react'
 import type { ModelOptions } from '@shared/protocol'
 import type { Project } from '@shared/tasks'
@@ -10,6 +11,7 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
   const [projectId, setProjectId] = useState('')
   const [prompt, setPrompt] = useState('')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState<string | null>(null)
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P2')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -38,7 +40,7 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
         title: prompt.trim(),
         projectId,
         priority,
-        ...(model ? { constraints: { model } } : {})
+        ...(model ? { constraints: { model, ...(effort ? { effort } : {}) } } : {})
       })
       openTask(created.id)
     } catch (err) {
@@ -72,19 +74,18 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
           rows={4}
         />
       </label>
-      <label className="m-field">
-        <span>Model (optional)</span>
-        <select className="m-input" value={model} onChange={(e) => setModel(e.target.value)}>
-          <option value="">Automatic</option>
-          {models.flatMap((o) =>
-            o.models.map((m) => (
-              <option key={`${o.adapterId}:${m.id}`} value={m.id}>
-                {o.adapterId} · {m.label ?? m.id}
-              </option>
-            ))
-          )}
-        </select>
-      </label>
+      <div className="m-field">
+        <span>Model and effort (optional)</span>
+        <ModelEffortPicker ariaLabel="Model and effort" value={model} effort={effort} disabled={busy}
+          options={[
+            { value: '', label: 'Automatic' },
+            ...[...new Map(models.flatMap((o) => o.models.map((m) => [m.id, {
+              value: m.id, label: m.label ?? m.id, effortLevels: o.selectableEffort ? m.effortLevels : []
+            }] as const))).values()]
+          ]}
+          onChange={(model, effort) => { setModel(model); setEffort(effort) }}
+        />
+      </div>
       <label className="m-field">
         <span>Priority</span>
         <select className="m-input" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)}>

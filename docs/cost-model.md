@@ -15,6 +15,13 @@ edit. If a fact can no longer be verified, delete it rather than leaving it unso
 
 ---
 
+Codex lists `gpt-6.3-astra`, `gpt-6.2-astra`, and `gpt-6.2-sol` (`context_window: 872000`,
+unpriced, `persistent` effort on Astra 6.3) directly in its subscription data file, and also
+accepts future unlisted CLI-discovered models through `discovered_models`. Discovered models retain
+unknown token prices, context window, and tokenizer; subscription allocation continues from measured
+account quota. Discovery is availability evidence, never a pricing measurement
+(`codex debug models`, CLI 0.180.0, Windows, 2026-12-24).
+
 ## Custom subscription pricing (experimental)
 
 Settings → Workers permits an optional per-worker plan label and monthly USD price when the

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { readCodexAvailableModels } from './openai-compatible.js'
+import { parseCodexModels, readCodexAvailableModels, readCodexDiscoveredModels } from './openai-compatible.js'
 
 /**
  * Which models a Codex account's plan offers (t953). The file read is the whole mechanism, so these
@@ -29,6 +29,33 @@ describe('readCodexAvailableModels', () => {
       { slug: 'codex-auto-review', visibility: 'hide' }
     ])
     expect(readCodexAvailableModels(root)).toEqual(['gpt-6-luna', 'gpt-5.6-terra'])
+  })
+
+  it('discovers new models and their exact efforts without a compiled catalogue', () => {
+    const models = [
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'high' }, { effort: 'persistent' }] },
+      { slug: 'gpt-6.2-sol', visibility: 'list', supported_reasoning_levels: [{ effort: 'medium' }] },
+      { slug: 'future-model', visibility: 'list' },
+      { slug: 'codex-auto-review', visibility: 'hide' },
+      { slug: 'bad id', visibility: 'list' }, null
+    ]
+    const discovered = readCodexDiscoveredModels(cache(models))
+    expect(discovered).toEqual([
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', effortLevels: ['high', 'persistent'] },
+      { id: 'gpt-6.2-sol', label: null, effortLevels: ['medium'] },
+      { id: 'future-model', label: null, effortLevels: [] }
+    ])
+    expect(parseCodexModels(JSON.stringify({ models }))).toEqual(discovered)
+  })
+
+  it('ignores malformed metadata and preserves unknown on unreadable caches', () => {
+    expect(parseCodexModels('null')).toEqual([])
+    expect(parseCodexModels('{"models":{}}')).toEqual([])
+    expect(parseCodexModels(JSON.stringify({ models: [{ slug: 'future', visibility: 'list', supported_reasoning_levels: [null, {}, { effort: '--invalid' }, { effort: 'high' }, { effort: 'high' }] }] })))
+      .toEqual([{ id: 'future', label: null, effortLevels: ['high'] }])
+    const root = cache([])
+    writeFileSync(join(root, 'models_cache.json'), 'broken')
+    expect(readCodexDiscoveredModels(root)).toBeNull()
   })
 
   it('⛔ is unknown, never empty, when there is nothing to go on', () => {

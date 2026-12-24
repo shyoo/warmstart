@@ -32,6 +32,9 @@ export const DEFAULT_MODEL_CLASSES: Record<string, ModelClass> = {
   'claude-haiku-4-5': 'low',
 
   // OpenAI Codex
+  'gpt-6.3-astra': 'high',
+  'gpt-6.2-astra': 'high',
+  'gpt-6.2-sol': 'high',
   'gpt-6.1-sol': 'high',
   // Inferred from the Terra tier, not measured: gpt-5.6-terra is med, and codex-cli 0.162.1 lists
   // gpt-6.1-terra below 6.1 Sol and Astra but above 6 Sol (t1276). A worker row overrides it.
