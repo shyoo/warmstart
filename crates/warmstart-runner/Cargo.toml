@@ -1,0 +1,18 @@
+[package]
+name = "warmstart-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-os = { path = "../warmstart-os" }
+warmstart-pty = { path = "../warmstart-pty" }
+warmstart-adapters = { path = "../warmstart-adapters" }
+warmstart-db = { path = "../warmstart-db" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

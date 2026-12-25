@@ -1,0 +1,28 @@
+[package]
+name = "warmstart-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-core = { path = "../warmstart-core" }
+warmstart-os = { path = "../warmstart-os" }
+warmstart-db = { path = "../warmstart-db" }
+warmstart-pty = { path = "../warmstart-pty" }
+warmstart-vcs = { path = "../warmstart-vcs" }
+warmstart-cost = { path = "../warmstart-cost" }
+warmstart-adapters = { path = "../warmstart-adapters" }
+axum = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }

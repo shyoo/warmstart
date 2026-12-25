@@ -1,0 +1,15 @@
+[package]
+name = "warmstart-workflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-core = { path = "../warmstart-core" }
+warmstart-db = { path = "../warmstart-db" }
+warmstart-vcs = { path = "../warmstart-vcs" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

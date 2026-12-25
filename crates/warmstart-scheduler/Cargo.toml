@@ -1,0 +1,14 @@
+[package]
+name = "warmstart-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-core = { path = "../warmstart-core" }
+warmstart-cost = { path = "../warmstart-cost" }
+warmstart-db = { path = "../warmstart-db" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

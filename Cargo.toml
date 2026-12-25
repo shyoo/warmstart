@@ -11,6 +11,10 @@ members = [
   "crates/warmstart-vcs",
   "crates/warmstart-cost",
   "crates/warmstart-adapters",
+  "crates/warmstart-scheduler",
+  "crates/warmstart-workflow",
+  "crates/warmstart-runner",
+  "crates/warmstart-daemon",
 ]
 exclude = ["src-tauri"]
 
@@ -23,6 +27,7 @@ license = "UNLICENSED"
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
 portable-pty = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -32,6 +37,7 @@ serde_json = "1"
 strip-ansi-escapes = "0.2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = { version = "10", features = ["serde-json-impl"] }
