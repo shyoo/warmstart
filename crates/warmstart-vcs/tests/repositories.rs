@@ -1,0 +1,419 @@
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use warmstart_os::fspath::same_path;
+use warmstart_vcs::{
+    commits_only_on, git, guard_origin, landed_ref, origin_refusal, push_to_target, GitBackend,
+    JjBackend, OriginAction, OriginApproval, PushOutcome, RepoTrust, Rescue, VcsBackend,
+    WorktreePool, RESCUE_TRAILER,
+};
+
+static NEXT_REPO: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    sandbox: PathBuf,
+    temp: PathBuf,
+    repo: PathBuf,
+    pool: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let sandbox = loop {
+            let serial = NEXT_REPO.fetch_add(1, Ordering::Relaxed);
+            let path = temp.join(format!("wvcs-{}-{serial}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create fixture {}: {error}", path.display()),
+            }
+        };
+        // Strip the extended path prefix on Windows for external CLI arguments.
+        let sandbox = warmstart_os::canonical_path(sandbox);
+        let fixture = Self {
+            repo: sandbox.join("repo"),
+            pool: sandbox.join("pool with spaces"),
+            sandbox,
+            temp,
+        };
+        fs::create_dir(&fixture.repo).unwrap();
+        fs::create_dir(fixture.sandbox.join("empty")).unwrap();
+        git_text(&fixture.repo, &["init", "-b", "main", "--template="]);
+        for (key, value) in [
+            ("user.name", "VCS Test"),
+            ("user.email", "vcs-test@example.invalid"),
+            ("core.autocrlf", "false"),
+            ("status.renames", "true"),
+        ] {
+            git_text(&fixture.repo, &["config", "--local", key, value]);
+        }
+        git(
+            &fixture.repo,
+            &[
+                OsStr::new("config"),
+                OsStr::new("core.hooksPath"),
+                fixture.sandbox.join("empty").as_os_str(),
+            ],
+        )
+        .unwrap();
+        fs::write(fixture.repo.join("kept.txt"), "base\n").unwrap();
+        fs::write(fixture.repo.join(".gitignore"), "ignored/\n").unwrap();
+        commit(&fixture.repo, "initial");
+        fixture
+    }
+
+    fn bare_remote(&self, name: &str) -> PathBuf {
+        let path = self.sandbox.join(name);
+        fs::create_dir(&path).unwrap();
+        git_text(&path, &["init", "--bare", "-b", "main", "--template="]);
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(resolved) = fs::canonicalize(&self.sandbox) {
+            assert!(resolved
+                .parent()
+                .is_some_and(|parent| same_path(parent, &self.temp)));
+            assert!(same_path(&resolved, &self.sandbox));
+            let _ = fs::remove_dir_all(resolved);
+        }
+    }
+}
+
+fn git_text(cwd: &Path, args: &[&str]) -> String {
+    String::from_utf8(git(cwd, args).unwrap())
+        .unwrap()
+        .trim_end_matches(['\r', '\n'])
+        .into()
+}
+
+fn commit(path: &Path, message: &str) -> String {
+    git_text(path, &["add", "-A"]);
+    git_text(path, &["commit", "--no-gpg-sign", "-m", message]);
+    git_text(path, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn porcelain_keeps_both_status_columns_and_exact_names() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    fs::write(repo.join("kept.txt"), "unstaged edit\n").unwrap();
+    fs::write(repo.join(" leading space.txt"), "untracked\n").unwrap();
+    let raw = git(repo, &["status", "--porcelain", "--untracked-files=all"]).unwrap();
+    assert!(raw.starts_with(b" M kept.txt"));
+    let entries = GitBackend.status(repo).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!((entries[0].index, entries[0].worktree), (b' ', b'M'));
+    assert!(same_path(&entries[0].path, "kept.txt"));
+    assert!(entries[1].is_untracked());
+    assert!(same_path(&entries[1].path, " leading space.txt"));
+    git_text(repo, &["mv", "kept.txt", "renamed.txt"]);
+    let entries = GitBackend.status(repo).unwrap();
+    assert_eq!((entries[0].index, entries[0].worktree), (b'R', b'M'));
+    assert!(same_path(&entries[0].path, "renamed.txt"));
+    assert!(same_path(
+        entries[0].renamed_from.as_ref().unwrap(),
+        "kept.txt"
+    ));
+}
+
+#[test]
+fn landed_ref_uses_remote_tracking_and_ignores_same_named_local_branch() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let remote = fixture.bare_remote("origin.git");
+    git_text(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    assert_eq!(landed_ref(&GitBackend, repo, "main").unwrap(), "main");
+    GitBackend
+        .create_branch(repo, "origin/main", "HEAD")
+        .unwrap();
+    assert_eq!(landed_ref(&GitBackend, repo, "main").unwrap(), "main");
+    push_to_target(repo, "main", "main", |_| RepoTrust::Own, None).unwrap();
+    fs::write(repo.join("local.txt"), "local only\n").unwrap();
+    let local = commit(repo, "local main moved");
+    assert_eq!(
+        landed_ref(&GitBackend, repo, "main").unwrap(),
+        "origin/main"
+    );
+    assert_ne!(
+        git_text(repo, &["rev-parse", "refs/remotes/origin/main"]),
+        local
+    );
+}
+
+#[test]
+fn only_counts_commits_missing_from_local_remote_and_other_carriers() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let initial = git_text(repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("local.txt"), "local only\n").unwrap();
+    let local = commit(repo, "unpushed trunk");
+    git_text(repo, &["switch", "-c", "remote-history", &initial]);
+    fs::write(repo.join("remote.txt"), "remote only\n").unwrap();
+    let remote = commit(repo, "independent remote history");
+    git_text(repo, &["update-ref", "refs/remotes/origin/main", &remote]);
+    GitBackend
+        .create_branch(repo, "empty-task", &local)
+        .unwrap();
+    assert_eq!(
+        commits_only_on(&GitBackend, repo, "empty-task", "main", &[]).unwrap(),
+        0
+    );
+    assert_eq!(
+        commits_only_on(&GitBackend, repo, "remote-history", "main", &[]).unwrap(),
+        0
+    );
+
+    git_text(repo, &["switch", "-c", "task", &local]);
+    fs::write(repo.join("task.txt"), "task work\n").unwrap();
+    let work = commit(repo, "task work");
+    GitBackend
+        .create_branch(repo, "other-carrier", &work)
+        .unwrap();
+    assert_eq!(
+        commits_only_on(&GitBackend, repo, "task", "main", &["task", "missing"]).unwrap(),
+        1
+    );
+    assert_eq!(
+        commits_only_on(&GitBackend, repo, "task", "main", &["other-carrier"]).unwrap(),
+        0
+    );
+    assert!(commits_only_on(&GitBackend, repo, "task", "missing", &[]).is_err());
+    assert!(commits_only_on(&GitBackend, repo, "missing", "main", &[]).is_err());
+}
+
+#[test]
+fn parks_task_edits_on_branch_and_resumes_them_in_a_different_slot() {
+    let fixture = Fixture::new();
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    assert!(pool.ensure(0, "main").unwrap().is_empty());
+    assert!(!fixture.pool.exists());
+    let slots = pool.ensure(2, "main").unwrap();
+    let (first, second) = (&slots[0], &slots[1]);
+    assert!(GitBackend.current_branch(first).unwrap().is_none());
+    pool.prepare(1, "warmstart/t1", "main").unwrap();
+    assert!(pool.prepare(2, "warmstart/t1", "main").is_err());
+    fs::write(first.join("kept.txt"), "edited in first slot\n").unwrap();
+    fs::write(first.join("new.txt"), "new in first slot\n").unwrap();
+    fs::create_dir(first.join("ignored")).unwrap();
+    fs::write(first.join("ignored/cache.txt"), "ignored cache\n").unwrap();
+    assert_eq!(pool.ensure(2, "main").unwrap().len(), 2);
+    let Some(Rescue::Commit { branch, sha, files }) = pool.park(1, "main").unwrap() else {
+        panic!("expected rescue commit");
+    };
+    assert_eq!(branch.as_deref(), Some("warmstart/t1"));
+    assert_eq!(files, 2);
+    assert!(git_text(first, &["show", "-s", "--format=%B", &sha]).contains(RESCUE_TRAILER));
+    assert!(GitBackend.current_branch(first).unwrap().is_none());
+    assert!(GitBackend.status(first).unwrap().is_empty());
+    assert!(first.join("ignored/cache.txt").exists());
+    assert!(git_text(&fixture.repo, &["stash", "list"]).is_empty());
+    pool.prepare(2, "warmstart/t1", "main").unwrap();
+    assert!(same_path(second, fixture.pool.join("ws2")));
+    assert_eq!(
+        fs::read_to_string(second.join("kept.txt")).unwrap(),
+        "edited in first slot\n"
+    );
+    assert_eq!(
+        fs::read_to_string(second.join("new.txt")).unwrap(),
+        "new in first slot\n"
+    );
+    assert_eq!(
+        git_text(&fixture.repo, &["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("kept.txt")).unwrap(),
+        "base\n"
+    );
+}
+
+#[test]
+fn detached_parking_stashes_edits_and_leaves_trunk_alone() {
+    let fixture = Fixture::new();
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    let slot = pool.ensure(1, "main").unwrap().remove(0);
+    fs::write(slot.join("kept.txt"), "detached edit\n").unwrap();
+    fs::write(slot.join("new.txt"), "detached addition\n").unwrap();
+    let Some(Rescue::Stash { sha, files }) = pool.park(1, "main").unwrap() else {
+        panic!("expected stash");
+    };
+    assert_eq!(files, 2);
+    assert_eq!(
+        git_text(&slot, &["show", &format!("{sha}:kept.txt")]),
+        "detached edit"
+    );
+    assert_eq!(
+        git_text(&slot, &["show", &format!("{sha}^3:new.txt")]),
+        "detached addition"
+    );
+    assert!(GitBackend.status(&slot).unwrap().is_empty());
+    pool.prepare(1, "warmstart/t2", "main").unwrap();
+    assert!(!slot.join("new.txt").exists());
+    assert_eq!(
+        git_text(&fixture.repo, &["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(
+        git_text(&fixture.repo, &["rev-parse", "main"]),
+        git_text(&slot, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn refuses_to_park_the_project_checkout_even_if_named_like_a_slot() {
+    let fixture = Fixture::new();
+    let trunk = fixture.sandbox.join("ws1");
+    fs::rename(&fixture.repo, &trunk).unwrap();
+    let mut pool = WorktreePool::new(&GitBackend, &trunk, &fixture.sandbox).unwrap();
+    fs::write(trunk.join("kept.txt"), "operator edit\n").unwrap();
+    assert!(pool.ensure(1, "main").is_err());
+    assert!(pool.park(1, "main").is_err());
+    assert_eq!(
+        fs::read_to_string(trunk.join("kept.txt")).unwrap(),
+        "operator edit\n"
+    );
+    assert_eq!(git_text(&trunk, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn parking_leaves_an_interrupted_merge_intact() {
+    let fixture = Fixture::new();
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    let slot = pool.ensure(1, "main").unwrap().remove(0);
+    pool.prepare(1, "warmstart/t4", "main").unwrap();
+    fs::write(slot.join("kept.txt"), "task side\n").unwrap();
+    let task_head = commit(&slot, "task edit");
+    fs::write(fixture.repo.join("kept.txt"), "main side\n").unwrap();
+    commit(&fixture.repo, "trunk edit");
+    assert!(git(&slot, &["merge", "main"]).is_err());
+    let conflicts = git(&slot, &["ls-files", "--unmerged"]).unwrap();
+    assert!(!conflicts.is_empty());
+    let edit = fs::read(slot.join("kept.txt")).unwrap();
+    assert!(pool.park(1, "main").is_err());
+    assert_eq!(git(&slot, &["ls-files", "--unmerged"]).unwrap(), conflicts);
+    assert_eq!(fs::read(slot.join("kept.txt")).unwrap(), edit);
+    assert_eq!(git_text(&slot, &["rev-parse", "HEAD"]), task_head);
+}
+
+#[test]
+fn origin_guard_checks_the_actual_destination_and_requires_matching_confirmation() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let fetch = fixture.bare_remote("fetch.git");
+    let push = fixture.bare_remote("push.git");
+    let fetch_url = fetch.to_str().unwrap();
+    let push_url = push.to_str().unwrap();
+    assert!(
+        origin_refusal(repo, OriginAction::Push, |_| RepoTrust::Unknown, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(guard_origin(repo, OriginAction::PullRequest, |_| RepoTrust::Own, None).is_err());
+    git_text(repo, &["remote", "add", "origin", fetch_url]);
+    git_text(repo, &["remote", "set-url", "--push", "origin", push_url]);
+    let trust = |url: &str| {
+        if same_path(url, fetch_url) {
+            RepoTrust::from_viewer_permission(Some("MAINTAIN"))
+        } else {
+            assert!(same_path(url, push_url));
+            RepoTrust::from_viewer_permission(Some("WRITE"))
+        }
+    };
+    assert!(origin_refusal(repo, OriginAction::Push, trust, None)
+        .unwrap()
+        .is_some());
+    assert!(origin_refusal(repo, OriginAction::PullRequest, trust, None)
+        .unwrap()
+        .is_none());
+    assert!(origin_refusal(
+        repo,
+        OriginAction::PullRequest,
+        |_| RepoTrust::External,
+        None
+    )
+    .unwrap()
+    .is_some());
+    let wrong_action = OriginApproval {
+        url: push_url,
+        action: OriginAction::PullRequest,
+    };
+    assert!(push_to_target(repo, "main", "main", trust, Some(&wrong_action)).is_err());
+    let wrong_destination = OriginApproval {
+        url: fetch_url,
+        action: OriginAction::Push,
+    };
+    assert!(push_to_target(repo, "main", "main", trust, Some(&wrong_destination)).is_err());
+    assert!(push_to_target(repo, "main", "main", |_| RepoTrust::Unknown, None).is_err());
+    assert!(!GitBackend.branch_exists(&push, "main").unwrap());
+    let approved = OriginApproval {
+        url: push_url,
+        action: OriginAction::Push,
+    };
+    assert_eq!(
+        push_to_target(repo, "main", "main", trust, Some(&approved)).unwrap(),
+        PushOutcome::Updated {
+            commit: git_text(repo, &["rev-parse", "main"])
+        }
+    );
+    assert_eq!(
+        push_to_target(repo, "main", "main", trust, Some(&approved)).unwrap(),
+        PushOutcome::UpToDate
+    );
+    assert_eq!(
+        git_text(&push, &["rev-parse", "main"]),
+        git_text(repo, &["rev-parse", "main"])
+    );
+    assert!(!GitBackend.branch_exists(&fetch, "main").unwrap());
+}
+
+#[test]
+fn jj_bookmark_carries_snapshotted_edits_and_empty_change_counts_as_zero() {
+    let exe = if cfg!(windows) { "jj.exe" } else { "jj" };
+    if warmstart_os::which(exe).is_none() {
+        eprintln!("skipping live jj test: jj 0.46+ is required");
+        return;
+    }
+    let fixture = Fixture::new();
+    let backend = JjBackend;
+    backend.init_colocated(&fixture.repo, "main").unwrap();
+    let mut pool = WorktreePool::new(&backend, &fixture.repo, &fixture.pool).unwrap();
+    let slots = pool.ensure(2, "main").unwrap();
+    assert!(backend.current_branch(&slots[0]).unwrap().is_none());
+    pool.prepare(1, "warmstart/t3", "main").unwrap();
+    assert_eq!(
+        commits_only_on(&backend, &slots[0], "warmstart/t3", "main", &[]).unwrap(),
+        0
+    );
+    assert_eq!(
+        backend.current_branch(&slots[0]).unwrap().as_deref(),
+        Some("warmstart/t3")
+    );
+    fs::write(slots[0].join("kept.txt"), "jj working-copy edit\n").unwrap();
+    assert_eq!(backend.changes(&slots[0]).unwrap().dirty_files.len(), 1);
+    assert!(matches!(
+        pool.park(1, "main").unwrap(),
+        Some(Rescue::Commit {
+            branch: Some(_),
+            files: 1,
+            ..
+        })
+    ));
+    assert!(backend.current_branch(&slots[0]).unwrap().is_none());
+    pool.prepare(2, "warmstart/t3", "main").unwrap();
+    assert_eq!(
+        fs::read_to_string(slots[1].join("kept.txt")).unwrap(),
+        "jj working-copy edit\n"
+    );
+    assert_eq!(
+        commits_only_on(&backend, &slots[1], "warmstart/t3", "main", &[]).unwrap(),
+        1
+    );
+}
