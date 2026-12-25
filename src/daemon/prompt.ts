@@ -155,7 +155,7 @@ export function agentCliClause(hasProject: boolean): string {
     'tasks (task_read, task_create, delegation_status, subtask_brief), ' +
     'projects (project_list, project_add), ' +
     (hasProject ? 'settings (project_settings, project_settings_update), ' : 'settings (project_settings_update), ') +
-    'and folders (directory_add). ' +
+    'and folders (request_directory, directory_add). ' +
     `Use \`${cmd} task_complete "<summary>"\`, \`${cmd} ask_human "<question>" --option "<choice>"\`, ` +
     `or \`${cmd} await_human "<reason>"\` instead of the text lines; stop when a reply says STOP, ` +
     'and fall back to the lines if unreachable.'
@@ -1014,11 +1014,15 @@ export function promptFor(
     const caps = adapter(adapterId).info.capabilities
     parts.push(
       caps.mcp
-        ? 'If the work needs a directory outside this workspace, call `directory_add` with its full ' +
-            'absolute path (creates missing folders; restarts this run with it writable—pass `state` to carry context).'
+        ? 'If the work needs a directory outside this workspace, call `request_directory` with its full ' +
+            'absolute `path` and `reason` (or `directory_add` to create a missing folder) instead of asking ' +
+            'the operator to attach it manually — Warmstart auto-approves in Trust mode or shows a quick ' +
+            'Yes/No card in Confirm mode (pass `state` to carry context across the restart).'
         : caps.agentCli
-          ? `If the work needs a directory outside this workspace, run \`${AGENT_CLI_COMMAND} directory_add <abs-path>\` ` +
-              '(creates missing folders; restarts this run with it writable—pass `--state` to carry context).'
+          ? `If the work needs a directory outside this workspace, run \`${AGENT_CLI_COMMAND} request_directory <abs-path> --reason "<why>"\` ` +
+              '(or `directory_add` to create a missing folder) instead of asking the operator to attach it ' +
+              'manually — Warmstart auto-approves in Trust mode or shows a quick Yes/No card in Confirm mode ' +
+              '(pass `--state` to carry context across the restart).'
           : 'If the work needs a directory outside this workspace and a read or write there is ' +
               'refused, do not work around it: end your reply with `NEEDS DECISION:` naming the full ' +
               'absolute path and why, and stop. The person can attach that folder to this task, and ' +
@@ -1132,7 +1136,7 @@ export function promptFor(
     if (!holdsPrompt) {
       parts.push(
         'Warmstart gives you the MCP tool `task_read` (pass `task` to read another task in the same project), ' +
-          '`project_list`/`project_add`, `project_settings`/`project_settings_update`, `directory_add`, ' +
+          '`project_list`/`project_add`, `project_settings`/`project_settings_update`, `request_directory`/`directory_add`, ' +
           '`task_create`, `delegation_status`, and `subtask_brief`. Use them directly instead of asking the operator.'
       )
     }

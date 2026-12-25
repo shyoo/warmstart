@@ -12,7 +12,7 @@ import {
   presetOf
 } from '@shared/tasks'
 import { normalise } from '@shared/policy'
-import type { Settings } from '@shared/protocol'
+import type { DirectoryAccessMode, Settings } from '@shared/protocol'
 import { rpc } from '../lib/daemon'
 import { SettingRow, SettingSwitch } from './SettingRow'
 import { SettingButtonSelect } from './SettingButtonSelect'
@@ -85,6 +85,7 @@ export function FleetSettings(): React.JSX.Element {
   const summariseTitles = settings?.summariseTitles ?? false
   const autoWarmUsage = settings?.autoWarmUsage ?? true
   const autoResolveRetry = settings?.autoResolveRetry ?? true
+  const directoryAccessMode: DirectoryAccessMode = settings?.directoryAccessMode ?? 'confirm'
   const modelExploration = settings?.modelExploration ?? false
   const modelExplorationRate = settings?.modelExplorationRate ?? 0.1
   const liveNarration = settings?.liveNarration ?? 'summary'
@@ -193,6 +194,29 @@ export function FleetSettings(): React.JSX.Element {
                 </option>
               ))}
             </select>
+          }
+        />
+
+        <SettingRow
+          title="Directory access requests"
+          description={
+            directoryAccessMode === 'trust'
+              ? 'Agent requests for directories outside the workspace are approved automatically without confirmation, attaching the folder and restarting the run with it writable.'
+              : 'When an agent asks for access to a directory outside its workspace, Warmstart pauses and shows a Yes / No card (with an optional rejection reason) before granting access.'
+          }
+          control={
+            <SettingButtonSelect
+              value={directoryAccessMode}
+              aria-label="Directory access requests"
+              disabled={disabled}
+              onChange={(value) =>
+                void save({ directoryAccessMode: value as DirectoryAccessMode })
+              }
+              options={[
+                { value: 'confirm', label: 'Confirm' },
+                { value: 'trust', label: 'Trust (auto-approve)' }
+              ]}
+            />
           }
         />
 

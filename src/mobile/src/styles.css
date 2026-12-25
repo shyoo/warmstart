@@ -251,7 +251,12 @@ html, body, #root { height: 100%; margin: 0; }
 .m-question-option-detail { color: var(--color-text-dim); font-size: 13px; line-height: 1.35; }
 .m-question-mode { display: inline-block; margin-top: 12px; font-size: 13px; }
 .m-question-field { margin-top: 14px; margin-bottom: 0; }
-.m-question .m-actions { margin-top: 12px; }
+.m-question .m-actions { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+.m-dir-path {
+  display: inline-block; max-width: 100%; overflow-wrap: anywhere; margin-top: 12px;
+  padding: 4px 8px; border-radius: 8px; border: 1px solid var(--color-border);
+  background: var(--color-bg); font-family: var(--font-mono); font-size: 13px;
+}
 
 .m-reassign { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--color-border); }
 .m-reassign .m-btn { width: 100%; }

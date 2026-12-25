@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Question } from '@shared/tasks'
+import type { DirectoryQuestionDetails, Question } from '@shared/tasks'
 import { rpc, useDaemonEvents } from '../lib/daemon'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { ImageChips, usePastedImages } from '../lib/pasteimages'
@@ -29,6 +29,20 @@ const ANSWER_ATTACH_OPTIONS: PillOption[] = [
  * From the operator's side that difference is not their problem, so it is one line of explanation
  * and not a different control.
  */
+/** Structured directory request details, with a fallback parse for legacy cards lacking `directory`. */
+export function directoryDetailsOf(question: Question): DirectoryQuestionDetails | null {
+  if (question.origin !== 'request_directory') return null
+  if (question.directory?.path) return question.directory
+  const pathMatch = /`([^`]+)`/.exec(question.question)
+  if (!pathMatch?.[1]) return null
+  const reasonMatch = /Why it says it needs it:\s*([\s\S]+)$/.exec(question.question)
+  return {
+    path: pathMatch[1],
+    reason: reasonMatch?.[1]?.trim() || 'the work needs it',
+    ...(question.question.includes('create and access') ? { create: true } : {})
+  }
+}
+
 export function QuestionCard({
   question,
   onAnswered,
@@ -71,7 +85,10 @@ export function QuestionCard({
    * two" is not what the word means, and `renderAnswer` would hand the agent both.
    */
   const [other, setOther] = useState(false)
+  const [rejecting, setRejecting] = useState(false)
+  const [rejectText, setRejectText] = useState('')
   const textRef = useRef<HTMLTextAreaElement>(null)
+  const rejectRef = useRef<HTMLTextAreaElement>(null)
   // ⛔ The same attachments the composer offers, because the question card is where an agent's
   // NEEDS DECISION lands — and answering "attach C:\Dev\site" with nowhere to attach it is the
   // t521 dead end. A folder answered with is granted to the task exactly as a composed one is.
@@ -114,15 +131,27 @@ export function QuestionCard({
     })
   }
 
-  const answer = async (optionIds = other ? [] : chosen): Promise<void> => {
+  const answer = async (optionIds = other ? [] : chosen, overrideText?: string): Promise<void> => {
+    const bodyText = (overrideText !== undefined ? overrideText : text).trim()
     setBusy(true)
     try {
       await rpc('question.answer', {
         id: question.id,
         optionIds,
-        ...(text.trim() ? { text: text.trim() } : {}),
+        ...(bodyText ? { text: bodyText } : {}),
         ...(paste.ids.length > 0 ? { attachmentIds: paste.ids } : {})
       })
+      onAnswered?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const trustAndAllow = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      await rpc('settings.set', { directoryAccessMode: 'trust' })
+      await rpc('question.answer', { id: question.id, optionIds: ['grant'] })
       onAnswered?.()
     } finally {
       setBusy(false)
@@ -150,6 +179,102 @@ export function QuestionCard({
           </button>
         ))}
       </span>
+    )
+  }
+
+  const dirDetails = !compact ? directoryDetailsOf(question) : null
+  if (dirDetails) {
+    return (
+      <div className={`question-card question-card--dir${question.parkedAt ? ' question-card--parked' : ''}`}>
+        <div className="question-head">
+          <span className="tag tag--human">{question.header ?? 'Directory access'}</span>
+          {dirDetails.create && <span className="tag">will create</span>}
+          {question.parkedAt && (
+            <span className="dim question-parked">
+              The previous session ended. Allowing will resume execution on a new run.
+            </span>
+          )}
+        </div>
+        <div className="dir-request-body">
+          <code className="dir-request-path">{dirDetails.path}</code>
+          <p className="dir-request-reason">{dirDetails.reason}</p>
+          <p className="dim question-hint">
+            Allowing attaches this folder to the task (and its subtasks) and restarts the run with it writable (costs tokens).
+          </p>
+        </div>
+        {!rejecting ? (
+          <div className="dir-request-actions">
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={busy}
+              onClick={() => void answer(['grant'], '')}
+            >
+              {busy ? 'Allowing…' : 'Yes, allow'}
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger"
+              disabled={busy}
+              onClick={() => {
+                setRejecting(true)
+                setTimeout(() => rejectRef.current?.focus(), 0)
+              }}
+            >
+              No, reject…
+            </button>
+            {!remoteFleet && (
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busy}
+                title="Switch Settings › Global → Directory access requests to Trust mode and allow this folder"
+                onClick={() => void trustAndAllow()}
+              >
+                Always trust
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            <textarea
+              ref={rejectRef}
+              className="ask-input question-input"
+              rows={2}
+              value={rejectText}
+              placeholder="Reason for rejecting (optional — tells the agent why)..."
+              onChange={(e) => setRejectText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setRejecting(false)
+                } else if (isSubmitKey(e, settings.enterBehavior) && !busy) {
+                  e.preventDefault()
+                  void answer(['refuse'], rejectText)
+                }
+              }}
+            />
+            <div className="dir-request-actions">
+              <button
+                type="button"
+                className="btn btn--danger"
+                disabled={busy}
+                onClick={() => void answer(['refuse'], rejectText)}
+              >
+                {busy ? 'Rejecting…' : 'Confirm reject'}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busy}
+                onClick={() => setRejecting(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </>
+        )}
+      </div>
     )
   }
 

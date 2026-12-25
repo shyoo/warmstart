@@ -2589,17 +2589,17 @@ describe('Jujutsu (jj) prompt contract', () => {
     expect(gitReport.body).not.toContain('jj new @ <branch>')
   })
 
-  it('advertises directory_add, project_add, and project_settings_update concisely (t1601)', () => {
+  it('advertises request_directory, directory_add, project_add, and project_settings_update concisely (t1601, t1606)', () => {
     const projectId = seedProject('git', 'caps')
     const task = tasks.createTask({ title: 'Check tools', status: 'ready', projectId })
 
     const mcpText = promptText(task, 'claude-code', false, { markDelivered: false })
-    for (const tool of ['directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
+    for (const tool of ['request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
       expect(mcpText).toContain(tool)
     }
 
     const cliText = promptText(task, 'antigravity-cli', false, { markDelivered: false })
-    for (const tool of ['directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
+    for (const tool of ['request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
       expect(cliText).toContain(tool)
     }
     expect(cliText.split('warmstart-agent task_complete').join('')).not.toContain('task_complete')

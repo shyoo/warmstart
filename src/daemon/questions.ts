@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
 import type {
   Question,
   QuestionAnswer,
@@ -102,6 +103,21 @@ interface QuestionRow {
 }
 
 function toQuestion(r: QuestionRow): Question {
+  let directory: Question['directory']
+  if (r.action_json) {
+    try {
+      const action = JSON.parse(r.action_json) as QuestionAction
+      if (action?.kind === 'directory' && typeof action.path === 'string') {
+        directory = {
+          path: action.path,
+          reason: typeof action.why === 'string' ? action.why : '',
+          ...(action.create ? { create: true } : {})
+        }
+      }
+    } catch {
+      // Malformed action_json is ignored for display; questionAction also degrades safely.
+    }
+  }
   return {
     id: r.id,
     sessionId: r.session_id,
@@ -113,6 +129,7 @@ function toQuestion(r: QuestionRow): Question {
     question: r.question,
     header: r.header,
     options: parseOptions(r.options_json),
+    ...(directory ? { directory } : {}),
     askedAt: r.asked_at,
     deadlineAt: r.deadline_at,
     answeredAt: r.answered_at,
@@ -178,7 +195,7 @@ export interface QuestionRequest {
  *    makes a second filing of one approval impossible.
  */
 export type QuestionAction =
-  | { kind: 'directory'; path: string; why: string }
+  | { kind: 'directory'; path: string; why: string; create?: boolean; restart?: boolean }
   | { kind: 'split'; pieces: RpcParams<'agent.split'>['pieces']; consumedAt?: number }
 
 
@@ -390,6 +407,14 @@ function grantFromAnswer(question: Question): void {
   if (!question.taskId || !question.answer?.optionIds.includes(GRANT)) return
   const action = questionAction(question.id)
   if (action?.kind !== 'directory') return
+  if (action.create && !existsSync(action.path)) {
+    try {
+      mkdirSync(action.path, { recursive: true })
+    } catch (err) {
+      log.warn(`could not create granted directory ${action.path}:`, err)
+      return
+    }
+  }
   recordGrant(question.taskId, question.runId, action.path, action.why)
 }
 

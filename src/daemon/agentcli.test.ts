@@ -577,12 +577,36 @@ describe('project_add, project_settings_update, and directory_add over HTTP /age
     expect((restored.body.result as { restored?: boolean }).restored).toBe(true)
     expect(projects.requireProject(projectId).archivedAt).toBeNull()
 
-    // Direct directory add over /agent (no restart).
+    // Direct directory add over /agent in trust mode (no restart).
+    const settingsMod = await import('./settings.js')
+    const { existsSync } = await import('node:fs')
     const directDir = join(dir, 'agent-added-dir')
-    const dirRes = await call(token, 'agent.addDirectory', { path: directDir, restart: false })
-    expect((dirRes.body.result as { ok: boolean; created?: boolean; restarted?: boolean }).ok).toBe(true)
-    expect((dirRes.body.result as { created?: boolean }).created).toBe(true)
-    expect((dirRes.body.result as { restarted?: boolean }).restarted).toBe(false)
-    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(directDir.toLowerCase())
+    settingsMod.setSetting('directoryAccessMode', 'trust')
+    try {
+      const dirRes = await call(token, 'agent.addDirectory', { path: directDir, restart: false })
+      expect((dirRes.body.result as { ok: boolean; created?: boolean; restarted?: boolean }).ok).toBe(true)
+      expect((dirRes.body.result as { created?: boolean }).created).toBe(true)
+      expect((dirRes.body.result as { restarted?: boolean }).restarted).toBe(false)
+      expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(directDir.toLowerCase())
+    } finally {
+      settingsMod.setSetting('directoryAccessMode', 'confirm')
+    }
+
+    // Confirm mode defers agent.addDirectory to a request_directory card without creating the folder first.
+    const { task: confirmTask, token: confirmToken } = working()
+    const confirmDir = join(dir, 'agent-confirm-dir')
+    const confirmRes = await call(confirmToken, 'agent.addDirectory', {
+      path: confirmDir,
+      reason: 'need confirm before creating'
+    })
+    expect((confirmRes.body.result as { ok: boolean; created?: boolean; reply: string }).ok).toBe(true)
+    expect((confirmRes.body.result as { created?: boolean }).created).toBe(false)
+    expect((confirmRes.body.result as { reply: string }).reply).toContain('STOP HERE')
+    expect(existsSync(confirmDir)).toBe(false)
+    const card = questions.questionsForTask(confirmTask.id).find((q) => q.origin === 'request_directory')
+    expect(card?.directory).toEqual({ path: confirmDir, reason: 'need confirm before creating', create: true })
+    questions.answerQuestion(card!.id, { optionIds: ['grant'], text: null })
+    expect(existsSync(confirmDir)).toBe(true)
+    expect(attachments.grantedDirsFor(confirmTask.id).map((d) => d.toLowerCase())).toContain(confirmDir.toLowerCase())
   })
 })

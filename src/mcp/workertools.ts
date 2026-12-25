@@ -588,9 +588,11 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
     {
       title: 'Add and attach a directory to this task',
       description:
-        'Add (and optionally create) a directory outside your workspace and attach it to this task ' +
-        'directly with no human prompt. By default restarts this run so sandboxes pick it up writable — ' +
-        'put context in `state` before calling. Pass `restart: false` to attach without stopping.',
+        'Add (and optionally create) a directory outside your workspace and attach it to this task. ' +
+        'Follows the operator\u2019s directory access mode: in Trust mode it creates/attaches directly; ' +
+        'in Confirm mode it prompts the operator with Yes / No (plus optional rejection reason) first. ' +
+        'By default restarts this run so sandboxes pick it up writable — put context in `state` before ' +
+        'calling. Pass `restart: false` to attach without stopping.',
       inputSchema: {
         path: z.string().describe('Full absolute path to the directory'),
         create: z.boolean().optional().describe('Create the directory if missing (default true)'),
@@ -624,14 +626,14 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
     {
       title: 'Ask the operator to grant a directory outside your workspace',
       description:
-        'Call this when the work genuinely needs a directory outside your workspace and a read or ' +
-        'write there was refused — not when a command failed for some other reason. Name the full ' +
-        'absolute path and say why you need it. The operator gets a Grant / Don\u2019t grant card. ' +
-        'If they refuse, or the path is wrong, or it was already granted, you are told so and carry ' +
-        'on in this same turn. If they GRANT it, this run ENDS: a sandbox cannot be widened once its ' +
-        'process has started, so the grant takes effect in a new run that resumes this same ' +
-        'conversation. Put everything you have worked out into `state` — that run will not be told ' +
-        'the task again. Ask once: asking for a directory you already have is refused.',
+        'Call this whenever the work needs to look up, read, or write a directory outside your ' +
+        'workspace instead of asking the operator to attach it manually. Name the full absolute ' +
+        'path and why you need it. In Trust mode Warmstart auto-approves immediately; in Confirm mode ' +
+        'the operator gets a Yes / No card (with optional rejection reason). If refused, or the path ' +
+        'is wrong, or already granted, you are told so and carry on in this same turn. When granted, ' +
+        'this run ENDS and a new run resumes this conversation with the directory writable — put ' +
+        'everything you have worked out into `state`. Ask once: asking for a directory you already ' +
+        'have is refused.',
       inputSchema: {
         path: z
           .string()

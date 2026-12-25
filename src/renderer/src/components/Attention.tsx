@@ -166,7 +166,9 @@ export function Attention({
     current.kind === 'approval'
       ? current.approval.summary
       : current.kind === 'question'
-        ? (current.question.header ? `${current.question.header} — ` : '') + current.question.question
+        ? current.question.origin === 'request_directory' && current.question.directory
+          ? `Directory access: ${current.question.directory.path} — ${current.question.directory.reason}`
+          : (current.question.header ? `${current.question.header} — ` : '') + current.question.question
         : current.task.quotaPreemptWarning
           ? `t${current.task.seq}: Quota preemption in ${duration(Math.max(0, current.task.quotaPreemptWarning.preemptAt - now))} — ${current.task.quotaPreemptWarning.reason}`
           : current.task.status === 'paused_quota'

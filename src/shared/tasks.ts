@@ -2075,6 +2075,12 @@ export interface QuestionAnswer {
   attachmentIds?: string[]
 }
 
+export interface DirectoryQuestionDetails {
+  path: string
+  reason: string
+  create?: boolean
+}
+
 export interface Question {
   id: string
   sessionId: string
@@ -2087,6 +2093,8 @@ export interface Question {
   /** A short label for the question, where the asker gave one. Claude Code's `AskUserQuestion` does. */
   header: string | null
   options: QuestionOption[]
+  /** Structured directory request details when `origin === 'request_directory'`, derived from `action_json`. */
+  directory?: DirectoryQuestionDetails
   askedAt: number
   /** The blocked session's cache expiry. Waiting is priced, which is why this is not a notification. */
   deadlineAt: number | null

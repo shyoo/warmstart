@@ -110,6 +110,13 @@ export const DEFAULT_SETTINGS: Settings = {
   autoResolveRetry: true,
 
   /**
+   * How agent requests for directories outside the workspace (`request_directory` / `directory_add`)
+   * are handled: `'confirm'` (default) shows a Yes / No card with optional rejection reason;
+   * `'trust'` auto-approves, attaches the folder, and restarts the run with it writable.
+   */
+  directoryAccessMode: 'confirm',
+
+  /**
    * What finishing a task means when nothing more specific says otherwise.
    *
    * ⚠️ `agent-lands` matches what the project default has always effectively been, so this is not a
@@ -235,7 +242,9 @@ export function setSetting<K extends keyof Settings>(key: K, value: Settings[K])
       ? (parseObjective(value) ?? DEFAULT_OBJECTIVE)
       : key === 'autoModelTiers'
         ? (value === null || value === undefined ? null : readAutoModelTiers(value))
-        : value
+        : key === 'directoryAccessMode'
+          ? (value === 'trust' ? 'trust' : 'confirm')
+          : value
   ) as Settings[K]
   db()
     .prepare(

@@ -136,9 +136,18 @@ export interface VcsMigrationResult {
  * preemption, a runaway stop. That is the whole membership rule: a preference the scheduler cannot
  * infer, about an intervention the operator would want to be able to stop.
  */
+/** How Warmstart handles agent directory-access requests (`request_directory` / `directory_add`). */
+export type DirectoryAccessMode = 'confirm' | 'trust'
+
 export interface Settings {
   /** May the cache clock compact a session on its own? Default true. */
   autoCompact: boolean
+  /**
+   * How agent requests for directories outside the workspace are handled:
+   * - `'confirm'` (default): show a Yes / No card (with optional rejection reason) before granting.
+   * - `'trust'`: auto-approve, attach the folder, and restart the run with it writable.
+   */
+  directoryAccessMode: DirectoryAccessMode
   /**
    * May the scheduler wrap a run up before its quota window closes? Default true.
    *

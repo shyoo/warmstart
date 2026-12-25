@@ -8,6 +8,7 @@ import { resumeWithGrant } from './scheduler.js'
 import { addMessage, getTask, runForSession, setTaskHandoff } from './tasks.js'
 import { getSession } from './sessions.js'
 import { isHelperCall } from './agentcli.js'
+import { settings } from './settings.js'
 
 /**
  * An agent asking for a directory outside its workspace, and the operator answering with something
@@ -37,7 +38,28 @@ import { isHelperCall } from './agentcli.js'
 
 /** What the operator's two buttons are called. Read back off the answer, so they are ids, not prose. */
 export const GRANT = 'grant'
-const REFUSE = 'refuse'
+export const REFUSE = 'refuse'
+
+function directoryOptions() {
+  return [
+    {
+      id: GRANT,
+      label: 'Yes, allow access',
+      // ⛔ The token cost is said on the button, not discovered afterwards. A grant restarts the
+      // run, and a restart is billed — a person clicking *yes* to a permission should not be
+      // surprised by a charge.
+      detail:
+        'Attaches this folder to this task (and any subtasks it files), then restarts the run with ' +
+        'it writable — that new run costs tokens.'
+    },
+    {
+      id: REFUSE,
+      label: 'No, deny',
+      detail:
+        'Tells the agent no (along with any rejection reason you add) and continues without this directory.'
+    }
+  ]
+}
 
 export interface DirectoryRequest {
   sessionId: string
@@ -110,6 +132,12 @@ export async function requestDirectory(
   }
 
   const why = (request.reason ?? '').trim() || 'the work needs it'
+  // Trust mode auto-approves directory requests without raising a card.
+  if (settings().directoryAccessMode === 'trust') {
+    recordGrant(task.id, run.id, path, why, { autoApproved: true })
+    log.info(`t${task.seq}: trust mode auto-approved ${path}; restarting the run to pick it up`)
+    return await resumeWithGrant(request.sessionId, path, request.state, 'agent')
+  }
   // ⛔ Write the state down first when the ask is deferred (`warmstart-agent`): that ends this run
   // inside `askQuestion`, and whatever the agent worked out is lost unless it is recorded before.
   const deferring = isHelperCall()
@@ -128,24 +156,7 @@ export async function requestDirectory(
     question:
       `The agent is asking to read and write \`${path}\`, which is outside its workspace.\n\n` +
       `Why it says it needs it: ${why}`,
-    options: [
-      {
-        id: GRANT,
-        label: `Grant ${path}`,
-        // ⛔ The token cost is said on the button, not discovered afterwards. A grant restarts the
-        // run, and a restart is billed — a person clicking *yes* to a permission should not be
-        // surprised by a charge.
-        detail:
-          'Attached to this task exactly as a folder you attach yourself is, so every later run and ' +
-          'any piece it files keeps it. This run then ends and a new one starts immediately, ' +
-          'resuming the same conversation with the directory writable — that new run costs tokens.'
-      },
-      {
-        id: REFUSE,
-        label: "Don't grant it",
-        detail: 'The agent is told no and carries on in this same run without the directory.'
-      }
-    ]
+    options: directoryOptions()
   })
 
   if (resolution.deferred) {
@@ -211,7 +222,7 @@ export async function addDirectory(
     }
   }
   const path = resolve(asked)
-  let created = false
+  let willCreate = false
   if (existsSync(path)) {
     let isDir: boolean
     try {
@@ -226,12 +237,7 @@ export async function addDirectory(
     if (request.create === false) {
       return { ok: false, reply: `${path} does not exist. Pass create: true to create it.` }
     }
-    try {
-      mkdirSync(path, { recursive: true })
-      created = true
-    } catch (err) {
-      return { ok: false, reply: `Could not create directory ${path}: ${String(err)}` }
-    }
+    willCreate = true
   }
 
   const already = grantedDirsFor(task.id).find((dir) => samePath(dir, path))
@@ -239,7 +245,7 @@ export async function addDirectory(
     return {
       ok: false,
       path,
-      created,
+      created: false,
       restarted: false,
       reply:
         `${path} is already granted to this task and is on this run's argv. Whatever was refused, ` +
@@ -251,7 +257,7 @@ export async function addDirectory(
     return {
       ok: false,
       path,
-      created,
+      created: false,
       restarted: false,
       reply: `${path} is inside your workspace and is already writable. Read the error you actually got.`
     }
@@ -259,6 +265,88 @@ export async function addDirectory(
 
   const why = (request.reason ?? '').trim() || 'added via Warmstart tool'
   const restart = request.restart !== false
+
+  // Confirm mode asks the operator BEFORE creating or attaching the directory.
+  if (settings().directoryAccessMode === 'confirm') {
+    const deferring = isHelperCall()
+    if (deferring && request.state?.trim()) {
+      setTaskHandoff(task.id, request.state.trim())
+      addMessage(task.id, 'agent', `Where things stand:\n${request.state.trim()}`, run.id)
+    }
+    const resolution = await askQuestion({
+      sessionId: request.sessionId,
+      origin: 'request_directory',
+      action: { kind: 'directory', path, why, ...(willCreate ? { create: true } : {}), restart },
+      kind: 'choice',
+      header: 'Directory access',
+      question:
+        `The agent is asking to ${willCreate ? 'create and access' : 'read and write'} \`${path}\`, which is outside its workspace.\n\n` +
+        `Why it says it needs it: ${why}`,
+      options: directoryOptions()
+    })
+    if (resolution.deferred) {
+      return {
+        ok: true,
+        path,
+        created: false,
+        restarted: false,
+        reply:
+          `Asked the operator for ${path}. This run has ended — a sandbox cannot be widened mid-process, ` +
+          'so a grant only ever reaches the next one. STOP HERE: end your turn and do no more work. If ' +
+          'they grant it, the next run starts with it writable; if they refuse, you are told so.'
+      }
+    }
+    if (resolution.status !== 'answered') {
+      return { ok: false, path, created: false, restarted: false, reply: resolution.reply }
+    }
+    const granted = resolution.answer?.optionIds.includes(GRANT) ?? false
+    if (!granted) {
+      const note = resolution.answer?.text?.trim()
+      return {
+        ok: false,
+        path,
+        created: false,
+        restarted: false,
+        reply:
+          `The operator did not grant ${path}.${note ? ` They said: ${note}` : ''} Carry on without ` +
+          'it, and say plainly in your summary what you could not do as a result.'
+      }
+    }
+    let created = false
+    if (willCreate && !existsSync(path)) {
+      try {
+        mkdirSync(path, { recursive: true })
+        created = true
+      } catch (err) {
+        return { ok: false, path, created: false, restarted: false, reply: `Could not create directory ${path}: ${String(err)}` }
+      }
+    }
+    recordGrant(task.id, run.id, path, why, { addArrivalMessage: restart })
+    log.info(`t${task.seq}: operator granted ${path}${created ? ' (created)' : ''}${restart ? '; restarting run' : ''}`)
+    if (!restart) {
+      return {
+        ok: true,
+        path,
+        created,
+        restarted: false,
+        reply:
+          `Granted ${path} to this task${created ? ' (created directory)' : ''}. Run was not restarted; ` +
+          'call directory_add with restart: true if your sandbox blocks writes there.'
+      }
+    }
+    const resumed = await resumeWithGrant(request.sessionId, path, deferring ? undefined : request.state)
+    return { ...resumed, path, created, restarted: resumed.ok }
+  }
+
+  let created = false
+  if (willCreate) {
+    try {
+      mkdirSync(path, { recursive: true })
+      created = true
+    } catch (err) {
+      return { ok: false, reply: `Could not create directory ${path}: ${String(err)}` }
+    }
+  }
   recordGrant(task.id, run.id, path, why, { selfGranted: true, addArrivalMessage: restart })
   log.info(`t${task.seq}: agent added directory ${path}${created ? ' (created)' : ''}${restart ? '; restarting run' : ''}`)
 
@@ -294,9 +382,10 @@ export function recordGrant(
   runId: string | null,
   path: string,
   why: string,
-  opts?: { selfGranted?: boolean; addArrivalMessage?: boolean }
+  opts?: { selfGranted?: boolean; autoApproved?: boolean; addArrivalMessage?: boolean }
 ): void {
   const selfGranted = opts?.selfGranted === true
+  const autoApproved = opts?.autoApproved === true
   const addArrivalMessage = opts?.addArrivalMessage !== false
   // ⭐ The same row the composer's *Attach a folder* writes, bound to this task by the message that
   // records it. From here `grantedDirsFor` does the rest, on every run and down every lineage.
@@ -304,16 +393,23 @@ export function recordGrant(
   addMessage(
     taskId,
     'system',
-    selfGranted ? `Added \`${path}\` to this task` : `Granted \`${path}\` to this task`,
+    autoApproved
+      ? `Auto-approved \`${path}\` for this task (trust mode)`
+      : selfGranted
+        ? `Added \`${path}\` to this task`
+        : `Granted \`${path}\` to this task`,
     runId,
     [attachment.id],
     {
-      detail: selfGranted
-        ? `Added directly by the agent: ${why}. It is now attached to this task, so every later run — ` +
-          'and any piece this task files — is given it.'
-        : `The agent asked for it: ${why}. It is now attached to this task, so every later run — and ` +
-          'any piece this task files — is given it. This run was closed and a new one started to ' +
-          'pick it up, because a sandbox cannot be widened once its process has started.'
+      detail: autoApproved
+        ? `Trust mode auto-approved directory access: ${why}. It is now attached to this task, so ` +
+          'every later run — and any piece this task files — is given it.'
+        : selfGranted
+          ? `Added directly by the agent: ${why}. It is now attached to this task, so every later run — ` +
+            'and any piece this task files — is given it.'
+          : `The agent asked for it: ${why}. It is now attached to this task, so every later run — and ` +
+            'any piece this task files — is given it. This run was closed and a new one started to ' +
+            'pick it up, because a sandbox cannot be widened once its process has started.'
     }
   )
   // ⛔ **Also on the thread as an undelivered instruction, and that is not a duplicate of the

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Task } from '@shared/tasks.js'
 import type { Worker } from '@shared/protocol.js'
 
@@ -34,6 +34,7 @@ let sessions: typeof import('./sessions.js')
 let scheduler: typeof import('./scheduler.js')
 let agentcli: typeof import('./agentcli.js')
 let api: typeof import('./api.js')
+let settings: typeof import('./settings.js')
 
 let claude: Worker
 let seq = 0
@@ -53,10 +54,15 @@ beforeAll(async () => {
   scheduler = await import('./scheduler.js')
   agentcli = await import('./agentcli.js')
   api = await import('./api.js')
+  settings = await import('./settings.js')
   const { claudeCode } = await import('./adapters/claude-code.js')
   claudeCode.isInstalled = () => true
   db.openDb(join(dir, 'dirgrants.db'))
   claude = workers.createWorker({ adapterId: 'claude-code', label: 'dirgrants-1', enabled: true })
+})
+
+afterEach(() => {
+  settings.setSetting('directoryAccessMode', 'confirm')
 })
 
 afterAll(() => {
@@ -267,12 +273,42 @@ describe('an agent asking the operator for a directory', () => {
       if (!raised) await new Promise((resolve) => setTimeout(resolve, 5))
     }
     expect(raised?.origin).toBe('request_directory')
+    expect(raised?.directory).toEqual({ path: outside, reason: 'to commit there' })
     expect(raised?.question).toContain(outside)
     expect(raised?.question).toContain('to commit there')
     const grant = raised?.options.find((o) => o.id === 'grant')
     expect(grant?.detail).toMatch(/costs tokens/i)
     await answerWith(task.id, 'refuse')
     await asked
+  })
+
+  it('defaults directoryAccessMode to confirm and sanitizes unknown values', () => {
+    expect(settings.DEFAULT_SETTINGS.directoryAccessMode).toBe('confirm')
+    expect(settings.setSetting('directoryAccessMode', 'trust').directoryAccessMode).toBe('trust')
+    expect(
+      settings.setSetting('directoryAccessMode', 'invalid' as 'confirm').directoryAccessMode
+    ).toBe('confirm')
+  })
+
+  it('auto-approves requestDirectory in trust mode with no card and restarts the run', async () => {
+    settings.setSetting('directoryAccessMode', 'trust')
+    const { task, runId, sessionId } = working()
+    const answer = await dirgrants.requestDirectory({
+      sessionId,
+      path: outside,
+      reason: 'need original artwork references',
+      state: 'Initial pass done.'
+    })
+
+    expect(answer.ok).toBe(true)
+    expect(answer.reply).toContain('STOP HERE')
+    expect(questions.questionsForTask(task.id)).toEqual([])
+    expect(attachments.grantedDirsFor(task.id)).toEqual([outside])
+    expect(tasks.requireRun(runId).outcome).toBe('blocked')
+    expect(tasks.requireTask(task.id).status).toBe('ready')
+    expect(sessions.getSession(sessionId)?.state).toBe('closed')
+    const sysMsg = tasks.messagesFor(task.id).find((m) => m.role === 'system' && m.text.includes('Auto-approved'))
+    expect(sysMsg?.text).toContain('trust mode')
   })
 
   it('closes the pre-grant live session so the restarted run spawns fresh with --add-dir (t1469 ← t1438)', async () => {
@@ -332,7 +368,8 @@ describe('an agent asking the operator for a directory', () => {
 })
 
 describe('addDirectory (t1601)', () => {
-  it('creates a missing directory and attaches it directly with no question card, restarting the run', async () => {
+  it('creates a missing directory and attaches it directly in trust mode with no question card, restarting the run', async () => {
+    settings.setSetting('directoryAccessMode', 'trust')
     const { task, runId, sessionId } = working()
     const createdPath = join(dir, 'created-directly')
     const answer = await dirgrants.addDirectory({
@@ -353,7 +390,8 @@ describe('addDirectory (t1601)', () => {
     expect(tasks.requireTask(task.id).handoffNote).toContain('Plan drafted.')
   })
 
-  it('attaches without ending the run when restart is false, and enforces loop/path guards', async () => {
+  it('attaches without ending the run in trust mode when restart is false, and enforces loop/path guards', async () => {
+    settings.setSetting('directoryAccessMode', 'trust')
     const { task, runId, sessionId } = working()
     const extraDir = join(dir, 'extra-no-restart')
     const missingRefused = await dirgrants.addDirectory({
@@ -395,5 +433,80 @@ describe('addDirectory (t1601)', () => {
     const fileErr = await dirgrants.addDirectory({ sessionId, path: filePath })
     expect(fileErr.ok).toBe(false)
     expect(fileErr.reply).toMatch(/not a directory/i)
+  })
+
+  it('asks before creating or attaching in confirm mode, and respects refusal with reason', async () => {
+    const { existsSync } = await import('node:fs')
+    const { task, runId, sessionId } = working()
+    const rejectedDir = join(dir, 'confirm-rejected')
+
+    const asked = dirgrants.addDirectory({
+      sessionId,
+      path: rejectedDir,
+      create: true,
+      reason: 'create asset cache',
+      restart: false
+    })
+    await answerWith(task.id, 'refuse', 'Use the workspace tmp folder instead.')
+    const res = await asked
+
+    expect(res.ok).toBe(false)
+    expect(res.created).toBe(false)
+    expect(res.reply).toContain('Use the workspace tmp folder instead.')
+    expect(existsSync(rejectedDir)).toBe(false)
+    expect(attachments.grantedDirsFor(task.id)).toEqual([])
+    expect(tasks.requireRun(runId).endedAt).toBeNull()
+  })
+
+  it('creates and attaches a missing directory once granted live in confirm mode', async () => {
+    const { existsSync } = await import('node:fs')
+    const { task, runId, sessionId } = working()
+    const allowedDir = join(dir, 'confirm-allowed-live')
+
+    const asked = dirgrants.addDirectory({
+      sessionId,
+      path: allowedDir,
+      create: true,
+      reason: 'store generated assets',
+      restart: false
+    })
+    await answerWith(task.id, 'grant')
+    const res = await asked
+
+    expect(res.ok).toBe(true)
+    expect(res.created).toBe(true)
+    expect(res.restarted).toBe(false)
+    expect(existsSync(allowedDir)).toBe(true)
+    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(allowedDir.toLowerCase())
+    expect(tasks.requireRun(runId).endedAt).toBeNull()
+  })
+
+  it('defers creation until grant answer in confirm mode for warmstart-agent helper calls', async () => {
+    const { existsSync } = await import('node:fs')
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const { task, sessionId } = working()
+    const deferredDir = join(dir, 'confirm-allowed-deferred')
+
+    const res = await agentcli.runAsHelper(sessionId, () =>
+      dirgrants.addDirectory({
+        sessionId,
+        path: deferredDir,
+        create: true,
+        reason: 'deferred asset dir',
+        state: 'Ready to write.'
+      })
+    )
+    expect(res.ok).toBe(true)
+    expect(res.created).toBe(false)
+    expect(res.reply).toContain('STOP HERE')
+    expect(existsSync(deferredDir)).toBe(false)
+
+    const card = questions.questionsForTask(task.id).find((q) => q.origin === 'request_directory')
+    expect(card?.directory).toEqual({ path: deferredDir, reason: 'deferred asset dir', create: true })
+
+    await handlers['question.answer']({ id: card!.id, optionIds: ['grant'] })
+    expect(existsSync(deferredDir)).toBe(true)
+    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(deferredDir.toLowerCase())
+    expect(tasks.requireTask(task.id).status).toBe('ready')
   })
 })

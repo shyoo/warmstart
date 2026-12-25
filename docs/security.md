@@ -41,6 +41,10 @@ which has never run any other way until an operator opts it in.
 - A task mandate limits what the agent may ask the *fleet* to do. It is not an OS sandbox.
 - Project checks and finish policy gate landing. Warmstart never creates a commit on an agent's
   behalf and leaves work it declines to land under **Loose ends**.
+- Agent directory-access requests (`request_directory` / `directory_add`) are governed by
+  `Settings.directoryAccessMode`, which defaults to `confirm` (requiring an explicit operator Yes / No
+  click before creating or attaching a folder). Switching to `trust` (auto-approve) is an explicit
+  operator opt-in.
 - Remote phone access uses a separate revocable credential and a smaller API. It cannot administer
   accounts, stop the daemon, or type into a live terminal.
 

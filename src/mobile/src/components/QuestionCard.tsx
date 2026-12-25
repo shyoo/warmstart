@@ -36,6 +36,8 @@ export function QuestionCard({
    * and also option two" is not what the word means.
    */
   const [other, setOther] = useState(false)
+  const [rejecting, setRejecting] = useState(false)
+  const [rejectText, setRejectText] = useState('')
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -56,13 +58,15 @@ export function QuestionCard({
     })
   }
 
-  const answer = async (): Promise<void> => {
+  const answer = async (overrideOptionIds?: string[], overrideText?: string): Promise<void> => {
+    const nextOptionIds = overrideOptionIds ?? optionIds
+    const nextText = (overrideText !== undefined ? overrideText : text).trim()
     setBusy(true)
     try {
       await rpc('question.answer', {
         id: question.id,
-        optionIds,
-        ...(text.trim() ? { text: text.trim() } : {})
+        optionIds: nextOptionIds,
+        ...(nextText ? { text: nextText } : {})
       })
       setError(null)
       onAnswered()
@@ -71,6 +75,60 @@ export function QuestionCard({
     } finally {
       setBusy(false)
     }
+  }
+
+  if (question.origin === 'request_directory' && question.directory) {
+    return (
+      <section className="m-card m-question">
+        <div className="m-card-head">
+          <span className="m-mark m-mark--question">?</span>
+          <p className="m-card-title">{question.header ?? 'Directory access'}</p>
+        </div>
+        <code className="m-dir-path">{question.directory.path}</code>
+        {question.directory.create && <p className="m-meta">This folder will be created if allowed.</p>}
+        <p className="m-question-text">{question.directory.reason}</p>
+        <p className="m-meta">
+          Allowing attaches this folder to the task (and its subtasks) and restarts the run with it writable (costs tokens).
+        </p>
+        {error && <p className="m-error">{error}</p>}
+        {!rejecting ? (
+          <div className="m-actions">
+            <button className="m-btn m-btn--primary" disabled={busy} onClick={() => void answer(['grant'], '')}>
+              {busy ? 'Allowing…' : 'Yes, allow'}
+            </button>
+            <button className="m-btn m-btn--danger" disabled={busy} onClick={() => setRejecting(true)}>
+              No, reject…
+            </button>
+          </div>
+        ) : (
+          <>
+            <label className="m-field m-question-field">
+              <span>Reason for rejecting (optional)</span>
+              <textarea
+                className="m-input m-textarea"
+                rows={3}
+                value={rejectText}
+                placeholder="Tell the agent why you rejected this folder."
+                disabled={busy}
+                onChange={(e) => setRejectText(e.target.value)}
+              />
+            </label>
+            <div className="m-actions">
+              <button
+                className="m-btn m-btn--danger"
+                disabled={busy}
+                onClick={() => void answer(['refuse'], rejectText)}
+              >
+                {busy ? 'Rejecting…' : 'Confirm reject'}
+              </button>
+              <button className="m-btn" disabled={busy} onClick={() => setRejecting(false)}>
+                Cancel
+              </button>
+            </div>
+          </>
+        )}
+      </section>
+    )
   }
 
   return (
