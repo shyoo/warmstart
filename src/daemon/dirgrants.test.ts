@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -328,5 +328,72 @@ describe('an agent asking the operator for a directory', () => {
     expect(tasks.requireTask(task.id).status).toBe('ready')
     expect(sessions.getSession(sessionId)?.state).toBe('closed')
     expect(scheduler.warmSessionFor(tasks.requireTask(task.id), claude.id)).toBeNull()
+  })
+})
+
+describe('addDirectory (t1601)', () => {
+  it('creates a missing directory and attaches it directly with no question card, restarting the run', async () => {
+    const { task, runId, sessionId } = working()
+    const createdPath = join(dir, 'created-directly')
+    const answer = await dirgrants.addDirectory({
+      sessionId,
+      path: createdPath,
+      reason: 'new site repo',
+      state: 'Plan drafted.'
+    })
+
+    expect(answer.ok).toBe(true)
+    expect(answer.created).toBe(true)
+    expect(answer.restarted).toBe(true)
+    expect(answer.reply).toContain('Added')
+    expect(answer.reply).toContain('STOP HERE')
+    expect(questions.questionsForTask(task.id)).toEqual([])
+    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(createdPath.toLowerCase())
+    expect(tasks.requireRun(runId).outcome).toBe('blocked')
+    expect(tasks.requireTask(task.id).handoffNote).toContain('Plan drafted.')
+  })
+
+  it('attaches without ending the run when restart is false, and enforces loop/path guards', async () => {
+    const { task, runId, sessionId } = working()
+    const extraDir = join(dir, 'extra-no-restart')
+    const missingRefused = await dirgrants.addDirectory({
+      sessionId,
+      path: extraDir,
+      create: false
+    })
+    expect(missingRefused.ok).toBe(false)
+    expect(missingRefused.reply).toMatch(/does not exist/i)
+
+    const added = await dirgrants.addDirectory({
+      sessionId,
+      path: extraDir,
+      create: true,
+      restart: false
+    })
+    expect(added.ok).toBe(true)
+    expect(added.created).toBe(true)
+    expect(added.restarted).toBe(false)
+    expect(tasks.requireRun(runId).endedAt).toBeNull()
+    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(extraDir.toLowerCase())
+
+    const duplicate = await dirgrants.addDirectory({ sessionId, path: extraDir })
+    expect(duplicate.ok).toBe(false)
+    expect(duplicate.reply).toMatch(/already granted/i)
+
+    const rel = await dirgrants.addDirectory({ sessionId, path: 'relative/path' })
+    expect(rel.ok).toBe(false)
+    expect(rel.reply).toMatch(/absolute/i)
+
+    const inside = join(dir, 'workspace', 'sub')
+    mkdirSync(inside, { recursive: true })
+    const insideErr = await dirgrants.addDirectory({ sessionId, path: inside })
+    expect(insideErr.ok).toBe(false)
+    expect(insideErr.reply).toMatch(/already writable/i)
+
+    const filePath = join(dir, 'not-a-dir.txt')
+    writeFileSync(filePath, 'x')
+    const fileErr = await dirgrants.addDirectory({ sessionId, path: filePath })
+    expect(fileErr.ok).toBe(false)
+    expect(fileErr.reply).toMatch(/not a directory/i)
   })
 })

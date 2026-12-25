@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import type { DaemonEndpoint, RpcMethod, RpcParams, RpcResponse, RpcResult } from '@shared/protocol.js'
+import type { CowCloneConfig, DependencyStoreConfig, ProjectPolicyPatch } from '@shared/tasks.js'
 import { paths } from '../daemon/paths.js'
 import { errorMessage } from '@shared/errors.js'
 import { describeTarget, failed, keepAlive, questionsFrom, text, type NativeQuestion } from './payload.js'
@@ -440,6 +441,153 @@ if (TIER === 'controller') {
     async () => {
       try {
         return text(await rpc('resource.list'))
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  const CONTROLLER_FINISH_POLICIES = [
+    'await-human',
+    'commit-only',
+    'commit-and-verify',
+    'commit-and-merge',
+    'commit-and-push',
+    'pull-request',
+    'custom',
+    'report-only',
+    'inherit'
+  ] as const
+
+  server.registerTool(
+    'project_list',
+    {
+      title: 'List projects',
+      description: 'Active Warmstart projects with ids, roots, VCS, and configs.',
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        return text(await rpc('project.list'))
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  server.registerTool(
+    'project_add',
+    {
+      title: 'Create or register a project',
+      description: 'Create/register a project directory (optionally initializing git/jj, checks, and policy).',
+      inputSchema: {
+        root: z.string(),
+        name: z.string().optional(),
+        create_directory: z.boolean().optional(),
+        init_vcs: z.enum(['none', 'git', 'jj']).optional(),
+        scaffolding_git: z.enum(['commit', 'ignore', 'local']).optional(),
+        workspace_location: z.enum(['managed', 'custom']).optional(),
+        workspace_root: z.string().optional(),
+        checks: z.array(z.string()).optional(),
+        post_landing: z.array(z.string()).optional(),
+        finish: z.enum(CONTROLLER_FINISH_POLICIES).optional(),
+        landing_target: z.string().optional(),
+        workspace_mode: z.enum(['worktree', 'trunk']).optional(),
+        pool_size: z.number().int().optional()
+      }
+    },
+    async (args) => {
+      const policy: ProjectPolicyPatch = {
+        ...(args.finish !== undefined ? { finish: args.finish } : {}),
+        ...(args.landing_target !== undefined ? { landingTarget: args.landing_target } : {}),
+        ...(args.workspace_mode !== undefined ? { workspaceMode: args.workspace_mode } : {}),
+        ...(args.pool_size !== undefined ? { poolSize: args.pool_size } : {})
+      }
+      try {
+        const created = await rpc('project.create', {
+          root: args.root,
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          createDirectory: args.create_directory ?? true,
+          ...(args.init_vcs !== undefined ? { initVcs: args.init_vcs } : {}),
+          ...(args.scaffolding_git !== undefined ? { scaffoldingGit: args.scaffolding_git } : {}),
+          ...(args.workspace_location !== undefined ? { workspaceLocation: args.workspace_location } : {}),
+          ...(args.workspace_root !== undefined ? { workspaceRoot: args.workspace_root } : {}),
+          ...(args.checks !== undefined ? { checks: args.checks } : {}),
+          ...(Object.keys(policy).length > 0 ? { policy } : {})
+        })
+        const project = args.post_landing !== undefined
+          ? await rpc('project.setPostLanding', { id: created.project.id, commands: args.post_landing })
+          : created.project
+        return text({ ...created, project })
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  server.registerTool(
+    'project_settings_update',
+    {
+      title: 'Update project settings',
+      description: 'Update a project’s name, checks, post-landing commands, or policy by project id.',
+      inputSchema: {
+        id: z.string(),
+        name: z.string().optional(),
+        checks: z.array(z.string()).optional(),
+        post_landing: z.array(z.string()).optional(),
+        finish: z.enum(CONTROLLER_FINISH_POLICIES).optional(),
+        landing_target: z.string().optional(),
+        push_remote: z.string().nullable().optional(),
+        upstream_remote: z.string().nullable().optional(),
+        fork_only: z.array(z.string()).nullable().optional(),
+        finish_instruction: z.string().nullable().optional(),
+        session_share: z.enum(['on', 'off', 'inherit']).optional(),
+        completion: z.enum(['autonomous', 'checkpointed', 'inherit']).optional(),
+        workspace_mode: z.enum(['worktree', 'trunk']).optional(),
+        pool_size: z.number().int().optional(),
+        workspace_root: z.string().optional(),
+        workspace_location: z.enum(['managed', 'custom']).optional(),
+        prune_on_release: z.array(z.string()).nullable().optional(),
+        prepare: z.array(z.string()).optional(),
+        quota_auto_resume: z.boolean().optional(),
+        prompt_orientation: z.enum(['auto', 'off']).optional(),
+        prompt_seed: z.string().nullable().optional(),
+        dependency_store: z.unknown().optional(),
+        cow: z.unknown().optional()
+      }
+    },
+    async (args) => {
+      const policy: ProjectPolicyPatch = {
+        ...(args.finish !== undefined ? { finish: args.finish } : {}),
+        ...(args.landing_target !== undefined ? { landingTarget: args.landing_target } : {}),
+        ...(args.push_remote !== undefined ? { pushRemote: args.push_remote } : {}),
+        ...(args.upstream_remote !== undefined ? { upstreamRemote: args.upstream_remote } : {}),
+        ...(args.fork_only !== undefined ? { forkOnly: args.fork_only } : {}),
+        ...(args.finish_instruction !== undefined ? { finishInstruction: args.finish_instruction } : {}),
+        ...(args.session_share !== undefined ? { sessionShare: args.session_share } : {}),
+        ...(args.completion !== undefined ? { completion: args.completion } : {}),
+        ...(args.workspace_mode !== undefined ? { workspaceMode: args.workspace_mode } : {}),
+        ...(args.pool_size !== undefined ? { poolSize: args.pool_size } : {}),
+        ...(args.workspace_root !== undefined ? { workspaceRoot: args.workspace_root } : {}),
+        ...(args.workspace_location !== undefined ? { workspaceLocation: args.workspace_location } : {}),
+        ...(args.prune_on_release !== undefined ? { pruneOnRelease: args.prune_on_release } : {}),
+        ...(args.prepare !== undefined ? { prepare: args.prepare } : {}),
+        ...(args.quota_auto_resume !== undefined ? { quotaAutoResume: args.quota_auto_resume } : {}),
+        ...(args.prompt_orientation !== undefined ? { promptOrientation: args.prompt_orientation } : {}),
+        ...(args.prompt_seed !== undefined ? { promptSeed: args.prompt_seed } : {}),
+        ...(args.dependency_store !== undefined
+          ? { dependencyStore: args.dependency_store as DependencyStoreConfig | null }
+          : {}),
+        ...(args.cow !== undefined ? { cow: args.cow as CowCloneConfig | null } : {})
+      }
+      try {
+        let project: unknown = null
+        if (args.name !== undefined) project = await rpc('project.rename', { id: args.id, name: args.name })
+        if (args.checks !== undefined) project = await rpc('project.setChecks', { id: args.id, checks: args.checks })
+        if (args.post_landing !== undefined) project = await rpc('project.setPostLanding', { id: args.id, commands: args.post_landing })
+        if (Object.keys(policy).length > 0) project = await rpc('project.setPolicy', { id: args.id, ...policy })
+        if (!project) return failed(new Error('no settings provided to update'))
+        return text(project)
       } catch (err) {
         return failed(err)
       }

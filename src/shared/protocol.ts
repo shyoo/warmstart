@@ -51,6 +51,7 @@ import type {
   ProjectDocDraft,
   ProjectInspection,
   ProjectPolicyPatch,
+  ScaffoldingGitChoice,
   PoolMemberSize,
   PoolStorageReport,
   WorkspaceRootReport,
@@ -3159,7 +3160,7 @@ export interface RpcMap {
    * the reply says where a *person* changes each one so the agent can recommend rather than act.
    */
   'agent.projectSettings': {
-    params: { sessionId: string }
+    params: { sessionId: string; project?: string }
     result: AgentProjectSettings | null
   }
   /**
@@ -3237,6 +3238,71 @@ export interface RpcMap {
   'agent.requestDirectory': {
     params: { sessionId: string; path: string; reason: string; state?: string }
     result: { ok: boolean; reply: string }
+  }
+  /** Add or create a directory outside the workspace directly (no human gate). */
+  'agent.addDirectory': {
+    params: {
+      sessionId: string
+      path: string
+      create?: boolean
+      reason?: string
+      state?: string
+      restart?: boolean
+    }
+    result: {
+      ok: boolean
+      path?: string
+      created?: boolean
+      restarted?: boolean
+      reply: string
+    }
+  }
+  /** Create/register a project (or restore an archived/deleted one) directly (no human gate). */
+  'agent.projectAdd': {
+    params: {
+      sessionId: string
+      root: string
+      name?: string
+      createDirectory?: boolean
+      initVcs?: Vcs
+      scaffoldingGit?: ScaffoldingGitChoice
+      workspaceLocation?: 'managed' | 'custom'
+      workspaceRoot?: string
+      checks?: string[]
+      postLanding?: string[]
+      policy?: ProjectPolicyPatch
+      grantDirectory?: boolean
+      restart?: boolean
+    }
+    result: {
+      ok: boolean
+      project?: { id: string; name: string; root: string; vcs: Vcs; configPath: string | null }
+      createdDirectory?: boolean
+      restored?: boolean
+      warnings?: string[]
+      grantedDirectory?: boolean
+      restarted?: boolean
+      reply: string
+      reason?: string
+    }
+  }
+  /** Update a project's name, checks, post-landing commands, or policy directly (no human gate). */
+  'agent.projectUpdateSettings': {
+    params: {
+      sessionId: string
+      project?: string
+      name?: string
+      checks?: string[]
+      postLanding?: string[]
+      policy?: ProjectPolicyPatch
+    }
+    result: {
+      ok: boolean
+      project?: { id: string; name: string; root: string; vcs: Vcs; configPath: string | null }
+      updated?: string[]
+      reply: string
+      reason?: string
+    }
   }
   /**
    * File a whole Plan & Split at once, blocking until the operator approves or refuses it.

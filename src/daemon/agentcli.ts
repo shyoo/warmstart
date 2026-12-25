@@ -46,6 +46,8 @@ export const AGENT_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   'agent.taskRead',
   'agent.projectSettings',
   'agent.projectList',
+  'agent.projectAdd',
+  'agent.projectUpdateSettings',
   'agent.delegationStatus',
   'agent.subtaskBrief',
   'agent.subtaskBriefAlarm',
@@ -58,6 +60,7 @@ export const AGENT_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   'agent.land',
   'agent.debateRound',
   'agent.requestDirectory',
+  'agent.addDirectory',
   'question.ask'
 ])
 

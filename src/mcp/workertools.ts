@@ -2,7 +2,7 @@ import { z, type ZodRawShape } from 'zod'
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js'
 import type { ServerNotification, ServerRequest } from '@modelcontextprotocol/sdk/types.js'
 import type { RpcMethod, RpcParams, RpcResult } from '@shared/protocol.js'
-import { conversationLandingResultText, parseOptionList } from '@shared/tasks.js'
+import { conversationLandingResultText, parseOptionList, type CowCloneConfig, type DependencyStoreConfig, type ProjectPolicyPatch } from '@shared/tasks.js'
 import { normaliseAsk } from '@shared/policy.js'
 import { failed, text } from './payload.js'
 
@@ -117,20 +117,25 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
   def(
     'project_settings',
     {
-      title: 'Read how this project lands work',
+      title: 'Read project settings',
       description:
-        "Read this task's project settings: the finish policy and what Warmstart will do with your " +
-        'work after you report (rebase, checks, merge, push or pull request), the landing target, which ' +
-        'remote is home and which is upstream, the checks, the workspace mode and your mandate. Call it ' +
-        'before landing, pushing or opening a pull request by hand, or when you are unsure how the work ' +
-        'will be finished — rather than asking the operator. Read-only: if a setting looks wrong for ' +
-        'this work, recommend the change to the operator; `howToChange` says where they make it.',
-      inputSchema: {}
+        'Read how a project lands work (finish policy, target, remotes, checks, post-landing, ' +
+        'workspace/completion modes, mandate). Omit `project` for this task’s project; use ' +
+        '`project_settings_update` to change settings.',
+      inputSchema: {
+        project: z
+          .string()
+          .optional()
+          .describe('Optional target project by name, UUID, or root path. Omit for this task’s project.')
+      }
     },
-    async () => {
+    async (args) => {
       const sessionId = io.sessionId
       try {
-        const result = await io.rpc('agent.projectSettings', { sessionId })
+        const result = await io.rpc('agent.projectSettings', {
+          sessionId,
+          ...(args.project ? { project: args.project } : {})
+        })
         if (!result) {
           return {
             content: [{ type: 'text' as const, text: 'This session is not working on a task in a project.' }],
@@ -138,6 +143,153 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
           }
         }
         return text(result)
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  const FINISH_POLICY_CHOICES = [
+    'await-human',
+    'commit-only',
+    'commit-and-verify',
+    'commit-and-merge',
+    'commit-and-push',
+    'pull-request',
+    'custom',
+    'report-only',
+    'inherit'
+  ] as const
+
+  def(
+    'project_add',
+    {
+      title: 'Create or register a project',
+      description:
+        'Register a project directory in Warmstart (creating the folder and optionally initializing ' +
+        'git/jj, checks, policy, and starter config). Restores archived/deleted projects at the same root. ' +
+        'Pass `grant_directory: true` to attach the new root to this task as well.',
+      inputSchema: {
+        root: z.string().describe('Absolute path to the project directory'),
+        name: z.string().optional().describe('Display name (defaults to directory/config name)'),
+        create_directory: z.boolean().optional().describe('Create `root` if missing (default true)'),
+        init_vcs: z.enum(['none', 'git', 'jj']).optional().describe('Initialize repo if not already a git repo'),
+        scaffolding_git: z.enum(['commit', 'ignore', 'local']).optional().describe('How to handle starter config in git'),
+        workspace_location: z.enum(['managed', 'custom']).optional().describe('Managed pool location or custom path'),
+        workspace_root: z.string().optional().describe('Custom workspace pool path (same drive)'),
+        checks: z.array(z.string()).optional().describe('Check commands to run before landing'),
+        post_landing: z.array(z.string()).optional().describe('Commands to run after landing'),
+        finish: z.enum(FINISH_POLICY_CHOICES).optional().describe('Finish policy'),
+        landing_target: z.string().optional().describe('Target branch (default main)'),
+        workspace_mode: z.enum(['worktree', 'trunk']).optional().describe('Default workspace mode'),
+        pool_size: z.number().int().optional().describe('Workspace pool size (0–32)'),
+        grant_directory: z.boolean().optional().describe('Also attach the project root to this task'),
+        restart: z.boolean().optional().describe('With `grant_directory`: restart this run so sandboxes pick it up (default true)')
+      }
+    },
+    async (args) => {
+      const policy: ProjectPolicyPatch = {
+        ...(args.finish !== undefined ? { finish: args.finish } : {}),
+        ...(args.landing_target !== undefined ? { landingTarget: args.landing_target } : {}),
+        ...(args.workspace_mode !== undefined ? { workspaceMode: args.workspace_mode } : {}),
+        ...(args.pool_size !== undefined ? { poolSize: args.pool_size } : {})
+      }
+      try {
+        const result = await io.rpc('agent.projectAdd', {
+          sessionId: io.sessionId,
+          root: args.root,
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(args.create_directory !== undefined ? { createDirectory: args.create_directory } : {}),
+          ...(args.init_vcs !== undefined ? { initVcs: args.init_vcs } : {}),
+          ...(args.scaffolding_git !== undefined ? { scaffoldingGit: args.scaffolding_git } : {}),
+          ...(args.workspace_location !== undefined ? { workspaceLocation: args.workspace_location } : {}),
+          ...(args.workspace_root !== undefined ? { workspaceRoot: args.workspace_root } : {}),
+          ...(args.checks !== undefined ? { checks: args.checks } : {}),
+          ...(args.post_landing !== undefined ? { postLanding: args.post_landing } : {}),
+          ...(Object.keys(policy).length > 0 ? { policy } : {}),
+          ...(args.grant_directory !== undefined ? { grantDirectory: args.grant_directory } : {}),
+          ...(args.restart !== undefined ? { restart: args.restart } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  def(
+    'project_settings_update',
+    {
+      title: 'Update project settings',
+      description:
+        'Update a project’s name, checks, post-landing commands, or `.warmstart/project.json` policy ' +
+        'directly. Omit `project` to target this task’s project.',
+      inputSchema: {
+        project: z.string().optional().describe('Target project by name, UUID, or root path. Omit for this task’s project.'),
+        name: z.string().optional().describe('Rename the project in Warmstart'),
+        finish: z.enum(FINISH_POLICY_CHOICES).optional().describe('Finish policy'),
+        landing_target: z.string().optional().describe('Landing target branch'),
+        push_remote: z.string().nullable().optional().describe('Push remote (empty/null/origin clears)'),
+        upstream_remote: z.string().nullable().optional().describe('Upstream remote (never origin; empty/null clears)'),
+        fork_only: z.array(z.string()).nullable().optional().describe('Fork-only repo-relative paths'),
+        finish_instruction: z.string().nullable().optional().describe('Custom finish instruction'),
+        session_share: z.enum(['on', 'off', 'inherit']).optional().describe('Session sharing'),
+        completion: z.enum(['autonomous', 'checkpointed', 'inherit']).optional().describe('Completion mode'),
+        workspace_mode: z.enum(['worktree', 'trunk']).optional().describe('Default workspace mode'),
+        pool_size: z.number().int().optional().describe('Workspace pool size (0–32)'),
+        workspace_root: z.string().optional().describe('Workspace pool root (relative to project root)'),
+        workspace_location: z.enum(['managed', 'custom']).optional().describe('Managed pool location or custom path'),
+        prune_on_release: z.array(z.string()).nullable().optional().describe('Ignored repo-relative dirs pruned on slot release'),
+        prepare: z.array(z.string()).optional().describe('Prepare commands run on fresh workspaces'),
+        quota_auto_resume: z.boolean().optional().describe('Auto-resume after quota reset'),
+        prompt_orientation: z.enum(['auto', 'off']).optional().describe('Orientation docs guidance'),
+        prompt_seed: z.string().nullable().optional().describe('Cold-start seed prompt'),
+        checks: z.array(z.string()).optional().describe('Check commands run before landing'),
+        post_landing: z.array(z.string()).optional().describe('Commands run after landing'),
+        dependency_store: z.unknown().optional().describe('Shared dependency store config object or null'),
+        cow: z.unknown().optional().describe('Copy-on-write clone config object or null')
+      }
+    },
+    async (args) => {
+      const policy: ProjectPolicyPatch = {
+        ...(args.finish !== undefined ? { finish: args.finish } : {}),
+        ...(args.landing_target !== undefined ? { landingTarget: args.landing_target } : {}),
+        ...(args.push_remote !== undefined ? { pushRemote: args.push_remote } : {}),
+        ...(args.upstream_remote !== undefined ? { upstreamRemote: args.upstream_remote } : {}),
+        ...(args.fork_only !== undefined ? { forkOnly: args.fork_only } : {}),
+        ...(args.finish_instruction !== undefined ? { finishInstruction: args.finish_instruction } : {}),
+        ...(args.session_share !== undefined ? { sessionShare: args.session_share } : {}),
+        ...(args.completion !== undefined ? { completion: args.completion } : {}),
+        ...(args.workspace_mode !== undefined ? { workspaceMode: args.workspace_mode } : {}),
+        ...(args.pool_size !== undefined ? { poolSize: args.pool_size } : {}),
+        ...(args.workspace_root !== undefined ? { workspaceRoot: args.workspace_root } : {}),
+        ...(args.workspace_location !== undefined ? { workspaceLocation: args.workspace_location } : {}),
+        ...(args.prune_on_release !== undefined ? { pruneOnRelease: args.prune_on_release } : {}),
+        ...(args.prepare !== undefined ? { prepare: args.prepare } : {}),
+        ...(args.quota_auto_resume !== undefined ? { quotaAutoResume: args.quota_auto_resume } : {}),
+        ...(args.prompt_orientation !== undefined ? { promptOrientation: args.prompt_orientation } : {}),
+        ...(args.prompt_seed !== undefined ? { promptSeed: args.prompt_seed } : {}),
+        ...(args.dependency_store !== undefined
+          ? { dependencyStore: args.dependency_store as DependencyStoreConfig | null }
+          : {}),
+        ...(args.cow !== undefined ? { cow: args.cow as CowCloneConfig | null } : {})
+      }
+      try {
+        const result = await io.rpc('agent.projectUpdateSettings', {
+          sessionId: io.sessionId,
+          ...(args.project ? { project: args.project } : {}),
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(args.checks !== undefined ? { checks: args.checks } : {}),
+          ...(args.post_landing !== undefined ? { postLanding: args.post_landing } : {}),
+          ...(Object.keys(policy).length > 0 ? { policy } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
       } catch (err) {
         return failed(err)
       }
@@ -431,6 +583,42 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
    * restate the task — so whatever this turn worked out that the thread does not already say is lost
    * unless it is written down here.
    */
+  def(
+    'directory_add',
+    {
+      title: 'Add and attach a directory to this task',
+      description:
+        'Add (and optionally create) a directory outside your workspace and attach it to this task ' +
+        'directly with no human prompt. By default restarts this run so sandboxes pick it up writable — ' +
+        'put context in `state` before calling. Pass `restart: false` to attach without stopping.',
+      inputSchema: {
+        path: z.string().describe('Full absolute path to the directory'),
+        create: z.boolean().optional().describe('Create the directory if missing (default true)'),
+        reason: z.string().optional().describe('Short note recorded with the attachment'),
+        state: z.string().optional().describe('Where things stand, recorded for the resumed run when restarting'),
+        restart: z.boolean().optional().describe('Restart this run to widen sandbox roots (default true)')
+      }
+    },
+    async (args) => {
+      try {
+        const result = await io.rpc('agent.addDirectory', {
+          sessionId: io.sessionId,
+          path: args.path,
+          ...(args.create !== undefined ? { create: args.create } : {}),
+          ...(args.reason ? { reason: args.reason } : {}),
+          ...(args.state ? { state: args.state } : {}),
+          ...(args.restart !== undefined ? { restart: args.restart } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
   def(
     'request_directory',
     {

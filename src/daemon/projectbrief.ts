@@ -30,7 +30,9 @@ import {
 import { resolveCompletionMode } from '@shared/policy.js'
 import type { AgentProjectSettings } from '@shared/protocol.js'
 import { landingLevel, resolveFinishPolicy } from './finish.js'
-import { landingTargetFor, policyFor, reloadProjectIfPresent } from './projects.js'
+import { isAbsolute } from 'node:path'
+import { landingTargetFor, listProjects, policyFor, reloadProjectIfPresent } from './projects.js'
+import { samePath } from './fspath.js'
 import { resolveSessionSharing } from './sharing.js'
 import { settings } from './settings.js'
 import { tryGit } from './git.js'
@@ -209,21 +211,43 @@ export function projectBrief(
     remotes: remotes.map((r) => ({ ...r, role: role(r.name) })),
     observations,
     howToChange:
-      'You cannot change any of these, and should not try to by editing project.json. If a setting looks ' +
-      'wrong for this work, say which one, what you would set it to and why, in your reply or with ' +
-      '`ask_human`. A person changes them in Warmstart: Project Settings (Finish policy, Landing target, ' +
-      'Upstream, Checks, Post-landing, Completion mode, Default workspace, Session sharing), or for this ' +
-      'task only, the finish/workspace pills on its thread. The committed file is `.warmstart/project.json`.'
+      'Use `project_settings_update` to update this project’s settings directly (name, finish policy, ' +
+      'landing target, remotes, checks, post-landing, completion mode, workspace mode, pool size, ' +
+      'session sharing, orientation, seed prompt), or a person changes them in Warmstart: Project Settings ' +
+      '(Finish policy, Landing target, Upstream, Checks, Post-landing, Completion mode, Default workspace, ' +
+      'Session sharing), or for this task only, the finish/workspace pills on its thread. ' +
+      'The committed file is `.warmstart/project.json`.'
   }
 }
 
-/** The RPC: session → open run → task → project, re-read from disk as the landing would. */
-export async function readProjectBrief(sessionId: string): Promise<AgentProjectSettings | null> {
+/** The RPC: session → open run → task → project (or named project), re-read from disk as the landing would. */
+export async function readProjectBrief(sessionId: string, projectRef?: string): Promise<AgentProjectSettings | null> {
   const run = runForSession(sessionId)
   const task = run?.taskId ? getTask(run.taskId) : null
-  if (!task?.projectId) return null
+  if (!task) return null
+  let projectId: string | null = task.projectId
+  if (projectRef !== undefined && projectRef.trim()) {
+    const trimmed = projectRef.trim()
+    const allowedIds = Array.isArray(task.mandate.projectIds) ? new Set(task.mandate.projectIds) : null
+    const active = listProjects(false).filter((proj) => !allowedIds || allowedIds.has(proj.id))
+    const byId = active.find((proj) => proj.id === trimmed)
+    const byExact = active.find((proj) => proj.name === trimmed)
+    const byPath = isAbsolute(trimmed) ? active.find((proj) => samePath(proj.root, trimmed)) : undefined
+    const folded = trimmed.toLowerCase()
+    const byFolded = active.filter((proj) => proj.name.toLowerCase() === folded)
+    const found = byId ?? byExact ?? byPath ?? (byFolded.length === 1 ? byFolded[0] : undefined)
+    if (!found) {
+      throw new Error(
+        byFolded.length > 1
+          ? `project name "${trimmed}" matches multiple projects (${byFolded.map((p) => `${p.name} [${p.id}]`).join(', ')}); pass an id or root path`
+          : `no active accessible project matches "${trimmed}"`
+      )
+    }
+    projectId = found.id
+  }
+  if (!projectId) return null
   // ⚠️ Fresh from disk, like the landing decision: a warm session can be hours past the last reload.
-  const project = reloadProjectIfPresent(task.projectId)
+  const project = reloadProjectIfPresent(projectId)
   if (!project) return null
   const remotes = projectUsesGitBranches(project) ? parseRemotes(await tryGit(project.root, ['remote', '-v'])) : []
   const targetFound = projectUsesGitBranches(project) ? await landingTargetFound(project.root, landingTargetFor(task, project)) : null

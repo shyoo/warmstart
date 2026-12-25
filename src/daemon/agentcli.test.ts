@@ -504,3 +504,85 @@ describe('cross-project project_list and task_create over HTTP /agent', () => {
     expect(afterEnd.body.error?.message).toMatch(/no open run/)
   })
 })
+
+describe('project_add, project_settings_update, and directory_add over HTTP /agent (t1601)', () => {
+  it('adds a project, updates its settings, rejects duplicate active, restores archived, and reads brief by name', async () => {
+    const projects = await import('./projects.js')
+    const { task, token } = working()
+    const newRoot = join(dir, 'created-site-proj')
+
+    const added = await call(token, 'agent.projectAdd', {
+      root: newRoot,
+      name: 'created_site',
+      createDirectory: true,
+      initVcs: 'git',
+      checks: ['npm run check'],
+      postLanding: ['echo landed'],
+      policy: { finish: 'commit-only' }
+    })
+    expect(added.status).toBe(200)
+    expect(added.body.ok).toBe(true)
+    const addRes = added.body.result as {
+      ok: boolean
+      createdDirectory?: boolean
+      project?: { id: string; name: string; root: string; vcs: string }
+    }
+    expect(addRes.ok).toBe(true)
+    expect(addRes.createdDirectory).toBe(true)
+    expect(addRes.project?.name).toBe('created_site')
+    expect(addRes.project?.vcs).toBe('git')
+    const projectId = addRes.project!.id
+
+    // Duplicate active registration is refused cleanly.
+    const dup = await call(token, 'agent.projectAdd', { root: newRoot, name: 'dup' })
+    expect((dup.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((dup.body.result as { reason?: string }).reason).toMatch(/already registered/)
+
+    // Cross-project project_settings reads the newly added project.
+    const briefRes = await call(token, 'agent.projectSettings', { project: 'created_site' })
+    expect(briefRes.body.ok).toBe(true)
+    expect((briefRes.body.result as { project: { name: string }; landing: { finish: { policy: string } } }).project.name).toBe('created_site')
+    expect((briefRes.body.result as { landing: { finish: { policy: string } } }).landing.finish.policy).toBe('commit-only')
+
+    // Invalid landingTarget fails BEFORE mutating name or checks.
+    const badTarget = await call(token, 'agent.projectUpdateSettings', {
+      project: 'created_site',
+      name: 'should-not-stick',
+      policy: { landingTarget: 'nonexistent-branch-xyz' }
+    })
+    expect((badTarget.body.result as { ok: boolean }).ok).toBe(false)
+    expect(projects.requireProject(projectId).name).toBe('created_site')
+
+    // Update name, checks, postLanding, and finish policy directly.
+    const updated = await call(token, 'agent.projectUpdateSettings', {
+      project: 'created_site',
+      name: 'created_site_v2',
+      checks: ['npm test'],
+      postLanding: ['echo ok'],
+      policy: { finish: 'await-human' }
+    })
+    expect(updated.status).toBe(200)
+    expect(updated.body.ok).toBe(true)
+    expect((updated.body.result as { ok: boolean; project?: { name: string } }).ok).toBe(true)
+    const reloaded = projects.requireProject(projectId)
+    expect(reloaded.name).toBe('created_site_v2')
+    expect(reloaded.config.check).toEqual(['npm test'])
+    expect(reloaded.config.postLanding).toEqual(['echo ok'])
+    expect(reloaded.config.landing?.finish).toBe('await-human')
+
+    // Archive, then restore via agent.projectAdd.
+    projects.archiveProject(projectId)
+    const restored = await call(token, 'agent.projectAdd', { root: newRoot, name: 'created_site_restored' })
+    expect((restored.body.result as { ok: boolean; restored?: boolean }).ok).toBe(true)
+    expect((restored.body.result as { restored?: boolean }).restored).toBe(true)
+    expect(projects.requireProject(projectId).archivedAt).toBeNull()
+
+    // Direct directory add over /agent (no restart).
+    const directDir = join(dir, 'agent-added-dir')
+    const dirRes = await call(token, 'agent.addDirectory', { path: directDir, restart: false })
+    expect((dirRes.body.result as { ok: boolean; created?: boolean; restarted?: boolean }).ok).toBe(true)
+    expect((dirRes.body.result as { created?: boolean }).created).toBe(true)
+    expect((dirRes.body.result as { restarted?: boolean }).restarted).toBe(false)
+    expect(attachments.grantedDirsFor(task.id).map((d) => d.toLowerCase())).toContain(directDir.toLowerCase())
+  })
+})

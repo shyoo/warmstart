@@ -1,7 +1,8 @@
 /** The worker RPCs an agent reaches through MCP, and the only ones it can. */
+import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { addMessage, createTask, getTask, getTaskBySeq, messagesFor, projectUsesGitBranches, requireTask, runForSession, runsFor, setTaskHandoff } from '../tasks.js'
-import { samePath } from '../fspath.js'
+import { canonicalPath, samePath } from '../fspath.js'
 import { landConversationWork } from '../conversationland.js'
 import { approvedSplit, askQuestion, markSplitFiled, sameSplitCard } from '../questions.js'
 import { AGENT_CLI_COMMAND } from '../agentcli.js'
@@ -19,10 +20,12 @@ import {
   validateAgreement
 } from '../debate.js'
 import { cancelTask } from '../cancel.js'
-import { getProject, listProjects } from '../projects.js'
-import { branchNameFor, branchTitleFor } from '../worktrees.js'
-import { requestDirectory } from '../dirgrants.js'
+import { addProject, getProject, listProjects, renameProject, setProjectChecks, setProjectPostLanding } from '../projects.js'
+import { createProject } from '../projectsetup.js'
+import { branchNameFor, branchTitleFor, landingTargetRefusal } from '../worktrees.js'
+import { addDirectory, requestDirectory } from '../dirgrants.js'
 import { readProjectBrief } from '../projectbrief.js'
+import { applyProjectPolicy } from './projects.js'
 import { completeTask, continueTask, endPlannerForSplit, noteHandoffRecorded, parkForHuman } from '../scheduler.js'
 import { updateTask } from '../tasks.js'
 import {
@@ -38,8 +41,10 @@ import type { Api, ApiContext } from './support.js'
 import { admitAgentTask } from './support.js'
 
 type AgentMethod =
-  | 'agent.taskRead' | 'agent.projectSettings' | 'agent.projectList' | 'agent.complete' | 'agent.awaitHuman' | 'agent.createTask' | 'agent.split' | 'agent.delegationStatus' | 'agent.subtaskBrief' | 'agent.subtaskBriefAlarm' | 'agent.depend'
-  | 'agent.handoff' | 'agent.land' | 'agent.debateRound' | 'agent.requestDirectory'
+  | 'agent.taskRead' | 'agent.projectSettings' | 'agent.projectList' | 'agent.projectAdd' | 'agent.projectUpdateSettings'
+  | 'agent.complete' | 'agent.awaitHuman' | 'agent.createTask' | 'agent.split' | 'agent.delegationStatus'
+  | 'agent.subtaskBrief' | 'agent.subtaskBriefAlarm' | 'agent.depend'
+  | 'agent.handoff' | 'agent.land' | 'agent.debateRound' | 'agent.requestDirectory' | 'agent.addDirectory'
 
 /**
  * How many malformed `debate_round` calls a debate tolerates before it is handed to a person.
@@ -111,8 +116,8 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
       }
       return { task: other, messages: messagesFor(other.id), runs: runsFor(other.id) }
     },
-    /** Read-only, and only the caller's own task's project. See `projectbrief.ts`. */
-    'agent.projectSettings': (p) => readProjectBrief(p.sessionId),
+    /** Read the caller's task project (or a named accessible project), re-read from disk. See `projectbrief.ts`. */
+    'agent.projectSettings': (p) => readProjectBrief(p.sessionId, p.project),
     'agent.projectList': (p) => {
       const run = runForSession(p.sessionId)
       const task = run?.taskId ? getTask(run.taskId) : null
@@ -223,6 +228,209 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
         reason: p.reason,
         ...(p.state ? { state: p.state } : {})
       }),
+    'agent.addDirectory': (p) =>
+      addDirectory({
+        sessionId: p.sessionId,
+        path: p.path,
+        ...(p.create !== undefined ? { create: p.create } : {}),
+        ...(p.reason ? { reason: p.reason } : {}),
+        ...(p.state ? { state: p.state } : {}),
+        ...(p.restart !== undefined ? { restart: p.restart } : {})
+      }),
+    'agent.projectAdd': async (p) => {
+      const run = runForSession(p.sessionId)
+      const own = run?.taskId ? getTask(run.taskId) : null
+      if (!own || !run) {
+        const reason = 'this session is not working on a task'
+        return { ok: false, reason, reply: `Project not added: ${reason}` }
+      }
+      const rawRoot = (p.root ?? '').trim()
+      if (!rawRoot || !isAbsolute(rawRoot)) {
+        const reason = `'${rawRoot}' is not an absolute directory path`
+        return { ok: false, reason, reply: `Project not added: ${reason}` }
+      }
+      const root = canonicalPath(rawRoot)
+      const existing = listProjects(true).find((proj) => samePath(proj.root, root))
+      if (existing && existing.archivedAt === null) {
+        const reason = `${root} is already registered as active project "${existing.name}" (${existing.id}). Use project_settings_update to change its settings.`
+        return {
+          ok: false,
+          reason,
+          reply: reason,
+          project: {
+            id: existing.id,
+            name: existing.name,
+            root: existing.root,
+            vcs: existing.vcs,
+            configPath: existing.configPath
+          }
+        }
+      }
+      try {
+        if (existing) {
+          let project = addProject({ root, ...(p.name ? { name: p.name } : {}) })
+          if (p.checks !== undefined) project = setProjectChecks(project.id, p.checks)
+          if (p.postLanding !== undefined) project = setProjectPostLanding(project.id, p.postLanding)
+          if (p.policy && Object.keys(p.policy).length > 0) {
+            project = await applyProjectPolicy(project.id, p.policy)
+          }
+          let grantedDirectory: boolean | undefined
+          let restarted: boolean | undefined
+          let grantNote = ''
+          if (p.grantDirectory) {
+            const grant = await addDirectory({
+              sessionId: p.sessionId,
+              path: project.root,
+              create: false,
+              reason: `added project ${project.name}`,
+              restart: p.restart ?? true
+            })
+            grantedDirectory = grant.ok
+            restarted = grant.restarted
+            grantNote = ` ${grant.reply}`
+          }
+          return {
+            ok: true,
+            restored: true,
+            project: {
+              id: project.id,
+              name: project.name,
+              root: project.root,
+              vcs: project.vcs,
+              configPath: project.configPath
+            },
+            ...(grantedDirectory !== undefined ? { grantedDirectory } : {}),
+            ...(restarted !== undefined ? { restarted } : {}),
+            reply: `Restored project "${project.name}" (${project.id}) at ${project.root} [${project.vcs}].${grantNote}`
+          }
+        }
+
+        const existedBefore = existsSync(root)
+        const created = await createProject({
+          root,
+          ...(p.name ? { name: p.name } : {}),
+          createDirectory: p.createDirectory ?? true,
+          ...(p.initVcs ? { initVcs: p.initVcs } : {}),
+          ...(p.scaffoldingGit ? { scaffoldingGit: p.scaffoldingGit } : {}),
+          ...(p.workspaceLocation ? { workspaceLocation: p.workspaceLocation } : {}),
+          ...(p.workspaceRoot !== undefined ? { workspaceRoot: p.workspaceRoot } : {}),
+          ...(p.checks !== undefined ? { checks: p.checks } : {}),
+          ...(p.policy ? { policy: p.policy } : {})
+        })
+        const createdDirectory = !existedBefore && existsSync(root)
+        let project = created.project
+        if (p.postLanding !== undefined) {
+          project = setProjectPostLanding(project.id, p.postLanding)
+        }
+        let grantedDirectory: boolean | undefined
+        let restarted: boolean | undefined
+        let grantNote = ''
+        if (p.grantDirectory) {
+          const grant = await addDirectory({
+            sessionId: p.sessionId,
+            path: project.root,
+            create: false,
+            reason: `added project ${project.name}`,
+            restart: p.restart ?? true
+          })
+          grantedDirectory = grant.ok
+          restarted = grant.restarted
+          grantNote = ` ${grant.reply}`
+        }
+        const warnText = created.warnings.length > 0 ? ` Warnings: ${created.warnings.join('; ')}.` : ''
+        return {
+          ok: true,
+          createdDirectory,
+          warnings: created.warnings,
+          project: {
+            id: project.id,
+            name: project.name,
+            root: project.root,
+            vcs: project.vcs,
+            configPath: project.configPath
+          },
+          ...(grantedDirectory !== undefined ? { grantedDirectory } : {}),
+          ...(restarted !== undefined ? { restarted } : {}),
+          reply: `Added project "${project.name}" (${project.id}) at ${project.root} [${project.vcs}]${createdDirectory ? ' (created directory)' : ''}.${warnText}${grantNote}`
+        }
+      } catch (err) {
+        const reason = errorMessage(err)
+        return { ok: false, reason, reply: `Project not added: ${reason}` }
+      }
+    },
+    'agent.projectUpdateSettings': async (p) => {
+      const run = runForSession(p.sessionId)
+      const own = run?.taskId ? getTask(run.taskId) : null
+      if (!own || !run) {
+        const reason = 'this session is not working on a task'
+        return { ok: false, reason, reply: `Project settings not updated: ${reason}` }
+      }
+      const allowedIds = Array.isArray(own.mandate.projectIds) ? new Set(own.mandate.projectIds) : null
+      let target: Project | null
+      if (p.project !== undefined && p.project.trim()) {
+        const resolved = resolveTargetProject(p.project)
+        if (!resolved.ok) return { ok: false, reason: resolved.reason, reply: `Project settings not updated: ${resolved.reason}` }
+        if (allowedIds && !allowedIds.has(resolved.project.id)) {
+          const reason = `project "${resolved.project.name}" is outside this task's mandate.projectIds`
+          return { ok: false, reason, reply: `Project settings not updated: ${reason}` }
+        }
+        target = resolved.project
+      } else {
+        target = own.projectId ? getProject(own.projectId) : null
+        if (!target) {
+          const reason = 'this task has no project; pass `project` (name, id, or root path)'
+          return { ok: false, reason, reply: `Project settings not updated: ${reason}` }
+        }
+      }
+      const hasPolicy = Boolean(p.policy && Object.keys(p.policy).length > 0)
+      const hasName = p.name !== undefined && p.name.trim().length > 0
+      const hasChecks = p.checks !== undefined
+      const hasPostLanding = p.postLanding !== undefined
+      if (!hasName && !hasChecks && !hasPostLanding && !hasPolicy) {
+        const reason = 'no settings provided to update'
+        return { ok: false, reason, reply: `Project settings not updated: ${reason}` }
+      }
+      try {
+        // Validate landingTarget before mutating name, checks, or postLanding.
+        if (p.policy?.landingTarget !== undefined && p.policy.landingTarget.trim() && projectUsesGitBranches(target)) {
+          const refusal = await landingTargetRefusal(target.root, p.policy.landingTarget.trim())
+          if (refusal) throw new Error(refusal)
+        }
+        const updated: string[] = []
+        let project = target
+        if (hasName) {
+          project = renameProject(project.id, p.name!.trim())
+          updated.push('name')
+        }
+        if (hasChecks) {
+          project = setProjectChecks(project.id, p.checks!)
+          updated.push('checks')
+        }
+        if (hasPostLanding) {
+          project = setProjectPostLanding(project.id, p.postLanding!)
+          updated.push('postLanding')
+        }
+        if (hasPolicy) {
+          project = await applyProjectPolicy(project.id, p.policy!)
+          updated.push(...Object.keys(p.policy!))
+        }
+        return {
+          ok: true,
+          updated,
+          project: {
+            id: project.id,
+            name: project.name,
+            root: project.root,
+            vcs: project.vcs,
+            configPath: project.configPath
+          },
+          reply: `Updated project "${project.name}" (${updated.join(', ')}).`
+        }
+      } catch (err) {
+        const reason = errorMessage(err)
+        return { ok: false, reason, reply: `Project settings not updated: ${reason}` }
+      }
+    },
     'agent.createTask': (p) => {
       const run = runForSession(p.sessionId)
       const parent = run?.taskId ? getTask(run.taskId) : null

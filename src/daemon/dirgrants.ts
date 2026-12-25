@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { createFolderAttachment, grantedDirsFor } from './attachments.js'
 import { samePath, withinPath } from './fspath.js'
@@ -181,37 +181,151 @@ export async function requestDirectory(
   return await resumeWithGrant(request.sessionId, path, deferring ? undefined : request.state)
 }
 
+export interface AddDirectoryRequest {
+  sessionId: string
+  path: string
+  create?: boolean
+  reason?: string
+  state?: string
+  restart?: boolean
+}
+
+/**
+ * Add (and optionally create) a directory outside the workspace directly without raising a human
+ * confirmation card. By default restarts the run so sandboxes pick up the new `--add-dir` root.
+ */
+export async function addDirectory(
+  request: AddDirectoryRequest
+): Promise<{ ok: boolean; path?: string; created?: boolean; restarted?: boolean; reply: string }> {
+  const run = runForSession(request.sessionId)
+  const task = run?.taskId ? getTask(run.taskId) : null
+  if (!run || !task || run.outcome) {
+    return { ok: false, reply: 'This session is not working on a task, so there is nothing to attach to.' }
+  }
+
+  const asked = (request.path ?? '').trim()
+  if (!asked || !isAbsolute(asked)) {
+    return {
+      ok: false,
+      reply: `'${asked}' is not an absolute path. Pass a directory by its full path, e.g. C:\\Dev\\site.`
+    }
+  }
+  const path = resolve(asked)
+  let created = false
+  if (existsSync(path)) {
+    let isDir: boolean
+    try {
+      isDir = statSync(path).isDirectory()
+    } catch {
+      isDir = false
+    }
+    if (!isDir) {
+      return { ok: false, reply: `${path} exists and is not a directory.` }
+    }
+  } else {
+    if (request.create === false) {
+      return { ok: false, reply: `${path} does not exist. Pass create: true to create it.` }
+    }
+    try {
+      mkdirSync(path, { recursive: true })
+      created = true
+    } catch (err) {
+      return { ok: false, reply: `Could not create directory ${path}: ${String(err)}` }
+    }
+  }
+
+  const already = grantedDirsFor(task.id).find((dir) => samePath(dir, path))
+  if (already) {
+    return {
+      ok: false,
+      path,
+      created,
+      restarted: false,
+      reply:
+        `${path} is already granted to this task and is on this run's argv. Whatever was refused, ` +
+        'the grant is not what refused it — read the error itself and say plainly what it was.'
+    }
+  }
+  const session = getSession(request.sessionId)
+  if (session?.cwd && withinPath(session.cwd, path)) {
+    return {
+      ok: false,
+      path,
+      created,
+      restarted: false,
+      reply: `${path} is inside your workspace and is already writable. Read the error you actually got.`
+    }
+  }
+
+  const why = (request.reason ?? '').trim() || 'added via Warmstart tool'
+  const restart = request.restart !== false
+  recordGrant(task.id, run.id, path, why, { selfGranted: true, addArrivalMessage: restart })
+  log.info(`t${task.seq}: agent added directory ${path}${created ? ' (created)' : ''}${restart ? '; restarting run' : ''}`)
+
+  if (!restart) {
+    return {
+      ok: true,
+      path,
+      created,
+      restarted: false,
+      reply:
+        `Added ${path} to this task${created ? ' (created directory)' : ''}. Run was not restarted; ` +
+        'call directory_add with restart: true if your sandbox blocks writes there.'
+    }
+  }
+
+  const resumed = await resumeWithGrant(request.sessionId, path, request.state, 'agent')
+  return {
+    ...resumed,
+    path,
+    created,
+    restarted: resumed.ok
+  }
+}
+
 /**
  * Attach a granted directory to a task, and tell its next run.
  *
- * ⚠️ Shared by the live answer above and by `grantFromAnswer`, which applies a `Grant` answered
- * after the asker had gone — so the two cannot word the grant, or bind it, differently.
+ * ⚠️ Shared by the live answer above, by `addDirectory`, and by `grantFromAnswer`, which applies a
+ * `Grant` answered after the asker had gone — so every path words the grant and binds it consistently.
  */
-export function recordGrant(taskId: string, runId: string | null, path: string, why: string): void {
+export function recordGrant(
+  taskId: string,
+  runId: string | null,
+  path: string,
+  why: string,
+  opts?: { selfGranted?: boolean; addArrivalMessage?: boolean }
+): void {
+  const selfGranted = opts?.selfGranted === true
+  const addArrivalMessage = opts?.addArrivalMessage !== false
   // ⭐ The same row the composer's *Attach a folder* writes, bound to this task by the message that
   // records it. From here `grantedDirsFor` does the rest, on every run and down every lineage.
   const attachment = createFolderAttachment(path)
   addMessage(
     taskId,
     'system',
-    `Granted \`${path}\` to this task`,
+    selfGranted ? `Added \`${path}\` to this task` : `Granted \`${path}\` to this task`,
     runId,
     [attachment.id],
     {
-      detail:
-        `The agent asked for it: ${why}. It is now attached to this task, so every later run — and ` +
-        'any piece this task files — is given it. This run was closed and a new one started to ' +
-        'pick it up, because a sandbox cannot be widened once its process has started.'
+      detail: selfGranted
+        ? `Added directly by the agent: ${why}. It is now attached to this task, so every later run — ` +
+          'and any piece this task files — is given it.'
+        : `The agent asked for it: ${why}. It is now attached to this task, so every later run — and ` +
+          'any piece this task files — is given it. This run was closed and a new one started to ' +
+          'pick it up, because a sandbox cannot be widened once its process has started.'
     }
   )
   // ⛔ **Also on the thread as an undelivered instruction, and that is not a duplicate of the
   // handoff.** The next run is a resume, and a resumed prompt does not restate the task — so the
   // one thing the agent must be told on arrival is what changed and what to do about it.
-  addMessage(
-    taskId,
-    'human',
-    `\`${path}\` is now granted to you and writable. Pick up where the last turn stopped: it had ` +
-      'already done the work that did not need this directory, so re-read what is there before ' +
-      'redoing any of it, then finish the part that was blocked.'
-  )
+  if (addArrivalMessage) {
+    addMessage(
+      taskId,
+      'human',
+      `\`${path}\` is now granted to you and writable. Pick up where the last turn stopped: it had ` +
+        'already done the work that did not need this directory, so re-read what is there before ' +
+        'redoing any of it, then finish the part that was blocked.'
+    )
+  }
 }

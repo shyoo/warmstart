@@ -39,10 +39,13 @@ describe('the tools', () => {
         'checkpoint',
         'debate_round',
         'delegation_status',
+        'directory_add',
         'handoff',
         'land_work',
+        'project_add',
         'project_list',
         'project_settings',
+        'project_settings_update',
         'request_directory',
         'subtask_brief',
         'subtask_brief_alarm',
@@ -198,6 +201,74 @@ describe('calling through', () => {
     const errored = await createTool.handler({ title: 'X', project: 'boom' })
     expect(errored.isError).toBe(true)
     expect(errored.content[0]?.text).toContain('daemon unavailable')
+  })
+
+  it('parses and forwards directory_add, project_add, and project_settings_update', async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const localTools = workerTools({
+      sessionId: 's1',
+      rpc: async (method, params) => {
+        calls.push({ method, params })
+        return { ok: true, reply: 'done' } as never
+      },
+      held: async () => ({ ok: true, reply: 'ok' }) as never
+    })
+
+    const dirTool = toolNamed(localTools, 'directory_add')!
+    const dirParsed = parseArgs(dirTool, ['C:\\Dev\\site', '--create', 'true', '--restart', 'false', '--state', 'halfway'])
+    expect(dirParsed.ok).toBe(true)
+    if (dirParsed.ok) await dirTool.handler(dirParsed.args)
+    expect(calls.at(-1)).toEqual({
+      method: 'agent.addDirectory',
+      params: { sessionId: 's1', path: 'C:\\Dev\\site', create: true, restart: false, state: 'halfway' }
+    })
+
+    const addTool = toolNamed(localTools, 'project_add')!
+    const addParsed = parseArgs(addTool, [
+      'C:\\Dev\\site',
+      '--name', 'site',
+      '--init-vcs', 'git',
+      '--check', 'npm test',
+      '--finish', 'commit-and-merge',
+      '--grant-directory'
+    ])
+    expect(addParsed.ok).toBe(true)
+    if (addParsed.ok) await addTool.handler(addParsed.args)
+    expect(calls.at(-1)).toEqual({
+      method: 'agent.projectAdd',
+      params: {
+        sessionId: 's1',
+        root: 'C:\\Dev\\site',
+        name: 'site',
+        initVcs: 'git',
+        checks: ['npm test'],
+        policy: { finish: 'commit-and-merge' },
+        grantDirectory: true
+      }
+    })
+
+    const updTool = toolNamed(localTools, 'project_settings_update')!
+    const updParsed = parseArgs(updTool, [
+      '--project', 'site',
+      '--name', 'site-v2',
+      '--finish', 'commit-only',
+      '--pool-size', '2',
+      '--check', 'npm run build',
+      '--post-landing', 'echo ok'
+    ])
+    expect(updParsed.ok).toBe(true)
+    if (updParsed.ok) await updTool.handler(updParsed.args)
+    expect(calls.at(-1)).toEqual({
+      method: 'agent.projectUpdateSettings',
+      params: {
+        sessionId: 's1',
+        project: 'site',
+        name: 'site-v2',
+        checks: ['npm run build'],
+        postLanding: ['echo ok'],
+        policy: { finish: 'commit-only', poolSize: 2 }
+      }
+    })
   })
 })
 

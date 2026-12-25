@@ -4488,7 +4488,8 @@ export async function closeIdleSessionsForRestart(taskId: string): Promise<void>
 export async function resumeWithGrant(
   sessionId: string,
   granted: string,
-  state?: string
+  state?: string,
+  source: 'operator' | 'agent' = 'operator'
 ): Promise<{ ok: boolean; reply: string }> {
   const run = runForSession(sessionId)
   if (!run?.taskId || run.outcome) {
@@ -4533,7 +4534,10 @@ export async function resumeWithGrant(
   return {
     ok: true,
     reply:
-      `The operator granted ${granted}. It cannot reach this process — a sandbox fixes what it may ` +
+      (source === 'agent'
+        ? `Added ${granted} to this task.`
+        : `The operator granted ${granted}.`) +
+      ' It cannot reach this process — a sandbox fixes what it may ' +
       `write before it starts — so this run is closed and t${task.seq} has already been requeued. ` +
       'The next run resumes this same conversation with the directory writable. STOP HERE; ' +
       'nothing was landed, committed or discarded.'

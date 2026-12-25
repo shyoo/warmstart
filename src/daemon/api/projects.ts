@@ -1,5 +1,5 @@
 /** Projects: registration, configuration, checks and the flow view. */
-import type { Project } from '@shared/tasks.js'
+import type { Project, ProjectPolicyPatch } from '@shared/tasks.js'
 import { projectUsesGitBranches } from '@shared/tasks.js'
 import { addProject, archiveProject, archiveRefusal, deleteProject, deleteRefusal, listArchivedProjects, listProjects, relocateProject, reloadProject, renameProject, reorderProjects, requireProject, setProjectChecks, setProjectPolicy, setProjectPostLanding, unarchiveProject, writeStarterConfig } from '../projects.js'
 import { proposeChecks } from '../projectstack.js'
@@ -27,6 +27,27 @@ async function pruneManagedPool(project: Project, why: 'archive' | 'delete'): Pr
   } catch (err) {
     log.warn(`${project.name}: could not clean managed worktrees during ${why}:`, err)
   }
+}
+
+export async function applyProjectPolicy(id: string, patch: ProjectPolicyPatch): Promise<Project> {
+  // ⛔ Here rather than in `setProjectPolicy`, which is synchronous: asking git is not. A target
+  // that names no branch is refused before anything is written (t907).
+  const before = requireProject(id)
+  if (patch.landingTarget !== undefined && patch.landingTarget.trim() && projectUsesGitBranches(before)) {
+    const refusal = await landingTargetRefusal(before.root, patch.landingTarget.trim())
+    if (refusal) throw new Error(refusal)
+  }
+  const project = setProjectPolicy(id, patch)
+  if (patch.poolSize !== undefined) {
+    try {
+      const members = await ensurePool(project)
+      clearPoolSizeCache(id)
+      log.info(`${project.name}: workspace pool is now ${members.length} member(s)`)
+    } catch (err) {
+      log.error(`could not resize the workspace pool for ${project.name}:`, err)
+    }
+  }
+  return project
 }
 
 export function apiProjects(_ctx: ApiContext): Pick<Api, ProjectMethod> {
@@ -100,26 +121,7 @@ export function apiProjects(_ctx: ApiContext): Pick<Api, ProjectMethod> {
      * `1..poolSize`. ⛔ Nothing on disk is removed — deleting a worktree can destroy work — and a
      * claim already held on a member that is no longer one stays valid until its run ends.
      */
-    'project.setPolicy': async ({ id, ...patch }) => {
-      // ⛔ Here rather than in `setProjectPolicy`, which is synchronous: asking git is not. A target
-      // that names no branch is refused before anything is written (t907).
-      const before = requireProject(id)
-      if (patch.landingTarget !== undefined && patch.landingTarget.trim() && projectUsesGitBranches(before)) {
-        const refusal = await landingTargetRefusal(before.root, patch.landingTarget.trim())
-        if (refusal) throw new Error(refusal)
-      }
-      const project = setProjectPolicy(id, patch)
-      if (patch.poolSize !== undefined) {
-        try {
-          const members = await ensurePool(project)
-          clearPoolSizeCache(id)
-          log.info(`${project.name}: workspace pool is now ${members.length} member(s)`)
-        } catch (err) {
-          log.error(`could not resize the workspace pool for ${project.name}:`, err)
-        }
-      }
-      return project
-    },
+    'project.setPolicy': ({ id, ...patch }) => applyProjectPolicy(id, patch),
     // ⛔ Local only — see `project.setPolicy`'s note and `remote/policy.ts`. Removing worktrees
     // from disk is the confirmed destructive half of going trunk-only or shrinking a pool; a phone never does it.
     'project.pruneWorktrees': async (p) => prunePoolWorktrees(requireProject(p.id), { extrasOnly: p.extrasOnly }),

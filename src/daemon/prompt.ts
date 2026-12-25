@@ -151,19 +151,14 @@ const HAND_BACK_CLAUSE =
 export function agentCliClause(hasProject: boolean): string {
   const cmd = AGENT_CLI_COMMAND
   return (
-    `Warmstart also gives you a shell command, \`${cmd}\`, with the same tools other agents reach ` +
-    `over MCP; \`${cmd} help\` lists them and \`${cmd} help <tool>\` shows a tool's flags. ` +
-    `Run \`${cmd} task_read\` to read this task's recorded thread and prior runs (add \`--task t12\` ` +
-    'for another task in this project) when an earlier reference or result matters' +
-    (hasProject
-      ? `, and \`${cmd} project_settings\` to see how this project lands work instead of asking. `
-      : '. ') +
-    'Wherever you are told to end with a `TASK COMPLETE: ` line you may instead run ' +
-    `\`${cmd} task_complete "<one-line summary>"\`, and wherever you would write \`NEEDS DECISION:\` ` +
-    `you may instead run \`${cmd} ask_human "<question>" --option "<choice>" --option "<choice>"\`; ` +
-    `\`${cmd} await_human "<reason>"\` hands the task back to a person. A call that needs a person ` +
-    'files a card and ENDS this run — when it says STOP, end your turn at once. If the command is ' +
-    'missing or cannot reach Warmstart, use the lines instead.'
+    `Warmstart shell CLI \`${cmd}\` mirrors MCP (\`${cmd} help\`, \`${cmd} help <tool>\`): ` +
+    'tasks (task_read, task_create, delegation_status, subtask_brief), ' +
+    'projects (project_list, project_add), ' +
+    (hasProject ? 'settings (project_settings, project_settings_update), ' : 'settings (project_settings_update), ') +
+    'and folders (directory_add). ' +
+    `Use \`${cmd} task_complete "<summary>"\`, \`${cmd} ask_human "<question>" --option "<choice>"\`, ` +
+    `or \`${cmd} await_human "<reason>"\` instead of the text lines; stop when a reply says STOP, ` +
+    'and fall back to the lines if unreachable.'
   )
 }
 
@@ -1016,16 +1011,18 @@ export function promptFor(
           'You may read and write there; nothing else outside the workspace is granted.'
       )
     }
+    const caps = adapter(adapterId).info.capabilities
     parts.push(
-      adapter(adapterId).info.capabilities.mcp
-        ? 'If the work needs a directory outside this workspace and a read or write there is ' +
-            'refused, call the MCP tool `request_directory` with its full absolute path rather than ' +
-            'working around it. Granting it ends this run and resumes the conversation with the ' +
-            'directory writable, so put what you have worked out into that call’s `state`.'
-        : 'If the work needs a directory outside this workspace and a read or write there is ' +
-            'refused, do not work around it: end your reply with `NEEDS DECISION:` naming the full ' +
-            'absolute path and why, and stop. The person can attach that folder to this task, and ' +
-            'your next run gets it — no answer they type can widen the sandbox this run is in.'
+      caps.mcp
+        ? 'If the work needs a directory outside this workspace, call `directory_add` with its full ' +
+            'absolute path (creates missing folders; restarts this run with it writable—pass `state` to carry context).'
+        : caps.agentCli
+          ? `If the work needs a directory outside this workspace, run \`${AGENT_CLI_COMMAND} directory_add <abs-path>\` ` +
+              '(creates missing folders; restarts this run with it writable—pass `--state` to carry context).'
+          : 'If the work needs a directory outside this workspace and a read or write there is ' +
+              'refused, do not work around it: end your reply with `NEEDS DECISION:` naming the full ' +
+              'absolute path and why, and stop. The person can attach that folder to this task, and ' +
+              'your next run gets it — no answer they type can widen the sandbox this run is in.'
     )
   }
 
@@ -1134,14 +1131,9 @@ export function promptFor(
     // not an instruction to spend tokens re-reading a thread the live session already holds.
     if (!holdsPrompt) {
       parts.push(
-        'Warmstart gives you the MCP tool `task_read` to read this task’s recorded thread and prior ' +
-        'runs. Use it when an earlier task reference or result matters; pass `task` with a t-number ' +
-        'to read another task in the same project.' +
-        // ⭐ t906: t905's agent asked the operator to confirm a finish policy it could have read.
-        (project
-          ? ' Call `project_settings` to see how this project lands work — its finish policy, remotes ' +
-            'and checks — instead of asking, and recommend a change there if one would serve better.'
-          : '')
+        'Warmstart gives you the MCP tool `task_read` (pass `task` to read another task in the same project), ' +
+          '`project_list`/`project_add`, `project_settings`/`project_settings_update`, `directory_add`, ' +
+          '`task_create`, `delegation_status`, and `subtask_brief`. Use them directly instead of asking the operator.'
       )
     }
     // ⛔ The completion mode changes what "finished" means, so it belongs in the same sentence
