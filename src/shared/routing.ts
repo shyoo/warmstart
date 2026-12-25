@@ -27,10 +27,13 @@ import type { Objective } from './tasks.js'
  * ⭐ **1.2** re-derives `prepaid` as field-normalized remaining prepaid dollars per hour to reset,
  * so a window resetting in one hour carries 24× the expiry pressure of the same dollars resetting
  * in 24. Same name, same weight; the meaning of `prepaid.value` changed.
+ *
+ * ⭐ **1.3** adds `quotaPace`, a signed term comparing elapsed window time against percentage used
+ * (65% long / 35% short when both are measurable) so spare buckets are preferred over hot ones.
  */
-export const ROUTING_MODEL_VERSION = '1.2'
+export const ROUTING_MODEL_VERSION = '1.3'
 
-/** The names of the eleven objective-derived weights, in the order the scheduler publishes them. */
+/** The names of the twelve objective-derived weights, in the order the scheduler publishes them. */
 export type WeightName =
   | 'cacheWarmth'
   | 'contextHeld'
@@ -43,6 +46,7 @@ export type WeightName =
   | 'fitness'
   | 'price'
   | 'prepaid'
+  | 'quotaPace'
 
 /**
  * Each weight's derivation, as the arithmetic it actually is.
@@ -68,18 +72,20 @@ export const WEIGHT_FORMULAS: Record<WeightName, string> = {
   pace: '0.3 + 1.7×velocity',
   fitness: '0.4 + 1.6×quality',
   price: '0.5 + 2.0×cost',
-  prepaid: '0.6 + 2.0×cost'
+  prepaid: '0.6 + 2.0×cost',
+  quotaPace: '0.5 + 1.0×cost'
 }
 
 /**
  * The direction each weight pushes. ⛔ `scoreCandidate` in `scoring.ts` reads this same table, so
  * the sign the page prints is the sign the sum used.
  *
- * ⚠️ `pace` and `prepaid` are `+1` with a **signed** value, which is why neither is listed as a
- * penalty: `pace` is positive for an agent measured faster than the fleet's centre and negative for
- * one measured slower; `prepaid` is positive for quota already paid for (subscription) and negative
- * for money spent now (usage credits or an API rate), so a single direction here would be a lie
- * about half of either's range.
+ * ⚠️ `pace`, `prepaid`, and `quotaPace` are `+1` with a **signed** value, which is why none is
+ * listed as a penalty: `pace` is positive for an agent measured faster than the fleet's centre and
+ * negative for one measured slower; `prepaid` is positive for quota already paid for (subscription)
+ * and negative for money spent now (usage credits or an API rate); `quotaPace` is positive for a
+ * spare bucket (behind its elapsed window timer) and negative for a hot one (ahead of it), so a
+ * single direction here would be a lie about half of any of their ranges.
  */
 export const WEIGHT_SIGNS: Record<WeightName, 1 | -1> = {
   cacheWarmth: 1,
@@ -92,7 +98,8 @@ export const WEIGHT_SIGNS: Record<WeightName, 1 | -1> = {
   pace: 1,
   fitness: 1,
   price: -1,
-  prepaid: 1
+  prepaid: 1,
+  quotaPace: 1
 }
 
 /**

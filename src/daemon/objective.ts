@@ -100,6 +100,15 @@ export interface Weights {
    * `docs/routing.md` §3.3a.
    */
   prepaid: number
+  /**
+   * How spare or hot this model pool's quota windows are relative to their elapsed refresh timers.
+   *
+   * Signed like `pace` and `prepaid`: positive prefers spare buckets (under-used vs time passed),
+   * negative penalizes hot buckets (over-used vs time passed), and 0 is on-pace or unmeasurable.
+   * Scales with `cost` so economy objectives prioritize even pacing while leaving warm-session
+   * affinity intact. See `docs/routing.md` §3.3b.
+   */
+  quotaPace: number
 }
 
 /**
@@ -132,7 +141,9 @@ export function weights(objective: Objective): Weights {
     price: 0.5 + 2.0 * cost,
     // Cost-weighted work cares most about not leaving a paid subscription unspent; the weight scales
     // with cost the same way `price`'s does, because both are the cost axis's own preference.
-    prepaid: 0.6 + 2.0 * cost
+    prepaid: 0.6 + 2.0 * cost,
+    // Pace-aware routing steers new work into spare quota buckets before hot ones.
+    quotaPace: 0.5 + 1.0 * cost
   }
 }
 

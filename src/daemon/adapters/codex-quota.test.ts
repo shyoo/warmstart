@@ -61,7 +61,7 @@ describe('codex rate_limits, read from a rollout', () => {
   it('names the window by its length, not by the slot it arrived in', () => {
     const windows = windowsFromRateLimits(lastRateLimits(jsonl())!.limits)
     expect(windows).toEqual([
-      { id: '30d', label: '30d', percent: 0, resetsAt: 1790645009 * 1000 }
+      { id: '30d', label: '30d', percent: 0, resetsAt: 1790645009 * 1000, durationMs: 43200 * 60_000 }
     ])
   })
 
@@ -99,7 +99,7 @@ describe('the rollout level', () => {
     const q = rolloutQuota(dir)
     expect(q.source).toBe('config-cache')
     expect(q.error).toBeUndefined()
-    expect(q.windows).toEqual([{ id: '30d', label: '30d', percent: 0, resetsAt: 1790645009 * 1000 }])
+    expect(q.windows).toEqual([{ id: '30d', label: '30d', percent: 0, resetsAt: 1790645009 * 1000, durationMs: 43200 * 60_000 }])
     expect(q.sampledAt).toBe(Date.parse('2026-08-30T01:23:30.316Z'))
   })
 
@@ -270,7 +270,7 @@ describe('the two levels, and why they are not interchangeable', () => {
       credits: { hasCredits: false, unlimited: false, balance: null }
     })
     expect(windows).toEqual([
-      { id: '30d', label: '30d', percent: 0, resetsAt: 1790646320 * 1000 }
+      { id: '30d', label: '30d', percent: 0, resetsAt: 1790646320 * 1000, durationMs: 43200 * 60_000 }
     ])
   })
 
@@ -298,8 +298,8 @@ describe('the two levels, and why they are not interchangeable', () => {
       credits: { hasCredits: false, unlimited: false, balance: '0' }
     })
     expect(windows).toEqual([
-      { id: '5h', label: 'GPT 5h', percent: 15, resetsAt: 1788338185 * 1000 },
-      { id: '7d', label: 'GPT 7d', percent: 42, resetsAt: 1788924985 * 1000 }
+      { id: '5h', label: 'GPT 5h', percent: 15, resetsAt: 1788338185 * 1000, durationMs: 300 * 60_000 },
+      { id: '7d', label: 'GPT 7d', percent: 42, resetsAt: 1788924985 * 1000, durationMs: 10080 * 60_000 }
     ])
   })
 

@@ -796,6 +796,11 @@ export interface QuotaWindow {
    * the reserve's sample query — and that aliasing overwrites the id. The group has to survive it.
    */
   group?: string
+  /**
+   * Length of this rolling quota window in milliseconds, when reported directly by the adapter
+   * (e.g. Codex `window_minutes`). Otherwise derived from `id`/`label` in `@shared/quotapace`.
+   */
+  durationMs?: number
 }
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'

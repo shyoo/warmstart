@@ -3,6 +3,7 @@ import type { RpcResult } from '@shared/protocol'
 type FleetList = RpcResult<'fleet.list'>
 import { RemoteError, rpc } from '../api.js'
 import { useNow } from '../hooks.js'
+import { quotaPaceUrgency, windowPace } from '@shared/quotapace.js'
 import { quotaAge, quotaTone, relTime } from '../lib/format.js'
 
 /**
@@ -44,15 +45,22 @@ export function QuotaScreen({ refreshKey }: { refreshKey: number }): React.JSX.E
             {w.worker.adapterId} · {w.sessions.length} running
           </p>
           <div className="m-quota-stack">
-            {(w.quota?.windows ?? []).map((win) => (
-              <div className="m-quota-window" key={win.id}>
-                <div className="m-quota-label"><span>{win.label}</span><strong>{Math.round(win.percent)}%</strong></div>
-                <div className="m-quota-track" role="progressbar" aria-label={`${win.label} quota used`} aria-valuenow={Math.round(win.percent)} aria-valuemin={0} aria-valuemax={100}>
-                  <span className={`m-quota-fill m-quota-fill--${quotaTone(win.percent)}`} style={{ width: `${Math.max(0, Math.min(100, win.percent))}%` }} />
+            {(w.quota?.windows ?? []).map((win) => {
+              const pace = windowPace(win, now)
+              const tone = quotaPaceUrgency(win.percent, pace, quotaTone)
+              return (
+                <div className="m-quota-window" key={win.id}>
+                  <div className="m-quota-label"><span>{win.label}</span><strong>{Math.round(win.percent)}%</strong></div>
+                  <div className="m-quota-track" role="progressbar" aria-label={`${win.label} quota used`} aria-valuenow={Math.round(win.percent)} aria-valuemin={0} aria-valuemax={100}>
+                    <span className={`m-quota-fill m-quota-fill--${tone}`} style={{ width: `${Math.max(0, Math.min(100, win.percent))}%` }} />
+                    {pace !== null && (
+                      <span className="m-quota-pace" style={{ left: `${pace.elapsedPct}%` }} aria-hidden />
+                    )}
+                  </div>
+                  <p className="m-meta">{win.resetsAt === null ? 'Reset not reported' : `Resets ${relTime(win.resetsAt, now)}`}</p>
                 </div>
-                <p className="m-meta">{win.resetsAt === null ? 'Reset not reported' : `Resets ${relTime(win.resetsAt, now)}`}</p>
-              </div>
-            ))}
+              )
+            })}
             {(w.quota?.windows.length ?? 0) === 0 && <p className="m-empty">No quota windows reported.</p>}
           </div>
           <p className="m-meta m-reading-age">{quotaAge(w.quota?.sampledAt ?? null, now)}</p>

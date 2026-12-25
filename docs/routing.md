@@ -148,9 +148,10 @@ Weights derive from the objective vector `(cost, velocity, quality)` configured 
 `objective.ts` evaluates them, `scoring.ts` sums with them, every stored decision carries them, and
 Analytics › Routing Model typesets *those strings* (`lib/tex.ts`) rather than a second copy —
 `cost.test.ts` checks the strings against `weights()` and `tex.test.ts` that every one typesets. The
-page calls this **Routing Model v1.2** (`ROUTING_MODEL_VERSION`), a version of the terms and formulas
+page calls this **Routing Model v1.3** (`ROUTING_MODEL_VERSION`), a version of the terms and formulas
 below, not of the app; it moves when one of them does. ⭐ **v1.1** added `prepaid` (§3.3a);
-⭐ **v1.2** re-derived it as field-normalized remaining prepaid dollars per hour to reset.
+⭐ **v1.2** re-derived it as field-normalized remaining prepaid dollars per hour to reset;
+⭐ **v1.3** added `quotaPace` (§3.3b).
 
 | Term | Direction | Weight Formula (`objective.ts`) | Balanced (`cost 0.30, velocity 0.30, quality 0.40`) | Value Range | Meaning of Value = 1 |
 |---|:---:|---|:---:|:---:|---|
@@ -160,6 +161,7 @@ below, not of the app; it moves when one of them does. ⭐ **v1.1** added `prepa
 | **`projectSwitch`** | Penalty (−1) | `0.3 + 0.6×cost` | `−0.480` | 0 or 1 | Reusable session belongs to another project |
 | **`quotaRisk`** | Penalty (−1) | `0.5 + 1.2×cost` | `−0.860` | 0 .. 1 | At 92% of window or vendor rate-limit warning; skips billing windows behind their spend schedule |
 | **`prepaid`** | Bonus (+1), **signed value** | `0.6 + 2.0×cost` | `+1.200` | −1 .. +1 | Remaining prepaid dollars per hour to reset, over one denominator shared by the field. +1 fastest expiry pressure in the field, 0 local/free/unknown or nothing measurable, −1 money paid now (usage credits or an API rate) |
+| **`quotaPace`** | Bonus (+1), **signed value** | `0.5 + 1.0×cost` | `+0.800` | −1 .. +1 | Spare vs hot burn pace (`elapsed% − used%`), blended 65% tightest long window (≥24h) + 35% tightest short window (<24h). +1 spare, 0 on pace or unknown, −1 hot |
 | **`cold`** | Penalty (−1) | `0.8 + 2.0×cost − 0.7×velocity` | `−1.190` | 0 or 1 | No conversation to reuse, live or reopenable (pays full cache write) |
 | **`capabilityFit`** | Bonus (+1) | `0.7 + 1.3×quality` | `+1.220` | 0 .. 1 | All required task capabilities are present |
 | **`fitness`** | Bonus (+1) | `0.4 + 1.6×quality` | `+1.040` | 0 .. 1 | Model agentic coding fitness meeting task complexity bar (`low: 0.35, med: 0.55, high: 0.75`). 0 when unmeasured (`null`), and 0 fleet-wide while no worker has an allowlist (§3.6). |
@@ -167,11 +169,12 @@ below, not of the app; it moves when one of them does. ⭐ **v1.1** added `prepa
 | **`pace`** | Bonus (+1), **signed value** | `0.3 + 1.7×velocity` | `+0.810` | −1 .. +1 | Measured 4x **faster** than the fleet's median task. −1 is 4x slower; **0 is both "exactly average" and "nothing measured"** |
 | **`unproven`** | Penalty (−1) | Fixed `0.35` | `−0.350` | 0 .. 1.5 | Account has never completed a metered turn |
 
-⚠️ **`pace` and `prepaid` are the only terms whose value can be negative**, and deliberately, for the
+⚠️ **`pace`, `prepaid`, and `quotaPace` are the only terms whose value can be negative**, and deliberately, for the
 same underlying reason: each has a real middle, not a floor. Every other term measures a quantity
 with a floor — there is no such thing as less-than-no prompt cache — where `pace`'s middle is the
-fleet's own centre and `prepaid`'s is the boundary between money that costs nothing more to spend
-(a subscription, already paid for) and money that does (usage credits, an API rate). A local or free
+fleet's own centre, `prepaid`'s is the boundary between money that costs nothing more to spend
+(a subscription, already paid for) and money that does (usage credits, an API rate), and `quotaPace`'s
+is burning exactly on schedule with the window's refresh timer. A local or free
 model sits exactly on that boundary: no allowance to lose, no bill to avoid. A penalty-only reading of
 either term would score the fleet's fastest agent identically to its median one, or a subscription
 about to expire unspent identically to one being paid for on the spot — precisely the discrimination
@@ -433,6 +436,16 @@ Everything else — `cold`, `capabilityFit`, `pace` — is identical across all 
 cancels in the comparison. ClaudeFirst now outscores both, which is the whole fix: quota that must be
 spent in the next ten hours is worth *more* than the same allowance with a week to spend it, because
 the fresh account's dollars are in no hurry.
+
+---
+
+### 3.3b Pace-aware routing (`quotaPace`, v1.3)
+
+Beside `prepaid`, `quotaPace` reads each trusted quota window in [`src/shared/quotapace.ts`](../src/shared/quotapace.ts) — the same calculation that drives the fleet strip and mobile pace indicators — so the visual marker and scheduler never drift.
+
+- **Per-window pace (`windowPace`):** resolves duration from optional `QuotaWindow.durationMs` (set by Codex from `window_minutes`) or `id`/`label` (`5h`/`session` → 5h, `7d`/`weekly` → 7d, `Nd`/`Nh` → N days/hours, otherwise `null`). Computes `deltaPct = elapsedPct - usedPct` (`> 0` spare, `< 0` hot). Returns `null` when reset is missing, expired, duration is unknown, or `resetsAt - now > durationMs + 5m` (guarding weekly-disabled 5h rows that borrow the 7d reset).
+- **Pool blend (`poolPace`):** partitions measurable windows into long (`≥24h`) and short (`<24h`), picks the tightest (lowest `deltaPct`) window in each tier, and blends **`0.65 × long + 0.35 × short`** when both exist (otherwise uses whichever tier is present alone), clamped to `[-1, +1]`. No measurable window scores **`0`** with an explicit unknown basis.
+- **Weight (`0.5 + 1.0×cost`):** `+0.800` Balanced, `+1.200` Economy, `+0.650` Quality/Velocity. Strong enough to steer new cold tasks toward spare buckets (e.g. Codex spare vs Antigravity hot on `tier:med`) without overriding live/reopenable warm session affinity.
 
 ---
 

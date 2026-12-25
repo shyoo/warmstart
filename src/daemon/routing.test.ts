@@ -2916,3 +2916,168 @@ describe('auto tier routing with live and resumable sessions (t1398)', () => {
     }
   })
 })
+
+describe('pace-aware routing (quotaPace)', () => {
+  let origCodexInstalled: () => boolean
+
+  beforeAll(async () => {
+    const { openaiCompatible } = await import('./adapters/openai-compatible.js')
+    origCodexInstalled = openaiCompatible.isInstalled
+    openaiCompatible.isInstalled = () => true
+  })
+
+  afterAll(async () => {
+    const { openaiCompatible } = await import('./adapters/openai-compatible.js')
+    openaiCompatible.isInstalled = origCodexInstalled
+  })
+
+  beforeEach(() => {
+    db.db().prepare('update workers set enabled = 0').run()
+  })
+
+  function seedPaceWorker(
+    adapterId: 'openai-compatible' | 'antigravity-cli',
+    label: string,
+    model: string,
+    samples: Array<{ id: string; label: string; percent: number; resetsAt: number | null; group?: string }>
+  ): Worker {
+    const now = Date.now()
+    const existing =
+      adapterId === 'antigravity-cli'
+        ? workers.listWorkers().find((worker) => worker.adapterId === 'antigravity-cli')
+        : undefined
+    const w = existing ?? workers.createWorker({ adapterId, label, enabled: true })
+    workers.updateWorker(w.id, {
+      enabled: true,
+      label,
+      modelRoutes: [{ model, effort: 'medium', tags: ['Med'], auto: true }]
+    })
+    db.db().prepare('delete from quota_samples where worker_id = ?').run(w.id)
+    db.db().prepare('delete from runs where id = ?').run(`pace-run-${w.id}`)
+    db.db()
+      .prepare('insert into runs (id, worker_id, kind, started_at, ended_at, outcome) values (?, ?, ?, ?, ?, ?)')
+      .run(`pace-run-${w.id}`, w.id, 'work', now - 60_000, now - 10_000, 'complete')
+    const stmt = db.db().prepare(
+      `insert into quota_samples (worker_id, window_id, label, percent, resets_at, source, sampled_at, window_group)
+       values (?, ?, ?, ?, ?, 'cli', ?, ?)`
+    )
+    for (const s of samples) {
+      stmt.run(w.id, s.id, s.label, s.percent, s.resetsAt, now, s.group ?? null)
+    }
+    return w
+  }
+
+  it('routes a cold tier:med task to the spare bucket and flips when pace flips', () => {
+    const now = Date.now()
+    const hour = 3_600_000
+    const day = 24 * hour
+
+    const codex = seedPaceWorker('openai-compatible', 'CodexSpare', 'gpt-6.2-sol', [
+      // 20% used, 2h30m left (50% elapsed -> +30% spare); 20% used, 2d left (71% elapsed -> +51% spare)
+      { id: '5h', label: 'GPT 5h', percent: 20, resetsAt: now + 2.5 * hour },
+      { id: '7d', label: 'GPT 7d', percent: 20, resetsAt: now + 2 * day }
+    ])
+    const agy = seedPaceWorker('antigravity-cli', 'AgyHot', 'gemini-4-hydrogen', [
+      // 40% used, 4h30m left (10% elapsed -> -30% very hot); 45% used, 5d12h left (21% elapsed -> -24% very hot)
+      { id: '5h:gemini', label: 'Gemini 5h', percent: 40, resetsAt: now + 4.5 * hour, group: 'gemini' },
+      { id: 'weekly:gemini', label: 'Gemini 7d', percent: 45, resetsAt: now + 5.5 * day, group: 'gemini' }
+    ])
+
+    const task = tasks.createTask({
+      title: 'tier:med cold task',
+      constraints: { modelPolicy: 'auto', modelTags: ['Med'] }
+    })
+    const firstChoice = scoring.chooseTarget(task)
+    expect(firstChoice.worker?.id).toBe(codex.id)
+    const codexPaceTerm = firstChoice.breakdown?.terms.find((t) => t.name === 'quotaPace')
+    expect(codexPaceTerm?.value).toBeGreaterThan(0.3)
+
+    // Flip pace: Codex becomes very hot while Antigravity becomes spare
+    const later = now + 5_000
+    const updateSample = db.db().prepare(
+      'update quota_samples set percent = ?, resets_at = ?, sampled_at = ? where worker_id = ? and window_id = ?'
+    )
+    updateSample.run(45, later + 4.5 * hour, later, codex.id, '5h')
+    updateSample.run(45, later + 5.5 * day, later, codex.id, '7d')
+    updateSample.run(15, later + 2 * hour, later, agy.id, '5h:gemini')
+    updateSample.run(20, later + 1.5 * day, later, agy.id, 'weekly:gemini')
+
+    const flippedChoice = scoring.chooseTarget(task)
+    expect(flippedChoice.worker?.id).toBe(agy.id)
+    const agyPaceTerm = flippedChoice.breakdown?.terms.find((t) => t.name === 'quotaPace')
+    expect(agyPaceTerm?.value).toBeGreaterThan(0.4)
+  })
+
+  it('scores quotaPace 0 with explicit unknown basis when reset times are missing', () => {
+    const w = seedPaceWorker('openai-compatible', 'CodexNoReset', 'gpt-6.2-sol', [
+      { id: '5h', label: 'GPT 5h', percent: 15, resetsAt: null }
+    ])
+    const task = tasks.createTask({
+      title: 'unknown pace task',
+      constraints: { workerId: w.id }
+    })
+    const choice = scoring.chooseTarget(task)
+    const paceTerm = choice.breakdown?.terms.find((t) => t.name === 'quotaPace')
+    expect(paceTerm?.value).toBe(0)
+    expect(paceTerm?.basis).toContain('unknown scores 0')
+  })
+
+  it('preserves warm session continuity over a moderate pace lead on a cold competitor', () => {
+    const now = Date.now()
+    const hour = 3_600_000
+    const day = 24 * hour
+
+    const warmWorker = seedPaceWorker('openai-compatible', 'CodexWarmHot', 'gpt-6.2-sol', [
+      { id: '5h', label: 'GPT 5h', percent: 35, resetsAt: now + 4 * hour }, // 20% elapsed -> -15%
+      { id: '7d', label: 'GPT 7d', percent: 35, resetsAt: now + 5.5 * day } // 21% elapsed -> -14%
+    ])
+    seedPaceWorker('antigravity-cli', 'AgyColdSpare', 'gemini-4-hydrogen', [
+      { id: '5h:gemini', label: 'Gemini 5h', percent: 15, resetsAt: now + 2.5 * hour, group: 'gemini' },
+      { id: 'weekly:gemini', label: 'Gemini 7d', percent: 20, resetsAt: now + 3 * day, group: 'gemini' }
+    ])
+
+    const task = tasks.createTask({
+      title: 'warm continuity task',
+      constraints: { modelPolicy: 'auto', modelTags: ['Med'] }
+    })
+    db.db()
+      .prepare(
+        `insert into sessions
+           (id, worker_id, adapter_id, transport, model, effort, cwd, state, purpose, started_at, closed_at, last_request_started_at, cache_expires_at, context_tokens, vendor_session_id)
+         values (?, ?, ?, 'stream', ?, 'medium', ?, 'closed', 'work', ?, ?, ?, ?, 80000, ?)`
+      )
+      .run(
+        'sess-warm-pace',
+        warmWorker.id,
+        warmWorker.adapterId,
+        'gpt-6.2-sol',
+        dir,
+        now - 120_000,
+        now - 60_000,
+        now - 60_000,
+        now + 25 * 60_000,
+        'vendor-sess-warm-pace'
+      )
+    db.db()
+      .prepare('insert into turns (session_id, request_id, ts, input_tokens) values (?, ?, ?, 10)')
+      .run('sess-warm-pace', 'req-sess-warm-pace', now - 60_000)
+    db.db()
+      .prepare(
+        `insert into runs (id, task_id, session_id, worker_id, kind, started_at, ended_at, outcome)
+         values (?, ?, ?, ?, 'work', ?, ?, 'complete')`
+      )
+      .run('run-warm-pace', task.id, 'sess-warm-pace', warmWorker.id, now - 120_000, now - 60_000)
+
+    const choice = scoring.chooseTarget(task)
+    expect(choice.worker?.id).toBe(warmWorker.id)
+    expect(choice.resumable?.id).toBe('sess-warm-pace')
+  })
+
+  it('includes quotaPace in scoreLegend with its formula and signed meaning', () => {
+    const legend = scoring.scoreLegend({ cost: 0.3, velocity: 0.3, quality: 0.4 }).join('\n')
+    expect(legend).toMatch(/quotaPace\s+bonus/)
+    expect(legend).toContain('0.5 + 1.0×cost')
+    expect(legend).toContain('100% spare')
+    expect(legend).toContain('100% hot')
+  })
+})

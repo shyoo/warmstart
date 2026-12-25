@@ -83,6 +83,10 @@ describe('weights', () => {
     expect(weights(PRESETS.economy).prepaid).toBeGreaterThan(weights(PRESETS.velocity).prepaid)
   })
 
+  it('cost-weighted work values quota pacing more than velocity-weighted does', () => {
+    expect(weights(PRESETS.economy).quotaPace).toBeGreaterThan(weights(PRESETS.velocity).quotaPace)
+  })
+
   it('no weight is ever negative, whatever the vector', () => {
     for (const preset of Object.values(PRESETS)) {
       for (const [key, value] of Object.entries(weights(preset))) {

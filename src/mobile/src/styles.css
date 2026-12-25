@@ -92,8 +92,9 @@ html, body, #root { height: 100%; margin: 0; }
 .m-quota-stack { display: grid; gap: 14px; margin-top: 16px; }
 .m-quota-label { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; }
 .m-quota-label strong { font-size: 14px; font-variant-numeric: tabular-nums; }
-.m-quota-track { height: 7px; overflow: hidden; margin-top: 7px; border-radius: 99px; background: var(--color-surface-2); box-shadow: inset 0 1px 2px rgb(0 0 0 / .24); }
-.m-quota-fill { display: block; height: 100%; border-radius: inherit; transition: width var(--motion) var(--ease); }
+.m-quota-track { position: relative; height: 8px; overflow: visible; margin-top: 7px; border-radius: 99px; background: var(--color-surface-2); box-shadow: inset 0 1px 2px rgb(0 0 0 / .24); }
+.m-quota-fill { display: block; height: 100%; border-radius: 99px; transition: width var(--motion) var(--ease); }
+.m-quota-pace { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: var(--color-text); box-shadow: 0 0 0 1px var(--color-surface); transform: translateX(-50%); pointer-events: none; z-index: 1; }
 .m-quota-fill--ok { background: var(--state-ok); }
 .m-quota-fill--warn { background: var(--state-warn); }
 .m-quota-fill--danger { background: var(--state-danger); }

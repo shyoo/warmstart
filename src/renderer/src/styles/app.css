@@ -1138,19 +1138,33 @@ body {
 }
 
 .bar {
+  position: relative;
   display: block;
-  height: 4px;
-  border-radius: 2px;
+  height: 6px;
+  border-radius: 3px;
   background: var(--color-surface-2);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .bar-fill {
   display: block;
   height: 100%;
-  border-radius: 2px;
+  border-radius: 3px;
   transition: width var(--motion) var(--ease);
   background: var(--state-ok);
+}
+
+.bar-pace {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--color-text);
+  box-shadow: 0 0 0 1px var(--color-surface);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .bar-fill--warn {
@@ -1424,7 +1438,7 @@ body {
 .wcard--single .gauge {
   display: grid;
   position: relative;
-  grid-template-columns: 36px 26px 44px;
+  grid-template-columns: 56px 26px 44px;
   gap: 4px;
   align-items: center;
   height: 11px;
@@ -1442,13 +1456,19 @@ body {
 }
 
 .wcard--single .bar {
-  height: 3px;
-  width: 36px;
-  border-radius: 1.5px;
+  height: 5px;
+  width: 56px;
+  border-radius: 2.5px;
 }
 
 .wcard--single .bar-fill {
-  border-radius: 1.5px;
+  border-radius: 2.5px;
+}
+
+.wcard--single .bar-pace {
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
 }
 
 .wcard--single .gauge-value {

@@ -73,11 +73,16 @@ const TERM_NOTES: Record<WeightName, { range: string; meaning: string }> = {
     range: '−1 … +1',
     meaning:
       '+1 the fastest expiry pressure in the field, in remaining prepaid dollars per hour to reset; 0 local, free, unknown, or nothing measurable (0 is unmeasurable here, not “safe”); −1 money paid now (usage credits or an API rate)'
+  },
+  quotaPace: {
+    range: '−1 … +1',
+    meaning:
+      '+1 spare (usage far behind the window’s elapsed refresh timer); 0 on pace or unmeasurable; −1 hot (ahead of the timer); blended 65% long / 35% short when both windows are measurable'
   }
 }
 
 /** Terms whose value can be negative — everything else has a floor at 0. */
-const SIGNED_TERMS = new Set<WeightName>(['pace', 'prepaid'])
+const SIGNED_TERMS = new Set<WeightName>(['pace', 'prepaid', 'quotaPace'])
 
 const TERM_ORDER: WeightName[] = [
   'cacheWarmth',
@@ -87,6 +92,7 @@ const TERM_ORDER: WeightName[] = [
   'projectSwitch',
   'quotaRisk',
   'prepaid',
+  'quotaPace',
   'capabilityFit',
   'pace',
   'fitness',
@@ -342,6 +348,13 @@ export function RoutingOverview(): React.JSX.Element {
           24 hours ($0.15/h) and one in 1 hour ($3.68/h), score 1/24 and 1 — the one-hour
           candidate carries exactly 24× the expiry pressure, and wins when all other terms are
           equal. The total score is not 24×: cache, context, fitness, pace and price still count.
+        </p>
+        <p className="panel-sub">
+          <strong>Quota pacing.</strong> Beside <code>prepaid</code>, <code>quotaPace</code> compares
+          each trusted window&rsquo;s elapsed refresh timer against its percentage used (
+          <code>elapsed% − used%</code>), blending the tightest long window (≥24h) and short window
+          (&lt;24h) at 65% / 35% when both are measurable. New cold work steers toward spare buckets
+          over hot ones without overriding warm session continuity.
         </p>
         <p className="dim">
           <code>cacheWarmth</code> and <code>contextHeld</code> are not the same term twice.{' '}

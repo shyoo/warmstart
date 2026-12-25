@@ -3,6 +3,7 @@ import type { QuotaWindow, Session, Worker } from '@shared/protocol.js'
 import type { Objective, Project, Task } from '@shared/tasks.js'
 import { projectTrunkOnly, resolveWorkspaceMode, windowHighWater, WINDOW_HIGH_WATER } from '@shared/tasks.js'
 import { WEIGHT_SIGNS } from '@shared/routing.js'
+import { poolPace } from '@shared/quotapace.js'
 import { autoRoutes, isRoutableModel, modelOffered, notOffered, pairWithTags, sessionMatchesTags } from '@shared/modelroutes.js'
 import { tagsLabel } from '@shared/modeltags.js'
 import { adapter } from './adapters/index.js'
@@ -1335,6 +1336,8 @@ const VALUE_MEANS: Record<string, string> = {
   // prepaid allowance to lose (local/free) and no bill to avoid (unknown billing).
   prepaid:
     '+1 = the fastest expiry pressure in the field (remaining prepaid $/h to reset), 0 = local/free/unknown or nothing measurable, -1 = paid now (credits or API rate)',
+  quotaPace:
+    '+1 = 100% spare (used far behind elapsed window), 0 = on pace or unmeasurable, -1 = 100% hot (ahead of elapsed window)',
   unproven: '1.5 max = never probed and never worked'
 }
 
@@ -1561,6 +1564,7 @@ function scoreCandidate(
 
   const everWorked = hasEverWorked(worker.id)
   const doubt = unproven(worker, everWorked)
+  const quotaPace = poolPace(trustedWindows, now)
 
   // ⛔ The order and the signs here ARE the formula. Anything added must be added here, or the
   // published derivation stops matching the number it claims to explain.
@@ -1602,6 +1606,7 @@ function scoreCandidate(
     ],
     ['quotaRisk', w.quotaRisk, WEIGHT_FORMULAS.quotaRisk, quotaRisk, -1, quotaBasis],
     ['prepaid', w.prepaid, WEIGHT_FORMULAS.prepaid, prepaid.value, 1, prepaid.basis],
+    ['quotaPace', w.quotaPace, WEIGHT_FORMULAS.quotaPace, quotaPace.value, 1, quotaPace.basis],
     [
       'cold',
       w.cold,

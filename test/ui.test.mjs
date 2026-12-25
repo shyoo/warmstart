@@ -3217,7 +3217,7 @@ try {
   )
   check(
     '⚠️ and keeps the full name on the row, for whoever needs it named',
-    JSON.stringify(windowLabels.titles) === JSON.stringify(['Claude 5h', 'Claude 7d']),
+    JSON.stringify(windowLabels.titles.map((t) => t.split('\n')[0])) === JSON.stringify(['Claude 5h', 'Claude 7d']),
     JSON.stringify(windowLabels.titles)
   )
   // The 84px default is in the stylesheet for `Claude/GPT 5h`, which only a two-pool account draws.

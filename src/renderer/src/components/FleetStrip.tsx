@@ -21,6 +21,7 @@ import { Working } from '../lib/taskview'
 import { AgentIcon } from './AgentIcon'
 import { WorkerStatusBadge } from './WorkerStatusBadge'
 import { workerStatus } from '@shared/workerstatus'
+import { formatWindowPaceTooltip, quotaPaceUrgency, windowPace } from '@shared/quotapace'
 import { cacheUrgency, countdown, money, percent, quotaUrgency, tokens, when } from '../lib/format'
 import { creditGaugeVisible, creditsMismatchNote } from '@shared/credits'
 
@@ -525,19 +526,30 @@ function WorkerCard({
         >
           {[...windowPools].map(([group, pool]) => (
             <div className="wcard-window-pool" key={group ?? 'all'}>
-              {pool.map((w) => (
-                <div className="gauge" key={w.id} title={w.label}>
-                  <span className="gauge-label">{shortLabels ? shortLabels[windows.indexOf(w)] : w.label}</span>
-                  <span className="bar">
-                    <span
-                      className={`bar-fill bar-fill--${quotaUrgency(w.percent)}`}
-                      style={{ width: `${Math.min(100, Math.max(2, w.percent))}%` }}
-                    />
-                  </span>
-                  <span className="num gauge-value">{percent(w.percent)}</span>
-                  <span className="num gauge-reset">{countdown(w.resetsAt, now)}</span>
-                </div>
-              ))}
+              {pool.map((w) => {
+                const pace = windowPace(w, now)
+                const urgency = quotaPaceUrgency(w.percent, pace, quotaUrgency)
+                return (
+                  <div className="gauge" key={w.id} title={formatWindowPaceTooltip(w, pace)}>
+                    <span className="gauge-label">{shortLabels ? shortLabels[windows.indexOf(w)] : w.label}</span>
+                    <span className="bar">
+                      <span
+                        className={`bar-fill bar-fill--${urgency}`}
+                        style={{ width: `${Math.min(100, Math.max(2, w.percent))}%` }}
+                      />
+                      {pace !== null && (
+                        <span
+                          className="bar-pace"
+                          style={{ left: `${pace.elapsedPct}%` }}
+                          aria-hidden
+                        />
+                      )}
+                    </span>
+                    <span className="num gauge-value">{percent(w.percent)}</span>
+                    <span className="num gauge-reset">{countdown(w.resetsAt, now)}</span>
+                  </div>
+                )
+              })}
             </div>
           ))}
         </div>

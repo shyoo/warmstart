@@ -771,7 +771,8 @@ export function windowsFromRateLimits(limits: CodexRateLimits): QuotaSnapshot['w
       label: windowLabelFor(id),
       percent,
       // Unix seconds here, milliseconds everywhere in this project.
-      resetsAt: typeof resets === 'number' ? resets * 1000 : null
+      resetsAt: typeof resets === 'number' ? resets * 1000 : null,
+      ...(minutes > 0 ? { durationMs: minutes * 60_000 } : {})
     })
   }
   return windows

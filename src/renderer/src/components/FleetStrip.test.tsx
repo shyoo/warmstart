@@ -29,13 +29,50 @@ describe('fleet quota rows', () => {
       }
     }
     const html = renderToStaticMarkup(<FleetStrip fleet={[entry]} now={now} onProbe={async () => {}} />)
-    const gauges = [...html.matchAll(/class="gauge"[^>]*title="([^"]+)"/g)].map((m) => m[1])
+    const gauges = [...html.matchAll(/class="gauge"[^>]*title="([^"]+)"/g)].map((m) => m[1]!.split('\n')[0])
     expect(gauges).toEqual(labels)
-    const pools = [...html.matchAll(/class="wcard-window-pool">(.*?)<\/div><\/div>/g)]
-      .map((m) => [...m[1]!.matchAll(/title="([^"]+)"/g)].map((g) => g[1]))
+    const pools = [...html.matchAll(/class="wcard-window-pool">([\s\S]*?)<\/div><\/div>/g)]
+      .map((m) => [...m[1]!.matchAll(/title="([^"]+)"/g)].map((g) => g[1]!.split('\n')[0]))
     expect(pools).toEqual([labels.slice(0, 2), [labels[2]], labels.slice(3)])
     expect(html).toContain('14%')
     expect(html).toContain('12%')
     expect(html).toContain('1d 0h')
+  })
+
+  it('renders pace ticks and colors bars by pace rather than fixed 90% red', () => {
+    const now = Date.UTC(2026, 11, 25, 19, 0, 0)
+    const day = 86_400_000
+    const entry: FleetEntry = {
+      worker: {
+        id: 'w1', label: 'CodexFirst', adapterId: 'openai-compatible',
+        enabled: true, maxConcurrent: 1
+      } as FleetEntry['worker'],
+      sessions: [],
+      quota: {
+        workerId: 'w1', sampledAt: now, ageMs: 0, stale: false, source: 'cli',
+        windows: [
+          // 95% used with 96% elapsed -> on pace (green / ok, no fixed 90% red)
+          { id: '7d', label: 'GPT 7d', percent: 95, resetsAt: now + 0.04 * 7 * day },
+          // 24% used with 14% elapsed -> hot (-10pp -> orange / warn)
+          { id: '30d', label: 'GPT 30d', percent: 24, resetsAt: now + (1 - 0.14) * 30 * day },
+          // 50% used with 20% elapsed -> very hot (-30pp -> red / danger)
+          { id: '5h', label: 'GPT 5h', percent: 50, resetsAt: now + 0.8 * 5 * 3_600_000 },
+          // No reset time -> no pace tick, falls back to 95% -> red / danger
+          { id: '12h', label: 'NoReset 12h', percent: 95, resetsAt: null }
+        ]
+      }
+    }
+    const html = renderToStaticMarkup(<FleetStrip fleet={[entry]} now={now} onProbe={async () => {}} />)
+    const paceTicks = [...html.matchAll(/class="bar-pace" style="left:([^"]+)"/g)].map((m) => m[1])
+    expect(paceTicks).toHaveLength(3)
+    expect(Number.parseFloat(paceTicks[0]!)).toBeCloseTo(96, 0)
+    expect(Number.parseFloat(paceTicks[1]!)).toBeCloseTo(14, 0)
+    expect(Number.parseFloat(paceTicks[2]!)).toBeCloseTo(20, 0)
+
+    const fillClasses = [...html.matchAll(/class="bar-fill bar-fill--([^"]+)"/g)].map((m) => m[1])
+    expect(fillClasses).toEqual(['ok', 'warn', 'danger', 'danger'])
+    expect(html).toContain('95% used · 96% elapsed (+1% on pace)')
+    expect(html).toContain('24% used · 14% elapsed (−10% hot)')
+    expect(html).toContain('50% used · 20% elapsed (−30% very hot)')
   })
 })
