@@ -294,11 +294,12 @@ comes next is decided from the tags that exist, never from a file —
 [`src/daemon/releaseplan.test.ts`](../src/daemon/releaseplan.test.ts).
 
 The gate still refuses all three, but the skill no longer hands two of them back to the person
-unchanged: when the *only* problem is the trunk being ahead, `/release` step 0.5 invokes `/push`
+unchanged: when the *only* problem is the trunk being ahead, `/release` step 0.5 runs `/push`
 itself and re-plans against the commit that lands, because asking for a release is asking for the
 commits you already made to be in it. A dirty trunk or a behind branch still stops and asks — those
-edits may not be the agent's, and a stale base is a checkout problem. ⛔ The delegation is a Claude
-Code slash command, so a codex or `agy` worker gets the old refusal instead.
+edits may not be the agent's, and a stale base is a checkout problem. Claude Code invokes `/push`;
+other agents (`codex`, `agy`) read and execute `.claude/skills/push/SKILL.md` directly rather than
+refusing or improvising from memory.
 
 `.github/workflows/release.yml` fires on the tag, re-checks the same facts before `npm ci` (a
 version-shaped, annotated tag with a non-empty body, on `main`, CI green — so a mistake costs
@@ -540,11 +541,13 @@ stops there; `/push` pushes and watches CI.
 deferred, not avoided. ⚠️ On a dirty tree they commit and *then* rebase, because `git stash` on the
 trunk sweeps up whatever another agent left there.
 
-⛔ **Both are Claude Code slash commands, not a general instruction.** A non-Claude worker dispatched
-onto a task in this project (codex, agy) has no way to invoke either and must not reproduce their
-steps from memory — follow the finishing instruction the task actually gives you. Measured 2026-09-01:
-a codex worker read `AGENTS.md`, narrated *"I'm using the project's /commit workflow,"* and improvised
-its own version, including editing unrelated lint failures to make a "required" check suite pass.
+⛔ **Never improvise `/commit` or `/push` from memory when unasked.** A non-Claude worker dispatched
+onto a task in this project (codex, agy) must follow the finishing instruction the task actually
+gives it. Measured 2026-09-01: a codex worker read `AGENTS.md`, narrated *"I'm using the project's
+/commit workflow,"* and improvised its own version, including editing unrelated lint failures to make
+a "required" check suite pass. When explicitly asked to run `/commit`, `/push`, or `/release` (whose
+step 0.5 runs `/push` on a trunk-ahead base), any agent reads and follows
+`.claude/skills/<name>/SKILL.md` directly.
 
 ### The doc step, in full
 

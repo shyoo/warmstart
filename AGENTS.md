@@ -54,10 +54,9 @@ mapping each kind of change to the page it invalidates, and `HANDOFF.md` is owed
 - Private repo, single developer, no PR review. Commit on `main` directly, and **only when asked**.
 - Never commit `internal_docs/`, `node_modules/`, `out/`, `release/`, or anything gitignored.
 - **`/commit` commits locally; `/push` publishes.** Same steps, and `/commit` writes nothing to
-  origin. ⛔ Both integrate `origin/main` first. ⛔ **Both are Claude Code slash commands, not a
-  general instruction** — a codex or `agy` worker cannot invoke either and must not improvise its own
-  version from memory (t102, 2026-09-01: one did, and edited unrelated lint failures to make a check
-  it was never asked to run pass). Follow the finishing instruction the task actually gives you.
+  origin. ⛔ Both integrate `origin/main` first. Never improvise either from memory when unasked
+  (t102, 2026-09-01: a worker did and edited unrelated lint); when explicitly asked for `/commit`,
+  `/push`, or `/release` (trunk ahead), follow `.claude/skills/<name>/SKILL.md` directly.
 
 ## Layout
 

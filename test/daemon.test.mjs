@@ -2110,6 +2110,7 @@ async function checkColocatedJjProject(d) {
 
   let shortTempDir = null
   let projId = null
+  let jjTaskId = null
   try {
     shortTempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'djj-')))
     if (shortTempDir.length > 88) {
@@ -2177,6 +2178,7 @@ async function checkColocatedJjProject(d) {
       kind: 'conversation',
       projectId: proj.id
     })
+    jjTaskId = jjTask.id
     const jjBranch = `warmstart/t${jjTask.seq}-jj-live-flow`
 
     const sqlite = await import('node:sqlite')
@@ -2249,6 +2251,8 @@ async function checkColocatedJjProject(d) {
       JSON.stringify({ branchUnit: afterLand.task.branchUnit, branch: afterLand.task.branch })
     )
 
+    await d.rpc('task.cancel', { id: jjTask.id, restingState: 'cancelled' })
+
     const toGitKeep = await d.rpc('project.migrateVcs', { id: proj.id, to: 'git' })
     check(
       'project.migrateVcs jj -> git keeps .jj by default',
@@ -2273,6 +2277,9 @@ async function checkColocatedJjProject(d) {
       JSON.stringify({ vcs: toGitRemove.project.vcs, keptJjDir: toGitRemove.keptJjDir })
     )
   } finally {
+    if (jjTaskId) {
+      await d.rpcResult('task.cancel', { id: jjTaskId, restingState: 'cancelled' })
+    }
     if (projId) {
       await d.rpcResult('project.delete', { id: projId })
     }

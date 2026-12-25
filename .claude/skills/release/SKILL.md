@@ -17,8 +17,10 @@ release notes are the annotated tag's message. If you find yourself editing `pac
 "Prepare vX" commits, two CI runs and four turns per release for nothing a test could catch.
 
 It never tags what CI has not passed, and it makes no commit of its own. Publishing is still
-`/push`'s job — but step 0.5 *calls* `/push` for you when the only thing in the way is a trunk that
-is ahead of origin, so the person does not have to run two skills to get one rc.
+`/push`'s job — but step 0.5 runs `/push` for you when the only thing in the way is a trunk that
+is ahead of origin (invoking `/push` in Claude Code, or executing `.claude/skills/push/SKILL.md`
+directly in any other agent such as `codex` or `agy`), so the person does not have to run two skills
+to get one rc.
 
 ## 0. Plan
 
@@ -54,12 +56,20 @@ not equivalent:
 
 | What it said | What you do |
 |---|---|
-| **only** `the trunk's main is N commit(s) ahead` | ⭐ Invoke the **`/push`** skill, then re-run the gate and `plan` — do not ask first. Publishing commits the person already made is what they asked for by asking for a release. |
+| **only** `the trunk's main is N commit(s) ahead` | ⭐ Execute **`/push`** — invoke the `/push` skill in Claude Code, or read and execute `.claude/skills/push/SKILL.md` step by step in any other agent (`codex`, `agy`) — then re-run the gate and `plan` without asking first. Publishing commits the person already made is what they asked for by asking for a release. |
 | `uncommitted change(s)` | ⛔ Stop and ask. Those edits may belong to another agent or to work in progress; `/release` has no standing to commit them. |
 | `this branch is N commit(s) behind` | ⛔ Stop and say so. You are cutting from a stale base; that is a checkout problem, not a release one. |
 
-⛔ **`/push` is a Claude Code slash command** (`AGENTS.md` § Git). A codex or `agy` worker cannot
-invoke it and must not improvise one — there, the trunk-ahead refusal ends the skill as before.
+When executing `/push` directly (non-Claude agents such as `codex` or `agy`, where slash commands are
+not available), follow [`.claude/skills/push/SKILL.md`](../push/SKILL.md) as the authoritative
+procedure — never improvise it from memory:
+
+1. Confirm you are standing on the trunk `main` (`git rev-parse --git-dir --git-common-dir --abbrev-ref HEAD`) and `0` behind `origin/main` (`git fetch origin && git rev-list --left-right --count origin/main...HEAD`).
+2. Survey `origin/main..HEAD` (`git status --short`, `git log --oneline origin/main..HEAD`), refresh `HANDOFF.md` (≤ 200 lines; update `Baseline` with the counts actually measured in step 3 and the latest-release line), and update any `docs/` page invalidated by the change.
+3. Run `node scripts/ensure-electron.mjs`, then `npm run typecheck && npm run lint && npm test`, `npm run build`, `npm run test:daemon`, and `npm run test:ui` (never `npm run test:e2e`).
+4. Build and verify the packaged app: `npm run pack && npm run test:pack`.
+5. If docs/baseline or requested edits changed, stage only those files (never sweep unrelated edits or gitignored artifacts) and commit on `main`; then `git push` to `origin/main` and watch CI (`gh run list --limit 3` → `gh run watch <id> --exit-status`) to green.
+6. Re-run `node scripts/check-release-base.mjs` (must print `release base ok`) and `node scripts/release-tag.mjs plan rc` so steps 1–2 target the newly pushed `origin/main` SHA.
 
 ⚠️ `/push` runs the suites, builds, commits its own docs refresh and pushes, so the tip moves. Re-run
 `plan` afterwards: the sha you tag is the one it just published, not the one step 0 printed. `/push`
