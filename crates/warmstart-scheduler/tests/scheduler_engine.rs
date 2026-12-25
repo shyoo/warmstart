@@ -1,0 +1,336 @@
+//! End-to-end integration tests for `warmstart-scheduler`.
+
+use std::collections::BTreeSet;
+use warmstart_core::credits::CreditStatus;
+use warmstart_core::routing::RoutingBasis;
+use warmstart_cost::quota::{stamp_quota_freshness, DatedQuota, LiveRateLimit};
+use warmstart_protocol::{ObjectivePreset, QuotaSnapshot, QuotaSource, QuotaWindow};
+use warmstart_scheduler::{
+    plan_tick, select_target, AccountEligibilityInput, AdapterEligibility, CandidateModelSlot,
+    ComplexityBand, HeldSessionInfo, PrepaidTermInput, Priority, ReserveVerdict, SchedulerSettings,
+    TaskCandidate, TickAction, UnattendedAuthority, WorkerCandidate, WorkerHealth,
+    WorkerHealthState, WorkerIdentityCheck, WorkerRefusalKind, WorkerRole,
+};
+
+const NOW: i64 = 1_798_225_200_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+fn base_task(id: &str, seq: i64, priority: Priority) -> TaskCandidate {
+    TaskCandidate {
+        id: id.into(),
+        seq,
+        project_id: Some("proj-1".into()),
+        priority,
+        deadline: None,
+        created_at: NOW - 10_000 + seq,
+        objective: None,
+        project_objective: None,
+        complexity_band: ComplexityBand::Medium,
+        quota_override_until: None,
+        is_landing: false,
+        sticky_worker_id: None,
+        pinned_worker_id: None,
+        allowed_worker_ids: vec![],
+        pinned_adapter_id: None,
+        pinned_model: None,
+        pinned_effort: None,
+        needs: vec![],
+    }
+}
+
+fn model_slot(model: &str, pool: Option<&str>, fitness: Option<f64>, usd: Option<f64>) -> CandidateModelSlot {
+    CandidateModelSlot {
+        model: Some(model.into()),
+        effort: None,
+        pool: pool.map(str::to_string),
+        offered: true,
+        priceable: true,
+        supported_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+        estimated_usd: usd,
+        estimated_priced_tokens: usd.map(|u| u * 1_000_000.0),
+        blended_fitness: fitness.map(|f| (f, "measured".into())),
+        pace_factor: None,
+        pace_basis: "no measured runs yet".into(),
+        prepaid: PrepaidTermInput::default(),
+    }
+}
+
+fn dated_quota(worker_id: &str, windows: Vec<QuotaWindow>, age_ms: i64) -> DatedQuota {
+    stamp_quota_freshness(
+        QuotaSnapshot {
+            worker_id: worker_id.into(),
+            windows,
+            sampled_at: NOW - age_ms,
+            source: QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+        },
+        false,
+        NOW,
+    )
+}
+
+fn base_worker(id: &str, label: &str, adapter_id: &str) -> WorkerCandidate {
+    WorkerCandidate {
+        account: AccountEligibilityInput {
+            id: id.into(),
+            label: label.into(),
+            role: WorkerRole::Both,
+            enabled: true,
+            human_occupied: false,
+            retired_at: None,
+            identity: Some(WorkerIdentityCheck {
+                logged_in: Some(true),
+                subscription_expired: Some(false),
+                setup_complete: Some(true),
+            }),
+            health: Some(WorkerHealth {
+                state: WorkerHealthState::Ok,
+                reason: String::new(),
+            }),
+            adapter: AdapterEligibility {
+                label: format!("Adapter {adapter_id}"),
+                installed: true,
+                headless_sandboxed: true,
+                selectable_effort: true,
+                capabilities: BTreeSet::from(["mcp".to_string()]),
+            },
+            unattended_authority: UnattendedAuthority::FullUser,
+        },
+        adapter_id: adapter_id.into(),
+        max_concurrent: 1,
+        slots_in_use: 0,
+        ever_worked: true,
+        quota: None,
+        last_known_quota: None,
+        rate_limits: vec![],
+        fresh_rate_limit: None,
+        reserve_verdict: ReserveVerdict::Unknown,
+        credits: None,
+        warm_session: None,
+        resumable_session: None,
+        models: vec![model_slot("m-std", None, Some(0.6), Some(0.05))],
+    }
+}
+
+fn settings(model_routing_active: bool) -> SchedulerSettings {
+    SchedulerSettings {
+        default_objective: ObjectivePreset::Economy.weights(),
+        spend_credits_past_limit: false,
+        model_routing_active,
+    }
+}
+
+#[test]
+fn pace_aware_selection_routes_new_work_to_spare_bucket_over_hot_bucket() {
+    let mut spare = base_worker("w-spare", "SpareAcct", "ad-a");
+    spare.quota = Some(dated_quota(
+        "w-spare",
+        vec![QuotaWindow {
+            id: "weekly".into(),
+            label: "7d".into(),
+            percent: 12.0,
+            resets_at: Some(NOW + (3.5 * DAY as f64) as i64),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }],
+        60_000,
+    ));
+
+    let mut hot = base_worker("w-hot", "HotAcct", "ad-b");
+    hot.quota = Some(dated_quota(
+        "w-hot",
+        vec![QuotaWindow {
+            id: "weekly".into(),
+            label: "7d".into(),
+            percent: 82.0,
+            resets_at: Some(NOW + (3.5 * DAY as f64) as i64),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }],
+        60_000,
+    ));
+
+    let task = base_task("t1", 1, Priority::P2);
+    let choice = select_target(&task, &[hot, spare], &settings(false), NOW);
+    assert_eq!(choice.worker_id.as_deref(), Some("w-spare"));
+    let bd = choice.breakdown.unwrap();
+    let recomputed: f64 = bd.terms.iter().map(|t| t.contribution).sum();
+    assert!((bd.total - recomputed).abs() < 1e-12);
+    let qp = bd.terms.iter().find(|t| t.name == "quotaPace").unwrap();
+    assert!(qp.contribution > 0.0);
+}
+
+#[test]
+fn fitness_never_excludes_a_candidate() {
+    let mut low_fit = base_worker("w-low", "LowFit", "ad-a");
+    low_fit.models = vec![model_slot("m-small", None, Some(0.10), Some(0.01))];
+
+    let mut task = base_task("t-hard", 2, Priority::P1);
+    task.complexity_band = ComplexityBand::High;
+    let choice = select_target(&task, &[low_fit], &settings(true), NOW);
+    // Low fitness scores 0.0 on the term, yet remains fully eligible and is dispatched.
+    assert_eq!(choice.worker_id.as_deref(), Some("w-low"));
+    let fit_term = choice
+        .breakdown
+        .unwrap()
+        .terms
+        .into_iter()
+        .find(|t| t.name == "fitness")
+        .unwrap();
+    assert_eq!(fit_term.value, 0.0);
+}
+
+#[test]
+fn stale_blocking_window_still_refuses_and_credits_lift_only_when_funded() {
+    let mut w = base_worker("w1", "FullAcct", "ad-a");
+    let full_window = QuotaWindow {
+        id: "weekly".into(),
+        label: "7d".into(),
+        percent: 100.0,
+        resets_at: Some(NOW + 2 * DAY),
+        group: None,
+        duration_ms: Some(7 * DAY),
+    };
+    // Stale reading (30m old) whose window has NOT reset must still refuse.
+    w.quota = Some(dated_quota("w1", vec![full_window.clone()], 30 * 60_000));
+
+    let mut task = base_task("t-full", 3, Priority::P1);
+    // Even an override cannot buy a turn on a 100% exhausted window.
+    task.quota_override_until = Some(NOW + HOUR);
+
+    let refused = select_target(&task, &[w.clone()], &settings(false), NOW);
+    assert!(refused.worker_id.is_none());
+    assert!(refused.reason.contains("100%"));
+    assert!(refused.reason.contains("read 30m ago"));
+    assert!(refused.reason.contains("no override can buy a turn on"));
+    assert_eq!(refused.hold_until, Some(NOW + 2 * DAY));
+    assert_eq!(refused.refusals[0].kind, WorkerRefusalKind::Quota);
+
+    // Turning on spend_credits_past_limit with an empty purse still refuses and explains why.
+    let mut cred_settings = settings(false);
+    cred_settings.spend_credits_past_limit = true;
+    w.credits = Some(CreditStatus {
+        enabled: true,
+        user_disabled: None,
+        disabled_reason: None,
+        can_toggle: None,
+        ever_enabled: Some(true),
+        spend_limit_reached: None,
+        monthly_limit: Some(100.0),
+        used: Some(100.0),
+        currency: Some("USD".into()),
+        resets_at: None,
+    });
+    let empty_purse = select_target(&task, &[w.clone()], &cred_settings, NOW);
+    assert!(empty_purse.worker_id.is_none());
+    assert!(empty_purse.reason.contains("spent all 100 USD"));
+
+    // Funded credits lift even a 100% exhausted blocking window.
+    w.credits.as_mut().unwrap().used = Some(25.0);
+    let lifted = select_target(&task, &[w], &cred_settings, NOW);
+    assert_eq!(lifted.worker_id.as_deref(), Some("w1"));
+}
+
+#[test]
+fn vendor_pool_refusal_blocks_until_newer_fresh_reading_clears_it() {
+    let mut w = base_worker("w1", "PoolAcct", "ad-a");
+    w.models = vec![
+        model_slot("m-claude", Some("claude"), Some(0.8), Some(0.05)),
+        model_slot("m-gemini", Some("gemini"), Some(0.8), Some(0.05)),
+    ];
+    w.rate_limits = vec![LiveRateLimit {
+        status: "rejected".into(),
+        window_id: "pool:claude".into(),
+        resets_at: Some(NOW + 3 * HOUR),
+        sampled_at: NOW - 5 * 60_000,
+    }];
+
+    let task = base_task("t-pool", 4, Priority::P2);
+    // Claude pool is blocked by refusal; Gemini pool remains routable.
+    let choice = select_target(&task, &[w.clone()], &settings(false), NOW);
+    assert_eq!(choice.model.as_deref(), Some("m-gemini"));
+    assert!(choice.refusals.iter().any(|r| r.why.contains("claude pool")));
+
+    // A fresh below-gate reading strictly newer than the refusal clears it.
+    w.quota = Some(dated_quota(
+        "w1",
+        vec![QuotaWindow {
+            id: "5h:claude".into(),
+            label: "Claude 5h".into(),
+            percent: 15.0,
+            resets_at: Some(NOW + 4 * HOUR),
+            group: Some("claude".into()),
+            duration_ms: Some(5 * HOUR),
+        }],
+        60_000,
+    ));
+    let cleared = select_target(&task, &[w], &settings(false), NOW);
+    assert!(cleared.refusals.is_empty());
+}
+
+#[test]
+fn plan_tick_respects_priority_landing_skip_capacity_and_warm_reuse() {
+    let mut w = base_worker("w1", "SoloAcct", "ad-a");
+    w.max_concurrent = 1;
+
+    let mut t_landing = base_task("t-land", 1, Priority::P0);
+    t_landing.is_landing = true;
+
+    let t_low = base_task("t-low", 2, Priority::P3);
+    let t_high = base_task("t-high", 3, Priority::P0);
+
+    let plan = plan_tick(&[t_low, t_landing, t_high], &[w.clone()], &settings(false), NOW);
+    // Landing task skipped; P0 dispatched; P3 held on capacity (no slot left).
+    assert_eq!(plan.dispatched_count, 1);
+    assert_eq!(plan.held_count, 1);
+    assert!(matches!(&plan.actions[0], TickAction::Dispatch { task_seq: 3, .. }));
+    assert!(matches!(&plan.actions[1], TickAction::Hold { task_seq: 2, standing: false, .. }));
+
+    // Warm session reuse bypasses capacity count and wins on Reuse basis.
+    w.slots_in_use = 1;
+    w.warm_session = Some(HeldSessionInfo {
+        project_id: Some("proj-1".into()),
+        cache_expires_at: Some(NOW + 30 * 60_000),
+        cache_ttl_ms: Some(60 * 60_000),
+        context_tokens: 40_000,
+        context_window: 200_000,
+        live: true,
+    });
+    let mut w_cold = base_worker("w2", "ColdAcct", "ad-b");
+    w_cold.slots_in_use = 0;
+
+    let t_warm = base_task("t-warm", 4, Priority::P1);
+    let choice = select_target(&t_warm, &[w_cold, w], &settings(false), NOW);
+    assert_eq!(choice.worker_id.as_deref(), Some("w1"));
+    assert!(choice.warm);
+    assert!(matches!(choice.routed_by, Some(RoutingBasis::Score | RoutingBasis::Reuse)));
+}
+
+#[test]
+fn capability_and_sandbox_gates_never_branch_on_adapter_name() {
+    let mut w = base_worker("w1", "FullAuthAcct", "custom-unknown-adapter");
+    w.account.unattended_authority = UnattendedAuthority::SandboxedOnly;
+    w.account.adapter.headless_sandboxed = false;
+
+    let task = base_task("t-cap", 5, Priority::P2);
+    let sandbox_refused = select_target(&task, &[w.clone()], &settings(false), NOW);
+    assert!(sandbox_refused.worker_id.is_none());
+    assert!(sandbox_refused.standing);
+    assert!(sandbox_refused.reason.contains("sandboxed adapters only"));
+
+    // Allow full-user authority, now require a missing capability.
+    w.account.unattended_authority = UnattendedAuthority::FullUser;
+    let mut needs_task = base_task("t-need", 6, Priority::P2);
+    needs_task.needs = vec!["manualCompact".into()];
+    let cap_refused = select_target(&needs_task, &[w.clone()], &settings(false), NOW);
+    assert!(cap_refused.worker_id.is_none());
+    assert!(cap_refused.standing);
+    assert!(cap_refused.reason.contains("lacks manualCompact"));
+
+    // Grant capability via metadata -> now eligible without touching adapter_id.
+    w.account.adapter.capabilities.insert("manualCompact".into());
+    let ok = select_target(&needs_task, &[w], &settings(false), NOW);
+    assert_eq!(ok.worker_id.as_deref(), Some("w1"));
+}
