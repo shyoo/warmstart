@@ -1,8 +1,8 @@
-//! Native `warmstart-mcp` stdio MCP server replacing `src/mcp/`.
-//!
-//! Populated in Wave 1 (Phase 1).
+//! Binary entry point for the native `warmstart-mcp` stdio MCP server.
 
 fn main() {
-    eprintln!("warmstart-mcp stub — implementation arrives in Wave 1");
-    std::process::exit(2);
+    if let Err(err) = warmstart_mcp::run_stdio() {
+        eprintln!("warmstart-mcp fatal error: {err}");
+        std::process::exit(1);
+    }
 }
