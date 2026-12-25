@@ -1,0 +1,21 @@
+[package]
+name = "warmstart-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-db = { path = "../warmstart-db" }
+warmstart-os = { path = "../warmstart-os" }
+axum = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }

@@ -14,6 +14,7 @@ members = [
   "crates/warmstart-scheduler",
   "crates/warmstart-workflow",
   "crates/warmstart-runner",
+  "crates/warmstart-remote",
   "crates/warmstart-daemon",
 ]
 exclude = ["src-tauri"]

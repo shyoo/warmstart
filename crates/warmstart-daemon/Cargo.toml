@@ -13,7 +13,12 @@ warmstart-pty = { path = "../warmstart-pty" }
 warmstart-vcs = { path = "../warmstart-vcs" }
 warmstart-cost = { path = "../warmstart-cost" }
 warmstart-adapters = { path = "../warmstart-adapters" }
+warmstart-scheduler = { path = "../warmstart-scheduler" }
+warmstart-workflow = { path = "../warmstart-workflow" }
+warmstart-runner = { path = "../warmstart-runner" }
+warmstart-remote = { path = "../warmstart-remote" }
 axum = { workspace = true }
+chrono = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

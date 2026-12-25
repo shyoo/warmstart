@@ -1848,6 +1848,7 @@ name = "warmstart-daemon"
 version = "0.3.18"
 dependencies = [
  "axum",
+ "chrono",
  "futures-util",
  "reqwest",
  "serde",
@@ -1865,7 +1866,11 @@ dependencies = [
  "warmstart-os",
  "warmstart-protocol",
  "warmstart-pty",
+ "warmstart-remote",
+ "warmstart-runner",
+ "warmstart-scheduler",
  "warmstart-vcs",
+ "warmstart-workflow",
 ]
 
 [[package]]
@@ -1913,6 +1918,24 @@ dependencies = [
  "portable-pty",
  "strip-ansi-escapes",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "warmstart-remote"
+version = "0.3.18"
+dependencies = [
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+ "warmstart-db",
+ "warmstart-os",
+ "warmstart-protocol",
 ]
 
 [[package]]
