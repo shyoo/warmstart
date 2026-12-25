@@ -1,0 +1,13 @@
+[package]
+name = "warmstart-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+warmstart-os = { path = "../warmstart-os" }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

@@ -8,6 +8,9 @@ members = [
   "crates/warmstart-pty",
   "crates/warmstart-agent",
   "crates/warmstart-mcp",
+  "crates/warmstart-vcs",
+  "crates/warmstart-cost",
+  "crates/warmstart-adapters",
 ]
 exclude = ["src-tauri"]
 
@@ -21,6 +24,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 portable-pty = "0.8"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
