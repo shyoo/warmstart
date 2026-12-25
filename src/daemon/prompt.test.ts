@@ -79,7 +79,7 @@ describe('saved thread messages and live activity', () => {
     const task = tasks.createTask({
       title: 'A thread whose clock steps backwards',
       prompt: 'Opening instruction',
-      status: 'draft'
+      status: 'paused_user'
     })
     const reply = tasks.addMessage(task.id, 'human', 'Reply saved at 07:38 PM')
     const completion = tasks.addMessage(task.id, 'agent', 'Done, but I have observed an error')
@@ -401,7 +401,7 @@ describe('promptFor prompt construction', () => {
       ok: true,
       projectId: projB.id,
       projectName: 'photo_keeper',
-      status: 'draft'
+      status: 'ready'
     })
     const created1 = tasks.getTaskBySeq(byName.seq!)!
     expect(created1.projectId).toBe(projB.id)
@@ -411,11 +411,10 @@ describe('promptFor prompt construction', () => {
     expect(tasks.isSplitWork(created1)).toBe(false)
     expect(tasks.plannerBranchFor(projB, created1)).toBeNull()
     const risk = judgment.riskOf(created1)
-    expect(risk.gate).toBe('draft')
+    expect(risk.gate).toBe('auto')
     expect(risk.why).toContain('targets another project')
     const crossConsults = db.db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(created1.id)
     expect(crossConsults).toHaveLength(0)
-    expect(tasks.promoteDraft(created1.id).status).toBe('ready')
     expect(judgment.gateQuestion(created1, 'targets another project')).toContain('photo_keeper')
 
     // Resolves by root path (case variant on Windows via samePath) and by UUID,
@@ -794,7 +793,7 @@ describe('run prompt persistence and task.get preview', () => {
     const task = tasks.createTask({
       title: 'Preview test',
       prompt: 'Check task.get preview field',
-      status: 'draft',
+      status: 'paused_user',
       constraints: { workerId: agy.id }
     })
 

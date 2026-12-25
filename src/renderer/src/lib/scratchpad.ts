@@ -392,7 +392,7 @@ export function conversationTargets<T extends TaskRow>(tasks: readonly T[]): T[]
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-const CLOSED: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled', 'draft'])
+const CLOSED: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled'])
 
 /** The task a `Filed t994` marker names, if this project still has it. */
 export function taskForRef<T extends Pick<Task, 'seq'>>(tasks: readonly T[], ref: string): T | undefined {

@@ -158,7 +158,7 @@ export function Controller(_props: { now: number }): React.JSX.Element {
         <h3>Conversation</h3>
         <div className="thread thread--chat">
           {messages.length === 0 ? (
-            <p className="dim">Ask it about the fleet, or tell it to file, rescope or promote work.</p>
+            <p className="dim">Ask it about the fleet, or tell it to file or rescope work.</p>
           ) : (
             messages.map((m) => (
               <div key={m.id} className={`msg msg--${m.role} msg--${bubbleSide(m.role)}`}>

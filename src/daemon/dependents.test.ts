@@ -238,15 +238,15 @@ describe('a completion admits what waits on it', () => {
 
   it('does not walk the graph again when a completed task is re-written', () => {
     // ⚠️ Only the transition admits. A completed task whose row is re-written — an assignee, a hold
-    // reason — is not a second completion, and a dependent a person has since put back to `draft`
+    // reason — is not a second completion, and a dependent a person has since paused
     // must not be dragged into the queue by it.
     const first = tasks.createTask({ title: 'runs first' })
     const second = tasks.createTask({ title: 'runs after' })
     tasks.attachDependency(second.id, first.id)
     tasks.setStatus(first.id, 'completed')
-    tasks.setStatus(second.id, 'draft')
+    tasks.setStatus(second.id, 'paused_user')
     tasks.setStatus(first.id, 'completed', { assignee: null })
-    expect(tasks.requireTask(second.id).status).toBe('draft')
+    expect(tasks.requireTask(second.id).status).toBe('paused_user')
   })
 })
 

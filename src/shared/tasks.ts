@@ -611,7 +611,7 @@ export interface ProjectCreateResult {
 /**
  * What kind of thing this task is.
  *
- * ⛔ A `plan` task is **decomposed, not dispatched**. Its output is a set of draft children with
+ * ⛔ A `plan` task is **decomposed, not dispatched**. Its output is a set of paused children with
  * dependency edges - which keeps decomposition visible, cancellable, billable to a budget and
  * re-runnable when the plan turns out wrong, rather than being a hidden phase. Plan §18.1.
  *
@@ -880,7 +880,6 @@ export interface ChildDefaults {
 }
 
 export type TaskStatus =
-  | 'draft'
   | 'ready'
   | 'blocked'
   | 'scheduled'
@@ -906,12 +905,12 @@ export type TaskStatus =
 export const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled', 'failed'])
 
 /**
- * The statuses in which a task can still dispatch, run or land on its own: everything but terminal
- * and `draft`. While a project holds one, it may not be archived (t901, operator's decision), so no
- * work spends tokens in a project the sidebar has hidden. A failed task does not hold it, because
- * nothing moves it without a person.
+ * The statuses in which a task can still dispatch, run or land on its own: everything but terminal.
+ * While a project holds one, it may not be archived (t901, operator's decision), so no work spends
+ * tokens in a project the sidebar has hidden. A failed task does not hold it, because nothing moves
+ * it without a person.
  */
-export const PROJECT_IDLE_STATUSES: readonly TaskStatus[] = [...TERMINAL_STATUSES, 'draft']
+export const PROJECT_IDLE_STATUSES: readonly TaskStatus[] = [...TERMINAL_STATUSES]
 
 export function holdsProjectOpen(task: Pick<Task, 'status' | 'deletedAt'>): boolean {
   return task.deletedAt === null && !PROJECT_IDLE_STATUSES.includes(task.status)
@@ -928,15 +927,11 @@ export function holdsProjectOpen(task: Pick<Task, 'status' | 'deletedAt'>): bool
  * ⚠️ **All is not in here.** It is the *empty* selection, so that "everything" has one representation
  * rather than two — an empty array and a full one would look identical to a reader and different to
  * a `Set`.
- *
- * `draft` sits under Blocked rather than in a bucket of its own: a draft dispatches nothing until
- * somebody promotes it, which is the same thing Blocked means to the person scanning this list —
- * *not going anywhere without me*.
  */
 export const TASK_VIEWS = {
   active: ['ready', 'scheduled', 'assigned', 'running', 'landing_queued', 'cancelling'],
   needs_you: ['awaiting_human', 'paused_user'],
-  blocked: ['blocked', 'paused_quota', 'draft'],
+  blocked: ['blocked', 'paused_quota'],
   done: ['completed'],
   failed: ['failed', 'cancelled']
 } as const satisfies Record<string, readonly TaskStatus[]>
@@ -1033,13 +1028,12 @@ export type TaskSort =
 export const DERIVED_TASK_SORTS: readonly TaskSort[] = ['kind', 'from', 'worker', 'dep', 'took', 'price']
 
 /** Where a cancelled task comes to rest. Cancel is not delete: none of these destroy anything. */
-export type RestingState = 'paused_user' | 'draft' | 'cancelled'
+export type RestingState = 'paused_user' | 'cancelled'
 
-export const RESTING_STATES: RestingState[] = ['paused_user', 'draft', 'cancelled']
+export const RESTING_STATES: RestingState[] = ['paused_user', 'cancelled']
 
 /** A task in one of these can be deleted; anything else must be cancelled first. */
 export const DELETABLE_FROM: TaskStatus[] = [
-  'draft',
   'paused_user',
   'cancelled',
   'completed',
@@ -2617,8 +2611,8 @@ export interface Consult {
   endedAt: number | null
 }
 
-/** Whether an agent-filed task is admitted, reviewed by the controller, held as a draft, or handed to a person. §7.2. */
-export type RiskGate = 'auto' | 'controller' | 'human' | 'draft'
+/** Whether an agent-filed task is admitted, reviewed by the controller, or handed to a person. §7.2. */
+export type RiskGate = 'auto' | 'controller' | 'human'
 
 export interface ChatMessage {
   id: number

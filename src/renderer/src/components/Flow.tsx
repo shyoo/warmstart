@@ -9,7 +9,7 @@ import { errorMessage } from '@shared/errors.js'
 export type FlowLane = 'ready' | 'queued' | 'dispatching' | 'running' | 'awaiting' | 'finished'
 
 export const LANES: Array<{ id: FlowLane; label: string; statuses: readonly TaskStatus[] }> = [
-  { id: 'ready', label: 'ready', statuses: ['ready', 'draft'] },
+  { id: 'ready', label: 'ready', statuses: ['ready'] },
   { id: 'queued', label: 'queued', statuses: ['scheduled', 'blocked', 'paused_quota', 'landing_queued'] },
   { id: 'dispatching', label: 'dispatching', statuses: ['assigned'] },
   { id: 'running', label: 'running', statuses: ['running', 'cancelling'] },

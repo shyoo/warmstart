@@ -34,11 +34,10 @@ describe('openTasks — what a project lists under itself in the sidebar', () =>
     expect(listed.shown).toHaveLength(statuses.length)
   })
 
-  it('drops what is finished, cancelled, still a draft or deleted', () => {
+  it('drops what is finished, cancelled or deleted', () => {
     const rows = [
       row('done', 'completed'),
       row('gone', 'cancelled'),
-      row('draft', 'draft'),
       row('deleted', 'awaiting_human', { deletedAt: 5 })
     ]
     expect(openTasks(rows, 'p1')).toEqual({ shown: [], hidden: 0 })

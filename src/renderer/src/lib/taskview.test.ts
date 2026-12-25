@@ -172,15 +172,14 @@ describe('where the composer offers to stop the work', () => {
 
   it('withholds it where nothing is happening to stop', () => {
     // ⛔ `paused_quota` and `paused_user` are already stopped (the latter offers Complete there
-    // instead). `cancelling` is stopping. The rest are over, and a draft has never started.
+    // instead). `cancelling` is stopping. The rest are over.
     const at_rest = [
       'paused_quota',
       'paused_user',
       'cancelling',
       'cancelled',
       'completed',
-      'failed',
-      'draft'
+      'failed'
     ]
     for (const status of at_rest) {
       expect(STOPPABLE.has(status), status).toBe(false)
@@ -276,7 +275,7 @@ describe('task status tone mapping', () => {
   })
 
   it('maps parked statuses that need no human action to grey (state-idle)', () => {
-    for (const status of ['paused_user', 'paused_quota', 'blocked', 'scheduled', 'landing_queued', 'draft']) {
+    for (const status of ['paused_user', 'paused_quota', 'blocked', 'scheduled', 'landing_queued']) {
       expect(STATUS_TONE[status]).toBe('state-idle')
     }
   })
@@ -317,7 +316,6 @@ describe('isWorking', () => {
       'assigned',
       'cancelling',
       'blocked',
-      'draft',
       'awaiting_human',
       'paused_user',
       'paused_quota',
@@ -456,8 +454,8 @@ describe('project work state for left pane indicators', () => {
     expect(projectWorkState(tasks)).toBe('idle')
   })
 
-  it('returns paused (grey) for parked work that needs nobody: blocked, scheduled, draft, paused_user', () => {
-    for (const status of ['blocked', 'scheduled', 'draft', 'paused_user', 'landing_queued'] as TaskStatus[]) {
+  it('returns paused (grey) for parked work that needs nobody: blocked, scheduled, paused_user', () => {
+    for (const status of ['blocked', 'scheduled', 'paused_user', 'landing_queued'] as TaskStatus[]) {
       expect(projectWorkState([{ status }])).toBe('paused')
     }
   })

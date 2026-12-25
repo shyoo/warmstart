@@ -284,7 +284,7 @@ describe('task links', () => {
       task(3, 'conversation', 'completed', 60),
       task(4, 'conversation', 'running', 30),
       task(5, 'conversation', 'failed', 20),
-      task(6, 'conversation', 'draft', 70),
+      task(6, 'conversation', 'cancelled', 70),
       task(7, 'conversation', 'running', 80, 1)
     ]
     expect(conversationTargets(tasks).map((t) => t.seq)).toEqual([2, 4, 5, 1])
@@ -292,7 +292,7 @@ describe('task links', () => {
   })
 
   for (const kind of ['work', 'conversation', 'plan', 'debate'] as const) {
-    it(`offers replyable ${kind} threads and excludes closed, draft and deleted ones`, () => {
+    it(`offers replyable ${kind} threads and excludes closed and deleted ones`, () => {
       const open = ['ready', 'blocked', 'scheduled', 'assigned', 'running', 'awaiting_human',
         'paused_quota', 'paused_user', 'landing_queued', 'cancelling', 'failed']
       for (const status of open) {
@@ -300,7 +300,7 @@ describe('task links', () => {
         expect(conversationTargets([row]), status).toEqual([row])
         expect(conversationTargets([task(1, kind, status, 1, 123)]), `deleted ${status}`).toEqual([])
       }
-      for (const status of ['draft', 'completed', 'cancelled']) {
+      for (const status of ['completed', 'cancelled']) {
         expect(conversationTargets([task(1, kind, status)]), status).toEqual([])
       }
     })

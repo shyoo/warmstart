@@ -95,7 +95,7 @@ any of them — it runs the identical bar and hands the same reason back, verbat
 | `directory_add` | add (and optionally create) a directory outside the workspace and attach it to this task. Follows `Settings.directoryAccessMode` (`t1606`): in `trust` mode creates/attaches directly with no human card; in `confirm` mode (default) prompts the operator with Yes / No (plus optional rejection reason) before creating or attaching. Restarts the run by default so sandboxes widen (`--add-dir`), or passes `restart: false` to attach without stopping |
 | `request_directory` | ask for a directory outside the workspace. Follows `Settings.directoryAccessMode` (`t1606`): auto-approves immediately in `trust` mode, or shows a Yes / No card (with optional rejection reason) in `confirm` mode. ⛔ **Granting ends the run** — a granted directory cannot reach the process that asked for it |
 | `checkpoint` | report a finished phase and wait for the go-ahead. `checkpointed` completion mode |
-| `task_create` | file a follow-up, inheriting a **narrowed** mandate and a share of the budget. Optional `project` (project name, UUID, or root directory path; discoverable via `project_list`) targets another active project unless the caller's `mandate.projectIds` restricts it; cross-project filings stay held as `draft` for operator review (never handed to the controller gate where an out-of-context consult could cancel user-requested work (`t1466`), and never auto-dispatched unchecked into another repository), never inherit the parent's folder grants (`grantedDirsFor`) or integration branch (`landingTarget`), and refuse `aggregate`. Optional `priority` (`P0`..`P3`) sets priority. With `aggregate` (same project only) the piece lands into your own branch for you to review and land — the way a split piece lands into its plan branch — instead of onto the trunk (t519: prose saying "do not land to main" cannot do this, because landing is the daemon's job) |
+| `task_create` | file a follow-up, inheriting a **narrowed** mandate and a share of the budget. Optional `project` (project name, UUID, or root directory path; discoverable via `project_list`) targets another active project unless the caller's `mandate.projectIds` restricts it; cross-project filings skip the controller gate (where an out-of-context consult could cancel user-requested work (`t1466`)) and auto-admit as `ready` (`t1608`), while never inheriting the parent's folder grants (`grantedDirsFor`) or integration branch (`landingTarget`), and refusing `aggregate`. Optional `priority` (`P0`..`P3`) sets priority. With `aggregate` (same project only) the piece lands into your own branch for you to review and land — the way a split piece lands into its plan branch — instead of onto the trunk (t519: prose saying "do not land to main" cannot do this, because landing is the daemon's job) |
 | `project_list` | read-only list of active registered projects (`id`, `name`, `root`, `vcs`, `current`), filtered by `mandate.projectIds` when present, so a worker can discover target projects for `task_create` (`--project`) without seeing other projects' boards or settings |
 | `handoff` | leave a note for whoever continues; prepended to the next run's prompt |
 | `delegation_status` | look up whether delegation is enabled for this task, the available `(model, effort)` pairs per capability tier (`[tier:high]`, `[tier:med]`, `[tier:low]`, or custom tiers), the allowed delegation tiers and specific models for this session, and the session's delegation `token` (t1322) |
@@ -218,7 +218,7 @@ grants it exactly as a composed one (t521). Same outcome, one more step, and no 
 ⛔ **`task_split` blocks on a structural approval, and that is the point.** An agent told in its prompt
 to ask before splitting can forget; an agent whose tool call does not return until a person has answered
 cannot. ⛔ **One approval for the whole split, not one per piece:** every coding subtask trips `riskOf`'s
-`controller` gate, so a split of five would otherwise raise five consults and leave five drafts — and on
+`controller` gate, so a split of five would otherwise raise five consults and leave five paused tasks — and on
 an install with no controller turn available, none of them would ever run.
 
 ⚠️ Its reply text is load-bearing either way. On approval it names each piece as `t<seq>` and tells the
@@ -268,10 +268,9 @@ Read the fleet and move work about. Handed only to the chat session.
 | `fleet_status` | every worker, its quota reading **with the age of that reading**, and its live sessions |
 | `task_list` | the board: status, origin, lineage, spend |
 | `task_get` | one task, its whole thread, and every run against it |
-| `task_create` | file work. Prefer `draft` for anything proposed rather than committed to |
+| `task_create` | file work directly into the queue (`ready`, or `blocked` when `depends_on` is given) |
 | `task_update` | retitle, reprioritise, set an estimate. ⛔ Does not change status |
-| `task_promote` | draft → ready. ⭐ **The moment to write the prompt**, from what the work before it learned |
-| `task_cancel` | wind down into a resting state. ⛔ Cancel is not delete, and there is no delete here |
+| `task_cancel` | wind down into a resting state (`paused_user` or `cancelled`). ⛔ Cancel is not delete, and there is no delete here |
 | `estimate` | the median of completed runs, with its confidence and **basis** |
 | `approval_list` `approval_answer` | the open permission gates |
 | `resource_status` | what is contended and by whom |

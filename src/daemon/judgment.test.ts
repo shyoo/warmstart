@@ -18,7 +18,7 @@ import {
 } from './judgment.js'
 import { addProject } from './projects.js'
 import { admitAgentTask } from './api/support.js'
-import { createTask, getTask, listTasks, messagesFor, promoteDraft, setStatus, updateTask } from './tasks.js'
+import { createTask, getTask, listTasks, messagesFor, setStatus, updateTask } from './tasks.js'
 
 /**
  * What actually happens to the board when the controller answers — and when it does not.
@@ -79,9 +79,9 @@ describe('decomposition lands on the board', () => {
     const children = listTasks().filter((t) => t.parentTaskId === plan.id)
     expect(children).toHaveLength(3)
 
-    // ⛔ The load-bearing one. The most open-ended thing the controller produces lands in the status
-    // that dispatches nothing, is assigned to nobody and holds no worker.
-    expect(children.every((c) => c.status === 'draft')).toBe(true)
+    // ⛔ The load-bearing one. The most open-ended thing the controller produces lands held so it
+    // dispatches nothing, is assigned to nobody and holds no worker.
+    expect(children.every((c) => c.status === 'paused_user')).toBe(true)
     expect(children.every((c) => c.assignee === null)).toBe(true)
 
     const [first, second, third] = children
@@ -97,7 +97,7 @@ describe('decomposition lands on the board', () => {
     const said = messagesFor(plan.id)
       .map((m) => m.text)
       .join('\n')
-    expect(said).toContain('draft')
+    expect(said).toContain('paused')
     // An acceptance criterion is recorded; a prompt deliberately is not.
     expect(messagesFor(first?.id ?? '').map((m) => m.text)).toContain(
       'Done when: a worker can be commissioned'
@@ -169,7 +169,7 @@ describe('decomposition lands on the board', () => {
 
 describe('the gate moves an agent-filed task somewhere definite', () => {
   const filed = () =>
-    createTask({ title: `agent idea ${Math.random().toString(36).slice(2, 8)}`, status: 'draft' })
+    createTask({ title: `agent idea ${Math.random().toString(36).slice(2, 8)}`, status: 'paused_user' })
 
   it('accepting admits it', () => {
     const task = filed()
@@ -198,7 +198,7 @@ describe('the gate moves an agent-filed task somewhere definite', () => {
   it('a malformed verdict changes nothing', () => {
     const task = filed()
     expect(applyConsult(consultFor('gate', task.id), { verdict: 'maybe' }).ok).toBe(false)
-    expect(getTask(task.id)?.status).toBe('draft')
+    expect(getTask(task.id)?.status).toBe('paused_user')
   })
 })
 
@@ -241,10 +241,10 @@ describe('the fallbacks, which are what happens most of the time', () => {
     expect(outcome).toContain('person')
   })
 
-  it('leaves an ungated agent-filed task as a draft, holding nothing', () => {
-    const task = createTask({ title: 'ungated idea', status: 'draft' })
+  it('hands an ungated agent-filed task to a person when no controller is available', () => {
+    const task = createTask({ title: 'ungated idea', status: 'paused_user' })
     fallbackFor(consultFor('gate', task.id))
-    expect(getTask(task.id)?.status).toBe('draft')
+    expect(getTask(task.id)?.status).toBe('awaiting_human')
   })
 
   it('parks a repeatedly failing task for a person and says so on the task', () => {
@@ -549,24 +549,21 @@ describe('cross-project admission gate (t1466 regression guard)', () => {
       title: 'Add Shutterfly upload to photo_keeper',
       projectId: projB.id,
       parentTaskId: conv.id,
-      status: 'draft'
+      status: 'paused_user'
     })
 
-    // ⛔ Cross-project tasks must never enter the controller gate where an out-of-context
-    // consult can reject and cancel user-requested work (`t1466`).
+    // ⛔ Cross-project tasks skip the controller gate where an out-of-context consult can reject
+    // user-requested work (`t1466`), and auto-admit as `ready` now that `draft` is removed.
     const risk = riskOf(crossTask)
-    expect(risk.gate).toBe('draft')
+    expect(risk.gate).toBe('auto')
     expect(risk.why).toContain('photo_keeper')
     expect(risk.why).toContain('naria_photobook')
 
     admitAgentTask(crossTask.id)
-    expect(getTask(crossTask.id)?.status).toBe('draft')
-    expect(messagesFor(crossTask.id).some((m) => m.text === 'Held as a draft for review')).toBe(true)
+    expect(getTask(crossTask.id)?.status).toBe('ready')
+    expect(messagesFor(crossTask.id).some((m) => m.text === 'Admitted automatically')).toBe(true)
     const consults = db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(crossTask.id)
     expect(consults).toHaveLength(0)
-
-    const promoted = promoteDraft(crossTask.id)
-    expect(promoted.status).toBe('ready')
   })
 
   it('keeps lineage depth > 2 at human gate even across projects', async () => {
@@ -581,13 +578,13 @@ describe('cross-project admission gate (t1466 regression guard)', () => {
     const g0 = createTask({ title: 'gen 0', projectId: projA.id, status: 'ready' })
     const g1 = createTask({ title: 'gen 1', projectId: projA.id, parentTaskId: g0.id, status: 'ready' })
     const g2 = createTask({ title: 'gen 2', projectId: projA.id, parentTaskId: g1.id, status: 'ready' })
-    const g3 = createTask({ title: 'gen 3 cross', projectId: projB.id, parentTaskId: g2.id, status: 'draft' })
+    const g3 = createTask({ title: 'gen 3 cross', projectId: projB.id, parentTaskId: g2.id, status: 'paused_user' })
     expect(riskOf(g3).gate).toBe('human')
   })
 
   it('frames same-project conversation follow-ups accurately in gateQuestion', () => {
     const conv = createTask({ title: 'Interactive thread', kind: 'conversation', status: 'ready' })
-    const followUp = createTask({ title: 'Small fix in same project', parentTaskId: conv.id, status: 'draft' })
+    const followUp = createTask({ title: 'Small fix in same project', parentTaskId: conv.id, status: 'paused_user' })
     const q = gateQuestion(followUp, 'writes to a repository')
     expect(q).toContain('interactive conversation')
     expect(q).not.toContain('Cheap to reject')

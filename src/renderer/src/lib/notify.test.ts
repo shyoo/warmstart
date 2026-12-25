@@ -60,7 +60,6 @@ describe('deciding to interrupt somebody', () => {
 
 describe('what is worth remembering between events', () => {
   it('drops the states that cannot transition into anything worth saying', () => {
-    expect(worthTracking('draft')).toBe(false)
     expect(worthTracking('cancelled')).toBe(false)
     expect(worthTracking('running')).toBe(true)
     expect(worthTracking('awaiting_human')).toBe(true)

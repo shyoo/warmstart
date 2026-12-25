@@ -273,14 +273,12 @@ if (TIER === 'controller') {
     {
       title: 'File a task',
       description:
-        'File work. Prefer status "draft" for anything you are proposing rather than committing to: ' +
-        'a draft is visible on the board, costs nothing, and dispatches nothing until it is promoted. ' +
-        'Write its prompt at promotion, not now.',
+        'File work into the queue. It is visible on the board immediately and dispatches once admitted ' +
+        '(or waits on `depends_on` if provided).',
       inputSchema: {
         title: z.string(),
         prompt: z.string().optional(),
         project_id: z.string().optional(),
-        status: z.enum(['draft', 'ready']).optional(),
         priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional(),
         depends_on: z.array(z.string()).optional()
       }
@@ -291,7 +289,6 @@ if (TIER === 'controller') {
           title: args.title,
           ...(args.prompt ? { prompt: args.prompt } : {}),
           ...(args.project_id ? { projectId: args.project_id } : {}),
-          ...(args.status ? { status: args.status } : {}),
           ...(args.priority ? { priority: args.priority } : {}),
           ...(args.depends_on ? { dependsOn: args.depends_on } : {})
         })
@@ -331,26 +328,6 @@ if (TIER === 'controller') {
   )
 
   server.registerTool(
-    'task_promote',
-    {
-      title: 'Move a draft into the queue',
-      description:
-        'Promote a draft to ready. This is the moment to write its prompt — from what the work before ' +
-        'it actually learned, not from what was guessed when it was filed.',
-      inputSchema: { id: z.string(), prompt: z.string().optional() }
-    },
-    async (args) => {
-      try {
-        if (args.prompt) await rpc('task.message', { id: args.id, text: args.prompt })
-        const task = await rpc('task.promote', { id: args.id })
-        return text(`t${task.seq} is ${task.status}.`)
-      } catch (err) {
-        return failed(err)
-      }
-    }
-  )
-
-  server.registerTool(
     'task_cancel',
     {
       title: 'Stop work on a task',
@@ -359,7 +336,7 @@ if (TIER === 'controller') {
         'nothing is destroyed and no run is lost. There is deliberately no delete in this tier.',
       inputSchema: {
         id: z.string(),
-        resting_state: z.enum(['paused_user', 'draft', 'cancelled']).optional(),
+        resting_state: z.enum(['paused_user', 'cancelled']).optional(),
         reason: z.string().optional()
       }
     },

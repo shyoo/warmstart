@@ -647,9 +647,9 @@ try {
     (async () => {
       const r = window.agentyard.rpc;
       await r('worker.create', { adapterId: 'claude-code', label: 'ui worker' });
-      await r('task.create', { title: 'A task the UI can render', priority: 'P1' });
-      const t = await r('task.create', { title: 'A draft that must not dispatch', status: 'draft' });
-      await r('task.cancel', { id: (await r('task.list', {}))[0].id, reason: 'ui test' });
+      const first = await r('task.create', { title: 'A task the UI can render', priority: 'P1' });
+      const t = await r('task.create', { title: 'A blocked task waiting on prerequisite', dependsOn: [first.id] });
+      await r('task.cancel', { id: first.id, reason: 'ui test' });
       // One task left in the queue on purpose: everything else this suite files is at rest, and a
       // table with nothing in flight cannot show whether in-flight is legible. The one worker here
       // has no credentials, so this is held rather than dispatched.
@@ -684,7 +684,7 @@ try {
   const table = await evaluate('document.querySelector(".tbl")?.innerText ?? ""')
   check('the task table renders rows', table.includes('A task the UI can render'))
   check('a cancelled task shows its resting state', table.includes('paused_user'), 'not "cancelled"')
-  check('a draft is visible but not queued', table.includes('draft'))
+  check('a blocked task is visible in the table', table.includes('blocked'))
 
   // ---- filtering the table ------------------------------------------------------------
   // ⛔ The chips are the only thing standing between an operator and a table that grows without
@@ -714,7 +714,7 @@ try {
   check('choosing a view narrows the table', narrowed === 1, `${unfilteredRows} rows -> ${narrowed}`)
 
   // ⭐ The property worth pinning, and the one that is wrong in most tables that do this: a count
-  // computed from the rows on screen would read `Blocked 0` while a draft sat one click away.
+  // computed from the rows on screen would read `Blocked 0` while a blocked task sat one click away.
   check(
     'and the counts keep describing every bucket, not the filtered rows',
     (await countsNow()) === countsBefore,
@@ -1263,8 +1263,9 @@ try {
   const deleteFixtureId = await evaluate(`
     (async () => {
       const task = await window.agentyard.rpc('task.create', {
-        title: ${JSON.stringify(deleteFixtureTitle)}, status: 'draft'
+        title: ${JSON.stringify(deleteFixtureTitle)}
       });
+      await window.agentyard.rpc('task.cancel', { id: task.id, restingState: 'paused_user' });
       return task.id;
     })()
   `)
@@ -1330,66 +1331,6 @@ try {
     })()
   `)
   check('only choosing Yes deletes the task', acceptedDelete === true)
-
-  // ⛔ **And the same way out from inside the draft.** A draft opened from the table could be edited
-  // and filed and nothing else: every route to delete was a row action on a page the reader had
-  // already left. The banner asks with the same dialog, and the pane goes back to the list rather
-  // than re-reading a task that no longer exists.
-  const draftThreadTitle = 'Delete a draft from its own thread'
-  await evaluate(`
-    window.agentyard.rpc('task.create', {
-      title: ${JSON.stringify(draftThreadTitle)}, status: 'draft'
-    })
-  `)
-  await wait(600)
-  await evaluate(`
-    [...document.querySelectorAll('.tbl tbody tr')]
-      .find(r => r.innerText.includes(${JSON.stringify(draftThreadTitle)}))?.click()
-  `)
-  await waitFor(
-    async () => await evaluate(`!!document.querySelector('.draft-banner')`),
-    'the draft banner in the task thread'
-  )
-  check(
-    'a draft thread offers to delete the draft',
-    await evaluate(`
-      [...document.querySelectorAll('.draft-banner-actions button')]
-        .some(b => b.innerText.trim() === 'Delete draft')
-    `),
-    'the only way out of a draft used to be filing it'
-  )
-  await evaluate(`
-    [...document.querySelectorAll('.draft-banner-actions button')]
-      .find(b => b.innerText.trim() === 'Delete draft')?.click()
-  `)
-  await waitFor(
-    async () => await evaluate(`!!document.querySelector('[role="alertdialog"]')`),
-    'the delete confirmation over the draft'
-  )
-  await evaluate(`
-    [...document.querySelectorAll('[role="alertdialog"] button')]
-      .find(b => b.innerText.trim() === 'Yes, delete')?.click()
-  `)
-  await wait(600)
-  const draftGone = JSON.parse(await evaluate(`
-    (async () => {
-      const page = await window.agentyard.rpc('task.page', {
-        views: [], sort: 'updated', asc: false, limit: 10, offset: 0,
-        query: ${JSON.stringify(draftThreadTitle)}
-      });
-      return JSON.stringify({
-        listed: page.total,
-        banner: !!document.querySelector('.draft-banner'),
-        onList: !!document.querySelector('.tbl tbody tr')
-      });
-    })()
-  `))
-  // ⚠️ Both halves: the task is gone, and the pane left rather than sitting on its own tombstone.
-  check(
-    'deleting it removes the task and returns to the list',
-    draftGone.listed === 0 && draftGone.banner === false && draftGone.onList === true,
-    JSON.stringify(draftGone)
-  )
 
   // Verify First and End pager navigation
   await evaluate(`(() => {
@@ -1567,15 +1508,13 @@ try {
   // `ui project` fixture arrives later), so there is nothing to assert here. Drive it by hand
   // with a git project selected: three segments, one pressed, Trunk filing onto the checkout.
   check(
-    'draft, send and the scheduled send sit together inside the box',
+    'send and the scheduled send sit together inside the box',
     f.sendsInsideTheBox === true && f.attachmentInsideTheBox === true && f.clock === true && f.buttons?.includes('Send'),
     filing
   )
-  // ⚠️ The verb, not the noun. `Draft` beside `Send` reads as a second kind of thing to file rather
-  // than as what it does to the one being written.
   check(
-    'and the draft button says what pressing it does',
-    f.buttons?.includes('Save as Draft'),
+    'and the removed Save as Draft button is absent',
+    !f.buttons?.includes('Save as Draft'),
     filing
   )
   // ⚠️ A textarea because what goes in it is sent to an agent verbatim, and a prompt worth writing
@@ -1684,7 +1623,6 @@ try {
         labels: [...composer.querySelectorAll('.composer-plan-label')].map(e => e.innerText.trim()),
         kindFirst: composer.querySelector('.composer-plan-table tr:first-child td:first-child button')?.innerText.trim(),
         controlsInsideTheBox: {
-          draft: [...composer.querySelectorAll('.composer-send button')].some(b => b.innerText.trim() === 'Save as Draft'),
           clock: !!composer.querySelector('.composer-send .pill--clock button')
         },
         sendLabel: ([...composer.querySelectorAll('.composer-send button')]
@@ -1731,8 +1669,8 @@ try {
     planned
   )
   check(
-    'a plan can also be saved as a draft or scheduled from its prompt box',
-    p.controlsInsideTheBox?.draft === true && p.controlsInsideTheBox?.clock === true,
+    'a plan can be scheduled from its prompt box',
+    p.controlsInsideTheBox?.clock === true,
     planned
   )
   // ⛔ **The shape is drawn, not described (t456).**
@@ -1829,8 +1767,8 @@ try {
   )
   check('the send button says Start rather than Send', convo.sendLabel === 'Start', chat)
   check(
-    'a conversation can also be saved as a draft or scheduled',
-    convo.controlsInsideTheBox?.draft === true && convo.controlsInsideTheBox?.clock === true,
+    'a conversation can be scheduled',
+    convo.controlsInsideTheBox?.clock === true,
     chat
   )
 
@@ -2267,12 +2205,12 @@ try {
       const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
       const made = await window.agentyard.rpc('attachment.create', { dataBase64: b64, mediaType: 'image/png', width: 1, height: 1 });
       const task = await window.agentyard.rpc('task.create', {
-        title: 'A task filed with a screenshot on it', status: 'draft', attachmentIds: [made.id]
+        title: 'A task filed with a screenshot on it', attachmentIds: [made.id]
       });
       const page = await window.agentyard.rpc('task.get', { id: task.id });
       const onFirst = page.messages[0]?.attachments ?? [];
       const back = await window.agentyard.rpc('attachment.read', { id: made.id });
-      await window.agentyard.rpc('task.delete', { id: task.id, hard: true });
+      await window.agentyard.rpc('task.delete', { id: task.id, hard: true, force: true });
       return JSON.stringify({
         count: onFirst.length,
         boundToTask: onFirst[0]?.taskId === task.id,
@@ -5694,14 +5632,14 @@ try {
     const conversation = await r('task.create', { projectId: ${JSON.stringify(scratchProject)}, kind: 'conversation', title: 'Scratchpad existing conversation', prompt: 'Original conversation request' });
     const closed = await r('task.create', { projectId: ${JSON.stringify(scratchProject)}, title: 'Scratchpad closed thread' });
     await r('task.resolve', { id: closed.id });
-    const draft = await r('task.create', { projectId: ${JSON.stringify(scratchProject)}, status: 'draft', title: 'Scratchpad draft thread' });
-    const deleted = await r('task.create', { projectId: ${JSON.stringify(scratchProject)}, status: 'draft', title: 'Scratchpad deleted thread' });
+    const deleted = await r('task.create', { projectId: ${JSON.stringify(scratchProject)}, title: 'Scratchpad deleted thread' });
+    await r('task.cancel', { id: deleted.id, restingState: 'cancelled' });
     await r('task.delete', { id: deleted.id });
     const elsewhere = await r('task.create', { kind: 'conversation', title: 'Scratchpad thread outside this project' });
     const doc = await r('scratchpad.get', { projectId: ${JSON.stringify(scratchProject)} });
     await r('scratchpad.save', { projectId: ${JSON.stringify(scratchProject)}, baseVersion: doc.version,
       text: '* New\\n\\nReply from the project scratchpad.\\n\\n---\\n\\n* New\\n\\nReply from beside the work thread.\\n\\n---\\n\\n* New\\n\\nStart a fresh conversation.' });
-    return { work, conversation, excluded: [closed.id, draft.id, deleted.id, elsewhere.id] };
+    return { work, conversation, excluded: [closed.id, deleted.id, elsewhere.id] };
   })()`)
   await evaluate(`document.querySelector('.titlebar button.titlebar-action:not(.titlebar-new-task):not(.titlebar-power-toggle)').click()`)
   await waitFor(async () => await evaluate(`!!document.querySelector('[aria-label="Scratchpad project"]')`), 'the scratchpad selector for Send')
@@ -5713,7 +5651,7 @@ try {
   const sendValues = await evaluate(`[...document.querySelectorAll('.pill-menu [role="option"]')].map(b => b.dataset.value)`)
   check('Send offers existing work and conversation threads plus New conversation',
     sendValues.includes(sendFixtures.work.id) && sendValues.includes(sendFixtures.conversation.id) && sendValues.includes(''), JSON.stringify(sendValues))
-  check('Send excludes closed, draft, deleted and other-project threads',
+  check('Send excludes closed, deleted and other-project threads',
     sendValues.length > 0 && sendFixtures.excluded.every(id => !sendValues.includes(id)), JSON.stringify(sendValues))
   // Continue after a failed membership assertion so a broken build reports the actual regression.
   if (sendValues.includes(sendFixtures.work.id)) {

@@ -37,8 +37,8 @@ import { errorMessage } from '@shared/errors.js'
  *     parses, validates against a *closed* answer set, and applies itself. A hallucinated worker id
  *     is a validation failure, not a dispatch. The one place the controller gets tools is the chat
  *     pane, where a person is watching.
- *  2. **Its most open-ended output lands in `draft`.** Decomposition can invent whatever it likes;
- *     drafts do not dispatch, are not assigned, and hold no worker.
+ *  2. **Its most open-ended output lands in `paused_user`.** Decomposition can invent whatever it likes;
+ *     paused tasks do not dispatch, are not assigned, and hold no worker.
  *  3. **It is capped.** One consult per worker at a time, one in flight fleet-wide, an hourly cap,
  *     and a per-subject cooldown so the same failing task is not re-diagnosed every thirty seconds.
  */

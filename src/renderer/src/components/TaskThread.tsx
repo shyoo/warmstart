@@ -263,7 +263,6 @@ export function TaskThread({
       detail={detail}
       activity={activity[detail.task.id] ?? EMPTY_ACTIVITY}
       fleet={fleet}
-      onDeleted={onBack}
       blocking={detail.blocking}
       now={now}
       refresh={refresh}
@@ -292,7 +291,6 @@ function TaskDetail({
   now,
   refresh,
   back,
-  onDeleted,
   onOpenTask,
   scratchpad
 }: {
@@ -306,13 +304,6 @@ function TaskDetail({
   refresh: () => Promise<void>
   /** The way back to the list. Passed in, because what "back" means depends on where you came from. */
   back: React.ReactNode
-  /**
-   * Leave, because the task being read no longer exists.
-   *
-   * ⚠️ Not `refresh`. A deleted task's thread cannot re-fetch itself into anything but *That task is
-   * no longer here*, so the pane that deleted it goes back to the list that still has rows in it.
-   */
-  onDeleted: () => void
   onOpenTask?: (taskId: string) => void
   scratchpad?: React.ReactNode
 }): React.JSX.Element {
@@ -443,7 +434,6 @@ function TaskDetail({
   const live = showsLiveOutput(task.status)
   const hasDiffTarget = Boolean(
     task.projectId &&
-      task.status !== 'draft' &&
       (task.branch || commits.length > 0 || task.workspaceMode === 'trunk')
   )
   const diffState = useTaskDiffSummary(task.id, task.updatedAt, hasDiffTarget)
@@ -581,37 +571,13 @@ function TaskDetail({
         {/* ⚠️ The label, not the prompt. The prompt is a paragraph and this is a page heading —
             and it is not lost by being summarised here: the first entry in the thread below is
             the full text, verbatim, which is what the agent was actually given. */}
-        {/* ⛔ The heading is also the rename control (t479) — except on a draft, whose title box
-            lives in `DraftControls` below, where the prompt it belongs with is edited too. */}
-        {task.status === 'draft' ? (
-          <h3 title={task.title}>
-            t{task.seq} · {taskLabel(task)}
-          </h3>
-        ) : (
-          <TitleEditor task={task} onRenamed={refresh} />
-        )}
+        {/* ⛔ The heading is also the rename control (t479). */}
+        <TitleEditor task={task} onRenamed={refresh} />
         <SideToggle side={side} hasScratchpad={hasScratchpad} onToggle={chooseSide} />
       </header>
 
       <div className={`detail-grid${side === 'none' ? ' detail-grid--solo' : side === 'scratchpad' ? ' detail-grid--scratch' : ''}`}>
         <div className="detail-main">
-          {task.status === 'draft' && (
-            <DraftControls
-              task={task}
-              initialPrompt={messages[0]?.text ?? task.title}
-              previewPrompt={detail.previewPrompt}
-              onPromote={async () => {
-                await rpc('task.promote', { id: task.id })
-                await refresh()
-              }}
-              onUpdate={async (title, prompt) => {
-                await rpc('task.update', { id: task.id, title, prompt })
-                await refresh()
-              }}
-              onDelete={onDeleted}
-            />
-          )}
-
           {task.status === 'blocked' && (
             <div className="blocked-banner">
               <div className="blocked-banner-header">
@@ -665,7 +631,7 @@ function TaskDetail({
               ledger on the right it would read as a fact about the task rather than a prompt. */}
           <TaskQuestions taskId={task.id} taskStatus={task.status} />
 
-          {detail.previewPrompt && task.status !== 'draft' && task.status !== 'running' && (
+          {detail.previewPrompt && task.status !== 'running' && (
             <div className="thread-preview-prompt">
               <span className="dim">next dispatch</span>
               <PromptChip prompt={detail.previewPrompt} title="Prompt to be sent on next dispatch" />
@@ -704,18 +670,16 @@ function TaskDetail({
               onRefresh={refresh}
             />
           )}
-          {task.status !== 'draft' && (
-            <Compose
-              task={task}
-              refresh={refresh}
-              onStop={cancel}
-              onComplete={resolve}
-              blocking={blocking}
-              work={work}
-              choice={choice}
-              delegateCanToolSplit={delegateCanToolSplit}
-            />
-          )}
+          <Compose
+            task={task}
+            refresh={refresh}
+            onStop={cancel}
+            onComplete={resolve}
+            blocking={blocking}
+            work={work}
+            choice={choice}
+            delegateCanToolSplit={delegateCanToolSplit}
+          />
           {/* The mark the open-task jump scrolls to: the bottom of the thread, above nothing. */}
           <div ref={threadBottom} aria-hidden="true" />
         </div>
@@ -2782,210 +2746,6 @@ function StatsExclusionToggle({
         onToggle={() => void toggle()}
       />
       {note && <div className="note">{note}</div>}
-    </div>
-  )
-}
-
-function DraftControls({
-  task,
-  initialPrompt,
-  previewPrompt,
-  onPromote,
-  onUpdate,
-  onDelete
-}: {
-  task: Task
-  initialPrompt: string
-  previewPrompt?: string
-  onPromote: () => Promise<void>
-  onUpdate: (title: string, prompt: string) => Promise<void>
-  /** Called once the task is gone, so the pane leaves rather than re-reading a deleted row. */
-  onDelete: () => void
-}): React.JSX.Element {
-  const [editing, setEditing] = useState(false)
-  const [title, setTitle] = useState(task.title)
-  const [prompt, setPrompt] = useState(initialPrompt)
-  const [busy, setBusy] = useState(false)
-  /**
-   * ⛔ **The one way out of a draft, and it was missing.** A draft filed by mistake could be edited
-   * and filed, and nothing else — every other route to delete is on the Tasks table, which is not
-   * where somebody who has just opened the draft is. Confirmed like the table's own delete, and
-   * checked with `task.deleteCheck` first so a refusal is a sentence rather than a thrown RPC.
-   */
-  const [confirming, setConfirming] = useState(false)
-  const [deleteError, setDeleteError] = useState<string | null>(null)
-
-  const askDelete = async () => {
-    setDeleteError(null)
-    setBusy(true)
-    try {
-      const blockers = await rpc('task.deleteCheck', { id: task.id })
-      if (!blockers.ok) {
-        setDeleteError(blockers.reasons.map((r) => `• ${r}`).join('\n'))
-        return
-      }
-      setConfirming(true)
-    } catch (err) {
-      setDeleteError(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const remove = async () => {
-    setBusy(true)
-    try {
-      await rpc('task.delete', { id: task.id })
-      setConfirming(false)
-      onDelete()
-    } catch (err) {
-      setConfirming(false)
-      setDeleteError(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const confirmDialog = confirming ? (
-    <div className="confirm-shade" role="presentation">
-      <div
-        className="confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="delete-draft-title"
-        aria-describedby="delete-draft-copy"
-      >
-        <h3 id="delete-draft-title">Delete t{task.seq}?</h3>
-        <p id="delete-draft-copy">
-          This draft has not been dispatched, so nothing has run on it and there is nothing to keep.
-          It is removed from your task list.
-        </p>
-        <div className="confirm-actions">
-          <button type="button" className="btn" disabled={busy} onClick={() => setConfirming(false)}>
-            No
-          </button>
-          <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void remove()}>
-            {busy ? 'Deleting…' : 'Yes, delete'}
-          </button>
-        </div>
-      </div>
-    </div>
-  ) : null
-
-  useEffect(() => {
-    setTitle(task.title)
-    setPrompt(initialPrompt)
-  }, [task.title, initialPrompt])
-
-  const save = async () => {
-    setBusy(true)
-    try {
-      await onUpdate(title, prompt)
-      setEditing(false)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const fileTask = async () => {
-    setBusy(true)
-    try {
-      if (editing && (title !== task.title || prompt !== initialPrompt)) {
-        await onUpdate(title, prompt)
-      }
-      await onPromote()
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (editing) {
-    return (
-      <div className="draft-card">
-        <div className="draft-card-head">Edit Draft</div>
-        <div className="draft-card-fields">
-          <label className="form-label">Title</label>
-          <input
-            className="draft-input"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Task title"
-          />
-          <label className="form-label" style={{ marginTop: 'var(--sp-2)' }}>
-            Prompt / Instructions
-          </label>
-          <textarea
-            className="ask-input draft-textarea"
-            rows={4}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Describe the work as you would to a colleague. You can paste an image in here as well."
-          />
-        </div>
-        {deleteError && <div className="alert">{deleteError}</div>}
-        {confirmDialog}
-        <div className="draft-card-foot">
-          <button className="btn" disabled={busy} onClick={() => setEditing(false)}>
-            Cancel
-          </button>
-          <div className="ask-actions">
-            <button
-              className="btn btn--danger"
-              disabled={busy}
-              title="Delete this draft. Nothing has run on it."
-              onClick={() => void askDelete()}
-            >
-              Delete draft
-            </button>
-            <button className="btn" disabled={busy || !title.trim()} onClick={() => void save()}>
-              {busy ? 'Saving…' : 'Save draft'}
-            </button>
-            <button
-              className="btn btn--primary"
-              disabled={busy || !title.trim()}
-              onClick={() => void fileTask()}
-            >
-              {busy ? 'Filing…' : 'File task'}
-            </button>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="draft-banner">
-      <div className="draft-banner-body">
-        <div className="draft-banner-title">
-          <strong>Draft</strong> · This task has not been dispatched to the queue.
-        </div>
-        <div className="draft-banner-sub">
-          You can edit the prompt or change policies in the sidebar, and file the task when ready.
-        </div>
-        {deleteError && <div className="alert">{deleteError}</div>}
-        {previewPrompt && (
-          <div className="draft-preview-prompt">
-            <PromptChip prompt={previewPrompt} title="Prompt to be sent to agent" />
-          </div>
-        )}
-      </div>
-      <div className="draft-banner-actions">
-        <button className="btn" disabled={busy} onClick={() => setEditing(true)}>
-          Edit draft
-        </button>
-        <button
-          className="btn btn--danger"
-          disabled={busy}
-          title="Delete this draft. Nothing has run on it, so there is nothing to keep."
-          onClick={() => void askDelete()}
-        >
-          Delete draft
-        </button>
-        <button className="btn btn--primary" disabled={busy} onClick={() => void fileTask()}>
-          {busy ? 'Filing…' : 'File task'}
-        </button>
-      </div>
-      {confirmDialog}
     </div>
   )
 }

@@ -856,7 +856,6 @@ export function Tasks({
                 task.status === 'cancelled' ||
                 task.status === 'paused_quota' ||
                 task.status === 'awaiting_human' ||
-                task.status === 'draft' ||
                 hasPendingSchedule(task) ||
                 (task.status === 'ready' && /% of its .* window/.test(task.holdReason ?? '')) ||
                 isWorkerHeld
@@ -1129,19 +1128,6 @@ export function Tasks({
                                 }}
                               >
                                 Mark done
-                              </button>
-                            )}
-                            {task.status === 'draft' && (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="action-menu-item"
-                                onClick={() => {
-                                  setMenuTaskId(null)
-                                  void act(() => rpc('task.promote', { id: task.id }))
-                                }}
-                              >
-                                Queue
                               </button>
                             )}
                             {hasPendingSchedule(task) && (

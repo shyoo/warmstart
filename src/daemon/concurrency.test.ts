@@ -295,7 +295,6 @@ describe('the capacity gate above one slot', () => {
       'cancelled',
       'awaiting_human',
       'ready',
-      'draft',
       'blocked',
       'paused_user',
       'paused_quota'

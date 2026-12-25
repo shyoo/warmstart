@@ -19,7 +19,7 @@ import { benchmarkPrior, benchmarkTable } from '../benchmarks.js'
 import { fitnessFor } from '../fitness.js'
 import { sessionsForWorker } from '../sessions.js'
 import { costModel } from '../costmodel.js'
-import { addMessage, getTask, promoteDraft, requireTask, setStatus, updateTask } from '../tasks.js'
+import { addMessage, admit, getTask, requireTask, setStatus, updateTask } from '../tasks.js'
 import { enqueueConsult } from '../controller.js'
 import { gateQuestion, riskOf } from '../judgment.js'
 import { estimateTask } from '../estimator.js'
@@ -64,7 +64,8 @@ export function admitAgentTask(taskId: string): void {
 
   if (risk.gate === 'auto') {
     addMessage(task.id, 'system', 'Admitted automatically', null, [], { detail: `${risk.why}.` })
-    promoteDraft(task.id)
+    setStatus(task.id, 'ready')
+    admit(task.id)
     return
   }
   if (risk.gate === 'human') {
@@ -76,16 +77,13 @@ export function admitAgentTask(taskId: string): void {
     })
     return
   }
-  if (risk.gate === 'draft') {
-    addMessage(task.id, 'system', 'Held as a draft for review', null, [], {
-      detail: `${risk.why}. Review and file the task when ready.`
-    })
-    return
-  }
 
   addMessage(task.id, 'system', 'Held for the controller to review', null, [], { detail: `${risk.why}.` })
-  // ⚠️ It stays a draft while the question is open. A draft dispatches nothing and holds nothing, so
+  // ⚠️ It stays paused while the question is open. A paused task dispatches nothing and holds nothing, so
   // the cost of waiting - including waiting forever, if there is no controller - is only time.
+  setStatus(task.id, 'paused_user', {
+    holdReason: `waiting for controller review: ${risk.why}`
+  })
   enqueueConsult({ kind: 'gate', subjectId: task.id, question: gateQuestion(task, risk.why) })
 }
 

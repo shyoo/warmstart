@@ -6,6 +6,7 @@ import { emit } from './events.js'
 import { log } from './log.js'
 import {
   addMessage,
+  admit,
   admitDependents,
   dependentsOf,
   finishRun,
@@ -76,7 +77,7 @@ export async function cancelTask(taskId: string, options: CancelOptions = {}): P
   const requestedBy = options.requestedBy ?? 'human'
 
   // Default to `paused_user` on a human cancel: that is what "stop" means to a person watching
-  // something go wrong. `draft` is for "not like this"; `cancelled` for "not at all".
+  // something go wrong. `cancelled` is for "not at all".
   const restingState: RestingState =
     options.restingState ?? (requestedBy === 'human' ? 'paused_user' : 'cancelled')
 
@@ -125,9 +126,9 @@ export async function cancelTask(taskId: string, options: CancelOptions = {}): P
 /**
  * Give back the name of a branch a cancelled task never wrote anything to.
  *
- * ⛔ **Only for `cancelled`.** `paused_user` and `draft` both mean *not like this, for now* — they
- * resume into their branch, and `resumeTask` documents keeping it. `cancelled` means *not at all*,
- * and that is the only resting state where the name has no future.
+ * ⛔ **Only for `cancelled`.** `paused_user` means *not like this, for now* — it resumes into its
+ * branch, and `resumeTask` documents keeping it. `cancelled` means *not at all*, and that is the
+ * only resting state where the name has no future.
  *
  * ⛔ **Only when it carries nothing.** `retireStrandedBranch` re-derives that itself and refuses
  * otherwise, so a cancel can never delete a commit — which is the promise at the top of this file and
@@ -304,8 +305,8 @@ export function resumeTask(taskId: string): Task {
   }
   db().prepare('update tasks set cancel_json = null, not_before = null where id = ?').run(taskId)
   addMessage(taskId, 'system', task.status === 'failed' ? 'Retried' : 'Resumed')
-  setStatus(taskId, task.status === 'cancelled' ? 'draft' : 'ready', { assignee: null })
-  return requireTask(taskId)
+  setStatus(taskId, 'ready', { assignee: null })
+  return admit(taskId)
 }
 
 // ---------------------------------------------------------------------------- delete

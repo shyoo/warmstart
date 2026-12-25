@@ -174,7 +174,7 @@ describe('calling through', () => {
           if (p.project === 'boom') {
             throw new Error('daemon unavailable')
           }
-          return { ok: true, seq: 1466, projectName: 'photo_keeper', status: 'draft' } as never
+          return { ok: true, seq: 1466, projectName: 'photo_keeper', status: 'ready' } as never
         }
         return { ok: true } as never
       },
@@ -193,7 +193,7 @@ describe('calling through', () => {
       priority: 'P1',
       prompt: 'Details'
     })
-    expect(filed.content[0]?.text).toBe('Filed as t1466 in photo_keeper (draft).')
+    expect(filed.content[0]?.text).toBe('Filed as t1466 in photo_keeper (ready).')
 
     const refused = await createTool.handler({ title: 'X', project: 'bad' })
     expect(refused.content[0]?.text).toContain('Not filed: no active project matches "bad"')

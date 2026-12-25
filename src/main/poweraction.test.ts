@@ -11,7 +11,7 @@ describe('one-time power action', () => {
     for (const status of ['ready', 'blocked', 'scheduled', 'assigned', 'running', 'landing_queued', 'cancelling'] as const) {
       expect(hasActiveWork([task(status)], [])).toBe(true)
     }
-    for (const status of ['draft', 'awaiting_human', 'paused_quota', 'paused_user', 'completed', 'failed', 'cancelled'] as const) {
+    for (const status of ['awaiting_human', 'paused_quota', 'paused_user', 'completed', 'failed', 'cancelled'] as const) {
       expect(hasActiveWork([task(status)], [])).toBe(false)
     }
     expect(hasActiveWork([task('awaiting_human', { landing: true })], [])).toBe(true)

@@ -2576,7 +2576,6 @@ export interface RpcMap {
   'task.deleteCheck': { params: { id: string }; result: { ok: boolean; reasons: string[] } }
   'task.delete': { params: { id: string; hard?: boolean; force?: boolean }; result: Task }
   'task.restore': { params: { id: string }; result: Task }
-  'task.promote': { params: { id: string }; result: Task }
   /**
    * Cancel a task's pending start time and queue it now (t759) — a `scheduled` task, or a `blocked`
    * one whose start time has not arrived. Prerequisites still hold: a task that waits on another
@@ -3031,8 +3030,7 @@ export interface RpcMap {
       attachmentIds?: string[]
       childDefaults?: ChildDefaults
       maxChildren?: number
-      /** A draft stays put; a ready plan may instead wait for this moment before it is dispatched. */
-      status?: 'draft' | 'ready'
+      /** A scheduled plan waits for this moment before it is dispatched. */
       notBefore?: number | null
     }
     result: Task
@@ -3083,7 +3081,6 @@ export interface RpcMap {
       constraints?: TaskConstraints
       dependsOn?: string[]
       attachmentIds?: string[]
-      status?: 'draft' | 'ready'
       notBefore?: number | null
       seats: DebateSeat[]
       rounds: number
@@ -3575,7 +3572,6 @@ export interface TaskCreateParams {
   workspaceMode?: WorkspaceModeChoice
   objective?: ObjectiveChoice
   autoCompact?: AutoCompactChoice
-  status?: 'draft' | 'ready'
   kind?: TaskKind
   estTokens?: number | null
   /** Attachments already uploaded through `attachment.create`, bound to the task's first message. */

@@ -157,7 +157,6 @@ export function apiQuality(_ctx: ApiContext): Pick<Api, QualityMethod> {
         ...(p.priority ? { priority: p.priority } : {}),
         ...(p.finishPolicy ? { finishPolicy: p.finishPolicy } : {}),
         ...(p.sessionSharing ? { sessionSharing: p.sessionSharing } : {}),
-        ...(p.status ? { status: p.status } : {}),
         ...(p.notBefore ? { notBefore: p.notBefore } : {}),
         ...(p.constraints ? { constraints: checkConstraints(p.constraints, { switchedOn: true }) } : {}),
         ...(p.dependsOn?.length ? { dependsOn: p.dependsOn } : {}),
@@ -219,7 +218,6 @@ export function apiQuality(_ctx: ApiContext): Pick<Api, QualityMethod> {
         ...(p.prompt ? { prompt: p.prompt } : {}),
         ...(p.priority ? { priority: p.priority } : {}),
         ...(p.finishPolicy ? { finishPolicy: p.finishPolicy } : {}),
-        ...(p.status ? { status: p.status } : {}),
         ...(p.notBefore ? { notBefore: p.notBefore } : {}),
         ...(p.constraints ? { constraints: checkConstraints(p.constraints, { switchedOn: true }) } : {}),
         ...(p.dependsOn?.length ? { dependsOn: p.dependsOn } : {}),
@@ -227,9 +225,6 @@ export function apiQuality(_ctx: ApiContext): Pick<Api, QualityMethod> {
         mandate: { maxChildren: p.seats.length },
         debate: { seats: p.seats, rounds: p.rounds, exchange: p.exchange, round: 1, verdict: null }
       })
-      // ⚠️ A draft seats nothing. It dispatches nothing and holds nothing, so the seats are filed
-      // when the operator promotes it — `promoteDraft` is where that happens.
-      if (task.status === 'draft') return { ok: true, task }
       const opened = openDebate(task.id, { kind: 'human' })
       if (!opened.ok) return { ok: false, task, reason: opened.reason }
       return { ok: true, task: requireTask(task.id), seatSeqs: opened.seats.map((s) => s.seq) }

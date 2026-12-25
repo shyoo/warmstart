@@ -76,5 +76,5 @@ export function notifiableTransition(before: TaskStatus | undefined, task: Task)
  * transition into something worth saying.
  */
 export function worthTracking(status: TaskStatus): boolean {
-  return status !== 'draft' && status !== 'cancelled'
+  return status !== 'cancelled'
 }

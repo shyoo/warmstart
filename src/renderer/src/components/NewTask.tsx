@@ -491,7 +491,7 @@ export function NewTask({
   const [preview, setPreview] = useState<DebatePreview | null>(null)
   const [scheduleOption, setScheduleOption] = useState<ScheduleOption>(restored.schedule)
   const [customTime, setCustomTime] = useState(restored.customTime)
-  const [saving, setSaving] = useState<'draft' | 'ready' | null>(null)
+  const [saving, setSaving] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const attachmentPickerRef = useRef<HTMLInputElement>(null)
   const remoteFleet = useIsRemote()
@@ -929,15 +929,15 @@ export function NewTask({
     )
   }
 
-  const submit = async (targetStatus: 'draft' | 'ready'): Promise<void> => {
-    setSaving(targetStatus)
+  const submit = async (): Promise<void> => {
+    setSaving(true)
     try {
       let filedTask: Task | undefined
       if (isPlan) {
         const notBefore = plannedStart(scheduleOption, customTime, readClock())
         if (notBefore === 'invalid') {
           onError('Select a valid date and time for the scheduled run, or select "Send now".')
-          setSaving(null)
+          setSaving(false)
           return
         }
         const pieceConstraints =
@@ -959,7 +959,6 @@ export function NewTask({
           priority: prefs.priority,
           finishPolicy: plannerFinishPolicy,
           sessionSharing: prefs.sessionSharing,
-          status: targetStatus,
           ...(notBefore ? { notBefore } : {}),
           ...(dependsOn.length > 0 ? { dependsOn } : {}),
           maxChildren: pieceLimit,
@@ -994,7 +993,7 @@ export function NewTask({
         const notBefore = plannedStart(scheduleOption, customTime, readClock())
         if (notBefore === 'invalid') {
           onError('Select a valid date and time for the scheduled run, or select "Send now".')
-          setSaving(null)
+          setSaving(false)
           return
         }
         /**
@@ -1012,7 +1011,6 @@ export function NewTask({
           ...(paste.ids.length > 0 ? { attachmentIds: paste.ids } : {}),
           priority: prefs.priority,
           finishPolicy: prefs.finishPolicy,
-          status: targetStatus,
           ...(notBefore ? { notBefore } : {}),
           ...(dependsOn.length > 0 ? { dependsOn } : {}),
           seats: filedSeats,
@@ -1026,7 +1024,7 @@ export function NewTask({
         })
         if (!filed.ok) {
           onError(filed.reason ?? 'Failed to create debate task.')
-          setSaving(null)
+          setSaving(false)
           return
         }
         filedTask = filed.task
@@ -1034,7 +1032,7 @@ export function NewTask({
         const notBefore = plannedStart(scheduleOption, customTime, readClock())
         if (notBefore === 'invalid') {
           onError('Select a valid date and time for the scheduled run, or select "Send now".')
-          setSaving(null)
+          setSaving(false)
           return
         }
         filedTask = await rpc('task.create', {
@@ -1052,7 +1050,6 @@ export function NewTask({
           // refuse it, so a stale pin from the previous project is dropped to `inherit` instead.
           ...(workspaceMode !== 'inherit' && !projectTrunkOnly(selectedProject) ? { workspaceMode } : {}),
           ...(isConversation ? { kind: 'conversation' as const } : {}),
-          status: targetStatus,
           ...(notBefore ? { notBefore } : {}),
           // ⚠️ Absent, not empty here too - `dependsOn: []` is an empty list of edges, which is what
           // the daemon would do anyway, but sending one says a choice was made where none was.
@@ -1088,7 +1085,7 @@ export function NewTask({
     } catch (err) {
       onError(errorMessage(err))
     } finally {
-      setSaving(null)
+      setSaving(false)
     }
   }
 
@@ -1100,7 +1097,7 @@ export function NewTask({
   const canSend =
     !saving && !paste.busy && prompt.trim().length > 0 && !!projectId && (!isDebate || rosterComplete)
   const sendLabel =
-    saving === 'ready'
+    saving
       ? '…'
       : armed
           ? 'Schedule'
@@ -1186,7 +1183,7 @@ export function NewTask({
           onKeyDown={(e) => {
             if (isSubmitKey(e, uiSettings.enterBehavior) && canSend) {
               e.preventDefault()
-              void submit('ready')
+              void submit()
             }
           }}
         />
@@ -1223,15 +1220,7 @@ export function NewTask({
               />
             )}
           />
-          <button
-            className="btn btn--quiet"
-            disabled={!canSend}
-            title="Save without running. Drafts remain queued until manually started."
-            onClick={() => void submit('draft')}
-          >
-            {saving === 'draft' ? '…' : 'Save as Draft'}
-          </button>
-          <button className="btn btn--primary" disabled={!canSend} onClick={() => void submit('ready')}>
+          <button className="btn btn--primary" disabled={!canSend} onClick={() => void submit()}>
             {sendLabel}
           </button>
           <Pill

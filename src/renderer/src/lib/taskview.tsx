@@ -56,7 +56,6 @@ export const STATUS_ATTENTION: Record<string, StatusAttention> = {
   awaiting_human: 'human',
   blocked: 'waiting',
   scheduled: 'waiting',
-  draft: 'waiting',
   paused_user: 'waiting',
   paused_quota: 'waiting',
   landing_queued: 'waiting',

@@ -121,4 +121,12 @@ describe('resumeTask (failed and paused tasks)', () => {
     expect(resumed.status).toBe('ready')
     expect(messagesFor(task.id).some((m) => m.text === 'Resumed')).toBe(true)
   })
+
+  it('resumes a cancelled task straight to ready (no draft status)', () => {
+    const task = makeTask({ title: 'cancelled task' })
+    db().prepare("update tasks set status = 'cancelled' where id = ?").run(task.id)
+    const resumed = resumeTask(task.id)
+    expect(resumed.status).toBe('ready')
+    expect(messagesFor(task.id).some((m) => m.text === 'Resumed')).toBe(true)
+  })
 })

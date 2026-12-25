@@ -531,7 +531,7 @@ the score, matching `AGENTS.md`: "every belief carries its basis."
 
 ⛔ **`kind: 'plan'` used to be skipped by the dispatcher entirely** and handed to the unattended
 controller, which has no tools, cannot read the repository and cannot ask a question — so it answered
-once in JSON and its children arrived as draft rows with no prompts. Planning is a *reading* job: it
+once in JSON and its children arrived paused with no prompts. Planning is a *reading* job: it
 needs the repo in front of it and `ask_human` in its hand, which is what an ordinary dispatch provides.
 
 A plan task therefore routes and dispatches like any other, and takes **two** turns:

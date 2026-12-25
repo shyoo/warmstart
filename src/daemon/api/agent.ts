@@ -485,7 +485,7 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
         // ⛔ Bounded by construction: createTask narrows the mandate, shares the budget, enforces the
         // depth and fan-out caps and merges near-duplicates. Nothing here has to be trusted.
         //
-        // ⚠️ Filed as a **draft** first, then admitted or not. The risk assessment needs the task's
+        // ⚠️ Filed as **`paused_user`** first, then admitted or not. The risk assessment needs the task's
         // inherited mandate and budget to judge it, and those exist only once it is created - so the
         // safe order is create-held, assess, release. A task that reaches `ready` before it has been
         // assessed can be dispatched by the very next tick.
@@ -494,7 +494,7 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
           ...(p.prompt ? { prompt: p.prompt } : {}),
           projectId: targetProjectId,
           parentTaskId: parent.id,
-          status: 'draft',
+          status: 'paused_user',
           ...(p.priority ? { priority: p.priority } : {}),
           createdBy: {
             kind: 'agent',

@@ -28,7 +28,7 @@ Everything else in the daemon goes through those two, so swapping the driver is 
 ## 2. The migration contract
 
 `MIGRATIONS` in `db.ts` is a numbered, **append-only** array. `MIGRATION_COUNT` is its length and is
-the `user_version` a current database sits at — **100** as of 2026-11-29 (through 98 `task_messages.queued`, 99 `workers.orchestrator_presets_json`, and 100 `task_messages.sort_order`; measured off `MIGRATION_COUNT`). Earlier notable schema shifts: Migration 93 (2026-10-24) rewrites worker defaults, pool defaults, model routes and grading/summarising/judgment choices, preserving explicit effort and filling absent effort with medium. It preserves routing tags/Auto flags, null tables, other adapters and history. ⭐ **90 (t1042) rewrites JSON, not columns:** each `model_routes_json` row's `modelClass` becomes `tags: [<its effective class>]`, and `tasks.constraints_json` / `child_defaults_json` (and `pieceConstraints` inside) / `quota_preempt_json` carry `modelClass` / `reassignModelClass` as `modelTags` / `reassignModelTags`. Only rows that exist are rewritten, so a worker with no stored table stays `null` and out of Auto Model; no custom tag is ever inferred; a row that already has `tags` keeps exactly those. `readRoutes` and `upgradeLegacyClass` apply the same rule when reading, so a value that escaped the migration still resolves Low/Med/High.
+the `user_version` a current database sits at — **101** as of 2026-12-25 (through 98 `task_messages.queued`, 99 `workers.orchestrator_presets_json`, 100 `task_messages.sort_order`, and 101 legacy `draft` → `paused_user`; measured off `MIGRATION_COUNT`). Earlier notable schema shifts: Migration 93 (2026-10-24) rewrites worker defaults, pool defaults, model routes and grading/summarising/judgment choices, preserving explicit effort and filling absent effort with medium. It preserves routing tags/Auto flags, null tables, other adapters and history. ⭐ **90 (t1042) rewrites JSON, not columns:** each `model_routes_json` row's `modelClass` becomes `tags: [<its effective class>]`, and `tasks.constraints_json` / `child_defaults_json` (and `pieceConstraints` inside) / `quota_preempt_json` carry `modelClass` / `reassignModelClass` as `modelTags` / `reassignModelTags`. Only rows that exist are rewritten, so a worker with no stored table stays `null` and out of Auto Model; no custom tag is ever inferred; a row that already has `tags` keeps exactly those. `readRoutes` and `upgradeLegacyClass` apply the same rule when reading, so a value that escaped the migration still resolves Low/Med/High.
 
 - ⛔ **Never edit a migration that has shipped.** Add the next one.
 - ⛔ **Every migration must survive being replayed.** `sessionstate.test.ts` rewinds `user_version`
@@ -57,6 +57,8 @@ would leave the oldest installs — the ones with the most history to lose — p
 Migration **91** (t1043, 2026-10-10) adds `review_range_cache`, a replay-safe display cache keyed
 by task. It stores the range-evidence fingerprint, verdict/reason and checked time, not review
 authority. Expired or mismatched evidence reads as unknown; peer eligibility is recomputed separately.
+
+Migration **101** (t1608, 2026-12-25) removes legacy `draft` task status: existing `tasks.status = 'draft'` rows move to `'paused_user'` (with `hold_reason` set when null so historical rows never auto-dispatch on upgrade), and `cancel_json.restingState === 'draft'` is rewritten to `'paused_user'`.
 
 ## 3. The tables
 
@@ -108,7 +110,7 @@ written returns its default rather than `undefined` at the point of use.
 ### Task status — `shared/tasks.ts` `TaskStatus`
 
 ```
-draft · ready · blocked · scheduled · assigned · running
+ready · blocked · scheduled · assigned · running
 awaiting_human · paused_quota · paused_user · landing_queued
 cancelling · cancelled · completed · failed
 ```

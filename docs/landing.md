@@ -611,8 +611,8 @@ ends until somebody pressed **Retire it**. `retireSettledBranches` ([`branchswee
 now runs at startup and every five minutes, after the pull-request sweep, and retires a branch when
 all of these hold at the moment it acts:
 
-- its task is `completed` or `cancelled`, re-read just before deleting. ⛔ Not `paused_user` or
-  `draft`, which resume into the branch, and not `failed`, which a person may retry;
+- its task is `completed` or `cancelled`, re-read just before deleting. ⛔ Not `paused_user`, which
+  resumes into the branch, and not `failed`, which a person may retry;
 - nothing on it is missing from the trunk — zero `commitsOnlyOn`, or `contentLanded`;
 - no stash was taken off it, and no pull request is recorded for it (the delivery sweep owns those);
 - `retireStrandedBranch` agrees, measuring again and stepping off only an idle, unclaimed, clean pool

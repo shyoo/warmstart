@@ -662,11 +662,8 @@ export async function tick(): Promise<TickResult> {
     }
 
     // ⛔ **A debate with no seats is seated here, not dispatched.** `task.debate` seats a debate the
-    // moment it is filed, but a debate filed as a **draft** has nothing to seat until somebody
-    // promotes it — and `promoteDraft` is a plain status change in `tasks.ts`, which cannot import
-    // this module's neighbour without closing a cycle. So the seating phase is a backstop on the
-    // tick, where `debatePhaseOf` already says it is: without it a promoted draft dispatches its
-    // organizer into an empty room and it arbitrates nothing.
+    // moment it is filed; this phase is a defensive backstop on the tick so a debate that somehow
+    // reaches `ready` without seats never dispatches its organizer into an empty room.
     //
     // ⚠️ Idempotent by construction — `openDebate` refuses a parent that already has seats — so a
     // debate seated at filing time never passes through here twice.

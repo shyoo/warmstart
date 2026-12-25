@@ -18,8 +18,8 @@ import { retireStrandedBranch, taskBranches } from './worktrees.js'
  * `warmstart/t976-…` sat under Loose ends until somebody pressed the button the proof already licensed.
  *
  * ⛔ **Names, never work.** Each branch must pass, at the moment of deletion:
- * - its task is `completed` or `cancelled`, re-read just before acting. `paused_user` and `draft` resume
- *   into their branch (`cancel.ts`); `failed` is left for a person, who may retry it.
+ * - its task is `completed` or `cancelled`, re-read just before acting. `paused_user` resumes
+ *   into its branch (`cancel.ts`); `failed` is left for a person, who may retry it.
  * - nothing on it is missing from the trunk — zero commits only on it, or content the trunk already
  *   holds under other SHAs (`contentLanded`, the licence **Retire it** accepts since t948);
  * - no stash was taken off it, so the stashed row still has a branch to name;

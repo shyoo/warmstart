@@ -667,7 +667,7 @@ export interface CreateTaskInput {
   estTokens?: number | null
   mandate?: Partial<Mandate>
   budgetTokens?: number
-  status?: 'draft' | 'ready'
+  status?: 'paused_user' | 'ready'
   kind?: TaskKind
   prompt?: string
   /** The ref this task's work lands onto. Null/absent takes the project's — see `landingTargetFor`. */
@@ -1045,7 +1045,7 @@ export function attachDependency(taskId: string, dependsOn: string): Task {
       task.status === 'blocked' && before.status !== 'blocked'
         ? `${dep.title}. Admitted automatically when it completes.`
         : `${dep.title}.` +
-          (TERMINAL_OR_HELD.includes(before.status) && before.status !== 'draft'
+          (TERMINAL_OR_HELD.includes(before.status)
             ? ' This task is past admission, so the prerequisite applies to its next dispatch.'
             : '')
   })
@@ -1119,7 +1119,6 @@ export function blockedDependentsOf(taskId: string): number {
 
 /** Statuses admission must not touch: they were reached deliberately and are not derived. */
 const TERMINAL_OR_HELD: TaskStatus[] = [
-  'draft',
   'assigned',
   'running',
   'awaiting_human',
@@ -1187,9 +1186,9 @@ export function admit(taskId: string): Task {
  *
  * ⛔ **Called by `setStatus` on every transition into a settled status, so no path that finishes a
  * task has to remember it.** Several did not — see the header on `setStatus`. Callers may still call
- * it directly for a resting state that is not settled (`cancelTask` does, for `paused_user` and
- * `draft`); it is idempotent, because `admit()` recomputes from the world and writes nothing when
- * the answer has not changed.
+ * it directly for a resting state that is not settled (`cancelTask` does, for `paused_user`); it is
+ * idempotent, because `admit()` recomputes from the world and writes nothing when the answer has not
+ * changed.
  *
  * ⛔ `admit()`, which recomputes each dependent's status **from the world**. The scheduler carried a
  * private copy of this for months that re-set each dependent to the status it already had — a no-op
@@ -1761,14 +1760,6 @@ export function setLandAfterTurn(taskId: string, policy: FinishPolicy | null): T
   const task = requireTask(taskId)
   emit({ type: 'task.changed', task })
   return task
-}
-
-/** Leaving `draft` re-enters admission, which is what makes "not like this" a real resting state. */
-export function promoteDraft(id: string): Task {
-  const task = requireTask(id)
-  if (task.status !== 'draft') return task
-  setStatus(id, 'ready')
-  return admit(id)
 }
 
 /**

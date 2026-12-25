@@ -119,7 +119,7 @@ export function runningTaskReservations(
   const liveSessionIds = new Set(sessions.map((session) => session.id))
   return listTasks().filter((task) => {
     // ⛔ Only tasks actively in flight ('running' or 'assigned') can reserve a running slot.
-    // Settled tasks (completed, failed, cancelled) and resting/queued tasks (ready, draft,
+    // Settled tasks (completed, failed, cancelled) and resting/queued tasks (ready,
     // awaiting_human, paused_user, paused_quota, blocked) are not running and must never reserve a running slot.
     if (task.status !== 'running' && task.status !== 'assigned') return false
     // If the task is actively assigned to another worker, it belongs to that worker, not this one.

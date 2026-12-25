@@ -10,7 +10,7 @@ import { appKey } from './storagekeys'
  * stopped to wait for a reply, which is exactly when the person wants to switch to it. What takes a
  * task off this list is the person finishing it, cancelling it or deleting it; a paused, queued,
  * blocked, failed or quota-held one is still work they are in the middle of. (Operator's decision,
- * t479; every kind, t901.) A draft is not work yet: nothing has been dispatched on it.
+ * t479; every kind, t901.)
  *
  * ⚠️ Newest activity first, so the one you were just in is at the top — the same order the Tasks
  * board defaults to (`DEFAULT_TASK_SORT`). Plan pieces are listed flat, like any other task.
@@ -18,7 +18,7 @@ import { appKey } from './storagekeys'
  * ⚠️ **Capped** (operator's decision, t901): a busy project would otherwise push its whole queue
  * into the sidebar. What does not fit is counted, and the count opens the Tasks board.
  */
-const FINISHED: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled', 'draft'])
+const FINISHED: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled'])
 
 export const SIDEBAR_TASK_CAP = 8
 

@@ -384,10 +384,9 @@ try {
 
   const first = await daemon.rpc('task.create', {
     title: 'first',
-    projectId: added.id,
-    status: 'draft'
+    projectId: added.id
   })
-  check('a draft does not enter the queue', first.status === 'draft')
+  check('a new task enters the queue as ready', first.status === 'ready')
 
   const second = await daemon.rpc('task.create', {
     title: 'second',
@@ -619,9 +618,6 @@ try {
   const visible = await daemon.rpc('task.list', {})
   check('a deleted task leaves the table', !visible.some((t) => t.id === later.id))
 
-  const promoted = await daemon.rpc('task.promote', { id: first.id })
-  check('promoting a draft re-enters admission', promoted.status === 'ready', promoted.status)
-
   // ---------------------------------------------------------------- the agent surface
   //
   // ⛔ 56 of the daemon's 115 RPC methods are named by no test, including every agent.*
@@ -796,20 +792,16 @@ try {
         ? agentDb.prepare("select * from consults where subject_id = ? and kind = 'gate'").all(crossTask.id)
         : []
       check(
-        'cross-project task_create lands as draft in target project with zero gate consults',
+        'cross-project task_create lands as ready in target project with zero gate consults',
         crossChild.ok === true &&
           crossChild.projectId === crossAdded.id &&
-          crossChild.status === 'draft' &&
+          crossChild.status === 'ready' &&
           crossDetail?.task.priority === 'P1' &&
           crossDetail?.task.landingTarget === null &&
-          crossDetail?.messages.some((m) => m.text === 'Held as a draft for review') === true &&
+          crossDetail?.messages.some((m) => m.text === 'Admitted automatically') === true &&
           crossConsults.length === 0,
         JSON.stringify({ crossChild, consults: crossConsults.length, view: Boolean(crossView) })
       )
-      if (crossTask) {
-        const promotedCross = await daemon.rpc('task.promote', { id: crossTask.id })
-        check('a cross-project draft promotes cleanly via task.promote', promotedCross.status === 'ready', promotedCross.status)
-      }
       const crossBadAgg = await daemon.rpc('agent.createTask', {
         sessionId: agentSession.id,
         title: 'bad cross aggregate',
@@ -1329,12 +1321,7 @@ try {
     title: 'Schedule the next goal',
     notBefore: Date.now() + 60_000
   })
-  const draftPlan = await daemon.rpc('task.plan', {
-    title: 'Keep this goal as a draft',
-    status: 'draft'
-  })
   check('a plan can wait for a scheduled send', scheduledPlan.status === 'scheduled', scheduledPlan.status)
-  check('a plan can be saved without dispatching', draftPlan.status === 'draft', draftPlan.status)
 
   const planTick = await daemon.rpc('scheduler.tick')
   const planned = await daemon.rpc('task.get', { id: plan.id })
@@ -1726,7 +1713,7 @@ async function runControllerTierChecks(d) {
     const tools = await client.tools()
     check(
       'the controller tier can read the fleet and move work about',
-      ['fleet_status', 'task_list', 'task_create', 'task_promote', 'task_cancel', 'approval_answer'].every(
+      ['fleet_status', 'task_list', 'task_create', 'task_cancel', 'approval_answer'].every(
         (n) => tools.includes(n)
       ),
       tools.join(', ')
@@ -1746,10 +1733,10 @@ async function runControllerTierChecks(d) {
 
     const filed = await client.mcp('tools/call', {
       name: 'task_create',
-      arguments: { title: 'something the controller proposed', status: 'draft' }
+      arguments: { title: 'something the controller proposed' }
     })
     const said = filed.result?.content?.[0]?.text ?? ''
-    check('the controller can file a draft', /Filed as t\d+ \(draft\)/.test(said), said)
+    check('the controller can file a ready task', /Filed as t\d+ \(ready\)/.test(said), said)
   } finally {
     client.close()
   }
@@ -2188,8 +2175,7 @@ async function checkColocatedJjProject(d) {
     const jjTask = await d.rpc('task.create', {
       title: 'jj live flow',
       kind: 'conversation',
-      projectId: proj.id,
-      status: 'draft'
+      projectId: proj.id
     })
     const jjBranch = `warmstart/t${jjTask.seq}-jj-live-flow`
 

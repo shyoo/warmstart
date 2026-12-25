@@ -35,7 +35,6 @@ let tasks: typeof import('./tasks.js')
 const OTHER_PROJECT = 'other-project'
 
 const ALL_STATUSES: TaskStatus[] = [
-  'draft',
   'ready',
   'blocked',
   'scheduled',

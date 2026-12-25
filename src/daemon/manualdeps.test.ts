@@ -130,17 +130,17 @@ describe('filing a task that already names a prerequisite', () => {
     expect(second.dependsOn).toEqual([first.id])
   })
 
-  it('leaves a draft a draft, prerequisite or not', () => {
-    // ⚠️ `draft` is in `TERMINAL_OR_HELD`: somebody chose it, and an edge does not get to move a
+  it('leaves a paused task paused, prerequisite or not', () => {
+    // ⚠️ `paused_user` is in `TERMINAL_OR_HELD`: somebody chose it, and an edge does not get to move a
     // task into the queue's derived states behind their back.
     const first = tasks.createTask({ title: 'runs first' })
-    const draft = handlers['task.create']({
-      title: 'a draft that waits',
-      status: 'draft',
+    const paused = tasks.createTask({
+      title: 'a paused task that waits',
+      status: 'paused_user',
       dependsOn: [first.id]
-    }) as Task
-    expect(draft.status).toBe('draft')
-    expect(draft.dependsOn).toEqual([first.id])
+    })
+    expect(paused.status).toBe('paused_user')
+    expect(paused.dependsOn).toEqual([first.id])
   })
 
   it('unblocks through the one path when the prerequisite completes', () => {

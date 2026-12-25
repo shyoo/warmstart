@@ -1241,11 +1241,11 @@ describe('continuing a task that has stopped', () => {
     expect(tasks.getTask(task.id)?.status).toBe('running')
   })
 
-  it('will not promote a draft somebody is still writing', () => {
+  it('leaves a blocked non-conversation task untouched when continueTask is called on it', () => {
     const { task } = seedRunningTask()
-    tasks.setStatus(task.id, 'draft')
+    tasks.setStatus(task.id, 'blocked')
     expect(scheduler.continueTask(task.id)).toBe('queued')
-    expect(tasks.getTask(task.id)?.status).toBe('draft')
+    expect(tasks.getTask(task.id)?.status).toBe('blocked')
   })
 
   it('drops a resume time a person has just overtaken', () => {

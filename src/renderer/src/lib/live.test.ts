@@ -13,7 +13,6 @@ import { showsLiveOutput } from './live.js'
  */
 
 const RESTING: TaskStatus[] = [
-  'draft',
   'ready',
   'blocked',
   'scheduled',

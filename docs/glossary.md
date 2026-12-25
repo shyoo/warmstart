@@ -265,13 +265,12 @@ of them "conversation" would make *"which conversation is this task in?"* ambigu
 that answers it.
 
 **Scratchpad** — *a project or Global markdown file of prompts not filed yet*, split into **cards** on
-its `---` lines. ⛔ **Not a draft and not the composer's scratch.** A draft is a task — a row with an
-id that the Tasks board lists; the composer's scratch is the half-typed text one form remembers. A
-scratchpad card is neither until it is *filed* (it becomes a task, and its `* New` line becomes
-`* Filed t###`) or *sent* (it goes into a conversation's thread, `* Sent t###`); a person can also
-mark one *Completed* by hand. The page shows that status as a dropdown, not as a line of the card.
-The file is the record: nothing about a card lives anywhere but in its text. Global notes have no
-associated project; a card can later be moved into a project's scratchpad.
+its `---` lines. ⛔ **Not the composer's scratch.** The composer's scratch is the half-typed text one
+form remembers. A scratchpad card is separate until it is *filed* (it becomes a task, and its `* New`
+line becomes `* Filed t###`) or *sent* (it goes into a conversation's thread, `* Sent t###`); a person
+can also mark one *Completed* by hand. The page shows that status as a dropdown, not as a line of the
+card. The file is the record: nothing about a card lives anywhere but in its text. Global notes have
+no associated project; a card can later be moved into a project's scratchpad.
 
 **Continuation** — *another run on a task that had stopped*, started by somebody replying to it. ⛔ A
 run, never a new task: same thread, same budget, same branch. Nothing routes it by hand — the session
@@ -356,8 +355,8 @@ unattended progress is the premise of the tool. ⚠️ **Not a care setting**: a
 stops to ask when a decision changes what it builds. `checkpointed` is the other contract — report at
 each phase boundary via `checkpoint` and wait — chosen per task, for work worth steering.
 
-**Resting state** — where a cancelled task comes to rest: `paused_user` (*not now*), `draft` (*not
-like this* — re-enters admission), or `cancelled` (*not at all*, terminal but on the record).
+**Resting state** — where a cancelled task comes to rest: `paused_user` (*not now*), or `cancelled`
+(*not at all*, terminal but on the record).
 **Cancel is not delete**: cancel winds a run down through the preemption protocol and destroys
 nothing. Delete is a separate, human-only, soft-by-default operation, and it never removes runs —
 they are the estimator's training data and the record of real spend.

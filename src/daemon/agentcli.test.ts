@@ -433,7 +433,7 @@ describe('a checkout with no helper bundle', () => {
 })
 
 describe('cross-project project_list and task_create over HTTP /agent', () => {
-  it('lists active projects and files cross-project draft tasks over the authenticated /agent door', async () => {
+  it('lists active projects and files cross-project ready tasks over the authenticated /agent door', async () => {
     const projects = await import('./projects.js')
     const projARoot = join(dir, 'http-proj-a')
     const projBRoot = join(dir, 'http-proj-b')
@@ -482,7 +482,7 @@ describe('cross-project project_list and task_create over HTTP /agent', () => {
     expect(created.status).toBe(200)
     expect(created.body.ok).toBe(true)
     const res = created.body.result as { ok: boolean; seq?: number; projectId?: string; projectName?: string; status?: string }
-    expect(res).toMatchObject({ ok: true, projectId: projB.id, projectName: 'beta_http', status: 'draft' })
+    expect(res).toMatchObject({ ok: true, projectId: projB.id, projectName: 'beta_http', status: 'ready' })
     const stored = tasks.getTaskBySeq(res.seq!)!
     expect(stored.projectId).toBe(projB.id)
     expect(stored.parentTaskId).toBe(parent.id)

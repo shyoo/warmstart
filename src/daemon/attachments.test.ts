@@ -70,7 +70,7 @@ describe('what may become an attachment', () => {
 
 describe('binding an upload to the message that carried it', () => {
   it('moves the file out of pending and fills in the row', () => {
-    const task = tasks.createTask({ title: 'A task with a screenshot', status: 'draft' })
+    const task = tasks.createTask({ title: 'A task with a screenshot', status: 'paused_user' })
     const made = attachments.createAttachment(PNG, 'image/png')
     expect(made.file.includes('pending')).toBe(true)
     const messageId = tasks.addMessage(task.id, 'human', 'look at this', null, [made.id])
@@ -86,7 +86,7 @@ describe('binding an upload to the message that carried it', () => {
   })
 
   it('comes back on the message it belongs to, and on no other', () => {
-    const task = tasks.createTask({ title: 'Two messages, one image', status: 'draft' })
+    const task = tasks.createTask({ title: 'Two messages, one image', status: 'paused_user' })
     const made = attachments.createAttachment(PNG, 'image/png')
     const withImage = tasks.addMessage(task.id, 'human', 'here it is', null, [made.id])
     tasks.addMessage(task.id, 'human', 'and a second thought')
@@ -103,8 +103,8 @@ describe('binding an upload to the message that carried it', () => {
    * The renderer holds these ids in component state and will happily offer them twice.
    */
   it('ignores an id that is already bound rather than stealing it', () => {
-    const first = tasks.createTask({ title: 'The owner', status: 'draft' })
-    const second = tasks.createTask({ title: 'The thief', status: 'draft' })
+    const first = tasks.createTask({ title: 'The owner', status: 'paused_user' })
+    const second = tasks.createTask({ title: 'The thief', status: 'paused_user' })
     const made = attachments.createAttachment(PNG, 'image/png')
     const owned = tasks.addMessage(first.id, 'human', 'mine', null, [made.id])
     const stolen = tasks.addMessage(second.id, 'human', 'also mine?', null, [made.id])
@@ -116,7 +116,7 @@ describe('binding an upload to the message that carried it', () => {
   })
 
   it('refuses more than eight images on one message', () => {
-    const task = tasks.createTask({ title: 'Nine screenshots', status: 'draft' })
+    const task = tasks.createTask({ title: 'Nine screenshots', status: 'paused_user' })
     const ids = Array.from(
       { length: attachments.MAX_PER_MESSAGE + 1 },
       () => attachments.createAttachment(PNG, 'image/png').id
@@ -127,7 +127,7 @@ describe('binding an upload to the message that carried it', () => {
   })
 
   it('binds a selected folder without moving or owning it', () => {
-    const task = tasks.createTask({ title: 'Read this folder', status: 'draft' })
+    const task = tasks.createTask({ title: 'Read this folder', status: 'paused_user' })
     const folder = join(dir, 'operator-context')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)
@@ -150,7 +150,7 @@ describe('uploads nobody ever sent', () => {
   })
 
   it('never touches one that became part of a thread', () => {
-    const task = tasks.createTask({ title: 'A kept image', status: 'draft' })
+    const task = tasks.createTask({ title: 'A kept image', status: 'paused_user' })
     const made = attachments.createAttachment(PNG, 'image/png')
     tasks.addMessage(task.id, 'human', 'keep this', null, [made.id])
     const bound = attachments.requireAttachment(made.id)
@@ -190,7 +190,7 @@ describe('the sentence the agent is given', () => {
   })
 
   it('gives one directory per place the files actually are, deduplicated', () => {
-    const task = tasks.createTask({ title: 'Two in one message', status: 'draft' })
+    const task = tasks.createTask({ title: 'Two in one message', status: 'paused_user' })
     const a = attachments.createAttachment(PNG, 'image/png')
     const b = attachments.createAttachment(PNG, 'image/png')
     tasks.addMessage(task.id, 'human', 'both', null, [a.id, b.id])
@@ -205,7 +205,7 @@ describe('the sentence the agent is given', () => {
  */
 describe('directories granted to a task and to what it spawns', () => {
   it('grants a folder attached to the task itself', () => {
-    const task = tasks.createTask({ title: 'Edit the site', status: 'draft' })
+    const task = tasks.createTask({ title: 'Edit the site', status: 'paused_user' })
     const folder = join(dir, 'granted-own')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)
@@ -219,7 +219,7 @@ describe('directories granted to a task and to what it spawns', () => {
    * the grant can come from — and without it codex reports the work done and the site untouched.
    */
   it('grants a child the folder its parent was given', () => {
-    const planner = tasks.createTask({ title: 'Plan the site work', status: 'draft' })
+    const planner = tasks.createTask({ title: 'Plan the site work', status: 'paused_user' })
     const folder = join(dir, 'granted-inherited')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)
@@ -227,12 +227,12 @@ describe('directories granted to a task and to what it spawns', () => {
 
     const piece = tasks.createTask({
       title: 'Do the site work',
-      status: 'draft',
+      status: 'paused_user',
       parentTaskId: planner.id
     })
     const grandchild = tasks.createTask({
       title: 'A piece of the piece',
-      status: 'draft',
+      status: 'paused_user',
       parentTaskId: piece.id
     })
 
@@ -242,8 +242,8 @@ describe('directories granted to a task and to what it spawns', () => {
 
   /** ⛔ Downwards only. A parent may not reach into a directory only its child was given. */
   it('does not carry a child’s grant back up to its parent', () => {
-    const planner = tasks.createTask({ title: 'Plan without a folder', status: 'draft' })
-    const piece = tasks.createTask({ title: 'A piece with one', status: 'draft', parentTaskId: planner.id })
+    const planner = tasks.createTask({ title: 'Plan without a folder', status: 'paused_user' })
+    const piece = tasks.createTask({ title: 'A piece with one', status: 'paused_user', parentTaskId: planner.id })
     const folder = join(dir, 'granted-child-only')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)
@@ -263,18 +263,18 @@ describe('directories granted to a task and to what it spawns', () => {
     const projA = projects.addProject({ root: projARoot, name: 'Project A', vcs: 'none' })
     const projB = projects.addProject({ root: projBRoot, name: 'Project B', vcs: 'none' })
 
-    const parent = tasks.createTask({ title: 'Parent in A', projectId: projA.id, status: 'draft' })
+    const parent = tasks.createTask({ title: 'Parent in A', projectId: projA.id, status: 'paused_user' })
     const childSame = tasks.createTask({
       title: 'Child in A',
       projectId: projA.id,
       parentTaskId: parent.id,
-      status: 'draft'
+      status: 'paused_user'
     })
     const childOther = tasks.createTask({
       title: 'Follow-up in B',
       projectId: projB.id,
       parentTaskId: parent.id,
-      status: 'draft'
+      status: 'paused_user'
     })
     const folder = join(dir, 'granted-a-only')
     mkdirSync(folder, { recursive: true })
@@ -290,7 +290,7 @@ describe('directories granted to a task and to what it spawns', () => {
    * with the first run would take write access away on every run after it.
    */
   it('keeps granting after the message that carried it has been delivered', () => {
-    const task = tasks.createTask({ title: 'Two runs', status: 'draft' })
+    const task = tasks.createTask({ title: 'Two runs', status: 'paused_user' })
     const folder = join(dir, 'granted-twice')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)
@@ -302,7 +302,7 @@ describe('directories granted to a task and to what it spawns', () => {
 
   /** An image's directory is the attachment store, and it is granted by the message, not by this. */
   it('grants nothing for an image', () => {
-    const task = tasks.createTask({ title: 'Just a screenshot', status: 'draft' })
+    const task = tasks.createTask({ title: 'Just a screenshot', status: 'paused_user' })
     const made = attachments.createAttachment(PNG, 'image/png')
     tasks.addMessage(task.id, 'human', 'look', null, [made.id])
 
@@ -311,7 +311,7 @@ describe('directories granted to a task and to what it spawns', () => {
 
   /** ⛔ A flag naming a directory that is gone is an argument error, not a grant. */
   it('drops a grant whose folder has since been removed', () => {
-    const task = tasks.createTask({ title: 'A folder that moved', status: 'draft' })
+    const task = tasks.createTask({ title: 'A folder that moved', status: 'paused_user' })
     const folder = join(dir, 'granted-then-gone')
     mkdirSync(folder, { recursive: true })
     const made = attachments.createFolderAttachment(folder)

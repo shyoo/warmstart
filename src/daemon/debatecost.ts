@@ -39,7 +39,7 @@ export interface DebatePreviewInput {
  * The synthetic id resolves to no attachments and no dependents, which is the truth about a task
  * nobody has filed.
  */
-function draftTask(input: DebatePreviewInput): Task {
+function previewTask(input: DebatePreviewInput): Task {
   return {
     id: `preview:${input.title.slice(0, 32)}`,
     seq: 0,
@@ -47,7 +47,7 @@ function draftTask(input: DebatePreviewInput): Task {
     title: input.title,
     titleSummary: null,
     kind: input.kind ?? 'debate',
-    status: 'draft',
+    status: 'ready',
     priority: 'P2',
     createdBy: { kind: 'human' },
     parentTaskId: null,
@@ -151,7 +151,7 @@ function turnEstimate(task: Task, workerId: string | null | undefined, model: st
 export function debatePreview(input: DebatePreviewInput): DebatePreview {
   const seats = input.seats ?? []
   const rounds = Math.max(1, Math.round(input.rounds ?? 1))
-  const task = draftTask(input)
+  const task = previewTask(input)
 
   // ⛔ Per seat, not one estimate multiplied: a heterogeneous roster is the whole point, and this
   // install measures an 81x spread between its two best-sampled (adapter, model) keys.

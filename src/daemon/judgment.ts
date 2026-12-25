@@ -327,7 +327,7 @@ export function questionStillStands(consult: Consult): { ok: boolean; reason: st
       : { ok: false, reason: `the task is ${task.status}` }
   }
   if (consult.kind === 'gate') {
-    return task.status === 'draft'
+    return task.status === 'paused_user'
       ? { ok: true, reason: '' }
       : { ok: false, reason: `the task is already ${task.status}` }
   }
@@ -356,8 +356,8 @@ export function questionStillStands(consult: Consult): { ok: boolean; reason: st
  * spends a real turn per poll. Five of six prompts would have been rewritten - and a stale prompt is
  * worse than no prompt, because somebody follows it.
  *
- * So decomposition writes the *shape* of the work, the children land as `draft`, and the prompt is
- * written at promotion, when what the previous milestone learned is known.
+ * So decomposition writes the *shape* of the work, the children land as `paused_user`, and the prompt is
+ * written when resumed, when what the previous milestone learned is known.
  */
 export function decomposeQuestion(task: Task): string {
   const maxChildren = task.constraints?.pieceLimit ?? MAX_DECOMPOSE_CHILDREN
@@ -397,7 +397,7 @@ export function decomposeQuestion(task: Task): string {
     '- `estTokens` is a rough total token cost, or omit it.',
     '',
     '⛔ Do NOT write prompts, instructions, or implementation notes for these children.',
-    'They are created as drafts and the prompt for each is written later, at the moment it is promoted,',
+    'They are created paused and the prompt for each is written later, when it is resumed,',
     'from what the preceding work actually learned. A prompt written now would be a guess, and a stale',
     'prompt is worse than no prompt because somebody follows it.',
     ...summaryAsk(task)
@@ -425,9 +425,9 @@ function applyDecompose(task: Task, answer: Record<string, unknown>): ApplyResul
       finishPolicy: task.constraints?.pieceFinishPolicy ?? 'commit-and-merge',
       sessionSharing: task.constraints?.pieceSessionSharing ?? 'on',
       constraints: task.constraints?.pieceConstraints ?? {},
-      // ⛔ Draft. The most open-ended thing the controller produces lands in the one status that
-      // cannot dispatch, is not assigned and holds no worker.
-      status: 'draft',
+      // ⛔ Paused. The most open-ended thing the controller produces lands held so it
+      // cannot dispatch, is not assigned and holds no worker until a person reviews it.
+      status: 'paused_user',
       ...(child.estTokens ? { estTokens: child.estTokens } : {})
     })
     if (child.acceptance) {
@@ -444,14 +444,14 @@ function applyDecompose(task: Task, answer: Record<string, unknown>): ApplyResul
 
   const note = typeof answer.note === 'string' ? answer.note.trim() : ''
   const named = created.map((c) => `t${c.seq}`).join(', ')
-  addMessage(task.id, 'system', `Decomposed into ${created.length} draft task(s): ${named}`, null, [], {
+  addMessage(task.id, 'system', `Decomposed into ${created.length} paused task(s): ${named}`, null, [], {
     detail: [
-      'Each is a draft on purpose - its prompt is written when it is promoted, not now.',
+      'Each starts paused on purpose - its prompt is written when you resume it, not now.',
       ...(note ? ['', note] : [])
     ].join('\n')
   })
   setStatus(task.id, 'completed')
-  return good(`${created.length} drafts: ${named}`)
+  return good(`${created.length} paused tasks: ${named}`)
 }
 
 // ---------------------------------------------------------------------------- 2. triage
@@ -590,15 +590,16 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
     return { gate: 'human', why: `three agent generations from anything a person asked for` }
   }
   const parent = task.parentTaskId ? getTask(task.parentTaskId) : null
-  // ⛔ Cross-project filings stay as `draft` for the operator rather than entering the controller
-  // gate: the controller lacks the originating project's conversation context and has rejected
-  // legitimate user-requested cross-project work as "scope creep" (t1466). Keeping them as drafts
-  // neither dispatches unchecked work across repositories nor lets a gate consult cancel them.
+  // ⛔ Cross-project filings skip the controller gate and auto-admit as `ready`: the controller
+  // lacks the originating project's conversation context and has rejected legitimate
+  // user-requested cross-project work as "scope creep" (t1466). Authority stays narrowed by
+  // `mandate.projectIds`, `spawn_tasks`, no inherited folder grants, no inherited `landingTarget`,
+  // and `aggregate` refusal.
   if (parent && parent.projectId !== task.projectId) {
     const fromName = parent.projectId ? (getProject(parent.projectId)?.name ?? 'another project') : 'no project'
     const toName = project?.name ?? 'no project'
     return {
-      gate: 'draft',
+      gate: 'auto',
       why: `targets another project (${toName}, filed from t${parent.seq} in ${fromName})`
     }
   }
@@ -1021,12 +1022,12 @@ export function fallbackFor(consult: Consult): string {
         // ⛔ Never guess a decomposition. A made-up plan looks exactly like a real one on a board.
         addMessage(task.id, 'system', 'Needs decomposing — no controller was available', null, [], {
           detail:
-            'This needs decomposing and no controller was available to do it. Break it into drafts by ' +
+            'This needs decomposing and no controller was available to do it. Break it into tasks by ' +
             'hand, or designate a controller account and requeue it.'
         })
         setStatus(task.id, 'awaiting_human', {
           assignee: 'human',
-          holdReason: 'this needs breaking into drafts and no controller was available to do it'
+          holdReason: 'this needs breaking into tasks and no controller was available to do it'
         })
         return 'left for a person to decompose'
 
@@ -1043,13 +1044,16 @@ export function fallbackFor(consult: Consult): string {
         return 'left for a person to triage'
 
       case 'gate':
-        // A draft holds nothing and dispatches nothing, so waiting costs only time.
-        addMessage(task.id, 'system', 'Held as a draft — no controller was available', null, [], {
+        addMessage(task.id, 'system', 'Held for your review — no controller was available', null, [], {
           detail:
-            'Filed by an agent and held for review; no controller was available. It stays a draft until ' +
-            'you queue it or delete it.'
+            'Filed by an agent and held for review; no controller was available. It stays waiting on you until ' +
+            'you resume or delete it.'
         })
-        return 'held as a draft'
+        setStatus(task.id, 'awaiting_human', {
+          assignee: 'human',
+          holdReason: 'filed by an agent and held for review — no controller was available'
+        })
+        return 'left for a person to review'
 
       case 'route':
         // The arithmetic already had an answer; that is the whole reason this consult is optional.

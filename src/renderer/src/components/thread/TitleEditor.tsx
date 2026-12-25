@@ -7,13 +7,11 @@
  * several of them open in the sidebar the names are what you switch by. So the heading is the
  * control: press the pencil (or the title), type, Enter. Esc puts it back.
  *
- * ⚠️ Through `task.update { title }`, which already existed for drafts. It trims, keeps the old
+ * ⚠️ Through `task.update { title }`. It trims, keeps the old
  * title on an empty string, and **clears the controller's one-line summary** — a label about text
  * that no longer exists — so the name typed here is the one every list shows. `admit()` at its end
  * leaves every held or terminal status alone (`TERMINAL_OR_HELD`), so renaming a conversation that
  * is waiting on you cannot re-dispatch it; `tasks.test.ts` pins that.
- *
- * ⚠️ The draft page keeps its own title box in `DraftControls`; this component is not drawn there.
  */
 import { useEffect, useRef, useState } from 'react'
 import type { Task } from '@shared/tasks'

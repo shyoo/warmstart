@@ -36,10 +36,8 @@ describe('archiving a project (t901)', () => {
     expect(() => projects.archiveProject(project.id)).toThrow('unfinished task')
     expect(projects.listProjects().map((p) => p.id)).toContain(project.id)
 
-    // Terminal, draft and deleted tasks do not hold a project open.
+    // Terminal and deleted tasks do not hold a project open.
     tasks.setStatus(task.id, 'failed')
-    const draft = tasks.createTask({ title: 'not yet', projectId: project.id })
-    tasks.setStatus(draft.id, 'draft')
     expect(projects.archiveRefusal(project.id)).toBeNull()
     const archived = projects.archiveProject(project.id)
     expect(archived.archivedAt).not.toBeNull()

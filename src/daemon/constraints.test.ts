@@ -656,7 +656,6 @@ describe('filing a task against a disabled or retired account (t969)', () => {
     expect(() =>
       handlers['task.debate']({
         title: 'debate',
-        status: 'draft',
         seats: [
           { workerId: on.id, model: null, effort: null },
           { workerId: on.id, model: null, effort: null }
@@ -667,9 +666,9 @@ describe('filing a task against a disabled or retired account (t969)', () => {
       })
     ).toThrow(/disabled/)
 
-    const draft = await handlers['task.create']({ title: 'a draft', status: 'draft' })
-    expect(() => handlers['task.update']({ id: draft.id, constraints: { workerId: off.id } })).toThrow(/disabled/)
-    expect(tasks.requireTask(draft.id).constraints.workerId).toBeUndefined()
+    const held = await handlers['task.create']({ title: 'a held task' })
+    expect(() => handlers['task.update']({ id: held.id, constraints: { workerId: off.id } })).toThrow(/disabled/)
+    expect(tasks.requireTask(held.id).constraints.workerId).toBeUndefined()
   })
 
   it('a task pinned to an account that is switched off afterwards is left as it was filed', async () => {

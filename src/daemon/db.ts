@@ -2582,6 +2582,33 @@ const MIGRATIONS: Migration[] = [
     if (!hasColumn(conn, 'task_messages', 'sort_order')) {
       conn.exec(`alter table task_messages add column sort_order integer`)
     }
+  },
+  // 101: Remove legacy `draft` task status (t1608). Existing drafts rest at `paused_user` so
+  // historical rows never auto-dispatch on upgrade, and `cancel_json.restingState` is rewritten
+  // to `paused_user` to match the narrowed `RestingState` union. Replay-safe.
+  (conn) => {
+    conn
+      .prepare(
+        `update tasks
+            set status = 'paused_user',
+                hold_reason = coalesce(hold_reason, 'Draft status was removed — resume to queue this task')
+          where status = 'draft'`
+      )
+      .run()
+    const cancelled = conn
+      .prepare(`select id, cancel_json from tasks where cancel_json is not null`)
+      .all() as Array<{ id: string; cancel_json: string }>
+    const updateCancel = conn.prepare(`update tasks set cancel_json = ? where id = ?`)
+    for (const r of cancelled) {
+      try {
+        const parsed = JSON.parse(r.cancel_json) as Record<string, unknown> | null
+        if (parsed && typeof parsed === 'object' && parsed.restingState === 'draft') {
+          updateCancel.run(JSON.stringify({ ...parsed, restingState: 'paused_user' }), r.id)
+        }
+      } catch {
+        // Leave unparseable historical blobs untouched.
+      }
+    }
   }
 ]
 
