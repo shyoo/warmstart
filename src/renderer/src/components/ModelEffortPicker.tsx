@@ -2,6 +2,7 @@ import '../styles/modelpicker.css'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { effortLabel } from '../lib/modelname'
 import { Pill, type PillOption } from './Pill'
+import { TriangleDownIcon } from './UiIcons'
 
 export interface ModelEffortOption extends PillOption {
   effortLevels?: readonly string[]
@@ -110,7 +111,12 @@ export function ModelEffortPicker({ options, value, effort, label, onChange, ari
   const name = label ?? options.find((o) => o.value === value)?.label ?? value
   const hasAnyEfforts = options.some((o) => (o.effortLevels?.length ?? 0) > 0)
   return <Pill className="model-effort-picker" menuClassName={`model-effort-popover${hasAnyEfforts ? '' : ' model-effort-popover--single'}`} align={align}
-    label={<>{name}{effort ? ` · ${effortLabel(effort)}` : ''} <span className="model-picker-chevron" aria-hidden="true" /></>}
+    label={
+      <>
+        <span>{name}{effort ? ` · ${effortLabel(effort)}` : ''}</span>
+        <TriangleDownIcon className="model-picker-caret" />
+      </>
+    }
     ariaLabel={ariaLabel} disabled={disabled} title={title} muted={muted}
     menu={(close) => <ModelEffortMenu options={options} value={value} effort={effort}
       defaultEffort={defaultEffort} ariaLabel={ariaLabel}

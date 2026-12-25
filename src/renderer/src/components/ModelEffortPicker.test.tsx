@@ -15,6 +15,12 @@ describe('combined model and effort control', () => {
     expect(html).toContain('New model · Persistent')
     expect(html.match(/<button/g)).toHaveLength(1)
     expect(html).toContain('model-effort-picker')
+    expect(html).toMatch(/<svg[^>]*class="model-picker-caret"/)
+    expect(html).toContain('fill="currentColor"')
+    expect(html).toContain('aria-hidden="true"')
+    expect(html).not.toMatch(/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i)
+    expect(html).not.toContain('model-picker-chevron')
+    expect(html).not.toContain('⌄')
   })
 
   it('offers submenus only for models with efforts and keeps unavailable options disabled', () => {

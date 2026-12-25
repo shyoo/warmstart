@@ -45,6 +45,22 @@ export function ChevronDownIcon(props: IconProps): React.JSX.Element {
   )
 }
 
+/** Compact filled downward triangle for dropdown triggers matching the Delegate pill caret. */
+export function TriangleDownIcon({ size = 9, ...rest }: IconProps): React.JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      fill="currentColor"
+      aria-hidden="true"
+      {...rest}
+    >
+      <path d="M1.25 2.75L5 7.5L8.75 2.75Z" />
+    </svg>
+  )
+}
+
 export function CopyIcon(props: IconProps): React.JSX.Element {
   return (
     <Icon {...props}>

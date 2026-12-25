@@ -1196,7 +1196,9 @@ whose entire design is to be invisible.
   no efforts select directly and clear effort. Auto routing has no effort override. Up/Down/Home/End
   move within a menu, Left returns to models, Escape closes and restores focus. The portal is viewport
   clamped; narrow screens stack the submenu with touch targets. Nested portals retain their owner.
-  Selected model/effort stays on the compact trigger. Disabled options cannot be selected.
+  Selected model/effort stays on the compact trigger with a monochrome filled downward-triangle SVG
+  caret (`TriangleDownIcon`, `currentColor`) matching `Delegate ▼`, rather than a Unicode `⌄`/`v`
+  glyph. Disabled options cannot be selected.
 - **Discovery updates open pickers.** Catalogue reads follow changed worker discovery, availability,
   and custom presets; quota-only updates do not reload the catalogue. Discovery does not opt a new
   model into a capability tier or change a saved default.
