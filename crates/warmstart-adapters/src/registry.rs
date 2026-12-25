@@ -1,0 +1,135 @@
+//! The `Adapter` trait and the registry that holds them.
+//!
+//! Mirrors `AgentAdapter` (`src/daemon/adapters/types.ts`) and the registry in
+//! `src/daemon/adapters/index.ts` (v0.3.18).
+//!
+//! ⛔ The scheduler asks `info().capabilities` and `info().policy`. It never asks which adapter it
+//! holds; every difference between CLIs is expressed inside a concrete adapter or as a capability.
+
+use std::sync::Arc;
+
+use crate::capabilities::Transport;
+use crate::spawn::{InlineImage, PlanContext, SpawnPlan, SpawnRequest};
+use crate::spec::AdapterInfo;
+use crate::stream::{DecodeOptions, StreamDecoder, StreamParser};
+use crate::AdapterError;
+
+/// One agent CLI.
+pub trait Adapter: Send + Sync {
+    fn info(&self) -> &AdapterInfo;
+
+    /// Build the argv and environment for a session. Pure apart from binary resolution through `ctx`.
+    fn build_plan(&self, req: &SpawnRequest, ctx: &PlanContext) -> Result<SpawnPlan, AdapterError>;
+
+    /// A fresh decoder for one stream's records.
+    fn stream_decoder(&self, opts: DecodeOptions) -> Box<dyn StreamDecoder>;
+
+    /// One user prompt in the wire shape this CLI's stream transport reads.
+    ///
+    /// ⛔ `images` is offered only where `imageInput == inline`; an adapter declaring anything else
+    /// ignores them (Antigravity fails the whole turn on an image block).
+    fn encode_stream_prompt(&self, text: &str, images: &[InlineImage]) -> String;
+
+    /// A vendor control frame that interrupts the active stream turn, where one exists.
+    fn encode_stream_interrupt(&self, _request_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Does this terminal reason acknowledge an interrupt just sent?
+    fn is_stream_interrupt_result(&self, _terminal_reason: Option<&str>) -> bool {
+        false
+    }
+}
+
+/// Validate and build a plan, enforcing the invariants every adapter shares.
+///
+/// ⛔ Refuses a transport the adapter does not declare, and refuses any PTY plan carrying a headless
+/// marker — `--print` will not start under a PTY (measured on Claude Code 2.1.223), so such a plan is
+/// a guaranteed dead session.
+pub fn plan(adapter: &dyn Adapter, req: &SpawnRequest, ctx: &PlanContext) -> Result<SpawnPlan, AdapterError> {
+    let info = adapter.info();
+    if req.argv.is_none() && !info.capabilities.supports(req.transport) {
+        return Err(AdapterError::UnsupportedTransport {
+            adapter: info.id.clone(),
+            transport: req.transport,
+        });
+    }
+    let built = adapter.build_plan(req, ctx)?;
+    if req.argv.is_none() && built.transport == Transport::Pty {
+        if let Some(token) = built.args.iter().find(|a| info.is_headless_token(a)) {
+            return Err(AdapterError::HeadlessFlagUnderPty {
+                adapter: info.id.clone(),
+                flag: token.clone(),
+            });
+        }
+    }
+    Ok(built)
+}
+
+/// A line parser wired to `adapter`'s decoder.
+pub fn stream_parser(adapter: &dyn Adapter, opts: DecodeOptions) -> StreamParser {
+    StreamParser::new(adapter.stream_decoder(opts))
+}
+
+/// Every adapter this build knows about.
+pub struct AdapterRegistry {
+    adapters: Vec<Arc<dyn Adapter>>,
+    builtin_count: usize,
+}
+
+impl AdapterRegistry {
+    /// The four CLI adapters ported so far: `claude-code`, `openai-compatible`, `antigravity-cli`,
+    /// `muse-code`. (`local-llm` and declarative adapters are not part of this crate yet.)
+    pub fn builtin() -> Self {
+        let adapters: Vec<Arc<dyn Adapter>> = vec![
+            Arc::new(crate::adapters::claude::ClaudeCode::new()),
+            Arc::new(crate::adapters::antigravity::AntigravityCli::new()),
+            Arc::new(crate::adapters::codex::OpenAiCompatible::new()),
+            Arc::new(crate::adapters::muse::MuseCode::new()),
+        ];
+        let builtin_count = adapters.len();
+        Self { adapters, builtin_count }
+    }
+
+    /// Add an extra adapter.
+    ///
+    /// ⛔ A built-in always wins: shadowing one would replace a measured capability table with an
+    /// unverified declaration.
+    pub fn register(&mut self, adapter: Arc<dyn Adapter>) -> Result<(), AdapterError> {
+        let id = adapter.info().id.clone();
+        if self.adapters.iter().any(|a| a.info().id == id) {
+            return Err(AdapterError::Duplicate(id));
+        }
+        self.adapters.push(adapter);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Result<&dyn Adapter, AdapterError> {
+        self.adapters
+            .iter()
+            .find(|a| a.info().id == id)
+            .map(|a| a.as_ref())
+            .ok_or_else(|| AdapterError::Unknown(id.to_string()))
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.adapters.iter().any(|a| a.info().id == id)
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        self.adapters.iter().map(|a| a.info().id.as_str()).collect()
+    }
+
+    pub fn builtin_ids(&self) -> Vec<&str> {
+        self.adapters[..self.builtin_count].iter().map(|a| a.info().id.as_str()).collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &dyn Adapter> {
+        self.adapters.iter().map(|a| a.as_ref())
+    }
+
+    /// Build a plan for adapter `id` with the shared invariants enforced.
+    pub fn plan(&self, id: &str, req: &SpawnRequest, ctx: &PlanContext) -> Result<SpawnPlan, AdapterError> {
+        plan(self.get(id)?, req, ctx)
+    }
+}
