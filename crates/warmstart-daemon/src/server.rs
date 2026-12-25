@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use warmstart_protocol::RpcRequest;
 
 use crate::performance::now_ms;
-use crate::rpc::{dispatch_rpc, AgentAuthHandler, DenyAllAgentAuth, RpcState};
+use crate::rpc::{dispatch_rpc_async, AgentAuthHandler, DenyAllAgentAuth, RpcState};
 use crate::DaemonError;
 
 /// Maximum JSON request body accepted on `/rpc` and `/agent` (16 MB).
@@ -285,7 +285,7 @@ async fn handle_rpc(
 
     let method = request.method.clone();
     let total_guard = state.rpc.timings.begin(&format!("RPC total {method}"));
-    let (code, rpc_resp) = dispatch_rpc(&state.rpc, &request);
+    let (code, rpc_resp) = dispatch_rpc_async(&state.rpc, &request).await;
     let failed = !rpc_resp.is_ok();
 
     let encode_guard = state.rpc.timings.begin(&format!("RPC encode {method}"));

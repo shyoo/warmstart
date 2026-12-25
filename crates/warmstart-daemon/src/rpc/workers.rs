@@ -1,0 +1,335 @@
+//! Worker and quota RPC handlers (`worker.*`, `quota.*`).
+
+use serde_json::{json, Value};
+use uuid::Uuid;
+use warmstart_cost::stamp_quota_freshness;
+use warmstart_db::{NewWorker, Worker};
+use warmstart_protocol::{QuotaSnapshot, QuotaSource};
+
+use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
+use crate::performance::now_ms;
+
+pub(crate) fn dispatch(
+    state: &RpcState,
+    method: &str,
+    params: Option<&Value>,
+) -> Result<Value, String> {
+    match method {
+        "worker.list" => rpc_worker_list(state, params),
+        "worker.get" => rpc_worker_get(state, params),
+        "worker.create" => rpc_worker_create(state, params),
+        "worker.update" => rpc_worker_update(state, params),
+        "worker.retire" => rpc_worker_retire(state, params),
+        "worker.probe" => rpc_worker_probe(state, params),
+        "worker.warmUsage" => rpc_worker_warm_usage(state, params),
+        "quota.record" => rpc_quota_record(state, params),
+        "quota.latest" => rpc_quota_latest(state, params),
+        other => Err(format!("unknown worker method '{other}'")),
+    }
+}
+
+fn rpc_worker_list(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let include_retired = opt_bool(params, "includeRetired").unwrap_or(false);
+    let ids = state
+        .db
+        .read(|conn| {
+            let sql = if include_retired {
+                "select id from workers order by sort_order asc, created_at asc"
+            } else {
+                "select id from workers where retired_at is null order by sort_order asc, created_at asc"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = Vec::new();
+            let mut iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for item in &mut iter {
+                rows.push(item?);
+            }
+            Ok(rows)
+        })
+        .map_err(err_str)?;
+
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(w) = state.db.get_worker(&id).map_err(err_str)? {
+            out.push(worker_to_json(&w));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+fn rpc_worker_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let w = state
+        .db
+        .get_worker(id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("worker '{id}' not found"))?;
+    Ok(worker_to_json(&w))
+}
+
+fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let adapter_id = req_str(params, "adapterId")?.to_string();
+    let label = req_str(params, "label")?.to_string();
+
+    if let Ok(ad) = state.adapters.get(&adapter_id) {
+        if let Some(max) = ad.info().capabilities.max_accounts.value {
+            let existing = state
+                .db
+                .read(|conn| {
+                    let count: i64 = conn.query_row(
+                        "select count(*) from workers where adapter_id = ? and retired_at is null",
+                        (&adapter_id,),
+                        |r| r.get(0),
+                    )?;
+                    Ok(count)
+                })
+                .map_err(err_str)?;
+            if existing >= max as i64 {
+                return Err(format!(
+                    "{} allows only {max} account(s) because credentials live in the OS keyring — retire the existing account before adding another",
+                    ad.info().label
+                ));
+            }
+        }
+    }
+
+    let id = opt_str(params, "id")
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let isolation_root = opt_str(params, "isolationRoot")
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            state
+                .data_dir
+                .join("workers")
+                .join(&id)
+                .to_string_lossy()
+                .into_owned()
+        });
+    let enabled = opt_bool(params, "enabled").unwrap_or(true);
+    let role = opt_str(params, "role").unwrap_or("both").to_string();
+    let max_concurrent = opt_i64(params, "maxConcurrent").unwrap_or(1).max(1);
+    let default_model = opt_str(params, "defaultModel").map(ToOwned::to_owned);
+    let default_effort = opt_str(params, "defaultEffort").map(ToOwned::to_owned);
+    let now = now_ms();
+
+    let mut worker = state
+        .db
+        .insert_worker(&NewWorker {
+            id,
+            adapter_id,
+            label,
+            isolation_root,
+            created_at: now,
+        })
+        .map_err(err_str)?;
+
+    // Apply requested enabled/role/concurrency immediately so a disabled worker has zero dispatch window.
+    let mut dirty = false;
+    if worker.enabled != enabled {
+        worker.enabled = enabled;
+        dirty = true;
+    }
+    if worker.role != role {
+        worker.role = role;
+        dirty = true;
+    }
+    if worker.max_concurrent != max_concurrent {
+        worker.max_concurrent = max_concurrent;
+        dirty = true;
+    }
+    if default_model.is_some() {
+        worker.default_model = default_model;
+        dirty = true;
+    }
+    if default_effort.is_some() {
+        worker.default_effort = default_effort;
+        dirty = true;
+    }
+    if dirty {
+        state.db.update_worker(&worker).map_err(err_str)?;
+    }
+
+    let out = worker_to_json(&worker);
+    state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
+    Ok(out)
+}
+
+fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let mut worker = state
+        .db
+        .get_worker(id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("worker '{id}' not found"))?;
+
+    if let Some(label) = opt_str(params, "label") {
+        worker.label = label.to_string();
+    }
+    if let Some(enabled) = opt_bool(params, "enabled") {
+        worker.enabled = enabled;
+    }
+    if let Some(occupied) = opt_bool(params, "humanOccupied") {
+        worker.human_occupied = occupied;
+    }
+    if let Some(max_c) = opt_i64(params, "maxConcurrent") {
+        worker.max_concurrent = max_c.max(1);
+    }
+    if let Some(v) = params.and_then(|p| p.get("defaultModel")) {
+        worker.default_model = v.as_str().map(ToOwned::to_owned);
+    }
+    if let Some(v) = params.and_then(|p| p.get("defaultEffort")) {
+        worker.default_effort = v.as_str().map(ToOwned::to_owned);
+    }
+    if let Some(role) = opt_str(params, "role") {
+        match role {
+            "worker" | "controller" | "both" | "none" => worker.role = role.to_string(),
+            other => return Err(format!("invalid worker role '{other}'")),
+        }
+    }
+    if let Some(v) = params.and_then(|p| p.get("unattendedAuthority")) {
+        worker.unattended_authority = v.as_str().map(ToOwned::to_owned);
+    }
+    if let Some(grading) = opt_bool(params, "gradingEnabled") {
+        worker.grading_enabled = grading;
+    }
+    state.db.update_worker(&worker).map_err(err_str)?;
+    let out = worker_to_json(&worker);
+    state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
+    state.nudge_scheduler();
+    Ok(out)
+}
+
+fn rpc_worker_retire(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let mut worker = state
+        .db
+        .get_worker(id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("worker '{id}' not found"))?;
+    worker.retired_at = Some(now_ms());
+    worker.enabled = false;
+    state.db.update_worker(&worker).map_err(err_str)?;
+    let out = worker_to_json(&worker);
+    state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
+    Ok(out)
+}
+
+fn rpc_worker_probe(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let mut worker = state
+        .db
+        .get_worker(id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("worker '{id}' not found"))?;
+
+    let now = now_ms();
+    let existing = state.db.latest_quota_snapshot(id).map_err(err_str)?;
+    let (snapshot, force_stale) = match existing {
+        Some(snap) => {
+            if snap.error.is_none() && worker.health_json.is_some() {
+                worker.health_json = None;
+                let _ = state.db.update_worker(&worker);
+            }
+            (snap, false)
+        }
+        None => (
+            QuotaSnapshot {
+                worker_id: id.to_string(),
+                windows: Vec::new(),
+                sampled_at: now,
+                source: QuotaSource::Unknown,
+                error: Some("no quota reading recorded yet".to_string()),
+                vendor_silent: None,
+            },
+            true,
+        ),
+    };
+    let dated = stamp_quota_freshness(snapshot, force_stale, now);
+    Ok(json!({
+        "workerId": dated.snapshot.worker_id,
+        "sampledAt": dated.snapshot.sampled_at,
+        "source": dated.snapshot.source,
+        "windows": dated.snapshot.windows,
+        "error": dated.snapshot.error,
+        "vendorSilent": dated.snapshot.vendor_silent,
+        "ageMs": dated.age_ms,
+        "stale": dated.stale,
+    }))
+}
+
+fn rpc_worker_warm_usage(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let _worker = state
+        .db
+        .get_worker(id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("worker '{id}' not found"))?;
+    Ok(json!({
+        "ok": true,
+        "workerId": id,
+        "skipped": true,
+        "reason": "usage warm-up runs only on live interactive sessions",
+    }))
+}
+
+fn rpc_quota_record(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let raw = params.ok_or_else(|| "missing quota snapshot params".to_string())?;
+    let snapshot: QuotaSnapshot = serde_json::from_value(raw.clone()).map_err(err_str)?;
+    state.db.put_quota_snapshot(&snapshot).map_err(err_str)?;
+    let dated = stamp_quota_freshness(snapshot, false, now_ms());
+    let out = serde_json::to_value(&dated).map_err(err_str)?;
+    state.broadcast(&json!({ "type": "quota.changed", "quota": out }));
+    state.nudge_scheduler();
+    Ok(out)
+}
+
+fn rpc_quota_latest(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let worker_id = req_str(params, "workerId")?;
+    let snap = state
+        .db
+        .latest_quota_snapshot(worker_id)
+        .map_err(err_str)?;
+    let Some(snapshot) = snap else {
+        return Ok(Value::Null);
+    };
+    let now = now_ms();
+    let verdict = warmstart_cost::pool_verdict(&snapshot.windows, now);
+    let dated = stamp_quota_freshness(snapshot, false, now);
+    Ok(json!({
+        "quota": dated,
+        "verdict": verdict,
+    }))
+}
+
+pub(crate) fn worker_to_json(w: &Worker) -> Value {
+    let identity: Value = w
+        .identity_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let health: Value = w
+        .health_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    json!({
+        "id": w.id,
+        "adapterId": w.adapter_id,
+        "label": w.label,
+        "isolationRoot": w.isolation_root,
+        "enabled": w.enabled,
+        "humanOccupied": w.human_occupied,
+        "maxConcurrent": w.max_concurrent,
+        "defaultModel": w.default_model,
+        "defaultEffort": w.default_effort,
+        "role": w.role,
+        "identity": identity,
+        "health": health,
+        "unattendedAuthority": w.unattended_authority,
+        "gradingEnabled": w.grading_enabled,
+        "createdAt": w.created_at,
+        "retiredAt": w.retired_at,
+        "sortOrder": w.sort_order,
+    })
+}

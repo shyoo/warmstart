@@ -1,0 +1,321 @@
+//! Core + L2 RPC dispatch and pluggable `/agent` authentication trait.
+//!
+//! Handlers operate directly on `warmstart-db`, `warmstart-os`, `warmstart-vcs`, `warmstart-cost`,
+//! `warmstart-adapters`, `warmstart-scheduler`, `warmstart-workflow`, `warmstart-runner`, and
+//! `warmstart-remote`. Every handler error returns HTTP 200 with
+//! `{ id, ok: false, error: { message } }`, matching `src/daemon/server.ts`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tokio::sync::{broadcast, oneshot, watch, Notify};
+use warmstart_adapters::AdapterRegistry;
+use warmstart_cost::CostModelCatalog;
+use warmstart_db::Db;
+use warmstart_protocol::{RpcRequest, RpcResponse};
+use warmstart_runner::SessionRegistry;
+
+use crate::performance::TimingMetrics;
+
+pub mod agent;
+pub mod chat_controller;
+pub mod projects;
+pub mod remote_rpc;
+pub mod sessions;
+pub mod system;
+pub mod tasks;
+pub mod workflow;
+pub mod workers;
+
+/// Pending async question waiters keyed by question id (used by `agent.split` approval).
+pub type PendingQuestionWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// Pluggable per-session `/agent` authentication & dispatch hook.
+///
+/// The HTTP layer calls this **before** checking the daemon bearer token, and never accepts the
+/// daemon bearer token on `/agent`.
+pub trait AgentAuthHandler: Send + Sync {
+    /// Validate a bearer token presented on `POST /agent`, returning the owning session id.
+    fn authorize_token(&self, bearer_token: &str) -> Option<String>;
+
+    /// Handle an authorized `POST /agent` RPC call for `session_id`.
+    fn handle_agent_rpc(
+        &self,
+        session_id: &str,
+        request: &RpcRequest,
+        rpc_state: &RpcState,
+    ) -> Result<Value, (u16, String)>;
+}
+
+/// Default `/agent` handler that denies every token (fail-closed when no runner is attached).
+#[derive(Debug, Default)]
+pub struct DenyAllAgentAuth;
+
+impl AgentAuthHandler for DenyAllAgentAuth {
+    fn authorize_token(&self, _bearer_token: &str) -> Option<String> {
+        None
+    }
+
+    fn handle_agent_rpc(
+        &self,
+        _session_id: &str,
+        _request: &RpcRequest,
+        _rpc_state: &RpcState,
+    ) -> Result<Value, (u16, String)> {
+        Err((401, "unauthorized".to_string()))
+    }
+}
+
+/// Shared state passed to RPC handlers.
+#[derive(Clone)]
+pub struct RpcState {
+    pub db: Arc<Db>,
+    pub cost_models: Arc<CostModelCatalog>,
+    pub adapters: Arc<AdapterRegistry>,
+    pub sessions: Arc<SessionRegistry>,
+    pub timings: Arc<TimingMetrics>,
+    pub events_tx: broadcast::Sender<String>,
+    pub version: String,
+    pub started_at: i64,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub scheduler_notify: Arc<Notify>,
+    pub question_waiters: PendingQuestionWaiters,
+    pub remote_state: Arc<remote_rpc::RemoteRpcState>,
+    pub agent_url: Arc<Mutex<Option<String>>>,
+    pub data_dir: PathBuf,
+}
+
+impl RpcState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db: Arc<Db>,
+        cost_models: Arc<CostModelCatalog>,
+        adapters: Arc<AdapterRegistry>,
+        sessions: Arc<SessionRegistry>,
+        timings: Arc<TimingMetrics>,
+        events_tx: broadcast::Sender<String>,
+        version: String,
+        started_at: i64,
+        shutdown_tx: watch::Sender<bool>,
+        data_dir: PathBuf,
+    ) -> Self {
+        Self {
+            db,
+            cost_models,
+            adapters,
+            sessions,
+            timings,
+            events_tx,
+            version,
+            started_at,
+            shutdown_tx,
+            scheduler_notify: Arc::new(Notify::new()),
+            question_waiters: Arc::new(Mutex::new(HashMap::new())),
+            remote_state: Arc::new(remote_rpc::RemoteRpcState::default()),
+            agent_url: Arc::new(Mutex::new(None)),
+            data_dir,
+        }
+    }
+
+    /// Broadcast a JSON event payload to all connected `/events` WebSocket clients.
+    pub fn broadcast(&self, event: &Value) {
+        let timer = self.timings.begin("event broadcast");
+        if let Ok(payload) = serde_json::to_string(event) {
+            let bytes = payload.len() as u64;
+            let _ = self.events_tx.send(payload);
+            timer.finish(false, Some(bytes));
+        } else {
+            timer.finish(true, None);
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn nudge_scheduler(&self) {
+        self.scheduler_notify.notify_one();
+    }
+
+    pub fn set_agent_url(&self, url: String) {
+        if let Ok(mut guard) = self.agent_url.lock() {
+            *guard = Some(url);
+        }
+    }
+
+    pub fn agent_url(&self) -> Option<String> {
+        self.agent_url.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Dispatch one synchronous RPC request against `state`, returning `(http_status, RpcResponse)`.
+pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse) {
+    let method = request.method.as_str();
+    let params = request.params.as_ref();
+
+    let result = match method {
+        // ---- health, daemon lifecycle, settings, adapters, cost, resources, doctor, vcs, scheduler
+        "health"
+        | "daemon.stop"
+        | "daemon.shutdown"
+        | "daemon.timings"
+        | "settings.get"
+        | "settings.set"
+        | "settings.update"
+        | "settings.delete"
+        | "adapter.list"
+        | "adapter.detect"
+        | "fleet.list"
+        | "model.options"
+        | "costmodel.list"
+        | "cost.models"
+        | "cost.lookup"
+        | "cost.priceWindow"
+        | "cost.listPrice"
+        | "cost.objectives"
+        | "cost.report"
+        | "resource.list"
+        | "doctor.run"
+        | "vcs.status"
+        | "vcs.cowProbe"
+        | "vcs.adapters"
+        | "scheduler.tick" => system::dispatch(state, method, params),
+
+        // ---- projects
+        "project.list"
+        | "project.get"
+        | "project.add"
+        | "project.rename"
+        | "project.archive"
+        | "project.unarchive"
+        | "project.delete"
+        | "project.setPolicy"
+        | "project.reload"
+        | "project.migrateVcs" => projects::dispatch(state, method, params),
+
+        // ---- tasks
+        "task.list"
+        | "task.get"
+        | "task.create"
+        | "task.plan"
+        | "task.update"
+        | "task.cancel"
+        | "task.resume"
+        | "task.deleteCheck"
+        | "task.delete"
+        | "task.message"
+        | "task.resolve"
+        | "task.estimate"
+        | "task.diffSummary"
+        | "task.diffFile"
+        | "task.fileContent"
+        | "task.landConversation" => tasks::dispatch(state, method, params),
+
+        // ---- workers & quota
+        "worker.list"
+        | "worker.get"
+        | "worker.create"
+        | "worker.update"
+        | "worker.retire"
+        | "worker.probe"
+        | "worker.warmUsage"
+        | "quota.record"
+        | "quota.latest" => workers::dispatch(state, method, params),
+
+        // ---- sessions
+        "session.list" | "session.spawn" | "session.backscroll" | "session.close" => {
+            sessions::dispatch(state, method, params)
+        }
+
+        // ---- questions & approvals
+        "question.ask"
+        | "question.list"
+        | "question.answer"
+        | "approval.list"
+        | "approval.listRules"
+        | "approval.addRule"
+        | "approval.answer" => workflow::dispatch(state, method, params),
+
+        // ---- agent.* surface
+        "agent.complete"
+        | "agent.awaitHuman"
+        | "agent.createTask"
+        | "agent.split"
+        | "agent.depend"
+        | "agent.handoff"
+        | "agent.projectList"
+        | "agent.taskRead"
+        | "agent.projectSettings"
+        | "agent.delegationStatus" => agent::dispatch(state, method, params),
+
+        // ---- chat & controller
+        "chat.history" | "chat.send" | "controller.report" | "controller.drain" => {
+            chat_controller::dispatch(state, method, params)
+        }
+
+        // ---- remote access RPC surface (backed onto warmstart-remote in Wave 5)
+        "remote.status"
+        | "remote.setEnabled"
+        | "remote.setBind"
+        | "remote.setDesktopsEnabled"
+        | "remote.setProject"
+        | "remote.pairingCode"
+        | "remote.revokeDevice"
+        | "remote.recheck" => remote_rpc::dispatch(state, method, params),
+
+        _ => {
+            return (
+                404,
+                RpcResponse::err(
+                    request.id.clone(),
+                    format!("unknown method '{method}'"),
+                    None,
+                ),
+            );
+        }
+    };
+
+    match result {
+        Ok(value) => (200, RpcResponse::ok(request.id.clone(), value)),
+        Err(message) => (200, RpcResponse::err(request.id.clone(), message, None)),
+    }
+}
+
+/// Async RPC entry point enabling waiting handlers (such as `agent.split` awaiting human approval).
+pub async fn dispatch_rpc_async(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse) {
+    if request.method == "agent.split" {
+        return match agent::rpc_agent_split_async(state, request.params.as_ref()).await {
+            Ok(value) => (200, RpcResponse::ok(request.id.clone(), value)),
+            Err(message) => (200, RpcResponse::err(request.id.clone(), message, None)),
+        };
+    }
+    dispatch_rpc(state, request)
+}
+
+// --------------------------------------------------------------------------- shared param helpers
+
+pub(crate) fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+pub(crate) fn req_str<'a>(params: Option<&'a Value>, key: &str) -> Result<&'a str, String> {
+    opt_str(params, key).ok_or_else(|| format!("missing string '{key}' param"))
+}
+
+pub(crate) fn opt_str<'a>(params: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    params.and_then(|p| p.get(key)).and_then(Value::as_str)
+}
+
+pub(crate) fn opt_bool(params: Option<&Value>, key: &str) -> Option<bool> {
+    params.and_then(|p| p.get(key)).and_then(Value::as_bool)
+}
+
+pub(crate) fn opt_i64(params: Option<&Value>, key: &str) -> Option<i64> {
+    params.and_then(|p| p.get(key)).and_then(Value::as_i64)
+}
+
+pub(crate) fn opt_u64(params: Option<&Value>, key: &str) -> Option<u64> {
+    params.and_then(|p| p.get(key)).and_then(Value::as_u64)
+}

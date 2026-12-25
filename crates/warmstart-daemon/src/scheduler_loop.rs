@@ -1,0 +1,586 @@
+//! Zero-token background scheduler loop and shared account-eligibility builder.
+//!
+//! Mirrors `src/daemon/scheduler.ts`:
+//! - Every account eligibility gate flows through `warmstart_scheduler::eligibility::check_eligibility`.
+//! - Never invokes an LLM or spends tokens inside the loop.
+//! - Uses `tokio::time::interval` + `Arc<tokio::sync::Notify>` for wakeups and `watch::Receiver<bool>`
+//!   for clean shutdown on `daemon.stop` / `daemon.shutdown`.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+use warmstart_adapters::{AdapterRegistry, HeadlessAuthority, Transport};
+use warmstart_core::credits::CreditStatus;
+use warmstart_cost::stamp_quota_freshness;
+use warmstart_db::{Db, Worker};
+use warmstart_protocol::{Objective, TaskStatus};
+use warmstart_scheduler::eligibility::{
+    AccountEligibilityInput, AdapterEligibility, UnattendedAuthority, WorkerHealth,
+    WorkerHealthState, WorkerIdentityCheck, WorkerRole,
+};
+use warmstart_scheduler::objective::{normalise_objective, DEFAULT_OBJECTIVE};
+use warmstart_scheduler::reserve::ReserveVerdict;
+use warmstart_scheduler::scheduler::{
+    plan_tick, CandidateModelSlot, Priority, SchedulerSettings, TaskCandidate, TickAction, TickPlan,
+    WorkerCandidate,
+};
+use warmstart_scheduler::scoring::{ComplexityBand, PrepaidTermInput};
+use warmstart_workflow::lifecycle::{admit_blocked, admit_scheduled, set_status, StatusExtra};
+
+use crate::performance::now_ms;
+use crate::rpc::RpcState;
+
+/// Default interval between background zero-token scheduler ticks.
+pub const DEFAULT_SCHEDULER_INTERVAL_MS: u64 = 10_000;
+
+/// Result of a single scheduler tick.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TickOutcome {
+    pub dispatched: usize,
+    pub held: usize,
+    pub admitted: usize,
+    pub decomposed: usize,
+    pub note: String,
+    pub plan: TickPlan,
+}
+
+/// Build the single authoritative [`AccountEligibilityInput`] for `worker`.
+///
+/// Used identically by the scheduler loop, controller report/drain, chat refusal, and doctor so
+/// account eligibility gates can never drift across call sites.
+pub fn build_account_eligibility(
+    worker: &Worker,
+    adapters: &AdapterRegistry,
+) -> AccountEligibilityInput {
+    let role = match worker.role.trim().to_ascii_lowercase().as_str() {
+        "worker" => WorkerRole::Worker,
+        "controller" => WorkerRole::Controller,
+        "none" => WorkerRole::None,
+        _ => WorkerRole::Both,
+    };
+
+    let identity = worker
+        .identity_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .map(|v| WorkerIdentityCheck {
+            logged_in: v.get("loggedIn").and_then(Value::as_bool),
+            subscription_expired: v.get("subscriptionExpired").and_then(Value::as_bool),
+            setup_complete: v.get("setupComplete").and_then(Value::as_bool),
+        });
+
+    let health = worker
+        .health_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| {
+            let state = match v.get("state").and_then(Value::as_str)? {
+                "suspect" => WorkerHealthState::Suspect,
+                "ok" => WorkerHealthState::Ok,
+                _ => return None,
+            };
+            let reason = v
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(WorkerHealth { state, reason })
+        });
+
+    let unattended_authority = match worker
+        .unattended_authority
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("sandboxed-only") => UnattendedAuthority::SandboxedOnly,
+        _ => UnattendedAuthority::FullUser,
+    };
+
+    let adapter = match adapters.get(&worker.adapter_id) {
+        Ok(ad) => {
+            let info = ad.info();
+            let caps = &info.capabilities;
+            let mut cap_set = BTreeSet::new();
+            if caps.supports(Transport::Stream) {
+                cap_set.insert("stream".to_string());
+            }
+            if caps.supports(Transport::Pty) {
+                cap_set.insert("pty".to_string());
+            }
+            if caps.mcp.value {
+                cap_set.insert("mcp".to_string());
+            }
+            if caps.agent_cli.value {
+                cap_set.insert("agentCli".to_string());
+            }
+            if caps.manual_compact.value {
+                cap_set.insert("manualCompact".to_string());
+            }
+            if caps.resume_session.value {
+                cap_set.insert("resumeSession".to_string());
+            }
+            if caps.fork_session.value {
+                cap_set.insert("forkSession".to_string());
+            }
+            if caps.native_worktree.value {
+                cap_set.insert("nativeWorktree".to_string());
+            }
+            if caps.selectable_effort.value {
+                cap_set.insert("selectableEffort".to_string());
+            }
+            if caps.mints_session_id.value {
+                cap_set.insert("mintsSessionId".to_string());
+            }
+
+            let installed = warmstart_os::which(&info.command).is_some();
+            AdapterEligibility {
+                label: info.label.clone(),
+                installed,
+                headless_sandboxed: info.policy.headless_authority == HeadlessAuthority::Sandboxed,
+                selectable_effort: caps.selectable_effort.value,
+                capabilities: cap_set,
+            }
+        }
+        Err(_) => AdapterEligibility {
+            label: worker.adapter_id.clone(),
+            installed: false,
+            headless_sandboxed: false,
+            selectable_effort: false,
+            capabilities: BTreeSet::new(),
+        },
+    };
+
+    AccountEligibilityInput {
+        id: worker.id.clone(),
+        label: worker.label.clone(),
+        role,
+        enabled: worker.enabled,
+        human_occupied: worker.human_occupied,
+        retired_at: worker.retired_at,
+        identity,
+        health,
+        adapter,
+        unattended_authority,
+    }
+}
+
+/// Read the active default objective from `settings`, falling back to `DEFAULT_OBJECTIVE`.
+pub fn load_default_objective(db: &Db) -> Objective {
+    if let Ok(Some((val, _))) = db.get_setting::<Value>("defaultObjective") {
+        if let Ok(obj) = serde_json::from_value::<Objective>(val) {
+            return normalise_objective(obj);
+        }
+    }
+    DEFAULT_OBJECTIVE
+}
+
+fn parse_priority(raw: &str) -> Priority {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "P0" => Priority::P0,
+        "P1" => Priority::P1,
+        "P3" => Priority::P3,
+        _ => Priority::P2,
+    }
+}
+
+fn parse_objective_opt(raw: Option<&str>) -> Option<Objective> {
+    raw.and_then(|s| serde_json::from_str::<Objective>(s).ok())
+        .map(normalise_objective)
+}
+
+/// Execute one deterministic, zero-token scheduler tick.
+pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
+    let now = now_ms();
+    let timer = state.timings.begin("scheduler.tick");
+
+    let admitted_sched = admit_scheduled(&state.db, now).map_err(|e| e.to_string())?;
+    let admitted_blocked = admit_blocked(&state.db, now).map_err(|e| e.to_string())?;
+    let admitted = admitted_sched + admitted_blocked;
+
+    let ready_ids: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id from tasks where deleted_at is null and status = 'ready' order by seq asc",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut decomposed = 0usize;
+    let mut task_candidates = Vec::new();
+    let mut notes = Vec::new();
+
+    for tid in ready_ids {
+        let Some(task) = state.db.get_task(&tid).map_err(|e| e.to_string())? else {
+            continue;
+        };
+
+        if task.kind == "plan" {
+            let already_pending = state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select 1 from consults where kind = 'decompose' and subject_id = ? and status = 'pending' limit 1",
+                    )?;
+                    let mut rows = stmt.query((&task.id,))?;
+                    Ok(rows.next()?.is_some())
+                })
+                .map_err(|e| e.to_string())?;
+
+            if !already_pending {
+                let consult_id = format!("consult-{}", Uuid::new_v4().simple());
+                let question = format!("Decompose plan task t{}: {}", task.seq, task.title);
+                state
+                    .db
+                    .write(|tx| {
+                        tx.execute(
+                            "insert into consults (id, kind, subject_id, status, question, created_at)
+                             values (?, 'decompose', ?, 'pending', ?, ?)",
+                            (&consult_id, &task.id, &question, now),
+                        )?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let updated = set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::Assigned,
+                StatusExtra {
+                    assignee: Some(Some("controller".to_string())),
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            decomposed += 1;
+            notes.push(format!("queued decomposition for t{}", updated.seq));
+            state.broadcast(&json!({
+                "type": "task.changed",
+                "taskId": updated.id,
+                "status": updated.status,
+            }));
+            continue;
+        }
+
+        let constraints: Value =
+            serde_json::from_str(&task.constraints_json).unwrap_or_else(|_| json!({}));
+        let requires: Vec<String> =
+            serde_json::from_str(&task.requires_json).unwrap_or_default();
+        let project_objective = task
+            .project_id
+            .as_deref()
+            .and_then(|pid| state.db.get_project(pid).ok().flatten())
+            .and_then(|p| serde_json::from_str::<Value>(&p.config_json).ok())
+            .and_then(|cfg| cfg.get("objective").cloned())
+            .and_then(|o| serde_json::from_value::<Objective>(o).ok())
+            .map(normalise_objective);
+
+        task_candidates.push(TaskCandidate {
+            id: task.id,
+            seq: task.seq,
+            project_id: task.project_id,
+            priority: parse_priority(&task.priority),
+            deadline: task.deadline,
+            created_at: task.created_at,
+            objective: parse_objective_opt(task.objective_json.as_deref()),
+            project_objective,
+            complexity_band: ComplexityBand::Medium,
+            quota_override_until: task.quota_override_until,
+            is_landing: false,
+            sticky_worker_id: None,
+            pinned_worker_id: constraints
+                .get("workerId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            allowed_worker_ids: Vec::new(),
+            pinned_adapter_id: constraints
+                .get("adapterId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            pinned_model: constraints
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            pinned_effort: constraints
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            needs: requires,
+        });
+    }
+
+    let worker_ids: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id from workers where retired_at is null order by sort_order asc, created_at asc",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut worker_candidates = Vec::with_capacity(worker_ids.len());
+    for wid in worker_ids {
+        let Some(w) = state.db.get_worker(&wid).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let account = build_account_eligibility(&w, &state.adapters);
+        let slots_in_use = state.sessions.sessions_for_worker(&w.id).len();
+        let quota = state
+            .db
+            .latest_quota_snapshot(&w.id)
+            .ok()
+            .flatten()
+            .map(|snap| stamp_quota_freshness(snap, false, now));
+
+        let credits: Option<CreditStatus> = w
+            .credits_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<CreditStatus>(raw).ok());
+
+        let models = match state.adapters.get(&w.adapter_id) {
+            Ok(ad) => {
+                let cm_id = &ad.info().policy.cost_model_id;
+                match state.cost_models.get(cm_id) {
+                    Some(cm) => {
+                        let offered = cm.offered_model_ids();
+                        if offered.is_empty() {
+                            vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())]
+                        } else {
+                            offered
+                                .into_iter()
+                                .map(|mid| {
+                                    let spec = cm.model_spec(mid);
+                                    CandidateModelSlot {
+                                        model: Some(mid.to_string()),
+                                        effort: w.default_effort.clone(),
+                                        pool: spec.as_ref().and_then(|s| s.pool.clone()),
+                                        offered: true,
+                                        priceable: true,
+                                        supported_efforts: spec
+                                            .map(|s| s.effort_levels)
+                                            .filter(|v| !v.is_empty()),
+                                        estimated_usd: None,
+                                        estimated_priced_tokens: None,
+                                        blended_fitness: None,
+                                        pace_factor: None,
+                                        pace_basis: "no live usage pace".to_string(),
+                                        prepaid: PrepaidTermInput::default(),
+                                    }
+                                })
+                                .collect()
+                        }
+                    }
+                    None => vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())],
+                }
+            }
+            Err(_) => vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())],
+        };
+
+        worker_candidates.push(WorkerCandidate {
+            account,
+            adapter_id: w.adapter_id,
+            max_concurrent: w.max_concurrent.max(1) as usize,
+            slots_in_use,
+            ever_worked: false,
+            quota: quota.clone(),
+            last_known_quota: quota,
+            rate_limits: Vec::new(),
+            fresh_rate_limit: None,
+            reserve_verdict: ReserveVerdict::Unknown,
+            credits,
+            warm_session: None,
+            resumable_session: None,
+            models,
+        });
+    }
+
+    let default_objective = load_default_objective(&state.db);
+    let spend_credits_past_limit = state
+        .db
+        .get_setting::<bool>("spendCreditsPastLimit")
+        .ok()
+        .flatten()
+        .map(|(v, _)| v)
+        .unwrap_or(false);
+
+    let settings = SchedulerSettings {
+        default_objective,
+        spend_credits_past_limit,
+        model_routing_active: false,
+    };
+
+    let plan = plan_tick(&task_candidates, &worker_candidates, &settings, now);
+
+    // Zero-token tick: record holds and routing decisions without spawning paid CLIs.
+    for action in &plan.actions {
+        match action {
+            TickAction::Hold {
+                task_id,
+                task_seq,
+                reason,
+                hold_until,
+                ..
+            } => {
+                let _ = state.db.write(|tx| {
+                    tx.execute(
+                        "update tasks set hold_reason = ?, hold_until = ?, updated_at = ? where id = ?",
+                        (reason, hold_until, now, task_id),
+                    )?;
+                    Ok(())
+                });
+                notes.push(format!("t{task_seq} held: {reason}"));
+            }
+            TickAction::Dispatch {
+                task_id,
+                task_seq,
+                choice,
+            } => {
+                let decision_id = format!("rd-{}", Uuid::new_v4().simple());
+                let basis = choice
+                    .routed_by
+                    .map(|b| format!("{b:?}").to_ascii_lowercase())
+                    .unwrap_or_else(|| "score".to_string());
+                let obj_json = serde_json::to_string(&default_objective).unwrap_or_else(|_| "{}".into());
+                let cands_json = serde_json::to_string(&choice.scored).unwrap_or_else(|_| "[]".into());
+                let _ = state.db.write(|tx| {
+                    tx.execute(
+                        "insert into routing_decisions
+                            (id, task_id, task_seq, task_title, chosen_worker_id, chosen_label,
+                             objective_json, weights_json, formulas_json, candidates_json,
+                             epsilon, basis, warm, decided_at)
+                         select ?, id, seq, title, ?, ?, ?, '{}', '{}', ?, 0.1, ?, ?, ?
+                           from tasks where id = ?",
+                        (
+                            &decision_id,
+                            &choice.worker_id,
+                            &choice.worker_label,
+                            &obj_json,
+                            &cands_json,
+                            &basis,
+                            if choice.warm { 1i64 } else { 0i64 },
+                            now,
+                            task_id,
+                        ),
+                    )?;
+                    tx.execute(
+                        "update tasks set hold_reason = null, hold_until = null, updated_at = ? where id = ?",
+                        (now, task_id),
+                    )?;
+                    Ok(())
+                });
+                notes.push(format!(
+                    "t{task_seq} planned for {} ({})",
+                    choice.worker_label.as_deref().unwrap_or("worker"),
+                    choice.reason
+                ));
+            }
+        }
+    }
+
+    let note = if notes.is_empty() {
+        if task_candidates.is_empty() {
+            "nothing ready".to_string()
+        } else {
+            "tick complete".to_string()
+        }
+    } else {
+        notes.join("; ")
+    };
+
+    timer.finish(false, None);
+    Ok(TickOutcome {
+        dispatched: 0,
+        held: plan.held_count,
+        admitted,
+        decomposed,
+        note,
+        plan,
+    })
+}
+
+fn default_model_slot(model: Option<String>, effort: Option<String>) -> CandidateModelSlot {
+    CandidateModelSlot {
+        model,
+        effort,
+        pool: None,
+        offered: true,
+        priceable: true,
+        supported_efforts: None,
+        estimated_usd: None,
+        estimated_priced_tokens: None,
+        blended_fitness: None,
+        pace_factor: None,
+        pace_basis: "no cost model loaded".to_string(),
+        prepaid: PrepaidTermInput::default(),
+    }
+}
+
+/// Handle to the background zero-token scheduler loop.
+pub struct SchedulerLoop {
+    handle: JoinHandle<()>,
+}
+
+impl SchedulerLoop {
+    /// Start the periodic + `Notify`-wakeable scheduler loop.
+    pub fn spawn(
+        state: RpcState,
+        interval_duration: Duration,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let notify = state.scheduler_notify.clone();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_duration);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick at startup so booting does not race tests.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = notify.notified() => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if let Err(err) = run_tick_once(&state) {
+                    tracing::warn!("scheduler tick failed: {err}");
+                }
+            }
+        });
+        Self { handle }
+    }
+
+    /// Wait for the scheduler loop to exit after shutdown has been signaled.
+    pub async fn stop(self) {
+        let _ = self.handle.await;
+    }
+}

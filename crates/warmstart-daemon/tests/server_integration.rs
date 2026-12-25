@@ -122,17 +122,22 @@ async fn refuses_non_loopback_bind() {
     let db = Arc::new(warmstart_db::Db::open(tmp.0.join("warmstart.db")).unwrap());
     let (events_tx, _) = tokio::sync::broadcast::channel(8);
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-    let rpc = RpcState {
+    let sessions = Arc::new(warmstart_runner::SessionRegistry::new(
+        Arc::new(warmstart_runner::AgentTokenStore::with_daemon_token("tok")),
+        Some(Arc::clone(&db)),
+    ));
+    let rpc = RpcState::new(
         db,
-        cost_models: Arc::new(warmstart_cost::CostModelCatalog::new()),
-        adapters: Arc::new(warmstart_adapters::AdapterRegistry::builtin()),
-        timings: Arc::new(warmstart_daemon::TimingMetrics::default()),
+        Arc::new(warmstart_cost::CostModelCatalog::new()),
+        Arc::new(warmstart_adapters::AdapterRegistry::builtin()),
+        sessions,
+        Arc::new(warmstart_daemon::TimingMetrics::default()),
         events_tx,
-        version: "0.3.18".to_string(),
-        started_at: 0,
-        shutdown_tx: shutdown_tx.clone(),
-        data_dir: tmp.0.clone(),
-    };
+        "0.3.18".to_string(),
+        0,
+        shutdown_tx.clone(),
+        tmp.0.clone(),
+    );
     let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let err = DaemonServer::bind(non_loopback, "tok", rpc, None, shutdown_tx).await;
     assert!(matches!(err, Err(DaemonError::NonLoopbackBind(_))));
@@ -379,8 +384,15 @@ async fn rpc_db_roundtrips_websocket_events_and_lifecycle_cleanup() {
     let task_id = task_resp["result"]["id"].as_str().unwrap().to_string();
     assert_eq!(task_resp["result"]["seq"], 1);
 
-    let (_, cancel_resp, _) =
-        rpc_call(&client, port, &tok, 3, "task.cancel", Some(json!({ "id": task_id }))).await;
+    let (_, cancel_resp, _) = rpc_call(
+        &client,
+        port,
+        &tok,
+        3,
+        "task.cancel",
+        Some(json!({ "id": task_id, "restingState": "cancelled" })),
+    )
+    .await;
     assert_eq!(cancel_resp["result"]["status"], "cancelled");
 
     let (_, del_resp, _) =
