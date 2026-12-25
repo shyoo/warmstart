@@ -1,0 +1,583 @@
+//! In-memory bounded peephole activity ring buffer and closing-reply tracker.
+//!
+//! Mirrors `src/daemon/activity.ts`:
+//! - Never persisted as `TaskMessage` rows in SQLite.
+//! - Bounded per task (`DEFAULT_TASK_KEEP = 40`) and per run (`DEFAULT_RUN_KEEP = 200`).
+//! - Caps each line at `MAX_LINE_CHARS` (UTF-8 char-safe) with `…`.
+//! - Supports both `Message` framing (settle immediately, preserve paragraph lines) and
+//!   `Delta` framing (reassemble streaming fragments without inventing spaces).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_TASK_KEEP: usize = 40;
+pub const DEFAULT_RUN_KEEP: usize = 200;
+pub const MAX_LINE_CHARS: usize = 400;
+pub const REPLY_KEEP_CHARS: usize = 64_000;
+
+/// How an adapter frames its emitted `assistant_text` events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFraming {
+    #[default]
+    Message,
+    Delta,
+}
+
+/// One line in a task or run peephole ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityEntry {
+    pub text: String,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_message_id: Option<i64>,
+}
+
+/// Structured `task.activity` event emitted for live watchers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskActivityEvent {
+    pub task_id: String,
+    pub text: String,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+}
+
+#[derive(Debug, Default)]
+struct Tail {
+    lines: VecDeque<ActivityEntry>,
+    open: Option<ActivityEntry>,
+}
+
+impl Tail {
+    fn push_settled(&mut self, entry: ActivityEntry, keep: usize) {
+        self.lines.push_back(entry);
+        while self.lines.len() > keep {
+            self.lines.pop_front();
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ActivityEntry> {
+        let mut out: Vec<ActivityEntry> = self.lines.iter().cloned().collect();
+        if let Some(open) = &self.open {
+            if !open.text.trim().is_empty() {
+                out.push(shown(open));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReplyState {
+    current: String,
+    closed: String,
+}
+
+#[derive(Debug)]
+struct Inner {
+    task_keep: usize,
+    run_keep: usize,
+    tails: BTreeMap<String, Tail>,
+    run_tails: BTreeMap<String, Tail>,
+    message_anchors: BTreeMap<String, i64>,
+    replies: BTreeMap<String, ReplyState>,
+}
+
+/// Thread-safe peephole ring buffer keeping recent untrusted agent output in memory only.
+#[derive(Debug)]
+pub struct PeepholeBuffer {
+    inner: Mutex<Inner>,
+}
+
+impl Default for PeepholeBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_TASK_KEEP, DEFAULT_RUN_KEEP)
+    }
+}
+
+impl PeepholeBuffer {
+    pub fn new(task_keep: usize, run_keep: usize) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                task_keep: task_keep.max(1),
+                run_keep: run_keep.max(1),
+                tails: BTreeMap::new(),
+                run_tails: BTreeMap::new(),
+                message_anchors: BTreeMap::new(),
+                replies: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Record agent text for `task_id` (and optionally `run_id`), returning emitted events.
+    pub fn note_activity(
+        &self,
+        task_id: &str,
+        text: &str,
+        run_id: Option<&str>,
+        framing: OutputFraming,
+        now_ms: i64,
+    ) -> Vec<TaskActivityEvent> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let task_keep = inner.task_keep;
+        let run_keep = inner.run_keep;
+        let anchor = inner.message_anchors.get(task_id).copied();
+        let mut events = Vec::new();
+
+        if framing == OutputFraming::Message {
+            close_open_inner(&mut inner, task_id, run_id, task_keep, run_keep, &mut events);
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            for raw in normalized.split('\n') {
+                let line = collapse_ws(raw);
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let entry = ActivityEntry {
+                    text: cap_chars(line),
+                    ts: now_ms,
+                    after_message_id: anchor,
+                };
+                inner
+                    .tails
+                    .entry(task_id.to_string())
+                    .or_default()
+                    .push_settled(entry.clone(), task_keep);
+                events.push(TaskActivityEvent {
+                    task_id: task_id.to_string(),
+                    text: entry.text.clone(),
+                    ts: entry.ts,
+                    after_message_id: entry.after_message_id,
+                    append: false,
+                    reset: false,
+                });
+                if let Some(rid) = run_id {
+                    inner
+                        .run_tails
+                        .entry(rid.to_string())
+                        .or_default()
+                        .push_settled(
+                            ActivityEntry {
+                                text: entry.text,
+                                ts: now_ms,
+                                after_message_id: None,
+                            },
+                            run_keep,
+                        );
+                }
+            }
+            return events;
+        }
+
+        // Delta framing: interior newlines collapse to spaces; only trailing newline closes a line.
+        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+        let closed = norm.ends_with('\n');
+        let body = if closed {
+            &norm[..norm.len() - 1]
+        } else {
+            &norm
+        };
+        let flat = body.replace('\n', " ");
+        let collapsed = collapse_ws(&flat);
+
+        if closed {
+            let line = collapsed.trim();
+            if line.is_empty() {
+                if let Some(t) = inner.tails.get_mut(task_id) {
+                    t.open = None;
+                }
+                if let Some(rid) = run_id {
+                    if let Some(rt) = inner.run_tails.get_mut(rid) {
+                        rt.open = None;
+                    }
+                }
+                return events;
+            }
+            let piece = collapsed.trim_end();
+            let task_tail = inner.tails.entry(task_id.to_string()).or_default();
+            if let Some(mut open) = task_tail.open.take() {
+                let added = join_piece(&open.text, piece);
+                open.text = cap_chars(&format!("{}{added}", open.text));
+                open.ts = now_ms;
+                let s = shown(&open);
+                task_tail.push_settled(s.clone(), task_keep);
+                events.push(TaskActivityEvent {
+                    task_id: task_id.to_string(),
+                    text: s.text,
+                    ts: s.ts,
+                    after_message_id: s.after_message_id,
+                    append: true,
+                    reset: false,
+                });
+            } else {
+                let entry = ActivityEntry {
+                    text: cap_chars(line),
+                    ts: now_ms,
+                    after_message_id: anchor,
+                };
+                task_tail.push_settled(entry.clone(), task_keep);
+                events.push(TaskActivityEvent {
+                    task_id: task_id.to_string(),
+                    text: entry.text,
+                    ts: entry.ts,
+                    after_message_id: entry.after_message_id,
+                    append: false,
+                    reset: false,
+                });
+            }
+            if let Some(rid) = run_id {
+                let run_tail = inner.run_tails.entry(rid.to_string()).or_default();
+                if let Some(mut open) = run_tail.open.take() {
+                    let added = join_piece(&open.text, piece);
+                    open.text = cap_chars(&format!("{}{added}", open.text));
+                    open.ts = now_ms;
+                    let s = shown(&open);
+                    run_tail.push_settled(s, run_keep);
+                } else {
+                    run_tail.push_settled(
+                        ActivityEntry {
+                            text: cap_chars(line),
+                            ts: now_ms,
+                            after_message_id: None,
+                        },
+                        run_keep,
+                    );
+                }
+            }
+            return events;
+        }
+
+        let piece = if collapsed.trim().is_empty() {
+            " "
+        } else {
+            &collapsed
+        };
+
+        let task_tail = inner.tails.entry(task_id.to_string()).or_default();
+        if let Some(open) = task_tail.open.as_mut() {
+            if !open.text.ends_with('…') {
+                let added = join_piece(&open.text, piece);
+                if !added.is_empty() {
+                    open.text = cap_chars(&format!("{}{added}", open.text));
+                    open.ts = now_ms;
+                    let s = shown(open);
+                    events.push(TaskActivityEvent {
+                        task_id: task_id.to_string(),
+                        text: s.text,
+                        ts: s.ts,
+                        after_message_id: s.after_message_id,
+                        append: true,
+                        reset: false,
+                    });
+                }
+            }
+        } else {
+            let start = piece.trim_start();
+            if !start.trim().is_empty() {
+                let entry = ActivityEntry {
+                    text: cap_chars(start),
+                    ts: now_ms,
+                    after_message_id: anchor,
+                };
+                let s = shown(&entry);
+                task_tail.open = Some(entry);
+                events.push(TaskActivityEvent {
+                    task_id: task_id.to_string(),
+                    text: s.text,
+                    ts: s.ts,
+                    after_message_id: s.after_message_id,
+                    append: false,
+                    reset: false,
+                });
+            }
+        }
+
+        if let Some(rid) = run_id {
+            let run_tail = inner.run_tails.entry(rid.to_string()).or_default();
+            if let Some(open) = run_tail.open.as_mut() {
+                if !open.text.ends_with('…') {
+                    let added = join_piece(&open.text, piece);
+                    if !added.is_empty() {
+                        open.text = cap_chars(&format!("{}{added}", open.text));
+                        open.ts = now_ms;
+                    }
+                }
+            } else {
+                let start = piece.trim_start();
+                if !start.trim().is_empty() {
+                    run_tail.open = Some(ActivityEntry {
+                        text: cap_chars(start),
+                        ts: now_ms,
+                        after_message_id: None,
+                    });
+                }
+            }
+        }
+
+        events
+    }
+
+    /// Anchor subsequent activity lines after a saved thread message id (monotonic, never regresses).
+    pub fn mark_thread_message(&self, task_id: &str, message_id: i64) -> Vec<TaskActivityEvent> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let task_keep = inner.task_keep;
+        let run_keep = inner.run_keep;
+        let mut events = Vec::new();
+        close_open_inner(&mut inner, task_id, None, task_keep, run_keep, &mut events);
+        let prev = inner.message_anchors.get(task_id).copied().unwrap_or(0);
+        if message_id >= prev {
+            inner.message_anchors.insert(task_id.to_string(), message_id);
+        }
+        events
+    }
+
+    pub fn activity_for(&self, task_id: &str) -> Vec<ActivityEntry> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tails
+            .get(task_id)
+            .map(Tail::snapshot)
+            .unwrap_or_default()
+    }
+
+    pub fn run_activity_for(&self, run_id: &str) -> Vec<ActivityEntry> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .run_tails
+            .get(run_id)
+            .map(Tail::snapshot)
+            .unwrap_or_default()
+    }
+
+    pub fn note_reply_text(&self, run_id: &str, text: &str, framing: OutputFraming) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = inner.replies.entry(run_id.to_string()).or_default();
+        let piece = text.replace("\r\n", "\n").replace('\r', "\n");
+        let joined = if framing == OutputFraming::Message
+            && !state.current.trim().is_empty()
+            && !piece.trim().is_empty()
+        {
+            format!("{}\n\n{piece}", state.current.trim_end_matches('\n'))
+        } else {
+            format!("{}{piece}", state.current)
+        };
+        state.current = tail_chars(&joined, REPLY_KEEP_CHARS);
+    }
+
+    pub fn note_reply_boundary(&self, run_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = inner.replies.entry(run_id.to_string()).or_default();
+        state.closed = std::mem::take(&mut state.current);
+    }
+
+    pub fn closing_reply(&self, run_id: &str) -> String {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = inner.replies.get(run_id) else {
+            return String::new();
+        };
+        let cur = state.current.trim();
+        if !cur.is_empty() {
+            cur.to_string()
+        } else {
+            state.closed.trim().to_string()
+        }
+    }
+
+    pub fn consume_run_activity(&self, run_id: &str) -> Vec<ActivityEntry> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.replies.remove(run_id);
+        inner
+            .run_tails
+            .remove(run_id)
+            .map(|t| t.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_activity(&self, task_id: &str, now_ms: i64) -> TaskActivityEvent {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tails.remove(task_id);
+        TaskActivityEvent {
+            task_id: task_id.to_string(),
+            text: String::new(),
+            ts: now_ms,
+            after_message_id: None,
+            append: false,
+            reset: true,
+        }
+    }
+}
+
+/// Filter out bracketed tool/status/thinking announcements, keeping prose lines only.
+pub fn prose_of(entries: &[ActivityEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| e.text.as_str())
+        .filter(|t| {
+            !t.is_empty()
+                && !t.starts_with("[Tool:")
+                && !t.starts_with("[run:")
+                && !t.starts_with("[search:")
+                && !t.starts_with("[find:")
+                && !t.starts_with("[list:")
+                && !t.starts_with("[fetch:")
+                && !t.starts_with("[thinking")
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn close_open_inner(
+    inner: &mut Inner,
+    task_id: &str,
+    run_id: Option<&str>,
+    task_keep: usize,
+    run_keep: usize,
+    events: &mut Vec<TaskActivityEvent>,
+) {
+    if let Some(task_tail) = inner.tails.get_mut(task_id) {
+        if let Some(open) = task_tail.open.take() {
+            let s = shown(&open);
+            if !s.text.is_empty() {
+                task_tail.push_settled(s.clone(), task_keep);
+                events.push(TaskActivityEvent {
+                    task_id: task_id.to_string(),
+                    text: s.text,
+                    ts: s.ts,
+                    after_message_id: s.after_message_id,
+                    append: true,
+                    reset: false,
+                });
+            }
+        }
+    }
+    if let Some(rid) = run_id {
+        if let Some(run_tail) = inner.run_tails.get_mut(rid) {
+            if let Some(open) = run_tail.open.take() {
+                let s = shown(&open);
+                if !s.text.is_empty() {
+                    run_tail.push_settled(s, run_keep);
+                }
+            }
+        }
+    }
+}
+
+fn shown(open: &ActivityEntry) -> ActivityEntry {
+    ActivityEntry {
+        text: open.text.trim_end().to_string(),
+        ts: open.ts,
+        after_message_id: open.after_message_id,
+    }
+}
+
+fn join_piece<'a>(open: &str, piece: &'a str) -> &'a str {
+    if open.ends_with(' ') && piece.starts_with(' ') {
+        &piece[1..]
+    } else {
+        piece
+    }
+}
+
+fn collapse_ws(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if matches!(ch, ' ' | '\t' | '\x0c' | '\x0b') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn cap_chars(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= MAX_LINE_CHARS {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(MAX_LINE_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().skip(count - max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_bounds_lines_and_caps_utf8_safely() {
+        let buf = PeepholeBuffer::new(3, 5);
+        for i in 0..6 {
+            buf.note_activity("t1", &format!("line {i}"), Some("r1"), OutputFraming::Message, i);
+        }
+        let task_lines = buf.activity_for("t1");
+        assert_eq!(task_lines.len(), 3);
+        assert_eq!(task_lines[0].text, "line 3");
+        assert_eq!(task_lines[2].text, "line 5");
+
+        let long_utf8 = "🦀".repeat(500);
+        buf.note_activity("t1", &long_utf8, Some("r1"), OutputFraming::Message, 10);
+        let last = buf.activity_for("t1").pop().unwrap();
+        assert!(last.text.ends_with('…'));
+        assert_eq!(last.text.chars().count(), MAX_LINE_CHARS + 1);
+    }
+
+    #[test]
+    fn delta_framing_reassembles_without_spurious_spaces() {
+        let buf = PeepholeBuffer::default();
+        buf.note_activity("t1", "squ", Some("r1"), OutputFraming::Delta, 1);
+        buf.note_activity("t1", "ashing ", Some("r1"), OutputFraming::Delta, 2);
+        buf.note_activity("t1", " commits\n", Some("r1"), OutputFraming::Delta, 3);
+        let lines = buf.activity_for("t1");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "squashing commits");
+    }
+
+    #[test]
+    fn anchors_prose_filter_closing_reply_and_reset() {
+        let buf = PeepholeBuffer::default();
+        buf.mark_thread_message("t1", 10);
+        // Backwards anchor must be ignored.
+        buf.mark_thread_message("t1", 5);
+        buf.note_activity("t1", "[thinking…]", Some("r1"), OutputFraming::Message, 1);
+        buf.note_activity("t1", "[run: cargo test]", Some("r1"), OutputFraming::Message, 2);
+        buf.note_activity("t1", "All tests passed.", Some("r1"), OutputFraming::Message, 3);
+        let entries = buf.activity_for("t1");
+        assert_eq!(entries[0].after_message_id, Some(10));
+        assert_eq!(prose_of(&entries), vec!["All tests passed."]);
+
+        buf.note_reply_text("r1", "First block.", OutputFraming::Message);
+        buf.note_reply_boundary("r1");
+        assert_eq!(buf.closing_reply("r1"), "First block.");
+        buf.note_reply_text("r1", "Final answer.", OutputFraming::Message);
+        assert_eq!(buf.closing_reply("r1"), "Final answer.");
+
+        let reset = buf.clear_activity("t1", 99);
+        assert!(reset.reset);
+        assert!(buf.activity_for("t1").is_empty());
+    }
+}
