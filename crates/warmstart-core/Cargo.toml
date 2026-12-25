@@ -1,0 +1,10 @@
+[package]
+name = "warmstart-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warmstart-protocol = { path = "../warmstart-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }

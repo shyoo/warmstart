@@ -1,0 +1,10 @@
+[package]
+name = "warmstart-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+portable-pty = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+thiserror = { workspace = true }

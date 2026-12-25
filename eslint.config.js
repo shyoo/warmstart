@@ -17,7 +17,7 @@ import tseslint from 'typescript-eslint'
  */
 export default tseslint.config(
   {
-    ignores: ['out/**', 'release/**', 'dist/**', 'resources/**', '.icons-*/**', 'coverage/**']
+    ignores: ['out/**', 'release/**', 'dist/**', 'resources/**', '.icons-*/**', 'coverage/**', 'target/**', 'crates/**/target/**', 'src-tauri/target/**']
   },
 
   // The suites in `test/` and the tooling in `scripts/`. These are `.mjs` on purpose - they run under

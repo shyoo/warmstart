@@ -12,6 +12,8 @@ out/
 dist/
 build/
 *.tsbuildinfo
+/target/
+src-tauri/target/
 
 # Electron / native
 .electron-builder-cache/
