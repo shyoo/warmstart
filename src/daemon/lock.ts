@@ -8,7 +8,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { basename } from 'node:path'
+import { win32 } from 'node:path'
 import type { DaemonEndpoint } from '@shared/protocol.js'
 import { ensureDir, paths } from './paths.js'
 import { log } from './log.js'
@@ -284,7 +284,8 @@ export function acquireLock(opts?: AcquireLockOptions): LockAttempt {
         // Keep line 1 as the bare integer PID so older binaries still parse it cleanly.
         const payload = `${pid}\n${JSON.stringify({
           startedAt: now(),
-          exec: basename(execPath),
+          // `win32.basename` splits on both `/` and `\`, so Windows executable paths extract cleanly on Linux/macOS too.
+          exec: win32.basename(execPath),
           script
         })}\n`
         writeFileSync(fd, payload)

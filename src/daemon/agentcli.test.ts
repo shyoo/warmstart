@@ -584,8 +584,16 @@ describe('project_add, project_settings_update, and directory_add over HTTP /age
     const projects = await import('./projects.js')
     const { task, token } = working()
     const newRoot = join(dir, 'created-site-proj')
-
-    const added = await call(token, 'agent.projectAdd', {
+    const prevAuthor = process.env.GIT_AUTHOR_NAME
+    const prevAuthorEmail = process.env.GIT_AUTHOR_EMAIL
+    const prevCommitter = process.env.GIT_COMMITTER_NAME
+    const prevCommitterEmail = process.env.GIT_COMMITTER_EMAIL
+    process.env.GIT_AUTHOR_NAME = 'Test'
+    process.env.GIT_AUTHOR_EMAIL = 'test@example.invalid'
+    process.env.GIT_COMMITTER_NAME = 'Test'
+    process.env.GIT_COMMITTER_EMAIL = 'test@example.invalid'
+    try {
+      const added = await call(token, 'agent.projectAdd', {
       root: newRoot,
       name: 'created_site',
       createDirectory: true,
@@ -681,7 +689,17 @@ describe('project_add, project_settings_update, and directory_add over HTTP /age
     expect(card?.directory).toEqual({ path: confirmDir, reason: 'need confirm before creating', create: true })
     questions.answerQuestion(card!.id, { optionIds: ['grant'], text: null })
     expect(existsSync(confirmDir)).toBe(true)
-    expect(attachments.grantedDirsFor(confirmTask.id).map((d) => d.toLowerCase())).toContain(confirmDir.toLowerCase())
+      expect(attachments.grantedDirsFor(confirmTask.id).map((d) => d.toLowerCase())).toContain(confirmDir.toLowerCase())
+    } finally {
+      if (prevAuthor === undefined) delete process.env.GIT_AUTHOR_NAME
+      else process.env.GIT_AUTHOR_NAME = prevAuthor
+      if (prevAuthorEmail === undefined) delete process.env.GIT_AUTHOR_EMAIL
+      else process.env.GIT_AUTHOR_EMAIL = prevAuthorEmail
+      if (prevCommitter === undefined) delete process.env.GIT_COMMITTER_NAME
+      else process.env.GIT_COMMITTER_NAME = prevCommitter
+      if (prevCommitterEmail === undefined) delete process.env.GIT_COMMITTER_EMAIL
+      else process.env.GIT_COMMITTER_EMAIL = prevCommitterEmail
+    }
   })
 })
 
