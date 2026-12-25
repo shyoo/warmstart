@@ -304,6 +304,10 @@ export function toolHelp(tool: WorkerTool): string {
       lines.push(`  ${spec.flag}${value}${spec.required ? '  (required)' : ''}`)
       if (spec.description) lines.push(wrap(spec.description, '      '))
     }
+    lines.push(
+      '',
+      'For multi-line or large payloads (over 30 KB or from cmd.exe), pass --args-file <path> (or - for stdin) with a JSON object.'
+    )
   }
   return lines.join('\n')
 }

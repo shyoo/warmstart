@@ -295,12 +295,19 @@ check the age before reasoning about it ([`cost-model.md`](cost-model.md) §5).
 An adapter with `mcp: false` and `capabilities.agentCli` gets the same worker tools as a **shell
 command**. `agentcli.ts` (daemon) mints a per-session token at spawn and puts four variables in the
 CLI's environment — `WARMSTART_AGENT_TOKEN`, `_URL`, `_NODE`, `_SCRIPT` — and the `<dataDir>/agent-bin`
-shims (`warmstart-agent.cmd`, and an `sh` one for Git Bash) at the front of its PATH. The shim runs
+shims (`warmstart-agent.ps1`, `warmstart-agent.cmd`, and an `sh` one for Git Bash) at the front of its PATH. The shim runs
 `out/main/warmstart-agent.js` (`src/agentcli`) under the app's own binary with
 `ELECTRON_RUN_AS_NODE` set **inside the shim only** — inherited, it would turn every Electron launch in
-the agent's shell into bare Node. ⭐ Measured 2026-10-17, agy 1.4.0, Windows 11: agy's shell ran a
-`.cmd` from a parent-prepended PATH entry, saw a parent-set variable, kept quoted arguments whole, and
-reached 127.0.0.1. Only agy declares it; muse is unmeasured and stays `false`.
+the agent's shell into bare Node. ⭐ **Why `.ps1` exists (`t1610` ← `t1607`, 2026-12-25):** when `pwsh`
+resolved `warmstart-agent` to `warmstart-agent.cmd`, `cmd.exe` silently truncated `%*` at the first
+newline, stripped double quotes, and expanded `%VAR%` — leaving `t1607` with only its first line (`100`
+chars) and zero error. PowerShell resolves `.ps1` ahead of `.cmd`, passes multi-line arguments verbatim
+via CreateProcess, forwards piped stdin via `$MyInvocation.ExpectingInput`, and restores
+`ELECTRON_RUN_AS_NODE` in `finally` before exiting so it never leaks into the caller's shell.
+`warmstart-agent.cmd` remains for `cmd.exe` callers, and per-tool help (`args.ts`) documents
+`--args-file <path>` / `-` for large (>30 KB) or `cmd.exe` payloads. Measured 2026-10-17, agy 1.4.0,
+Windows 11: agy's shell ran a shim from a parent-prepended PATH entry, saw a parent-set variable, kept
+quoted arguments whole, and reached 127.0.0.1. Only agy declares it; muse is unmeasured and stays `false`.
 
 ⛔ **The token is not the daemon's and opens one door.** `POST /agent` takes only agent tokens (the
 daemon's is refused there, and an agent token is refused on `/rpc`), only `AGENT_METHODS`, only

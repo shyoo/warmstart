@@ -422,7 +422,81 @@ describe('the shims', () => {
     const cmd = readFileSync(join(agentcli.agentCliBinDir(), 'warmstart-agent.cmd'), 'utf8')
     expect(cmd).not.toContain(dir)
     expect(cmd).toContain('ELECTRON_RUN_AS_NODE')
+    const ps1 = readFileSync(join(agentcli.agentCliBinDir(), 'warmstart-agent.ps1'), 'utf8')
+    expect(ps1).not.toContain(dir)
+    expect(ps1).toContain('ELECTRON_RUN_AS_NODE')
+    expect(ps1).toContain('Remove-Item Env:ELECTRON_RUN_AS_NODE')
+    expect(ps1).toContain('$MyInvocation.ExpectingInput')
     expect(env.WARMSTART_AGENT_TOKEN).toBeTruthy()
+  })
+
+  it('preserves multi-line arguments, quotes, %VAR%, Unicode, piped stdin, exit codes, and clean env via pwsh (t1610)', async () => {
+    if (process.platform !== 'win32') return
+    const { which } = await import('./which.js')
+    const pwsh = which('pwsh')
+    if (!pwsh) return
+    const { execFileSync } = await import('node:child_process')
+
+    const script = join(dir, 'echo-argv.js')
+    writeFileSync(
+      script,
+      [
+        'const fs = require("node:fs");',
+        'const stdin = process.argv.includes("-") ? fs.readFileSync(0, "utf8") : null;',
+        'console.log(JSON.stringify({ argv: process.argv.slice(2), stdin, env: process.env.ELECTRON_RUN_AS_NODE ?? null }));'
+      ].join('\n'),
+      'utf8'
+    )
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    )
+    const rawEnv = agentcli.agentCliEnv('pwsh-shim-session', baseEnv, script)
+    if (rawEnv === null) throw new Error('no helper environment')
+    const env: NodeJS.ProcessEnv = { ...rawEnv, WARMSTART_AGENT_NODE: process.execPath }
+    delete env.ELECTRON_RUN_AS_NODE
+
+    const psCmd = [
+      "$prompt = @'",
+      'Upgrade `gemini_asset_generator` with three deliverables:',
+      '- **Gemini Image (`이미지`):** expose `가로세로 비율` & "quotes" | %TEMP%',
+      '- **Google Flow:** keep `warnings: []` check.',
+      "'@",
+      'Write-Output ("RESOLVED=" + (Get-Command warmstart-agent).Source)',
+      'Write-Output ("BEFORE=" + (Test-Path Env:ELECTRON_RUN_AS_NODE))',
+      'warmstart-agent task_create --project gemini_asset_generator --priority P1 --title "Upgrade Gemini 4 & Flow" --prompt $prompt',
+      'Write-Output ("AFTER=" + (Test-Path Env:ELECTRON_RUN_AS_NODE))',
+      '\'{"title":"Piped","prompt":"L1\\nL2 이미지"}\' | warmstart-agent task_create --args-file -'
+    ].join('\r\n')
+
+    const out = execFileSync(pwsh, ['-NoProfile', '-Command', psCmd], { env, encoding: 'utf8' })
+    const lines = out.trim().split(/\r?\n/)
+    expect(lines[0]?.toLowerCase()).toMatch(/warmstart-agent\.ps1$/)
+    expect(lines[1]).toBe('BEFORE=False')
+    const first = JSON.parse(lines[2] ?? '{}') as { argv: string[]; env: string | null }
+    expect(first.env).toBe('1')
+    expect(first.argv[0]).toBe('task_create')
+    expect(first.argv[6]).toBe('Upgrade Gemini 4 & Flow')
+    expect(first.argv[8]).toContain('Upgrade `gemini_asset_generator` with three deliverables:')
+    expect(first.argv[8]).toContain('이미지')
+    expect(first.argv[8]).toContain('가로세로 비율')
+    expect(first.argv[8]).toContain('"quotes"')
+    expect(first.argv[8]).toContain('%TEMP%')
+    expect(first.argv[8]).toContain('- **Google Flow:** keep `warnings: []` check.')
+    expect(lines[3]).toBe('AFTER=False')
+    const piped = JSON.parse(lines[4] ?? '{}') as { argv: string[]; stdin: string | null }
+    expect(piped.argv).toEqual(['task_create', '--args-file', '-'])
+    expect(piped.stdin).toContain('L1\\nL2 이미지')
+
+    const errScript = join(dir, 'exit-2.js')
+    writeFileSync(errScript, 'process.stdout.write("bad args\\n"); process.exit(2);', 'utf8')
+    const errEnv: NodeJS.ProcessEnv = { ...env, WARMSTART_AGENT_SCRIPT: errScript }
+    const errOut = execFileSync(
+      pwsh,
+      ['-NoProfile', '-Command', 'warmstart-agent; Write-Output ("EXIT=" + $LASTEXITCODE + ";ENV=" + (Test-Path Env:ELECTRON_RUN_AS_NODE))'],
+      { env: errEnv, encoding: 'utf8' }
+    )
+    expect(errOut).toContain('bad args')
+    expect(errOut).toContain('EXIT=2;ENV=False')
   })
 })
 

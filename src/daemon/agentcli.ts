@@ -217,6 +217,37 @@ const CMD_SHIM =
   'set ELECTRON_RUN_AS_NODE=1\r\n' +
   `"%${appEnvName('AGENT_NODE')}%" "%${appEnvName('AGENT_SCRIPT')}%" %*\r\n`
 
+/**
+ * ⛔ PowerShell resolves `.ps1` ahead of `.cmd`. Running `warmstart-agent.cmd` from `pwsh` passes
+ * arguments through `cmd.exe`'s `%*`, which silently truncates multi-line strings at the first
+ * newline, strips double quotes, and expands `%VAR%` (`t1607`, 2026-12-25). Calling the binary
+ * directly here passes arguments verbatim via CreateProcess, forwards piped stdin via
+ * `$MyInvocation.ExpectingInput`, and restores `ELECTRON_RUN_AS_NODE` in `finally` so it never
+ * leaks into the caller's shell.
+ */
+const PS1_SHIM = [
+  '$__wsHad = Test-Path Env:ELECTRON_RUN_AS_NODE',
+  '$__wsPrev = $env:ELECTRON_RUN_AS_NODE',
+  "$env:ELECTRON_RUN_AS_NODE = '1'",
+  '$__wsCode = 0',
+  'try {',
+  '  if ($MyInvocation.ExpectingInput) {',
+  `    $input | & $env:${appEnvName('AGENT_NODE')} $env:${appEnvName('AGENT_SCRIPT')} @args`,
+  '  } else {',
+  `    & $env:${appEnvName('AGENT_NODE')} $env:${appEnvName('AGENT_SCRIPT')} @args`,
+  '  }',
+  '  $__wsCode = $LASTEXITCODE',
+  '} finally {',
+  '  if ($__wsHad) {',
+  '    $env:ELECTRON_RUN_AS_NODE = $__wsPrev',
+  '  } else {',
+  '    Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
+  '  }',
+  '}',
+  'exit $__wsCode',
+  ''
+].join('\r\n')
+
 const SH_SHIM =
   '#!/bin/sh\n' +
   `ELECTRON_RUN_AS_NODE=1 exec "$${appEnvName('AGENT_NODE')}" "$${appEnvName('AGENT_SCRIPT')}" "$@"\n`
@@ -260,6 +291,7 @@ export function agentCliEnv(
   }
   const bin = ensureDir(agentCliBinDir())
   writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.cmd`), CMD_SHIM)
+  writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.ps1`), PS1_SHIM)
   writeIfChanged(join(bin, AGENT_CLI_COMMAND), SH_SHIM, 0o755)
 
   const key = pathKey(env)

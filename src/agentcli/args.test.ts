@@ -112,6 +112,29 @@ describe('reading a command line', () => {
     expect(validateArgs(tool('task_create'), parsed.ok ? parsed.args : {})).toBeNull()
   })
 
+  it('preserves multi-line prompts with bullets, quotes, backticks, and Unicode verbatim', () => {
+    const prompt = [
+      'Upgrade `gemini_asset_generator` with three deliverables:',
+      '- **Gemini Image (`이미지`):** expose `가로세로 비율` & "quotes" | %TEMP%',
+      '- **Google Flow:** keep `warnings: []` check.'
+    ].join('\n')
+    const parsed = parseArgs(tool('task_create'), [
+      'Upgrade Gemini 4 & Flow',
+      '--project',
+      'gemini_asset_generator',
+      '--prompt',
+      prompt
+    ])
+    expect(parsed).toEqual({
+      ok: true,
+      args: {
+        title: 'Upgrade Gemini 4 & Flow',
+        project: 'gemini_asset_generator',
+        prompt
+      }
+    })
+  })
+
   it('takes a nested structure as JSON, and says so when it is not', () => {
     const pieces = [{ instruction: 'Write the parser', depends_on: [] }]
     const parsed = parseArgs(tool('task_split'), ['--pieces', JSON.stringify(pieces)])
@@ -286,5 +309,6 @@ describe('help', () => {
     expect(flagName('dependsOn')).toBe('--depends-on')
     expect(flagsOf(tool('ask_human').config.inputSchema).map((s) => s.flag)).toContain('--option')
     expect(parseArgs(tool('ask_human'), ['q', '--options', 'A'])).toEqual({ ok: true, args: { question: 'q', options: ['A'] } })
+    expect(toolHelp(tool('task_create'))).toContain('--args-file')
   })
 })
