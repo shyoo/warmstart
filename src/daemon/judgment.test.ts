@@ -589,4 +589,49 @@ describe('cross-project admission gate (t1466 regression guard)', () => {
     expect(q).toContain('interactive conversation')
     expect(q).not.toContain('Cheap to reject')
   })
+
+  it('auto-admits same-project follow-ups from interactive conversations while keeping safety gates (t1615)', () => {
+    const conv = createTask({ title: 'User chat', kind: 'conversation', status: 'ready' })
+    const followUp = createTask({ title: 'Scheduled reminder', parentTaskId: conv.id, status: 'paused_user', notBefore: Date.now() + 86_400_000 })
+    expect(riskOf(followUp)).toEqual({
+      gate: 'auto',
+      why: `filed during interactive conversation t${conv.seq}`
+    })
+    admitAgentTask(followUp.id)
+    expect(getTask(followUp.id)?.status).toBe('scheduled')
+
+    // Lineage depth > 2 stays at human gate even from a conversation.
+    const g0 = createTask({ title: 'g0 conv', kind: 'conversation', status: 'ready' })
+    const g1 = createTask({ title: 'g1', parentTaskId: g0.id, status: 'ready' })
+    const g2 = createTask({ title: 'g2', parentTaskId: g1.id, status: 'ready' })
+    const g3 = createTask({ title: 'g3', parentTaskId: g2.id, status: 'paused_user' })
+    expect(riskOf(g3).gate).toBe('human')
+
+    // Explicit budget overrun on a conversation still hits the controller gate.
+    const budgetedConv = createTask({ title: 'Budgeted conv', kind: 'conversation', status: 'ready', budgetTokens: 1 })
+    const overBudget = createTask({ title: 'Expensive follow-up', parentTaskId: budgetedConv.id, status: 'paused_user' })
+    expect(riskOf(overBudget).gate).toBe('controller')
+
+    // Autonomous work-parent follow-up with commit/push mandate stays on controller gate.
+    const workParent = createTask({ title: 'Autonomous work', kind: 'work', status: 'ready' })
+    const workChild = createTask({ title: 'Autonomous child', parentTaskId: workParent.id, status: 'paused_user' })
+    expect(riskOf(workChild).gate).toBe('controller')
+  })
+
+  it('keeps future-scheduled tasks in scheduled when gate accepts or rescopes them (t1615)', () => {
+    const future = Date.now() + 86_400_000
+    const accepted = createTask({ title: 'Gated scheduled accept', status: 'paused_user', notBefore: future })
+    expect(applyConsult(consultFor('gate', accepted.id), { verdict: 'accept', why: 'ok' }).ok).toBe(true)
+    expect(getTask(accepted.id)?.status).toBe('scheduled')
+
+    const rescoped = createTask({ title: 'Gated scheduled rescope', status: 'paused_user', notBefore: future })
+    expect(
+      applyConsult(consultFor('gate', rescoped.id), {
+        verdict: 'rescope',
+        title: 'Narrower scheduled task',
+        why: 'trimmed'
+      }).ok
+    ).toBe(true)
+    expect(getTask(rescoped.id)?.status).toBe('scheduled')
+  })
 })

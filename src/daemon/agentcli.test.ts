@@ -684,3 +684,118 @@ describe('project_add, project_settings_update, and directory_add over HTTP /age
     expect(attachments.grantedDirsFor(confirmTask.id).map((d) => d.toLowerCase())).toContain(confirmDir.toLowerCase())
   })
 })
+
+describe('scheduled single tasks over HTTP /agent (t1615)', () => {
+  it('parseScheduleTime accepts ISO-8601, relative delays, and epoch ms, and rejects bad inputs', async () => {
+    const { parseScheduleTime } = await import('@shared/tasks.js')
+    const now = Date.parse('2026-12-25T12:00:00.000Z')
+
+    expect(parseScheduleTime('2026-12-27T10:00:00-08:00', now)).toEqual({
+      ok: true,
+      ms: Date.parse('2026-12-27T18:00:00.000Z')
+    })
+    expect(parseScheduleTime('2026-12-27T18:00:00Z', now)).toEqual({
+      ok: true,
+      ms: Date.parse('2026-12-27T18:00:00.000Z')
+    })
+    expect(parseScheduleTime('2026-12-27 18:00:00Z', now)).toEqual({
+      ok: true,
+      ms: Date.parse('2026-12-27T18:00:00.000Z')
+    })
+    expect(parseScheduleTime('2026-12-27', now)).toEqual({
+      ok: true,
+      ms: Date.parse('2026-12-27')
+    })
+    expect(parseScheduleTime('+2h', now)).toEqual({ ok: true, ms: now + 2 * 3_600_000 })
+    expect(parseScheduleTime('30m', now)).toEqual({ ok: true, ms: now + 30 * 60_000 })
+    expect(parseScheduleTime('in 2d', now)).toEqual({ ok: true, ms: now + 2 * 86_400_000 })
+    expect(parseScheduleTime(now + 60_000, now)).toEqual({ ok: true, ms: now + 60_000 })
+    expect(parseScheduleTime(String(now + 60_000), now)).toEqual({ ok: true, ms: now + 60_000 })
+
+    expect(parseScheduleTime(1798394400, now).ok).toBe(false)
+    expect(parseScheduleTime('1798394400', now).ok).toBe(false)
+    expect(parseScheduleTime('2026-02-31T10:00:00Z', now).ok).toBe(false)
+    expect(parseScheduleTime('2026-12-27T25:00:00Z', now).ok).toBe(false)
+    expect(parseScheduleTime('0m', now).ok).toBe(false)
+    expect(parseScheduleTime('next sunday', now).ok).toBe(false)
+    expect(parseScheduleTime('', now).ok).toBe(false)
+  })
+
+  it('files same-project and cross-project scheduled tasks directly into scheduled with zero gate consults', async () => {
+    const projects = await import('./projects.js')
+    const projARoot = join(dir, 'sched-proj-a')
+    const projBRoot = join(dir, 'sched-proj-b')
+    mkdirSync(projARoot, { recursive: true })
+    mkdirSync(projBRoot, { recursive: true })
+    const projA = projects.addProject({ root: projARoot, name: 'sched_alpha', vcs: 'none' })
+    const projB = projects.addProject({ root: projBRoot, name: 'sched_beta', vcs: 'none' })
+
+    const sessionId = `99999999-7777-8888-9999-${String(++seq).padStart(12, '0')}`
+    const conv = tasks.createTask({
+      title: 'Interactive conversation scheduling reminder',
+      projectId: projA.id,
+      kind: 'conversation',
+      status: 'ready'
+    })
+    db.db()
+      .prepare(
+        `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+         values (?, ?, 'antigravity-cli', 'stream', ?, ?, 'live', 'work', ?)`
+      )
+      .run(sessionId, agy.id, projA.id, projARoot, Date.now())
+    tasks.startRun({
+      taskId: conv.id,
+      workerId: agy.id,
+      sessionId,
+      projectId: projA.id,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(conv.id, 'running', { assignee: agy.id })
+    const token = agentcli.mintAgentToken(sessionId)
+
+    const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString()
+    const sameRes = await call(token, 'agent.createTask', {
+      title: 'Post showcase on Sunday',
+      notBefore: futureIso
+    })
+    expect(sameRes.status).toBe(200)
+    const same = sameRes.body.result as { ok: boolean; seq?: number; status?: string; notBefore?: number }
+    expect(same.ok).toBe(true)
+    expect(same.status).toBe('scheduled')
+    expect(same.notBefore).toBe(Date.parse(futureIso))
+    const storedSame = tasks.getTaskBySeq(same.seq!)!
+    expect(storedSame.status).toBe('scheduled')
+    expect(db.db().prepare("select * from consults where subject_id = ? and kind = 'gate'").all(storedSame.id)).toHaveLength(0)
+
+    // Once due, admitScheduled promotes it cleanly to ready.
+    db.db().prepare('update tasks set not_before = ? where id = ?').run(Date.now() - 1_000, storedSame.id)
+    expect(tasks.admitScheduled()).toBeGreaterThanOrEqual(1)
+    expect(tasks.getTask(storedSame.id)?.status).toBe('ready')
+
+    const crossRes = await call(token, 'agent.createTask', {
+      title: 'Cross-project scheduled follow-up',
+      project: projB.name,
+      notBefore: '+2h'
+    })
+    const cross = crossRes.body.result as { ok: boolean; seq?: number; status?: string; projectId?: string; notBefore?: number }
+    expect(cross.ok).toBe(true)
+    expect(cross.projectId).toBe(projB.id)
+    expect(cross.status).toBe('scheduled')
+    expect(cross.notBefore).toBeGreaterThan(Date.now() + 3_600_000)
+
+    const pastRes = await call(token, 'agent.createTask', {
+      title: 'Already passed',
+      notBefore: new Date(Date.now() - 60_000).toISOString()
+    })
+    expect((pastRes.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((pastRes.body.result as { reason?: string }).reason).toMatch(/future/)
+
+    const badRes = await call(token, 'agent.createTask', {
+      title: 'Garbage date',
+      notBefore: 'not-a-timestamp'
+    })
+    expect((badRes.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((badRes.body.result as { reason?: string }).reason).toMatch(/invalid not_before/)
+  })
+})

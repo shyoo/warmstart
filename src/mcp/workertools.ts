@@ -2,7 +2,7 @@ import { z, type ZodRawShape } from 'zod'
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js'
 import type { ServerNotification, ServerRequest } from '@modelcontextprotocol/sdk/types.js'
 import type { RpcMethod, RpcParams, RpcResult } from '@shared/protocol.js'
-import { conversationLandingResultText, parseOptionList, type CowCloneConfig, type DependencyStoreConfig, type ProjectPolicyPatch } from '@shared/tasks.js'
+import { conversationLandingResultText, parseOptionList, parseScheduleTime, type CowCloneConfig, type DependencyStoreConfig, type ProjectPolicyPatch } from '@shared/tasks.js'
 import { normaliseAsk } from '@shared/policy.js'
 import { failed, text } from './payload.js'
 
@@ -823,6 +823,8 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
       description:
         'File work that should not be part of this task. It inherits a narrowed version of this ' +
         "task's authority and a share of its budget, and goes through the admission gate. Pass " +
+        '`not_before` (ISO-8601 timestamp, relative delay like `+2h`/`30m`/`+2d`, or Unix epoch ms) ' +
+        'to schedule the task to start no earlier than that time. Pass ' +
         '`project` (project name, UUID, or root directory path; see `project_list`) to file the ' +
         'task into another registered project — omitted, it defaults to this task’s project. ' +
         'Pass `aggregate` only within the same project when you will review and land the piece ' +
@@ -844,6 +846,14 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
           .enum(['P0', 'P1', 'P2', 'P3'])
           .optional()
           .describe('Priority (`P0` highest through `P3`, default `P2`).'),
+        not_before: z
+          .union([z.string(), z.number()])
+          .optional()
+          .describe(
+            'Schedule the task to start no earlier than this time (holds it in `scheduled` until due): ' +
+              'ISO-8601 timestamp (e.g. "2026-12-27T10:00:00-08:00" or "2026-12-27T18:00:00Z"), ' +
+              'relative delay (e.g. "+2h", "30m", "+2d"), or Unix epoch milliseconds. Omit to queue immediately.'
+          ),
         assignee_hint: z.enum(['human', 'any']).optional(),
         aggregate: z
           .boolean()
@@ -856,6 +866,14 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
     },
     async (args) => {
       const sessionId = io.sessionId
+      let notBefore: number | undefined
+      if (args.not_before !== undefined) {
+        const parsed = parseScheduleTime(args.not_before)
+        if (!parsed.ok) {
+          return { content: [{ type: 'text' as const, text: `Not filed: ${parsed.reason}` }] }
+        }
+        notBefore = parsed.ms
+      }
       try {
         const result = await io.rpc('agent.createTask', {
           sessionId,
@@ -863,11 +881,17 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
           ...(args.prompt ? { prompt: args.prompt } : {}),
           ...(args.project ? { project: args.project } : {}),
           ...(args.priority ? { priority: args.priority } : {}),
+          ...(notBefore !== undefined ? { notBefore } : {}),
           ...(args.assignee_hint ? { assigneeHint: args.assignee_hint } : {}),
           ...(args.aggregate ? { aggregate: true } : {})
         })
         const where = result.projectName ? ` in ${result.projectName}` : ''
-        const state = result.status ? ` (${result.status})` : ''
+        const state =
+          result.status === 'scheduled' && result.notBefore
+            ? ` (scheduled for ${new Date(result.notBefore).toISOString()})`
+            : result.status
+              ? ` (${result.status})`
+              : ''
         const landing = result.landingTarget ? ` Landing into ${result.landingTarget}.` : ''
         return {
           content: [

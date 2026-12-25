@@ -3,6 +3,7 @@ import type { Worker } from '@shared/protocol.js'
 import {
   addDependency,
   addMessage,
+  admit,
   createTask,
   getTask,
   listTasks,
@@ -621,6 +622,12 @@ export function riskOf(task: Task): { gate: RiskGate; why: string } {
         `estimated ${costPhrase(estimated)} against ${remaining} left in its parent's budget`
     }
   }
+  if (parent?.kind === 'conversation') {
+    return {
+      gate: 'auto',
+      why: `filed during interactive conversation t${parent.seq}`
+    }
+  }
   if (task.mandate.allowed.includes('push') && task.lineageDepth > gateAboveDepth) {
     return { gate: 'controller', why: 'can push, and is more than one generation from a person' }
   }
@@ -704,6 +711,7 @@ function applyGate(task: Task, answer: Record<string, unknown>): ApplyResult {
       noteTitleSummary(task, answer)
       addMessage(task.id, 'system', 'Controller admitted this', null, [], { detail: why.trim() })
       setStatus(task.id, 'ready')
+      admit(task.id)
       return good(`t${task.seq} admitted`)
 
     case 'rescope':
@@ -717,6 +725,7 @@ function applyGate(task: Task, answer: Record<string, unknown>): ApplyResult {
       })
       addMessage(task.id, 'system', 'Controller rescoped this', null, [], { detail: why.trim() })
       setStatus(task.id, 'ready')
+      admit(task.id)
       return good(`t${task.seq} rescoped and admitted`)
 
     case 'reject':

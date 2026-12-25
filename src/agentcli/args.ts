@@ -51,6 +51,7 @@ function kindOf(schema: ZodType): FlagKind {
   if (schema instanceof z.ZodUnion) {
     const arms = (schema.options as ZodType[]).map((arm) => unwrap(arm).inner)
     if (arms.some((arm) => arm instanceof z.ZodArray)) return 'list'
+    if (arms.every(isScalar) && arms.some((arm) => arm instanceof z.ZodString)) return 'string'
   }
   return 'json'
 }

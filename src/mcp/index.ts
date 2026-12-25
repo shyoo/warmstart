@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import type { DaemonEndpoint, RpcMethod, RpcParams, RpcResponse, RpcResult } from '@shared/protocol.js'
-import type { CowCloneConfig, DependencyStoreConfig, ProjectPolicyPatch } from '@shared/tasks.js'
+import { parseScheduleTime, type CowCloneConfig, type DependencyStoreConfig, type ProjectPolicyPatch } from '@shared/tasks.js'
 import { paths } from '../daemon/paths.js'
 import { errorMessage } from '@shared/errors.js'
 import { describeTarget, failed, keepAlive, questionsFrom, text, type NativeQuestion } from './payload.js'
@@ -274,25 +274,50 @@ if (TIER === 'controller') {
       title: 'File a task',
       description:
         'File work into the queue. It is visible on the board immediately and dispatches once admitted ' +
-        '(or waits on `depends_on` if provided).',
+        '(or waits on `depends_on` / `not_before` if provided).',
       inputSchema: {
         title: z.string(),
         prompt: z.string().optional(),
         project_id: z.string().optional(),
         priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional(),
-        depends_on: z.array(z.string()).optional()
+        depends_on: z.array(z.string()).optional(),
+        not_before: z
+          .union([z.string(), z.number()])
+          .optional()
+          .describe(
+            'Schedule the task to start no earlier than this time (holds it in `scheduled` until due): ' +
+              'ISO-8601 timestamp (e.g. "2026-12-27T10:00:00-08:00" or "2026-12-27T18:00:00Z"), ' +
+              'relative delay (e.g. "+2h", "30m", "+2d"), or Unix epoch milliseconds. Omit to queue immediately.'
+          )
       }
     },
     async (args) => {
       try {
+        let notBefore: number | undefined
+        if (args.not_before !== undefined) {
+          const now = Date.now()
+          const parsed = parseScheduleTime(args.not_before, now)
+          if (!parsed.ok) return text(`Not filed: ${parsed.reason}`)
+          if (parsed.ms <= now) {
+            return text(
+              `Not filed: not_before must be in the future (got ${new Date(parsed.ms).toISOString()}; current time is ${new Date(now).toISOString()})`
+            )
+          }
+          notBefore = parsed.ms
+        }
         const task = await rpc('task.create', {
           title: args.title,
           ...(args.prompt ? { prompt: args.prompt } : {}),
           ...(args.project_id ? { projectId: args.project_id } : {}),
           ...(args.priority ? { priority: args.priority } : {}),
-          ...(args.depends_on ? { dependsOn: args.depends_on } : {})
+          ...(args.depends_on ? { dependsOn: args.depends_on } : {}),
+          ...(notBefore !== undefined ? { notBefore } : {})
         })
-        return text(`Filed as t${task.seq} (${task.status}).`)
+        const state =
+          task.status === 'scheduled' && task.notBefore
+            ? `scheduled for ${new Date(task.notBefore).toISOString()}`
+            : task.status
+        return text(`Filed as t${task.seq} (${state}).`)
       } catch (err) {
         return failed(err)
       }
@@ -303,22 +328,44 @@ if (TIER === 'controller') {
     'task_update',
     {
       title: 'Change a task',
-      description: 'Retitle, reprioritise, or set an estimate. Does not change status.',
+      description: 'Retitle, reprioritise, set an estimate, or schedule/reschedule (`not_before`). Does not change status directly.',
       inputSchema: {
         id: z.string(),
         title: z.string().optional(),
         priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional(),
-        est_tokens: z.number().optional()
+        est_tokens: z.number().optional(),
+        not_before: z
+          .union([z.string(), z.number(), z.null()])
+          .optional()
+          .describe(
+            'Schedule or reschedule the task (ISO-8601 timestamp, relative delay like "+2h", or Unix epoch ms), ' +
+              'or `null` to clear an existing schedule.'
+          )
       }
     },
     async (args) => {
       try {
+        let notBefore: number | null | undefined
+        if (args.not_before === null) {
+          notBefore = null
+        } else if (args.not_before !== undefined) {
+          const now = Date.now()
+          const parsed = parseScheduleTime(args.not_before, now)
+          if (!parsed.ok) return text(`Not updated: ${parsed.reason}`)
+          if (parsed.ms <= now) {
+            return text(
+              `Not updated: not_before must be in the future (got ${new Date(parsed.ms).toISOString()}; current time is ${new Date(now).toISOString()})`
+            )
+          }
+          notBefore = parsed.ms
+        }
         return text(
           await rpc('task.update', {
             id: args.id,
             ...(args.title ? { title: args.title } : {}),
             ...(args.priority ? { priority: args.priority } : {}),
-            ...(args.est_tokens !== undefined ? { estTokens: args.est_tokens } : {})
+            ...(args.est_tokens !== undefined ? { estTokens: args.est_tokens } : {}),
+            ...(notBefore !== undefined ? { notBefore } : {})
           })
         )
       } catch (err) {

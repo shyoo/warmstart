@@ -3978,3 +3978,112 @@ export function clipAtWord(text: string, max: number): string {
   // ⚠️ A single unbroken token (a path, a URL) has no boundary to fall back to; cut it where it is.
   return `${(space > max / 2 ? room.slice(0, space) : room).trimEnd()}…`
 }
+
+const MAX_RELATIVE_SCHEDULE_MS = 10 * 365 * 86_400_000
+const MIN_EPOCH_MS = 1e11
+
+const RELATIVE_SCHEDULE_RE =
+  /^(?:in\s+|\+)?(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i
+
+const ISO_SCHEDULE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i
+
+const SCHEDULE_FORMAT_HINT =
+  'expected an ISO-8601 timestamp (e.g. "2026-12-27T10:00:00-08:00" or "2026-12-27T18:00:00Z"), ' +
+  'a relative delay (e.g. "+2h", "30m", "+2d"), or Unix epoch milliseconds'
+
+/**
+ * Parse a schedule time (`not_before` / `notBefore`) supplied by an MCP tool, CLI flag, or RPC.
+ *
+ * Accepts Unix epoch milliseconds (`>= 1e11`), relative delays (`+2h`, `30m`, `in 2d`), or
+ * strict ISO-8601 date/time strings. Rejects Unix seconds and rolled-over calendar dates such as
+ * `2026-02-31` rather than silently scheduling at the wrong moment.
+ */
+export function parseScheduleTime(
+  raw: string | number,
+  now = Date.now()
+): { ok: true; ms: number } | { ok: false; reason: string } {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) {
+      return { ok: false, reason: `invalid not_before (${String(raw)}): ${SCHEDULE_FORMAT_HINT}` }
+    }
+    if (raw < MIN_EPOCH_MS) {
+      return {
+        ok: false,
+        reason: `invalid not_before (${raw}): looks too small for Unix epoch milliseconds (did you pass seconds?); ${SCHEDULE_FORMAT_HINT}`
+      }
+    }
+    return { ok: true, ms: Math.trunc(raw) }
+  }
+
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: false, reason: `invalid not_before (empty string): ${SCHEDULE_FORMAT_HINT}` }
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed)
+    if (!Number.isSafeInteger(n) || n < MIN_EPOCH_MS) {
+      return {
+        ok: false,
+        reason: `invalid not_before ("${trimmed}"): looks too small for Unix epoch milliseconds (did you pass seconds?); ${SCHEDULE_FORMAT_HINT}`
+      }
+    }
+    return { ok: true, ms: n }
+  }
+
+  const rel = RELATIVE_SCHEDULE_RE.exec(trimmed)
+  if (rel) {
+    const amount = Number(rel[1])
+    const unit = rel[2]!.toLowerCase()
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { ok: false, reason: `invalid not_before ("${trimmed}"): relative delay must be positive; ${SCHEDULE_FORMAT_HINT}` }
+    }
+    const mult = unit.startsWith('s')
+      ? 1_000
+      : unit.startsWith('m')
+        ? 60_000
+        : unit.startsWith('h')
+          ? 3_600_000
+          : 86_400_000
+    const delta = amount * mult
+    if (!Number.isFinite(delta) || delta > MAX_RELATIVE_SCHEDULE_MS) {
+      return { ok: false, reason: `invalid not_before ("${trimmed}"): relative delay exceeds 10 years; ${SCHEDULE_FORMAT_HINT}` }
+    }
+    return { ok: true, ms: Math.round(now + delta) }
+  }
+
+  const iso = ISO_SCHEDULE_RE.exec(trimmed)
+  if (iso) {
+    const year = Number(iso[1])
+    const month = Number(iso[2])
+    const day = Number(iso[3])
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+      return { ok: false, reason: `invalid not_before ("${trimmed}"): invalid calendar date; ${SCHEDULE_FORMAT_HINT}` }
+    }
+    const check = new Date(Date.UTC(year, month - 1, day))
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return { ok: false, reason: `invalid not_before ("${trimmed}"): invalid calendar date; ${SCHEDULE_FORMAT_HINT}` }
+    }
+    if (iso[4] !== undefined) {
+      const hour = Number(iso[4])
+      const minute = Number(iso[5])
+      const second = iso[6] !== undefined ? Number(iso[6]) : 0
+      if (hour > 23 || minute > 59 || second > 59) {
+        return { ok: false, reason: `invalid not_before ("${trimmed}"): invalid time of day; ${SCHEDULE_FORMAT_HINT}` }
+      }
+    }
+    const normalized = trimmed.replace(' ', 'T')
+    const ms = Date.parse(normalized)
+    if (!Number.isFinite(ms)) {
+      return { ok: false, reason: `invalid not_before ("${trimmed}"): ${SCHEDULE_FORMAT_HINT}` }
+    }
+    return { ok: true, ms }
+  }
+
+  return { ok: false, reason: `invalid not_before ("${trimmed}"): ${SCHEDULE_FORMAT_HINT}` }
+}

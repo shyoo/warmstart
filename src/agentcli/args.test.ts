@@ -310,5 +310,62 @@ describe('help', () => {
     expect(flagsOf(tool('ask_human').config.inputSchema).map((s) => s.flag)).toContain('--option')
     expect(parseArgs(tool('ask_human'), ['q', '--options', 'A'])).toEqual({ ok: true, args: { question: 'q', options: ['A'] } })
     expect(toolHelp(tool('task_create'))).toContain('--args-file')
+    expect(toolHelp(tool('task_create'))).toContain('--not-before <text>')
+  })
+})
+
+describe('scheduled task_create (t1615)', () => {
+  it('parses ISO-8601, relative, and epoch-ms strings via --not-before', () => {
+    for (const value of ['2026-12-27T10:00:00-08:00', '+2h', '1798394400000']) {
+      const parsed = parseArgs(tool('task_create'), ['Remind me', '--not-before', value])
+      expect(parsed).toEqual({
+        ok: true,
+        args: { title: 'Remind me', not_before: value }
+      })
+      expect(validateArgs(tool('task_create'), parsed.ok ? parsed.args : {})).toBeNull()
+    }
+  })
+
+  it('converts not_before to numeric notBefore, rejects invalid values, and formats scheduled reply', async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const scheduledMs = Date.parse('2026-12-27T18:00:00.000Z')
+    const localTools = workerTools({
+      sessionId: 's1',
+      rpc: async (method, params) => {
+        calls.push({ method, params })
+        return {
+          ok: true,
+          seq: 1615,
+          projectName: 'taxreturn4all',
+          status: 'scheduled',
+          notBefore: scheduledMs
+        } as never
+      },
+      held: async () => ({ ok: true } as never)
+    })
+    const createTool = toolNamed(localTools, 'task_create')!
+
+    const bad = await createTool.handler({ title: 'Bad schedule', not_before: '2026-02-31T10:00:00Z' })
+    expect(bad.content[0]?.text).toContain('Not filed:')
+    expect(calls).toHaveLength(0)
+
+    const good = await createTool.handler({ title: 'Post showcase', not_before: '2026-12-27T10:00:00-08:00' })
+    expect(calls).toEqual([
+      {
+        method: 'agent.createTask',
+        params: {
+          sessionId: 's1',
+          title: 'Post showcase',
+          notBefore: scheduledMs
+        }
+      }
+    ])
+    expect(good.content[0]?.text).toBe(
+      'Filed as t1615 in taxreturn4all (scheduled for 2026-12-27T18:00:00.000Z).'
+    )
+
+    const rel = await createTool.handler({ title: 'Soon', not_before: '+2h' })
+    expect(rel.content[0]?.text).toContain('scheduled for')
+    expect((calls.at(-1)?.params as { notBefore: number }).notBefore).toBeGreaterThan(Date.now() + 3_600_000)
   })
 })

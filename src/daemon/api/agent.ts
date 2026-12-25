@@ -32,6 +32,7 @@ import {
   DEBATE_VERDICT_DETAILS,
   DEBATE_VERDICT_LABELS,
   DEBATE_VERDICTS,
+  parseScheduleTime,
   type Priority,
   type Project
 } from '@shared/tasks.js'
@@ -481,6 +482,18 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
         return { ok: false, reason: `priority must be one of P0, P1, P2, P3 (got "${p.priority}")` }
       }
       const filedAt = Date.now()
+      let notBefore: number | undefined
+      if (p.notBefore !== undefined) {
+        const parsed = parseScheduleTime(p.notBefore, filedAt)
+        if (!parsed.ok) return { ok: false, reason: parsed.reason }
+        if (parsed.ms <= filedAt) {
+          return {
+            ok: false,
+            reason: `not_before must be in the future (got ${new Date(parsed.ms).toISOString()}; current time is ${new Date(filedAt).toISOString()})`
+          }
+        }
+        notBefore = parsed.ms
+      }
       try {
         // ⛔ Bounded by construction: createTask narrows the mandate, shares the budget, enforces the
         // depth and fan-out caps and merges near-duplicates. Nothing here has to be trusted.
@@ -496,6 +509,7 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
           parentTaskId: parent.id,
           status: 'paused_user',
           ...(p.priority ? { priority: p.priority } : {}),
+          ...(notBefore !== undefined ? { notBefore } : {}),
           createdBy: {
             kind: 'agent',
             workerId: run.workerId,
@@ -517,6 +531,7 @@ export function apiAgent(_ctx: ApiContext): Pick<Api, AgentMethod> {
           projectId: filed?.projectId ?? targetProjectId,
           projectName: targetProject?.name ?? null,
           ...(filed?.status ? { status: filed.status } : {}),
+          ...(filed?.notBefore ? { notBefore: filed.notBefore } : {}),
           ...(filed?.landingTarget ? { landingTarget: filed.landingTarget } : {})
         }
       } catch (err) {

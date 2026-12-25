@@ -3206,6 +3206,7 @@ export interface RpcMap {
       priority?: Priority
       assigneeHint?: string
       aggregate?: boolean
+      notBefore?: number | string
     }
     result: {
       ok: boolean
@@ -3215,6 +3216,7 @@ export interface RpcMap {
       projectId?: string | null
       projectName?: string | null
       status?: TaskStatus
+      notBefore?: number | null
     }
   }
   'agent.handoff': { params: { sessionId: string; note: string }; result: { ok: true } }
