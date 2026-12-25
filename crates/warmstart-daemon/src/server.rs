@@ -1,0 +1,385 @@
+//! Loopback HTTP/WebSocket daemon server (`axum`).
+//!
+//! Mirrors `src/daemon/server.ts`:
+//! - Bound strictly to loopback (`127.0.0.1`).
+//! - `POST /agent` is checked **before** daemon token auth and never accepts the daemon token.
+//! - `GET /health`, `POST /rpc`, and `GET /events` require constant-time bearer token auth.
+//! - Enforces `MAX_BODY_BYTES` = 16 MB, returning HTTP `413` JSON.
+//! - Sets `access-control-allow-origin: null` on all JSON responses.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::Router;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use warmstart_protocol::RpcRequest;
+
+use crate::performance::now_ms;
+use crate::rpc::{dispatch_rpc, AgentAuthHandler, DenyAllAgentAuth, RpcState};
+use crate::DaemonError;
+
+/// Maximum JSON request body accepted on `/rpc` and `/agent` (16 MB).
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct ServerState {
+    token: Arc<str>,
+    rpc: RpcState,
+    agent_auth: Arc<dyn AgentAuthHandler>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Running loopback HTTP/WebSocket server handle.
+pub struct DaemonServer {
+    pub addr: SocketAddr,
+    pub port: u16,
+    shutdown_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl DaemonServer {
+    /// Build the `axum::Router` without binding (useful for direct tests).
+    pub fn build_router(
+        token: impl Into<Arc<str>>,
+        rpc: RpcState,
+        agent_auth: Option<Arc<dyn AgentAuthHandler>>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Router {
+        let state = ServerState {
+            token: token.into(),
+            rpc,
+            agent_auth: agent_auth.unwrap_or_else(|| Arc::new(DenyAllAgentAuth)),
+            shutdown_rx,
+        };
+        Router::new()
+            // `/agent` MUST be routed and authenticated separately from the daemon token.
+            .route("/agent", any(handle_agent))
+            .route("/health", get(handle_health))
+            .route("/rpc", post(handle_rpc))
+            .route("/events", get(handle_events))
+            .fallback(any(handle_fallback))
+            // Disable axum's 2 MB default limit so our explicit 16 MB check emits 413 JSON.
+            .layer(DefaultBodyLimit::disable())
+            .with_state(state)
+    }
+
+    /// Bind strictly to a loopback address (`127.0.0.1:<port>`) and start serving.
+    pub async fn bind(
+        addr: SocketAddr,
+        token: impl Into<Arc<str>>,
+        rpc: RpcState,
+        agent_auth: Option<Arc<dyn AgentAuthHandler>>,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Result<Self, DaemonError> {
+        if !addr.ip().is_loopback() {
+            return Err(DaemonError::NonLoopbackBind(addr));
+        }
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let port = local_addr.port();
+
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        let router = Self::build_router(token, rpc, agent_auth, shutdown_tx.subscribe());
+
+        let task = tokio::spawn(async move {
+            let shutdown_fut = async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(err) = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_fut)
+                .await
+            {
+                tracing::warn!("orchestratord server exited with error: {err}");
+            }
+        });
+
+        tracing::info!("orchestratord listening on {local_addr}");
+        Ok(Self {
+            addr: local_addr,
+            port,
+            shutdown_tx,
+            task,
+        })
+    }
+
+    /// Trigger graceful shutdown and wait for the HTTP server task to finish.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.task.await;
+    }
+
+    /// Wait until shutdown is requested (e.g. via `daemon.stop`), then drain and return.
+    pub async fn wait_for_shutdown(self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let _ = self.task.await;
+    }
+}
+
+/// Constant-time byte slice equality check (avoids timing side channels on bearer tokens).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ")
+}
+
+fn is_daemon_authorized(headers: &HeaderMap, expected: &str) -> bool {
+    match extract_bearer(headers) {
+        Some(given) => constant_time_eq(given.as_bytes(), expected.as_bytes()),
+        None => false,
+    }
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::new(Body::from(payload));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    // Nothing served here is meant for a browser origin to read.
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("null"),
+    );
+    resp
+}
+
+async fn read_rpc_body(body: Body) -> Result<RpcRequest, Response> {
+    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            let limit_mb = MAX_BODY_BYTES / (1024 * 1024);
+            tracing::warn!("rpc body rejected (> {limit_mb} MB limit)");
+            return Err(json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({ "error": format!("request too large (limit is {limit_mb} MB)") }),
+            ));
+        }
+    };
+    serde_json::from_slice::<RpcRequest>(&bytes).map_err(|_| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "malformed json" }),
+        )
+    })
+}
+
+async fn handle_agent(
+    State(state): State<ServerState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if method != Method::POST {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "id": Value::Null, "ok": false, "error": { "message": "not found" } }),
+        );
+    }
+
+    // Never accept the daemon token on `/agent` — only per-session tokens via `AgentAuthHandler`.
+    let bearer = extract_bearer(&headers);
+    let session_id = bearer
+        .filter(|tok| !constant_time_eq(tok.as_bytes(), state.token.as_bytes()))
+        .and_then(|tok| state.agent_auth.authorize_token(tok));
+
+    let Some(session_id) = session_id else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({
+                "id": Value::Null,
+                "ok": false,
+                "error": {
+                    "message": "warmstart-agent is not authorised here: its token belongs to no live Warmstart session."
+                }
+            }),
+        );
+    };
+
+    let request = match read_rpc_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+
+    match state
+        .agent_auth
+        .handle_agent_rpc(&session_id, &request, &state.rpc)
+    {
+        Ok(result) => json_response(
+            StatusCode::OK,
+            &json!({ "id": request.id, "ok": true, "result": result }),
+        ),
+        Err((code, message)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+            json_response(
+                status,
+                &json!({ "id": request.id, "ok": false, "error": { "message": message } }),
+            )
+        }
+    }
+}
+
+async fn handle_health(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_daemon_authorized(&headers, &state.token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "version": state.rpc.version,
+            "uptimeMs": (now_ms() - state.rpc.started_at).max(0),
+        }),
+    )
+}
+
+async fn handle_rpc(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_daemon_authorized(&headers, &state.token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        );
+    }
+    let request = match read_rpc_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+
+    let method = request.method.clone();
+    let total_guard = state.rpc.timings.begin(&format!("RPC total {method}"));
+    let (code, rpc_resp) = dispatch_rpc(&state.rpc, &request);
+    let failed = !rpc_resp.is_ok();
+
+    let encode_guard = state.rpc.timings.begin(&format!("RPC encode {method}"));
+    let payload = serde_json::to_vec(&rpc_resp).unwrap_or_else(|_| b"{}".to_vec());
+    let bytes = payload.len() as u64;
+    encode_guard.finish(false, Some(bytes));
+    total_guard.finish(failed, Some(bytes));
+
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp = Response::new(Body::from(payload));
+    *resp.status_mut() = status;
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("null"),
+    );
+    resp
+}
+
+async fn handle_events(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !is_daemon_authorized(&headers, &state.token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        );
+    }
+    let rx = state.rpc.events_tx.subscribe();
+    let shutdown_rx = state.shutdown_rx.clone();
+    ws.on_upgrade(move |socket| pump_events(socket, rx, shutdown_rx))
+        .into_response()
+}
+
+async fn pump_events(
+    mut socket: WebSocket,
+    mut events_rx: tokio::sync::broadcast::Receiver<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            msg = events_rx.recv() => {
+                match msg {
+                    Ok(payload) => {
+                        if socket.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_fallback(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_daemon_authorized(&headers, &state.token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        );
+    }
+    json_response(StatusCode::NOT_FOUND, &json!({ "error": "not found" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreu"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+}
