@@ -1,0 +1,660 @@
+{
+  "tagKey": [
+    {
+      "input": "ZDR",
+      "expected": "zdr"
+    },
+    {
+      "input": "  zdr ",
+      "expected": "zdr"
+    },
+    {
+      "input": "Tier:low",
+      "expected": "low"
+    },
+    {
+      "input": "tier:  medium ",
+      "expected": "med"
+    },
+    {
+      "input": "Med",
+      "expected": "med"
+    },
+    {
+      "input": "HIGH",
+      "expected": "high"
+    },
+    {
+      "input": "Tier:Ultra",
+      "expected": "tier:ultra"
+    },
+    {
+      "input": "Long   name",
+      "expected": "long name"
+    }
+  ],
+  "cleanTags": [
+    {
+      "input": [
+        "  ZDR ",
+        "zdr",
+        "Audio",
+        "",
+        "   ",
+        "Long   name",
+        "long name"
+      ],
+      "expected": [
+        "ZDR",
+        "Audio",
+        "Long name"
+      ]
+    },
+    {
+      "input": [
+        "ZDR",
+        7,
+        null,
+        {
+          "a": 1
+        }
+      ],
+      "expected": [
+        "ZDR"
+      ]
+    },
+    {
+      "input": "ZDR",
+      "expected": []
+    },
+    {
+      "input": null,
+      "expected": []
+    }
+  ],
+  "checkTags": [
+    {
+      "input": null,
+      "hasInput": false,
+      "what": "modelTags",
+      "ok": true,
+      "result": []
+    },
+    {
+      "input": null,
+      "hasInput": true,
+      "what": "modelTags",
+      "ok": true,
+      "result": []
+    },
+    {
+      "input": [
+        "a",
+        "A",
+        " "
+      ],
+      "hasInput": true,
+      "what": "modelTags",
+      "ok": true,
+      "result": [
+        "a"
+      ]
+    },
+    {
+      "input": [
+        "xxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "hasInput": true,
+      "what": "tags",
+      "ok": true,
+      "result": [
+        "xxxxxxxxxxxxxxxxxxxxxxxx"
+      ]
+    },
+    {
+      "input": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "hasInput": true,
+      "what": "tags",
+      "ok": false,
+      "error": "tag 'xxxxxxxxxxxxxxxxxxxxxxxx…' in tags is longer than 24 characters"
+    },
+    {
+      "input": "ZDR",
+      "hasInput": true,
+      "what": "modelTags",
+      "ok": false,
+      "error": "modelTags must be a list of tags"
+    },
+    {
+      "input": [
+        1
+      ],
+      "hasInput": true,
+      "what": "modelTags",
+      "ok": false,
+      "error": "modelTags must contain only text"
+    },
+    {
+      "input": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7",
+        "t8",
+        "t9",
+        "t10",
+        "t11",
+        "t12"
+      ],
+      "hasInput": true,
+      "what": "modelTags",
+      "ok": false,
+      "error": "modelTags may name at most 12 tags"
+    }
+  ],
+  "tierTransforms": [
+    {
+      "input": "High",
+      "asTierTag": "High",
+      "tagDisplay": "High",
+      "tierSlug": "tier:high",
+      "tierHeading": "High tier",
+      "isTierTag": true,
+      "tagClass": "high"
+    },
+    {
+      "input": "med",
+      "asTierTag": "Med",
+      "tagDisplay": "Med",
+      "tierSlug": "tier:med",
+      "tierHeading": "Med tier",
+      "isTierTag": true,
+      "tagClass": "med"
+    },
+    {
+      "input": "Low",
+      "asTierTag": "Low",
+      "tagDisplay": "Low",
+      "tierSlug": "tier:low",
+      "tierHeading": "Low tier",
+      "isTierTag": true,
+      "tagClass": "low"
+    },
+    {
+      "input": "Ultra",
+      "asTierTag": "Tier:Ultra",
+      "tagDisplay": "Ultra",
+      "tierSlug": "tier:ultra",
+      "tierHeading": "Ultra tier",
+      "isTierTag": false,
+      "tagClass": null
+    },
+    {
+      "input": "Tier:Ultra",
+      "asTierTag": "Tier:Ultra",
+      "tagDisplay": "Ultra",
+      "tierSlug": "tier:ultra",
+      "tierHeading": "Ultra tier",
+      "isTierTag": true,
+      "tagClass": null
+    },
+    {
+      "input": "tier:  ",
+      "asTierTag": "Tier:tier:",
+      "tagDisplay": "tier:  ",
+      "tierSlug": "tier:tier:",
+      "tierHeading": "tier:   tier",
+      "isTierTag": false,
+      "tagClass": null
+    },
+    {
+      "input": "Audio",
+      "asTierTag": "Tier:Audio",
+      "tagDisplay": "Audio",
+      "tierSlug": "tier:audio",
+      "tierHeading": "Audio tier",
+      "isTierTag": false,
+      "tagClass": null
+    }
+  ],
+  "classTags": [
+    {
+      "cls": "high",
+      "expected": "High"
+    },
+    {
+      "cls": "med",
+      "expected": "Med"
+    },
+    {
+      "cls": "low",
+      "expected": "Low"
+    }
+  ],
+  "withExclusiveTier": [
+    {
+      "input": [
+        "High",
+        "Audio",
+        "Low"
+      ],
+      "expected": [
+        "Audio",
+        "Low"
+      ]
+    },
+    {
+      "input": [
+        "tier:high",
+        "tier:med",
+        "ZDR"
+      ],
+      "expected": [
+        "Med",
+        "ZDR"
+      ]
+    },
+    {
+      "input": [
+        "Tier:Ultra",
+        "High",
+        "Audio"
+      ],
+      "expected": [
+        "High",
+        "Audio"
+      ]
+    },
+    {
+      "input": [],
+      "expected": []
+    }
+  ],
+  "toggleExclusiveTierTag": [
+    {
+      "selected": [
+        "High",
+        "Audio"
+      ],
+      "tag": "Low",
+      "expected": [
+        "Low",
+        "Audio"
+      ]
+    },
+    {
+      "selected": [
+        "High",
+        "Audio"
+      ],
+      "tag": "High",
+      "expected": [
+        "Audio"
+      ]
+    },
+    {
+      "selected": [
+        "High",
+        "Audio"
+      ],
+      "tag": "ZDR",
+      "expected": [
+        "High",
+        "Audio",
+        "ZDR"
+      ]
+    },
+    {
+      "selected": [
+        "High",
+        "Audio",
+        "ZDR"
+      ],
+      "tag": "zdr",
+      "expected": [
+        "High",
+        "Audio"
+      ]
+    }
+  ],
+  "matching": [
+    {
+      "have": [
+        "Med"
+      ],
+      "need": [
+        "High",
+        "Med"
+      ],
+      "matches": true,
+      "missing": [],
+      "same": false,
+      "label": "High | Med"
+    },
+    {
+      "have": [
+        "High"
+      ],
+      "need": [
+        "High",
+        "Med"
+      ],
+      "matches": true,
+      "missing": [],
+      "same": false,
+      "label": "High | Med"
+    },
+    {
+      "have": [
+        "Low"
+      ],
+      "need": [
+        "High",
+        "Med"
+      ],
+      "matches": false,
+      "missing": [
+        "High",
+        "Med"
+      ],
+      "same": false,
+      "label": "High | Med"
+    },
+    {
+      "have": [
+        "Med",
+        "Audio"
+      ],
+      "need": [
+        "High",
+        "Med",
+        "Audio"
+      ],
+      "matches": true,
+      "missing": [],
+      "same": false,
+      "label": "(High | Med) + Audio"
+    },
+    {
+      "have": [
+        "Med"
+      ],
+      "need": [
+        "High",
+        "Med",
+        "Audio"
+      ],
+      "matches": false,
+      "missing": [
+        "Audio"
+      ],
+      "same": false,
+      "label": "(High | Med) + Audio"
+    },
+    {
+      "have": [
+        "ZDR",
+        "Audio",
+        "High"
+      ],
+      "need": [
+        "audio",
+        "ZDR"
+      ],
+      "matches": true,
+      "missing": [],
+      "same": false,
+      "label": "audio + ZDR"
+    },
+    {
+      "have": [
+        "ZDR"
+      ],
+      "need": [
+        "zdr",
+        "Audio"
+      ],
+      "matches": false,
+      "missing": [
+        "Audio"
+      ],
+      "same": false,
+      "label": "zdr + Audio"
+    },
+    {
+      "have": [
+        "Tier:Ultra",
+        "Audio"
+      ],
+      "need": [
+        "High",
+        "Tier:Ultra",
+        "Audio"
+      ],
+      "matches": true,
+      "missing": [],
+      "same": false,
+      "label": "(High | Ultra) + Audio"
+    },
+    {
+      "have": [],
+      "need": [],
+      "matches": true,
+      "missing": [],
+      "same": true,
+      "label": ""
+    },
+    {
+      "have": null,
+      "need": null,
+      "matches": true,
+      "missing": [],
+      "same": true,
+      "label": ""
+    },
+    {
+      "have": [],
+      "need": [
+        "Low"
+      ],
+      "matches": false,
+      "missing": [
+        "Low"
+      ],
+      "same": false,
+      "label": "Low"
+    },
+    {
+      "have": null,
+      "need": [
+        "Low"
+      ],
+      "matches": false,
+      "missing": [
+        "Low"
+      ],
+      "same": false,
+      "label": "Low"
+    }
+  ],
+  "inferredTags": [
+    {
+      "model": "claude-opus-5-5",
+      "expected": [
+        "High"
+      ]
+    },
+    {
+      "model": "claude-haiku-4-5",
+      "expected": [
+        "Low"
+      ]
+    },
+    {
+      "model": "something-unknown",
+      "expected": [
+        "Med"
+      ]
+    },
+    {
+      "model": null,
+      "expected": [
+        "Med"
+      ]
+    }
+  ],
+  "fleetTags": {
+    "workers": [
+      {
+        "modelRoutes": [
+          {
+            "tags": [
+              "ZDR",
+              "High"
+            ]
+          },
+          {
+            "tags": [
+              "audio"
+            ]
+          }
+        ]
+      },
+      {
+        "modelRoutes": [
+          {
+            "tags": [
+              "Audio",
+              "XHigh"
+            ]
+          }
+        ]
+      },
+      null,
+      {
+        "modelRoutes": null
+      }
+    ],
+    "expected": [
+      "High",
+      "Med",
+      "Low",
+      "ZDR",
+      "audio",
+      "XHigh"
+    ]
+  },
+  "tagsFromLegacyClass": [
+    {
+      "modelClass": "low",
+      "ok": true,
+      "tags": [
+        "Low"
+      ]
+    },
+    {
+      "modelClass": "med",
+      "ok": true,
+      "tags": [
+        "Med"
+      ]
+    },
+    {
+      "modelClass": "high",
+      "ok": true,
+      "tags": [
+        "High"
+      ]
+    },
+    {
+      "modelClass": null,
+      "ok": true,
+      "tags": []
+    },
+    {
+      "modelClass": "",
+      "ok": true,
+      "tags": []
+    },
+    {
+      "modelClass": "ultra",
+      "ok": false,
+      "error": "invalid modelClass 'ultra'"
+    }
+  ],
+  "upgradeLegacyClass": [
+    {
+      "value": {
+        "model": "x",
+        "modelClass": "high"
+      },
+      "classKey": "modelClass",
+      "tagsKey": "modelTags",
+      "expected": {
+        "model": "x",
+        "modelTags": [
+          "High"
+        ]
+      }
+    },
+    {
+      "value": {
+        "modelClass": "high",
+        "modelTags": [
+          "ZDR"
+        ]
+      },
+      "classKey": "modelClass",
+      "tagsKey": "modelTags",
+      "expected": {
+        "modelTags": [
+          "ZDR"
+        ]
+      }
+    },
+    {
+      "value": {
+        "modelClass": "ultra"
+      },
+      "classKey": "modelClass",
+      "tagsKey": "modelTags",
+      "expected": {}
+    },
+    {
+      "value": {
+        "modelClass": null
+      },
+      "classKey": "modelClass",
+      "tagsKey": "modelTags",
+      "expected": {}
+    },
+    {
+      "value": {
+        "reassignModelClass": "low"
+      },
+      "classKey": "reassignModelClass",
+      "tagsKey": "reassignModelTags",
+      "expected": {
+        "reassignModelTags": [
+          "Low"
+        ]
+      }
+    },
+    {
+      "value": {
+        "model": "x"
+      },
+      "classKey": "modelClass",
+      "tagsKey": "modelTags",
+      "expected": {
+        "model": "x"
+      }
+    }
+  ]
+}

@@ -1,0 +1,514 @@
+{
+  "now": 1798225200000,
+  "windowDurationMs": [
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "durationMs": 21600000
+      },
+      "expected": 21600000
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "durationMs": 0
+      },
+      "expected": 18000000
+    },
+    {
+      "window": {
+        "id": "session",
+        "label": "Claude 5h"
+      },
+      "expected": 18000000
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Muse 5h"
+      },
+      "expected": 18000000
+    },
+    {
+      "window": {
+        "id": "5h:gemini",
+        "label": "Gemini 5h"
+      },
+      "expected": 18000000
+    },
+    {
+      "window": {
+        "id": "weekly_all",
+        "label": "Claude 7d"
+      },
+      "expected": 604800000
+    },
+    {
+      "window": {
+        "id": "weekly:claude-gpt",
+        "label": "Claude/GPT 7d"
+      },
+      "expected": 604800000
+    },
+    {
+      "window": {
+        "id": "weekly",
+        "label": "Weekly limit"
+      },
+      "expected": 604800000
+    },
+    {
+      "window": {
+        "id": "7d",
+        "label": "GPT 7d"
+      },
+      "expected": 604800000
+    },
+    {
+      "window": {
+        "id": "30d",
+        "label": "30d"
+      },
+      "expected": 2592000000
+    },
+    {
+      "window": {
+        "id": "12h",
+        "label": "12h"
+      },
+      "expected": 43200000
+    },
+    {
+      "window": {
+        "id": "0d",
+        "label": "Zero days"
+      },
+      "expected": null
+    },
+    {
+      "window": {
+        "id": "context",
+        "label": "Context · 1M"
+      },
+      "expected": null
+    }
+  ],
+  "windowPace": [
+    {
+      "window": {
+        "id": "weekly:gemini",
+        "label": "Gemini 7d",
+        "percent": 20,
+        "resetsAt": 1798322400000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 604800000,
+        "elapsedPct": 83.92857142857143,
+        "usedPct": 20,
+        "deltaPct": 63.92857142857143,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Gemini 7d\n20% used · 84% elapsed (+64% spare)"
+    },
+    {
+      "window": {
+        "id": "weekly:claude-gpt",
+        "label": "Claude/GPT 7d",
+        "percent": 49,
+        "resetsAt": 1798704000000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 604800000,
+        "elapsedPct": 20.833333333333336,
+        "usedPct": 49,
+        "deltaPct": -28.166666666666664,
+        "status": "very_hot"
+      },
+      "expectedUrgency": "danger",
+      "expectedTooltip": "Claude/GPT 7d\n49% used · 21% elapsed (−28% very hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "percent": 20,
+        "resetsAt": 1798234080000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50.66666666666666,
+        "usedPct": 20,
+        "deltaPct": 30.666666666666657,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 5h\n20% used · 51% elapsed (+31% spare)"
+    },
+    {
+      "window": {
+        "id": "7d",
+        "label": "GPT 7d",
+        "percent": 24,
+        "resetsAt": 1798743600000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 604800000,
+        "elapsedPct": 14.28571428571429,
+        "usedPct": 24,
+        "deltaPct": -9.71428571428571,
+        "status": "hot"
+      },
+      "expectedUrgency": "warn",
+      "expectedTooltip": "GPT 7d\n24% used · 14% elapsed (−10% hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "percent": 52,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 52,
+        "deltaPct": -2,
+        "status": "on_pace"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 5h\n52% used · 50% elapsed (−2% on pace)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Spare boundary +5",
+        "percent": 45,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 45,
+        "deltaPct": 5,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Spare boundary +5\n45% used · 50% elapsed (+5% spare)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Hot boundary -5",
+        "percent": 55,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 55,
+        "deltaPct": -5,
+        "status": "hot"
+      },
+      "expectedUrgency": "warn",
+      "expectedTooltip": "Hot boundary -5\n55% used · 50% elapsed (−5% hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Very hot boundary -20",
+        "percent": 70,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 70,
+        "deltaPct": -20,
+        "status": "very_hot"
+      },
+      "expectedUrgency": "danger",
+      "expectedTooltip": "Very hot boundary -20\n70% used · 50% elapsed (−20% very hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Skew ok",
+        "percent": 10,
+        "resetsAt": 1798243500000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 0,
+        "usedPct": 10,
+        "deltaPct": -10,
+        "status": "hot"
+      },
+      "expectedUrgency": "warn",
+      "expectedTooltip": "Skew ok\n10% used · 0% elapsed (−10% hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Skew exceeded",
+        "percent": 10,
+        "resetsAt": 1798243500001
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Skew exceeded"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Over 100",
+        "percent": 110,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 100,
+        "deltaPct": -50,
+        "status": "very_hot"
+      },
+      "expectedUrgency": "danger",
+      "expectedTooltip": "Over 100\n100% used · 50% elapsed (−50% very hot)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "Below 0",
+        "percent": -5,
+        "resetsAt": 1798234200000
+      },
+      "now": 1798225200000,
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 50,
+        "usedPct": 0,
+        "deltaPct": 50,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Below 0\n0% used · 50% elapsed (+50% spare)"
+    },
+    {
+      "window": {
+        "id": "5h:claude-gpt",
+        "label": "Claude/GPT 5h",
+        "percent": 0,
+        "resetsAt": null
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Claude/GPT 5h"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "percent": 50,
+        "resetsAt": 1798225200000
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 5h"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "percent": 50,
+        "resetsAt": 1798225199000
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 5h"
+    },
+    {
+      "window": {
+        "id": "context",
+        "label": "Context · 1M",
+        "percent": 30,
+        "resetsAt": 1798228800000
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "ok",
+      "expectedTooltip": "Context · 1M"
+    },
+    {
+      "window": {
+        "id": "5h:claude-gpt",
+        "label": "Claude/GPT 5h",
+        "percent": 100,
+        "resetsAt": 1798570800000
+      },
+      "now": 1798225200000,
+      "expectedPace": null,
+      "expectedUrgency": "danger",
+      "expectedTooltip": "Claude/GPT 5h"
+    }
+  ],
+  "urgencyFallback": [
+    {
+      "percentUsed": 40,
+      "expected": "ok"
+    },
+    {
+      "percentUsed": 70,
+      "expected": "warn"
+    },
+    {
+      "percentUsed": 75,
+      "expected": "warn"
+    },
+    {
+      "percentUsed": 90,
+      "expected": "danger"
+    },
+    {
+      "percentUsed": 95,
+      "expected": "danger"
+    }
+  ],
+  "poolPace": [
+    {
+      "name": "unmeasurable_no_reset",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "5h",
+          "percent": 20,
+          "resetsAt": null
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": 0,
+        "measurable": false,
+        "basis": "no trusted quota window with a known reset duration — unknown scores 0, never a guess"
+      }
+    },
+    {
+      "name": "single_long_spare",
+      "windows": [
+        {
+          "id": "weekly",
+          "label": "Claude 7d",
+          "percent": 20,
+          "resetsAt": 1798346160000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": 0.6,
+        "measurable": true,
+        "basis": "Claude 7d 20% used vs 80% elapsed (+60% spare) → +0.60"
+      }
+    },
+    {
+      "name": "single_short_hot",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 60,
+          "resetsAt": 1798234200000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": -0.1,
+        "measurable": true,
+        "basis": "GPT 5h 60% used vs 50% elapsed (−10% hot) → −0.10"
+      }
+    },
+    {
+      "name": "blended_long_and_short",
+      "windows": [
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 16,
+          "resetsAt": 1798346160000
+        },
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 0,
+          "resetsAt": 1798243020000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": 0.41950000000000004,
+        "measurable": true,
+        "basis": "GPT 7d 16% used vs 80% elapsed (+64% spare); GPT 5h 0% used vs 1% elapsed (+1% on pace) (65% long / 35% short) → +0.42"
+      }
+    },
+    {
+      "name": "tightest_within_tier",
+      "windows": [
+        {
+          "id": "weekly_all",
+          "label": "Claude 7d",
+          "percent": 20,
+          "resetsAt": 1798527600000
+        },
+        {
+          "id": "weekly_opus",
+          "label": "Claude 7d Opus",
+          "percent": 60,
+          "resetsAt": 1798527600000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": -0.1,
+        "measurable": true,
+        "basis": "Claude 7d Opus 60% used vs 50% elapsed (−10% hot) → −0.10"
+      }
+    },
+    {
+      "name": "ignores_unmeasurable_uses_measurable",
+      "windows": [
+        {
+          "id": "context",
+          "label": "Context",
+          "percent": 90,
+          "resetsAt": 1798228800000
+        },
+        {
+          "id": "5h",
+          "label": "5h",
+          "percent": 10,
+          "resetsAt": 1798234200000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "value": 0.4,
+        "measurable": true,
+        "basis": "5h 10% used vs 50% elapsed (+40% spare) → +0.40"
+      }
+    }
+  ]
+}

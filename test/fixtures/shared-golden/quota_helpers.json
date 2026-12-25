@@ -1,0 +1,949 @@
+{
+  "now": 1798225200000,
+  "windowHighWater": [
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h"
+      },
+      "expected": 92
+    },
+    {
+      "window": {
+        "id": "session",
+        "label": "Claude 5h"
+      },
+      "expected": 92
+    },
+    {
+      "window": {
+        "id": "7d",
+        "label": "GPT 7d"
+      },
+      "expected": 97
+    },
+    {
+      "window": {
+        "id": "weekly",
+        "label": "Weekly limit"
+      },
+      "expected": 97
+    },
+    {
+      "window": {
+        "id": "weekly:claude-gpt",
+        "label": "Claude/GPT 7d"
+      },
+      "expected": 97
+    },
+    {
+      "window": {
+        "id": "custom",
+        "label": "My 7d pool"
+      },
+      "expected": 97
+    },
+    {
+      "window": null,
+      "expected": 92
+    }
+  ],
+  "windowExhausted": [
+    {
+      "percent": 0,
+      "expected": false
+    },
+    {
+      "percent": 92,
+      "expected": false
+    },
+    {
+      "percent": 99.9,
+      "expected": false
+    },
+    {
+      "percent": 100,
+      "expected": true
+    },
+    {
+      "percent": 105,
+      "expected": true
+    }
+  ],
+  "windowExpired": [
+    {
+      "window": {
+        "id": "5h",
+        "label": "5h",
+        "percent": 50,
+        "resetsAt": null
+      },
+      "now": 1798225200000,
+      "expected": false
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "5h",
+        "percent": 50,
+        "resetsAt": 1798225200000
+      },
+      "now": 1798225200000,
+      "expected": true
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "5h",
+        "percent": 50,
+        "resetsAt": 1798225199999
+      },
+      "now": 1798225200000,
+      "expected": true
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "5h",
+        "percent": 50,
+        "resetsAt": 1798225200001
+      },
+      "now": 1798225200000,
+      "expected": false
+    }
+  ],
+  "poolVerdict": [
+    {
+      "name": "empty",
+      "windows": [],
+      "now": 1798225200000,
+      "expected": {
+        "active": [],
+        "turnedOver": false,
+        "blocking": null
+      }
+    },
+    {
+      "name": "5h_below_92",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 91.9,
+          "resetsAt": 1798228800000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 91.9,
+            "resetsAt": 1798228800000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": null
+      }
+    },
+    {
+      "name": "5h_at_92",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 92,
+          "resetsAt": 1798228800000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 92,
+            "resetsAt": 1798228800000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": {
+          "window": {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 92,
+            "resetsAt": 1798228800000
+          },
+          "threshold": 92,
+          "deficit": 0,
+          "exhausted": false
+        }
+      }
+    },
+    {
+      "name": "7d_below_97",
+      "windows": [
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 95,
+          "resetsAt": 1798311600000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 95,
+            "resetsAt": 1798311600000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": null
+      }
+    },
+    {
+      "name": "7d_at_98",
+      "windows": [
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 98,
+          "resetsAt": 1798311600000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 98,
+            "resetsAt": 1798311600000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": {
+          "window": {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 98,
+            "resetsAt": 1798311600000
+          },
+          "threshold": 97,
+          "deficit": 1,
+          "exhausted": false
+        }
+      }
+    },
+    {
+      "name": "expired_dropped_turned_over",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 100,
+          "resetsAt": 1798225199000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [],
+        "turnedOver": true,
+        "blocking": null
+      }
+    },
+    {
+      "name": "null_resets_kept",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 100,
+          "resetsAt": null
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 100,
+            "resetsAt": null
+          }
+        ],
+        "turnedOver": false,
+        "blocking": {
+          "window": {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 100,
+            "resetsAt": null
+          },
+          "threshold": 92,
+          "deficit": 8,
+          "exhausted": true
+        }
+      }
+    },
+    {
+      "name": "worst_deficit_wins",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 93,
+          "resetsAt": 1798228800000
+        },
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 99,
+          "resetsAt": 1798311600000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 93,
+            "resetsAt": 1798228800000
+          },
+          {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 99,
+            "resetsAt": 1798311600000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": {
+          "window": {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 99,
+            "resetsAt": 1798311600000
+          },
+          "threshold": 97,
+          "deficit": 2,
+          "exhausted": false
+        }
+      }
+    },
+    {
+      "name": "exhausted_beats_higher_deficit",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 96,
+          "resetsAt": 1798228800000
+        },
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 100,
+          "resetsAt": 1798311600000
+        }
+      ],
+      "now": 1798225200000,
+      "expected": {
+        "active": [
+          {
+            "id": "5h",
+            "label": "GPT 5h",
+            "percent": 96,
+            "resetsAt": 1798228800000
+          },
+          {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 100,
+            "resetsAt": 1798311600000
+          }
+        ],
+        "turnedOver": false,
+        "blocking": {
+          "window": {
+            "id": "7d",
+            "label": "GPT 7d",
+            "percent": 100,
+            "resetsAt": 1798311600000
+          },
+          "threshold": 97,
+          "deficit": 3,
+          "exhausted": true
+        }
+      }
+    }
+  ],
+  "quotaFreshness": [
+    {
+      "name": "null",
+      "quota": null,
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 0,
+        "stale": true
+      }
+    },
+    {
+      "name": "fresh",
+      "quota": {
+        "sampledAt": 1798225140000,
+        "windows": [
+          {}
+        ]
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 60000,
+        "stale": false
+      }
+    },
+    {
+      "name": "exact_boundary",
+      "quota": {
+        "sampledAt": 1798224300000,
+        "windows": [
+          {}
+        ]
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 900000,
+        "stale": false
+      }
+    },
+    {
+      "name": "past_boundary",
+      "quota": {
+        "sampledAt": 1798224299999,
+        "windows": [
+          {}
+        ]
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 900001,
+        "stale": true
+      }
+    },
+    {
+      "name": "empty_windows",
+      "quota": {
+        "sampledAt": 1798225199000,
+        "windows": [],
+        "stale": false
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 1000,
+        "stale": true
+      }
+    },
+    {
+      "name": "pre_flagged_stale",
+      "quota": {
+        "sampledAt": 1798225199000,
+        "windows": [
+          {}
+        ],
+        "stale": true
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 1000,
+        "stale": true
+      }
+    },
+    {
+      "name": "future_sampled_at",
+      "quota": {
+        "sampledAt": 1798225205000,
+        "windows": [
+          {}
+        ]
+      },
+      "now": 1798225200000,
+      "expected": {
+        "ageMs": 0,
+        "stale": false
+      }
+    }
+  ],
+  "poolSelection": [
+    {
+      "pool": null,
+      "windows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ],
+      "expectedSessionWindow": {
+        "id": "5h",
+        "label": "Busy 5h",
+        "percent": 96,
+        "resetsAt": null,
+        "group": "claude-and-gpt"
+      },
+      "expectedPoolWindows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ]
+    },
+    {
+      "pool": "gemini",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ],
+      "expectedSessionWindow": {
+        "id": "5h:gemini",
+        "label": "Gemini 5h",
+        "percent": 4,
+        "resetsAt": null,
+        "group": "gemini"
+      },
+      "expectedPoolWindows": [
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ]
+    },
+    {
+      "pool": "claude",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ],
+      "expectedSessionWindow": {
+        "id": "5h",
+        "label": "Busy 5h",
+        "percent": 96,
+        "resetsAt": null,
+        "group": "claude-and-gpt"
+      },
+      "expectedPoolWindows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        }
+      ]
+    },
+    {
+      "pool": "mistral",
+      "windows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ],
+      "expectedSessionWindow": {
+        "id": "5h",
+        "label": "Busy 5h",
+        "percent": 96,
+        "resetsAt": null,
+        "group": "claude-and-gpt"
+      },
+      "expectedPoolWindows": [
+        {
+          "id": "5h",
+          "label": "Busy 5h",
+          "percent": 96,
+          "resetsAt": null,
+          "group": "claude-and-gpt"
+        },
+        {
+          "id": "5h:gemini",
+          "label": "Gemini 5h",
+          "percent": 4,
+          "resetsAt": null,
+          "group": "gemini"
+        },
+        {
+          "id": "weekly:gemini",
+          "label": "Gemini 7d",
+          "percent": 12,
+          "resetsAt": null,
+          "group": "gemini"
+        }
+      ]
+    }
+  ],
+  "isWorkerSubscriptionExpired": [
+    {
+      "worker": {
+        "identity": {
+          "subscriptionExpired": true
+        }
+      },
+      "expected": true
+    },
+    {
+      "worker": {
+        "health": {
+          "subscriptionExpired": true,
+          "reason": ""
+        }
+      },
+      "expected": true
+    },
+    {
+      "worker": {
+        "identity": {
+          "subscriptionType": "expired"
+        }
+      },
+      "expected": true
+    },
+    {
+      "worker": {
+        "health": {
+          "reason": "Disabled Claude subscription access for user"
+        }
+      },
+      "expected": true
+    },
+    {
+      "worker": {
+        "health": {
+          "reason": "Your subscription has expired"
+        }
+      },
+      "expected": true
+    },
+    {
+      "worker": {
+        "identity": {
+          "subscriptionExpired": false,
+          "subscriptionType": "pro"
+        },
+        "health": {
+          "reason": "ok"
+        }
+      },
+      "expected": false
+    }
+  ],
+  "resolveModelChoice": [
+    {
+      "name": "multi_pool_picks_headroom",
+      "constraints": null,
+      "worker": {
+        "id": "w-agy",
+        "defaultModel": "gemini-3.7-flash-high",
+        "defaultEffort": "medium",
+        "defaultModels": {
+          "gemini": "gemini-3.7-flash-high",
+          "claude": "claude-sonnet-4-6"
+        }
+      },
+      "selectableEffort": true,
+      "quota": {
+        "workerId": "w-agy",
+        "sampledAt": 1798225200000,
+        "source": "cli",
+        "windows": [
+          {
+            "id": "5h:gemini",
+            "label": "Gemini 5h",
+            "percent": 80,
+            "resetsAt": null,
+            "group": "gemini"
+          },
+          {
+            "id": "5h:claude",
+            "label": "Claude 5h",
+            "percent": 15,
+            "resetsAt": null,
+            "group": "claude-and-gpt"
+          }
+        ]
+      },
+      "expected": {
+        "model": "claude-sonnet-4-6",
+        "modelSource": "worker",
+        "effort": "medium",
+        "effortSource": "worker"
+      }
+    },
+    {
+      "name": "plan_unoffered_falls_back_to_cli",
+      "constraints": null,
+      "worker": {
+        "label": "CodexFirst",
+        "identity": {
+          "subscriptionType": "Free",
+          "availableModels": [
+            "gpt-6-luna",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna"
+          ]
+        },
+        "defaultModel": "gpt-6-sol",
+        "defaultEffort": "medium",
+        "modelRoutes": [
+          {
+            "model": "gpt-6-sol",
+            "effort": "high",
+            "tags": [
+              "High"
+            ],
+            "auto": true
+          },
+          {
+            "model": "gpt-6-sol",
+            "effort": "medium",
+            "tags": [
+              "Med"
+            ],
+            "auto": true
+          },
+          {
+            "model": "gpt-5.6-terra",
+            "effort": "medium",
+            "tags": [
+              "Low"
+            ],
+            "auto": true
+          }
+        ]
+      },
+      "selectableEffort": true,
+      "quota": null,
+      "expected": {
+        "model": null,
+        "modelSource": "cli",
+        "effort": "medium",
+        "effortSource": "worker"
+      }
+    },
+    {
+      "name": "tags_bind_effort",
+      "constraints": {
+        "modelTags": [
+          "Med"
+        ],
+        "effort": "high"
+      },
+      "worker": {
+        "label": "ClaudeFirst",
+        "defaultModel": "claude-opus-5-5",
+        "defaultEffort": "medium",
+        "modelRoutes": [
+          {
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "tags": [
+              "High"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "tags": [
+              "Med",
+              "Audio"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "tags": [
+              "High",
+              "Audio"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-haiku-4-5",
+            "effort": null,
+            "tags": [
+              "Low"
+            ],
+            "auto": false
+          }
+        ]
+      },
+      "selectableEffort": true,
+      "quota": null,
+      "expected": {
+        "model": "claude-opus-5-5",
+        "modelSource": "worker",
+        "effort": "medium",
+        "effortSource": "worker"
+      }
+    },
+    {
+      "name": "non_selectable_effort_drops_effort",
+      "constraints": {
+        "model": "gemini-4-hydrogen",
+        "effort": "high"
+      },
+      "worker": {
+        "label": "ClaudeFirst",
+        "defaultModel": "claude-opus-5-5",
+        "defaultEffort": "medium",
+        "modelRoutes": [
+          {
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "tags": [
+              "High"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "tags": [
+              "Med",
+              "Audio"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "tags": [
+              "High",
+              "Audio"
+            ],
+            "auto": true
+          },
+          {
+            "model": "claude-haiku-4-5",
+            "effort": null,
+            "tags": [
+              "Low"
+            ],
+            "auto": false
+          }
+        ]
+      },
+      "selectableEffort": false,
+      "quota": null,
+      "expected": {
+        "model": "gemini-4-hydrogen",
+        "modelSource": "task",
+        "effort": null,
+        "effortSource": "cli"
+      }
+    }
+  ]
+}
