@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub mod auto_land;
+pub mod helpers;
 pub mod prompt_dispatch;
+pub mod quota_poller;
+pub mod transcript_tailer;
 pub mod turn_handler;
 pub mod watchdogs;
 
