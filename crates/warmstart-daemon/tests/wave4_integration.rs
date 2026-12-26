@@ -879,7 +879,7 @@ async fn l2_rpc_surface_covers_projects_tasks_workers_sessions_workflow_split_an
         port,
         &dtok,
         "remote.setBind",
-        Some(json!({ "bind": "lan", "port": 39123 })),
+        Some(json!({ "bind": "loopback", "port": 0 })),
     )
     .await;
     let st1 = rpc_ok(

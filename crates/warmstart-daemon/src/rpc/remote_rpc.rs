@@ -1,281 +1,486 @@
-//! Isolated remote-access RPC helper module (`remote.*`).
-//!
-//! Backed by the existing `remote_config`, `remote_projects`, and `remote_devices` tables in
-//! `warmstart-db` and typed against `warmstart_remote::RemoteStatus` so Wave 5 can attach the
-//! dedicated remote HTTP/PWA listener without changing the daemon RPC surface.
+//! Daemon-owned lifecycle for the remote HTTP gateway and its local administration RPCs.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{from_fn, Next};
+use axum::response::IntoResponse;
+use axum::Router;
 use serde_json::{json, Value};
-use uuid::Uuid;
-use warmstart_remote::RemoteStatus;
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use warmstart_db::Db;
+use warmstart_protocol::{RpcId, RpcRequest, RpcResponse};
+use warmstart_remote::config::{
+    self, RemoteBind, RemoteConfig, RemoteListenerInfo, TailscaleStatus,
+};
+use warmstart_remote::devices::RemoteDeviceKind;
+use warmstart_remote::server::{
+    build_router, RemoteServerConfig, RemoteServerState, RpcDispatcher,
+};
+use warmstart_remote::state::RemoteStateManager;
 
-use super::{err_str, opt_bool, opt_str, opt_u64, req_str, RpcState};
+use super::{dispatch_rpc, err_str, opt_bool, opt_str, req_str, rpc_handler, RpcState};
 use crate::performance::now_ms;
 
-#[derive(Debug, Default)]
 pub struct RemoteRpcState {
-    pairing_codes: Mutex<HashMap<String, String>>,
-    listening: Mutex<bool>,
+    manager: Arc<RemoteStateManager>,
+    router: OnceLock<Router>,
+    listener: Mutex<Option<RemoteListener>>,
+}
+
+struct RemoteListener {
+    requested: SocketAddr,
+    bound: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
 }
 
 impl RemoteRpcState {
-    pub fn snapshot(&self, enabled: bool) -> RemoteStatus {
-        let running = self.listening.lock().map(|g| *g).unwrap_or(false);
-        RemoteStatus {
-            enabled,
-            desktops_enabled: false,
-            bind: warmstart_remote::config::RemoteBind::Lan,
-            port: 8787,
-            listening: running,
-            secure: false,
-            urls: Vec::new(),
-            tailscale: None,
-            projects: Vec::new(),
-            devices: Vec::new(),
+    pub fn new(db: Arc<Db>) -> Self {
+        Self {
+            manager: Arc::new(RemoteStateManager::new(db)),
+            router: OnceLock::new(),
+            listener: Mutex::new(None),
         }
+    }
+
+    pub(crate) async fn start(&self, state: &Arc<RpcState>) -> Result<(), String> {
+        // Keep the router (and its pairing rate limiter) across listener rebinds.
+        self.router.get_or_init(|| {
+            build_router(Arc::new(RemoteServerState::new(
+                Arc::clone(&self.manager),
+                Arc::new(DaemonDispatcher(Arc::downgrade(state))),
+                RemoteServerConfig {
+                    mobile_dir: mobile_dir(&state.data_dir),
+                    app_version: state.version.clone(),
+                    // This socket serves HTTP. Desktop admission requires actual TLS.
+                    encrypted: false,
+                },
+            )))
+        });
+        let mut listener = self.listener.lock().await;
+        self.refresh(state, &mut listener, false).await
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let mut listener = self.listener.lock().await;
+        self.stop_listener(&mut listener).await;
+    }
+
+    async fn stop_listener(&self, listener: &mut Option<RemoteListener>) {
+        self.manager
+            .set_listener_info(RemoteListenerInfo::default());
+        if let Some(live) = listener.as_mut() {
+            live.stop.send_replace(true);
+            let _ = (&mut live.task).await;
+            *listener = None;
+        }
+    }
+
+    fn config(&self) -> Result<RemoteConfig, String> {
+        let mut cfg = self.manager.config().map_err(err_str)?;
+        // The shared config reserves zero for invalid user-facing ports. The daemon also
+        // accepts it as an explicit request for an OS-assigned port and reports the live port.
+        let (bind, port) = self
+            .manager
+            .db()
+            .read(|conn| {
+                let value = |key| {
+                    let mut stmt = conn.prepare("select value from remote_config where key = ?")?;
+                    let mut rows = stmt.query((key,))?;
+                    rows.next()?.map(|row| row.get::<_, String>(0)).transpose()
+                };
+                Ok((value("bind")?, value("port")?))
+            })
+            .map_err(err_str)?;
+        // Earlier Rust builds wrote bind modes as bare strings.
+        if let Some(bind) = bind.and_then(|raw| RemoteBind::parse(&raw).ok()) {
+            cfg.bind = bind;
+        }
+        if port
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<u16>(raw).ok())
+            == Some(0)
+        {
+            cfg.port = 0;
+        }
+        Ok(cfg)
+    }
+
+    fn status(&self, listener: &Option<RemoteListener>) -> Result<Value, String> {
+        let cfg = self.config()?;
+        let mut status = self.manager.status().map_err(err_str)?;
+        status.bind = cfg.bind;
+        status.port = cfg.port;
+        if let Some(live) = listener.as_ref().filter(|live| !live.task.is_finished()) {
+            status.port = live.bound.port();
+        } else {
+            status.listening = false;
+            status.secure = false;
+            status.urls.clear();
+        }
+        let mut result = serde_json::to_value(&status).map_err(err_str)?;
+        result["running"] = json!(status.listening);
+        Ok(result)
+    }
+
+    async fn refresh(
+        &self,
+        state: &RpcState,
+        listener: &mut Option<RemoteListener>,
+        recheck: bool,
+    ) -> Result<(), String> {
+        let cfg = self.config()?;
+        let enabled = config::remote_listening(&cfg) && !*state.shutdown_tx.borrow();
+        let (tail_ip, tailscale) = if (enabled || recheck) && cfg.bind.allows_tls() {
+            probe_tailscale().await
+        } else {
+            (None, None)
+        };
+
+        let ip = match cfg.bind {
+            RemoteBind::Loopback => Some(Ipv4Addr::LOCALHOST),
+            RemoteBind::Lan | RemoteBind::Both => Some(Ipv4Addr::UNSPECIFIED),
+            RemoteBind::Tailscale => tail_ip,
+        };
+        let mut info = RemoteListenerInfo {
+            tailscale,
+            ..Default::default()
+        };
+        if !enabled || *state.shutdown_tx.borrow() || ip.is_none() {
+            self.stop_listener(listener).await;
+            self.manager.set_listener_info(info);
+            return Ok(());
+        }
+        let requested = SocketAddr::from((ip.expect("bind address available"), cfg.port));
+        if !listener
+            .as_ref()
+            .is_some_and(|live| live.requested == requested && !live.task.is_finished())
+        {
+            self.stop_listener(listener).await;
+            self.manager.set_listener_info(info.clone());
+            let router = self
+                .router
+                .get()
+                .ok_or("remote server is not initialized")?;
+            let mut daemon_shutdown = state.shutdown_tx.subscribe();
+            if *daemon_shutdown.borrow() {
+                return Ok(());
+            }
+            let socket = TcpListener::bind(requested)
+                .await
+                .map_err(|err| format!("could not bind remote listener: {}", err.kind()))?;
+            let bound = socket.local_addr().map_err(err_str)?;
+            let (stop, mut stopping) = watch::channel(false);
+            let request_stop = stopping.clone();
+            let router = router.clone().layer(from_fn(move |req: Request, next: Next| {
+                let mut stopping = request_stop.clone();
+                async move {
+                    // A client can stall while streaming a body. End such requests when the
+                    // listener drains so rebind and daemon shutdown cannot hang on a client.
+                    tokio::select! {
+                        biased;
+                        _ = stopping.wait_for(|stop| *stop) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        response = next.run(req) => response,
+                    }
+                }
+            }));
+            let task = tokio::spawn(async move {
+                let shutdown = async move {
+                    tokio::select! {
+                        _ = stopping.wait_for(|stop| *stop) => {}
+                        _ = daemon_shutdown.wait_for(|stop| *stop) => {}
+                    }
+                };
+                if axum::serve(
+                    socket,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(shutdown)
+                .await
+                .is_err()
+                {
+                    tracing::warn!("remote HTTP listener exited with an error");
+                }
+            });
+            *listener = Some(RemoteListener {
+                requested,
+                bound,
+                stop,
+                task,
+            });
+        }
+
+        let port = listener.as_ref().expect("listener started").bound.port();
+        info.listening = true;
+        if let Some(ip) = tail_ip {
+            info.urls.push(format!("http://{ip}:{port}"));
+        }
+        if cfg.bind != RemoteBind::Tailscale {
+            let ip = if cfg.bind == RemoteBind::Loopback {
+                Ipv4Addr::LOCALHOST
+            } else {
+                lan_address().unwrap_or(Ipv4Addr::LOCALHOST)
+            };
+            let url = format!("http://{ip}:{port}");
+            if !info.urls.contains(&url) {
+                info.urls.push(url);
+            }
+        }
+        self.manager.set_listener_info(info);
+        Ok(())
     }
 }
 
-pub(crate) fn dispatch(
+fn mobile_dir(data_dir: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let out = exe.as_deref().and_then(Path::parent).and_then(Path::parent);
+    let packaged = out.map(|dir| dir.join("mobile"));
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|dir| dir.join("out/mobile"));
+    let development = exe
+        .iter()
+        .flat_map(|exe| exe.ancestors().skip(1).map(|dir| dir.join("out/mobile")));
+    let data_dir = data_dir.canonicalize().ok()?;
+    packaged
+        .into_iter()
+        .chain(cwd)
+        .chain(development)
+        .filter_map(|path| path.canonicalize().ok())
+        .find(|path| {
+            !warmstart_os::fspath::within_path(&data_dir, path)
+                && path.join("index.html").canonicalize().is_ok_and(|index| {
+                    index.is_file() && warmstart_os::fspath::within_path(path, &index)
+                })
+        })
+}
+
+fn lan_address() -> Option<Ipv4Addr> {
+    // UDP connect asks the OS which source address it would use, without sending a packet.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(addr) => Some(*addr.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+async fn probe_tailscale() -> (Option<Ipv4Addr>, Option<TailscaleStatus>) {
+    let executable = warmstart_os::which::which("tailscale");
+    let mut info = TailscaleStatus {
+        installed: executable.is_some(),
+        hostname: None,
+        cert_available: false,
+        error: None,
+        cert_error: None,
+        cert_timed_out: false,
+    };
+    let Some(executable) = executable else {
+        info.error = Some("Tailscale is unavailable".into());
+        return (None, Some(info));
+    };
+
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(["ip", "-4"])
+        .env_clear()
+        .envs(warmstart_os::spawn_env::spawn_env())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    warmstart_os::spawn_env::hide_window(command.as_std_mut());
+    let output = tokio::time::timeout(Duration::from_secs(2), command.output()).await;
+    let ip = match output {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<Ipv4Addr>()
+            .ok(),
+        _ => None,
+    }
+    .filter(|ip| {
+        let [first, second, ..] = ip.octets();
+        first == 100 && (64..128).contains(&second)
+    });
+    if ip.is_none() {
+        info.error = Some("Tailscale IPv4 address is unavailable".into());
+    }
+    (ip, Some(info))
+}
+
+struct DaemonDispatcher(Weak<RpcState>);
+
+impl RpcDispatcher for DaemonDispatcher {
+    fn has_method(&self, method: &str) -> bool {
+        // The router applies phone policy or the desktop TLS and version gate first.
+        !matches!(
+            method,
+            "project.poolStorage" | "daemon.shutdown" | "daemon.stop"
+        ) && rpc_handler(method).is_some()
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        let state = self.0.upgrade();
+        let request = RpcRequest {
+            id: RpcId::Number(0),
+            method: method.to_owned(),
+            params,
+        };
+        Box::pin(async move {
+            let state = state.ok_or("daemon is unavailable")?;
+            if !self.has_method(&request.method) || *state.shutdown_tx.borrow() {
+                return Err("remote RPC unavailable".into());
+            }
+            validate_remote_task_params(&state.db, &request)?;
+            match dispatch_rpc(&state, &request).1 {
+                RpcResponse::Ok(response) => Ok(response.result),
+                RpcResponse::Err(_) => Err("remote RPC failed".into()),
+            }
+        })
+    }
+}
+
+fn validate_remote_task_params(db: &Db, request: &RpcRequest) -> Result<(), String> {
+    // The Rust handlers also accept internal controls for task creation and lifecycle.
+    let denied = match request.method.as_str() {
+        "task.create" => &[
+            "id",
+            "createdBy",
+            "mandate",
+            "budget",
+            "requires",
+            "status",
+            "branch",
+        ][..],
+        "task.update" => &["status"][..],
+        _ => return Ok(()),
+    };
+    let Some(params) = request.params.as_ref() else {
+        return Ok(());
+    };
+    if denied.iter().any(|key| params.get(key).is_some()) {
+        return Err("remote task parameters are not allowed".into());
+    }
+
+    // The router checks the primary task/project. References in the same request also
+    // have to belong to exposed projects before the local handler can link them.
+    let parent = params.get("parentTaskId").and_then(Value::as_str);
+    let dependencies = params.get("dependsOn").and_then(Value::as_array);
+    let referenced = parent
+        .into_iter()
+        .chain(dependencies.into_iter().flatten().filter_map(Value::as_str));
+    for id in referenced {
+        if !warmstart_remote::policy::project_enabled_for_task(db, id).unwrap_or(false) {
+            return Err("referenced task is unavailable".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn dispatch(
     state: &RpcState,
     method: &str,
     params: Option<&Value>,
 ) -> Result<Value, String> {
+    let remote = &state.remote_state;
+    let manager = &remote.manager;
+    let mut listener = remote.listener.lock().await;
+    let enabled =
+        || opt_bool(params, "enabled").ok_or_else(|| "missing boolean 'enabled' param".to_owned());
+    let now = now_ms();
+    if method != "remote.status" && *state.shutdown_tx.borrow() {
+        return Err("daemon is shutting down".into());
+    }
     match method {
-        "remote.status" => rpc_remote_status(state),
-        "remote.setEnabled" => rpc_remote_set_enabled(state, params),
-        "remote.setBind" => rpc_remote_set_bind(state, params),
-        "remote.setDesktopsEnabled" => rpc_remote_set_desktops_enabled(state, params),
-        "remote.setProject" => rpc_remote_set_project(state, params),
-        "remote.pairingCode" => rpc_remote_pairing_code(state, params),
-        "remote.revokeDevice" => rpc_remote_revoke_device(state, params),
-        "remote.recheck" => rpc_remote_recheck(state),
-        other => Err(format!("unknown remote method '{other}'")),
-    }
-}
-
-fn get_cfg(state: &RpcState, key: &str) -> Option<String> {
-    state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare("select value from remote_config where key = ?")?;
-            let mut rows = stmt.query((key,))?;
-            match rows.next()? {
-                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
-                None => Ok(None),
+        "remote.status" => return remote.status(&listener),
+        "remote.setEnabled" => {
+            config::set_enabled(manager.db(), enabled()?, now).map_err(err_str)?;
+        }
+        "remote.setBind" => {
+            let bind = match params.and_then(|p| p.get("bind")) {
+                None => remote.config()?.bind,
+                Some(value) => value
+                    .as_str()
+                    .and_then(|raw| RemoteBind::parse(raw).ok())
+                    .ok_or("unsupported remote bind mode")?,
+            };
+            let port = params
+                .and_then(|p| p.get("port"))
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|port| u16::try_from(port).ok())
+                        .ok_or("invalid remote port")
+                })
+                .transpose()?;
+            if port == Some(0) {
+                set_ephemeral_bind(manager.db(), bind, now)?;
+            } else {
+                config::set_bind(manager.db(), bind, port, now).map_err(err_str)?;
             }
-        })
-        .ok()
-        .flatten()
-}
-
-fn set_cfg(state: &RpcState, key: &str, value: &str) -> Result<(), String> {
-    let now = now_ms();
-    state
-        .db
-        .write(|tx| {
-            tx.execute(
-                "insert into remote_config (key, value, updated_at) values (?, ?, ?)
-                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-                (key, value, now),
-            )?;
-            Ok(())
-        })
-        .map_err(err_str)
-}
-
-fn rpc_remote_status(state: &RpcState) -> Result<Value, String> {
-    let enabled = get_cfg(state, "enabled").as_deref() == Some("true");
-    let bind = get_cfg(state, "bind").unwrap_or_else(|| "lan".to_string());
-    let port: u16 = get_cfg(state, "port")
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(8787);
-    let desktops_enabled = get_cfg(state, "desktopsEnabled").as_deref() == Some("true");
-    let https_url = get_cfg(state, "httpsUrl");
-    let typed: RemoteStatus = state.remote_state.snapshot(enabled);
-
-    let projects: Vec<String> = state
-        .db
-        .read(|conn| {
-            let mut stmt =
-                conn.prepare("select project_id from remote_projects where enabled = 1 order by project_id asc")?;
-            let mut rows = stmt.query(())?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(r.get::<_, String>(0)?);
+        }
+        "remote.setDesktopsEnabled" => {
+            config::set_desktops_enabled(manager.db(), enabled()?, now).map_err(err_str)?;
+        }
+        "remote.setProject" => {
+            manager
+                .set_project(req_str(params, "projectId")?, enabled()?, now)
+                .map_err(err_str)?;
+        }
+        "remote.pairingCode" => {
+            let kind = match opt_str(params, "kind").unwrap_or("phone") {
+                "phone" => RemoteDeviceKind::Phone,
+                "desktop" => RemoteDeviceKind::Desktop,
+                _ => return Err("invalid pairing device kind".into()),
+            };
+            if kind == RemoteDeviceKind::Phone
+                && (!manager.config().map_err(err_str)?.enabled
+                    || !listener
+                        .as_ref()
+                        .is_some_and(|live| !live.task.is_finished()))
+            {
+                return Err("enable the remote phone listener before pairing".into());
             }
-            Ok(out)
-        })
-        .unwrap_or_default();
-
-    let devices: Vec<Value> = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select id, label, kind, created_at, last_seen_at, revoked_at from remote_devices where revoked_at is null order by created_at asc",
-            )?;
-            let mut rows = stmt.query(())?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "label": r.get::<_, String>(1)?,
-                    "kind": r.get::<_, String>(2)?,
-                    "createdAt": r.get::<_, i64>(3)?,
-                    "lastSeenAt": r.get::<_, Option<i64>>(4)?,
-                    "revokedAt": r.get::<_, Option<i64>>(5)?,
-                }));
-            }
-            Ok(out)
-        })
-        .unwrap_or_default();
-
-    Ok(json!({
-        "enabled": typed.enabled,
-        "listening": typed.listening,
-        "running": typed.listening,
-        "bind": bind,
-        "port": port,
-        "desktopsEnabled": desktops_enabled,
-        "httpsUrl": https_url,
-        "projects": projects,
-        "devices": devices,
-    }))
-}
-
-fn rpc_remote_set_enabled(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let enabled = opt_bool(params, "enabled")
-        .ok_or_else(|| "missing boolean 'enabled' param".to_string())?;
-    set_cfg(state, "enabled", if enabled { "true" } else { "false" })?;
-    if let Ok(mut guard) = state.remote_state.listening.lock() {
-        *guard = enabled;
-    }
-    let out = rpc_remote_status(state)?;
-    state.broadcast(&json!({ "type": "remote.changed", "status": out }));
-    Ok(out)
-}
-
-fn rpc_remote_set_bind(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    if let Some(bind) = opt_str(params, "bind") {
-        if bind != "lan" && bind != "tailscale" && bind != "loopback" {
-            return Err(format!("unsupported remote bind mode '{bind}'"));
+            let response = manager.pairing_code(kind, now).map_err(err_str)?;
+            return serde_json::to_value(response).map_err(err_str);
         }
-        set_cfg(state, "bind", bind)?;
-    }
-    if let Some(port) = opt_u64(params, "port") {
-        if port == 0 || port > u16::MAX as u64 {
-            return Err(format!("invalid remote port {port}"));
+        "remote.revokeDevice" => {
+            let id = req_str(params, "id")?;
+            let revoked = manager.revoke_device(id).map_err(err_str)?;
+            let status = remote.status(&listener)?;
+            state.broadcast(&json!({ "type": "remote.changed", "status": status }));
+            return Ok(json!({ "ok": true, "revoked": revoked, "id": id }));
         }
-        set_cfg(state, "port", &port.to_string())?;
+        "remote.recheck" => {}
+        _ => return Err("unknown remote method".into()),
     }
-    if let Some(https_url) = opt_str(params, "httpsUrl") {
-        set_cfg(state, "httpsUrl", https_url)?;
-    }
-    let out = rpc_remote_status(state)?;
-    state.broadcast(&json!({ "type": "remote.changed", "status": out }));
-    Ok(out)
+    let result = remote
+        .refresh(state, &mut listener, method == "remote.recheck")
+        .await;
+    let status = remote.status(&listener)?;
+    state.broadcast(&json!({ "type": "remote.changed", "status": status }));
+    result.map(|()| status)
 }
 
-fn rpc_remote_set_desktops_enabled(
-    state: &RpcState,
-    params: Option<&Value>,
-) -> Result<Value, String> {
-    let enabled = opt_bool(params, "enabled")
-        .ok_or_else(|| "missing boolean 'enabled' param".to_string())?;
-    set_cfg(
-        state,
-        "desktopsEnabled",
-        if enabled { "true" } else { "false" },
-    )?;
-    let out = rpc_remote_status(state)?;
-    state.broadcast(&json!({ "type": "remote.changed", "status": out }));
-    Ok(out)
-}
-
-fn rpc_remote_set_project(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let project_id = req_str(params, "projectId")?;
-    let enabled = opt_bool(params, "enabled")
-        .ok_or_else(|| "missing boolean 'enabled' param".to_string())?;
-    let now = now_ms();
-    state
-        .db
-        .write(|tx| {
-            tx.execute(
-                "insert into remote_projects (project_id, enabled, updated_at) values (?, ?, ?)
-                 on conflict(project_id) do update set enabled = excluded.enabled, updated_at = excluded.updated_at",
-                (project_id, if enabled { 1i64 } else { 0i64 }, now),
-            )?;
-            Ok(())
-        })
-        .map_err(err_str)?;
-    let out = rpc_remote_status(state)?;
-    state.broadcast(&json!({ "type": "remote.changed", "status": out }));
-    Ok(out)
-}
-
-fn rpc_remote_pairing_code(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let kind = opt_str(params, "kind").unwrap_or("phone");
-    if kind != "phone" && kind != "desktop" {
-        return Err(format!("invalid pairing device kind '{kind}'"));
-    }
-
-    let https_url = get_cfg(state, "httpsUrl").filter(|s| !s.is_empty());
-    if kind == "desktop" {
-        let desktops_enabled = get_cfg(state, "desktopsEnabled").as_deref() == Some("true");
-        if !desktops_enabled {
-            return Err("Allow paired desktops must be enabled before issuing a desktop pairing code".to_string());
-        }
-        if https_url.is_none() {
-            return Err("A Tailscale HTTPS address is required before issuing a desktop pairing code".to_string());
-        }
-    }
-
-    let code = Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if let Ok(mut map) = state.remote_state.pairing_codes.lock() {
-        map.insert(code.clone(), kind.to_string());
-    }
-
-    let port: u16 = get_cfg(state, "port")
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(8787);
-    let base = https_url.unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    let url = format!("{base}/#/pair?code={code}");
-    Ok(json!({
-        "code": code,
-        "kind": kind,
-        "url": url,
-    }))
-}
-
-fn rpc_remote_revoke_device(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let id = req_str(params, "id")?;
-    let now = now_ms();
-    let changed = state
-        .db
-        .write(|tx| {
-            Ok(tx.execute(
-                "update remote_devices set revoked_at = ? where id = ? and revoked_at is null",
-                (now, id),
-            )?)
-        })
-        .map_err(err_str)?;
-    let out = rpc_remote_status(state)?;
-    state.broadcast(&json!({ "type": "remote.changed", "status": out }));
-    Ok(json!({ "ok": true, "revoked": changed > 0, "id": id }))
-}
-
-fn rpc_remote_recheck(state: &RpcState) -> Result<Value, String> {
-    let enabled = get_cfg(state, "enabled").as_deref() == Some("true");
-    if let Ok(mut guard) = state.remote_state.listening.lock() {
-        *guard = enabled;
-    }
-    rpc_remote_status(state)
+fn set_ephemeral_bind(db: &Db, bind: RemoteBind, now: i64) -> Result<(), String> {
+    let bind = serde_json::to_string(&bind).map_err(err_str)?;
+    db.write(|tx| {
+        tx.execute(
+            "insert into remote_config (key, value, updated_at) values ('bind', ?, ?), ('port', '0', ?)
+             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+            (bind, now, now),
+        )?;
+        Ok(())
+    }).map_err(err_str)
 }

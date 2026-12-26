@@ -102,6 +102,7 @@ impl RpcState {
         data_dir: PathBuf,
     ) -> Self {
         Self {
+            remote_state: Arc::new(remote_rpc::RemoteRpcState::new(Arc::clone(&db))),
             db,
             cost_models,
             adapters,
@@ -113,7 +114,6 @@ impl RpcState {
             shutdown_tx,
             scheduler_notify: Arc::new(Notify::new()),
             question_waiters: Arc::new(Mutex::new(HashMap::new())),
-            remote_state: Arc::new(remote_rpc::RemoteRpcState::default()),
             agent_url: Arc::new(Mutex::new(None)),
             data_dir,
         }
@@ -150,12 +150,10 @@ impl RpcState {
     }
 }
 
-/// Dispatch one synchronous RPC request against `state`, returning `(http_status, RpcResponse)`.
-pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse) {
-    let method = request.method.as_str();
-    let params = request.params.as_ref();
+type RpcHandler = fn(&RpcState, &str, Option<&Value>) -> Result<Value, String>;
 
-    let result = match method {
+pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
+    let handler = match method {
         // ---- health, daemon lifecycle, settings, adapters, cost, resources, doctor, vcs, scheduler
         "health"
         | "daemon.stop"
@@ -181,7 +179,7 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "vcs.status"
         | "vcs.cowProbe"
         | "vcs.adapters"
-        | "scheduler.tick" => system::dispatch(state, method, params),
+        | "scheduler.tick" => system::dispatch,
 
         // ---- projects
         "project.list"
@@ -193,7 +191,7 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "project.delete"
         | "project.setPolicy"
         | "project.reload"
-        | "project.migrateVcs" => projects::dispatch(state, method, params),
+        | "project.migrateVcs" => projects::dispatch,
 
         // ---- tasks
         "task.list"
@@ -211,7 +209,7 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "task.diffSummary"
         | "task.diffFile"
         | "task.fileContent"
-        | "task.landConversation" => tasks::dispatch(state, method, params),
+        | "task.landConversation" => tasks::dispatch,
 
         // ---- workers & quota
         "worker.list"
@@ -222,11 +220,11 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "worker.probe"
         | "worker.warmUsage"
         | "quota.record"
-        | "quota.latest" => workers::dispatch(state, method, params),
+        | "quota.latest" => workers::dispatch,
 
         // ---- sessions
         "session.list" | "session.spawn" | "session.backscroll" | "session.close" => {
-            sessions::dispatch(state, method, params)
+            sessions::dispatch
         }
 
         // ---- questions & approvals
@@ -236,7 +234,7 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "approval.list"
         | "approval.listRules"
         | "approval.addRule"
-        | "approval.answer" => workflow::dispatch(state, method, params),
+        | "approval.answer" => workflow::dispatch,
 
         // ---- agent.* surface
         "agent.complete"
@@ -248,35 +246,35 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
         | "agent.projectList"
         | "agent.taskRead"
         | "agent.projectSettings"
-        | "agent.delegationStatus" => agent::dispatch(state, method, params),
+        | "agent.delegationStatus" => agent::dispatch,
 
         // ---- chat & controller
         "chat.history" | "chat.send" | "controller.report" | "controller.drain" => {
-            chat_controller::dispatch(state, method, params)
+            chat_controller::dispatch
         }
 
-        // ---- remote access RPC surface (backed onto warmstart-remote in Wave 5)
-        "remote.status"
-        | "remote.setEnabled"
-        | "remote.setBind"
-        | "remote.setDesktopsEnabled"
-        | "remote.setProject"
-        | "remote.pairingCode"
-        | "remote.revokeDevice"
-        | "remote.recheck" => remote_rpc::dispatch(state, method, params),
-
-        _ => {
-            return (
-                404,
-                RpcResponse::err(
-                    request.id.clone(),
-                    format!("unknown method '{method}'"),
-                    None,
-                ),
-            );
-        }
+        _ => return None,
     };
+    Some(handler)
+}
 
+/// Dispatch one synchronous RPC request against `state`, returning `(http_status, RpcResponse)`.
+pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse) {
+    let method = request.method.as_str();
+    let Some(handler) = rpc_handler(method) else {
+        return (
+            404,
+            RpcResponse::err(
+                request.id.clone(),
+                format!("unknown method '{method}'"),
+                None,
+            ),
+        );
+    };
+    rpc_response(request, handler(state, method, request.params.as_ref()))
+}
+
+fn rpc_response(request: &RpcRequest, result: Result<Value, String>) -> (u16, RpcResponse) {
     match result {
         Ok(value) => (200, RpcResponse::ok(request.id.clone(), value)),
         Err(message) => (200, RpcResponse::err(request.id.clone(), message, None)),
@@ -285,13 +283,21 @@ pub fn dispatch_rpc(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse
 
 /// Async RPC entry point enabling waiting handlers (such as `agent.split` awaiting human approval).
 pub async fn dispatch_rpc_async(state: &RpcState, request: &RpcRequest) -> (u16, RpcResponse) {
-    if request.method == "agent.split" {
-        return match agent::rpc_agent_split_async(state, request.params.as_ref()).await {
-            Ok(value) => (200, RpcResponse::ok(request.id.clone(), value)),
-            Err(message) => (200, RpcResponse::err(request.id.clone(), message, None)),
-        };
-    }
-    dispatch_rpc(state, request)
+    let params = request.params.as_ref();
+    let method = request.method.as_str();
+    let result = match method {
+        "agent.split" => agent::rpc_agent_split_async(state, params).await,
+        "remote.status"
+        | "remote.setEnabled"
+        | "remote.setBind"
+        | "remote.setDesktopsEnabled"
+        | "remote.setProject"
+        | "remote.pairingCode"
+        | "remote.revokeDevice"
+        | "remote.recheck" => remote_rpc::dispatch(state, method, params).await,
+        _ => return dispatch_rpc(state, request),
+    };
+    rpc_response(request, result)
 }
 
 // --------------------------------------------------------------------------- shared param helpers

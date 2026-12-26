@@ -499,3 +499,328 @@ async fn rpc_db_roundtrips_websocket_events_and_lifecycle_cleanup() {
     assert!(!endpoint_path.exists(), "orchestratord.json should be removed on shutdown");
     assert!(!lock_path.exists(), "orchestratord.lock should be removed on shutdown");
 }
+
+async fn local_remote_admin(
+    client: &reqwest::Client,
+    daemon: &warmstart_daemon::RunningDaemon,
+    method: &str,
+    params: Option<Value>,
+) -> Value {
+    let (status, response, _) =
+        rpc_call(client, daemon.port, &daemon.token, 1, method, params).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{method}");
+    assert_eq!(response["ok"], true, "{method} failed");
+    response["result"].clone()
+}
+
+async fn phone_rpc(
+    client: &reqwest::Client,
+    origin: &str,
+    token: &str,
+    method: &str,
+) -> reqwest::Response {
+    client
+        .post(format!("{origin}/remote/rpc"))
+        .bearer_auth(token)
+        .json(&json!({ "id": 42, "method": method }))
+        .send()
+        .await
+        .expect("phone RPC request")
+}
+
+#[tokio::test]
+async fn remote_http_pairs_once_enforces_policy_revokes_and_shuts_down() {
+    let tmp = TempDir::new("remote-http");
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: Some(tmp.0.clone()),
+        port: 0,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let mut project_ids = Vec::new();
+    let mut task_ids = Vec::new();
+    for name in ["shared", "private"] {
+        let root = tmp.0.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let project = local_remote_admin(
+            &client,
+            &daemon,
+            "project.add",
+            Some(json!({ "root": root, "name": name, "vcs": "git" })),
+        )
+        .await;
+        let task = local_remote_admin(
+            &client,
+            &daemon,
+            "task.create",
+            Some(json!({ "title": name, "projectId": project["id"], "status": "paused_user" })),
+        )
+        .await;
+        project_ids.push(project["id"].as_str().unwrap().to_owned());
+        task_ids.push(task["id"].as_str().unwrap().to_owned());
+    }
+
+    let disabled = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setBind",
+        Some(json!({ "bind": "loopback", "port": 0 })),
+    )
+    .await;
+    assert_eq!(disabled["listening"], false);
+    assert_eq!(disabled["port"], 0);
+    let enabled = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setEnabled",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(enabled["listening"], true);
+    assert!(enabled["port"].as_u64().is_some_and(|port| port > 0));
+    let origin = enabled["urls"][0].as_str().unwrap();
+    let exposed = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setProject",
+        Some(json!({ "projectId": project_ids[0], "enabled": true })),
+    )
+    .await;
+    assert_eq!(exposed["urls"][0], origin);
+
+    let issued = local_remote_admin(&client, &daemon, "remote.pairingCode", None).await;
+    let code = issued["code"].as_str().expect("issued code");
+    assert!(issued["url"].as_str().unwrap().starts_with(origin));
+    assert!(issued["expiresAt"].is_i64());
+    let pair = || {
+        client
+            .post(format!("{origin}/remote/pair"))
+            .json(&json!({ "code": code, "label": "Integration phone" }))
+            .send()
+    };
+    let pair_response = pair().await.unwrap();
+    assert_eq!(pair_response.status(), reqwest::StatusCode::OK);
+    let paired: Value = pair_response.json().await.unwrap();
+    let token = paired["token"].as_str().expect("minted device token");
+    let device_id = paired["deviceId"].as_str().expect("registered device ID");
+    assert_eq!(
+        pair().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    for (method, id) in [
+        ("project.list", &project_ids[0]),
+        ("task.list", &task_ids[0]),
+    ] {
+        let response = phone_rpc(&client, origin, token, method).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{method}");
+        let response: Value = response.json().await.unwrap();
+        assert_eq!(response["id"], 42);
+        assert_eq!(response["ok"], true, "{method}");
+        let rows = response["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{method} returned the exposed row only");
+        assert_eq!(rows[0]["id"], id.as_str());
+    }
+    for method in ["daemon.shutdown", "daemon.stop", "project.poolStorage"] {
+        let denied = phone_rpc(&client, origin, token, method).await;
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN, "{method}");
+    }
+    assert_eq!(
+        phone_rpc(&client, origin, token, "unknown.remote.rpc")
+            .await
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        phone_rpc(&client, origin, &daemon.token, "project.list")
+            .await
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let max = 4 * 1024 * 1024;
+    let mut body = br#"{"id":42,"method":"project.list"}"#.to_vec();
+    body.resize(max, b' ');
+    let response = client
+        .post(format!("{origin}/remote/rpc"))
+        .bearer_auth(token)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // Advertise an oversized request without uploading it. Verify the server responds
+    // before reading the body, even if the client waits for permission to send it.
+    let addr = (
+        Ipv4Addr::LOCALHOST,
+        enabled["port"].as_u64().unwrap() as u16,
+    );
+    let mut oversized = TcpStream::connect(addr).await.unwrap();
+    oversized
+        .write_all(
+            format!(
+                "POST /remote/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                max + 1,
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut status_line = [0; 12];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        oversized.read_exact(&mut status_line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&status_line, b"HTTP/1.1 413");
+    drop(oversized);
+
+    let revoked = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.revokeDevice",
+        Some(json!({ "id": device_id })),
+    )
+    .await;
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(
+        phone_rpc(&client, origin, token, "project.list")
+            .await
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"POST /remote/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n{")
+        .await
+        .unwrap();
+
+    let stopped = local_remote_admin(&client, &daemon, "daemon.shutdown", None).await;
+    assert_eq!(stopped["stopping"], true);
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait_for_shutdown())
+        .await
+        .unwrap();
+    assert!(TcpStream::connect(addr).await.is_err());
+}
+
+#[tokio::test]
+async fn remote_listener_restores_rebinds_and_stops_with_either_switch() {
+    let tmp = TempDir::new("remote-rebind");
+    {
+        let db = warmstart_db::Db::open(tmp.0.join("warmstart.db")).unwrap();
+        // Also cover the bare bind strings written by the previous Rust implementation.
+        db.write(|tx| {
+            tx.execute(
+                "insert into remote_config (key, value, updated_at) values
+                 ('bind', 'loopback', 0), ('port', '0', 0), ('enabled', 'true', 0)",
+                (),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: Some(tmp.0.clone()),
+        port: 0,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let first = local_remote_admin(&client, &daemon, "remote.status", None).await;
+    let first_port = first["port"].as_u64().unwrap() as u16;
+    assert_eq!(first["listening"], true);
+    assert_eq!(first["bind"], "loopback");
+    let addr = (Ipv4Addr::LOCALHOST, first_port);
+    assert!(TcpStream::connect(addr).await.is_ok());
+
+    // Force a collision with a socket we own, then recheck after it becomes available.
+    let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let next_addr = occupied.local_addr().unwrap();
+    let (_, response, _) = rpc_call(
+        &client,
+        daemon.port,
+        &daemon.token,
+        1,
+        "remote.setBind",
+        Some(json!({ "port": next_addr.port() })),
+    )
+    .await;
+    assert_eq!(response["ok"], false);
+    assert!(TcpStream::connect(addr).await.is_err());
+    drop(occupied);
+    let rechecked = local_remote_admin(&client, &daemon, "remote.recheck", None).await;
+    assert_eq!(rechecked["port"], next_addr.port());
+    assert_eq!(rechecked["listening"], true);
+    let desktops = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setDesktopsEnabled",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(desktops["listening"], true);
+    let phones_off = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setEnabled",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(phones_off["listening"], true);
+    assert_eq!(phones_off["secure"], false);
+    let desktop = warmstart_remote::devices::mint_device(
+        &daemon.db,
+        "Integration desktop",
+        warmstart_remote::devices::RemoteDeviceKind::Desktop,
+        warmstart_remote::now_ms(),
+    )
+    .unwrap();
+    let denied = client
+        .post(format!("http://{next_addr}/remote/rpc"))
+        .bearer_auth(&desktop.token)
+        .header(warmstart_remote::desktoppolicy::RPC_VERSION_HEADER, "1")
+        .json(&json!({ "id": 1, "method": "project.list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let both_off = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setDesktopsEnabled",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(both_off["listening"], false);
+    assert!(TcpStream::connect(next_addr).await.is_err());
+
+    let restarted = local_remote_admin(
+        &client,
+        &daemon,
+        "remote.setEnabled",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(restarted["listening"], true);
+    tokio::time::timeout(Duration::from_secs(5), daemon.shutdown())
+        .await
+        .unwrap();
+    assert!(TcpStream::connect(next_addr).await.is_err());
+}

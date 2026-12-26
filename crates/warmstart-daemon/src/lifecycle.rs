@@ -5,10 +5,11 @@
 //! 2. Acquire single-instance lockfile via `warmstart_os::lock` (never kill any process).
 //! 3. Open SQLite WAL store (`warmstart-db`) and repoint legacy worker isolation roots.
 //! 4. Load versioned cost models, built-in adapters, and `warmstart-runner` session registry.
-//! 5. Bind loopback HTTP/WS server on `127.0.0.1:<port>` with `/agent` auth separated.
+//! 5. Bind loopback HTTP/WS server on `127.0.0.1:<port>` with `/agent` auth separated,
+//!    then restore the configured remote HTTP listener.
 //! 6. Start runner event bridge + zero-token scheduler loop (`Notify` + interval).
 //! 7. Atomically publish `<dataDir>/orchestratord.json` (mode `0600` on Unix).
-//! 8. On shutdown, stop server + scheduler loop + event bridge, close live sessions, remove
+//! 8. On shutdown, drain both listeners, stop scheduler and event bridge, close sessions, remove
 //!    `orchestratord.json` only if owned, and drop the lockfile.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -72,7 +73,7 @@ pub struct RunningDaemon {
     pub version: String,
     pub started_at: i64,
     pub db: Arc<Db>,
-    pub rpc_state: RpcState,
+    pub rpc_state: Arc<RpcState>,
     server: DaemonServer,
     scheduler: Option<SchedulerLoop>,
     event_bridge: Option<JoinHandle<()>>,
@@ -139,7 +140,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
     let agent_tokens = Arc::new(AgentTokenStore::with_daemon_token(token.clone()));
     let sessions = Arc::new(SessionRegistry::new(agent_tokens, Some(Arc::clone(&db))));
 
-    let rpc_state = RpcState::new(
+    let rpc_state = Arc::new(RpcState::new(
         Arc::clone(&db),
         cost_models,
         adapters,
@@ -150,7 +151,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
         started_at,
         shutdown_tx.clone(),
         paths.root.clone(),
-    );
+    ));
 
     let agent_auth: Arc<dyn AgentAuthHandler> = config
         .agent_auth
@@ -160,7 +161,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
     let server = DaemonServer::bind(
         bind_addr,
         Arc::<str>::from(token.as_str()),
-        rpc_state.clone(),
+        rpc_state.as_ref().clone(),
         Some(agent_auth),
         shutdown_tx.clone(),
     )
@@ -175,8 +176,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
         version: config.version.clone(),
         started_at,
     };
+    if rpc_state.remote_state.start(&rpc_state).await.is_err() {
+        tracing::warn!("could not start the configured remote HTTP listener");
+    }
     if let Err(err) = publish_endpoint(&paths.endpoint(), &endpoint) {
         server.shutdown().await;
+        rpc_state.remote_state.shutdown().await;
         drop(lock);
         return Err(err);
     }
@@ -210,7 +215,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
 
     // Zero-token background scheduler loop.
     let scheduler = SchedulerLoop::spawn(
-        rpc_state.clone(),
+        rpc_state.as_ref().clone(),
         Duration::from_millis(DEFAULT_SCHEDULER_INTERVAL_MS),
         shutdown_tx.subscribe(),
     );
@@ -253,7 +258,7 @@ impl RunningDaemon {
             ..
         } = self;
         server.shutdown().await;
-        finish_teardown(paths, token, rpc_state, scheduler, event_bridge, lock).await;
+        finish_teardown(paths, token, &rpc_state, scheduler, event_bridge, lock).await;
     }
 
     /// Wait until shutdown is triggered (e.g. via `daemon.stop`), then clean up.
@@ -269,18 +274,19 @@ impl RunningDaemon {
             ..
         } = self;
         server.wait_for_shutdown().await;
-        finish_teardown(paths, token, rpc_state, scheduler, event_bridge, lock).await;
+        finish_teardown(paths, token, &rpc_state, scheduler, event_bridge, lock).await;
     }
 }
 
 async fn finish_teardown(
     paths: DaemonPaths,
     token: String,
-    rpc_state: RpcState,
+    rpc_state: &RpcState,
     scheduler: Option<SchedulerLoop>,
     event_bridge: Option<JoinHandle<()>>,
     lock: Option<LockGuard>,
 ) {
+    rpc_state.remote_state.shutdown().await;
     for s in rpc_state.sessions.list_live() {
         rpc_state.sessions.close_session(&s.session_id);
     }
