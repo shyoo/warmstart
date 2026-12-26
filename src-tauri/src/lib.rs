@@ -1,14 +1,31 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State, Webview};
+use tauri::{AppHandle, Emitter, Manager, State, Webview, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+
+pub mod daemon;
+pub mod env;
+pub mod power;
+pub mod quit;
+pub mod uisettings;
+
+pub use daemon::{DaemonEndpointRecord, RemoteCredential, SecretToken};
+
+use daemon::{
+    ensure_daemon_running, read_endpoint_file, spawn_local_events_loop, DaemonStartConfig,
+    EventsSink, EventsStreamConfig, EventsStreamHandle, RoutedEvent, WS_RECONNECT_BACKOFF_MS,
+};
+use power::{has_active_work, OsPowerExecutor, PowerActionController, PowerExecutor};
+use quit::QuitConfirmation;
 
 pub const APP_NAME: &str = "Warmstart";
 pub const LOCAL_TARGET: &str = "local";
@@ -56,64 +73,6 @@ pub const AGENTYARD_API_METHODS: [&str; 28] = [
     "forgetRemote",
     "onBackgroundEvent",
 ];
-
-// ---------------------------------------------------------------------------- Token Boundary
-
-/// Opaque bearer token kept strictly in Rust host memory.
-///
-/// Intentionally does NOT implement `Serialize` and redacts `Debug` output so no `#[tauri::command]`
-/// return value, emitted event, or formatted log can expose daemon credentials to the webview.
-#[derive(Clone, Deserialize)]
-#[serde(transparent)]
-pub struct SecretToken(String);
-
-impl SecretToken {
-    pub fn new(raw: impl Into<String>) -> Self {
-        Self(raw.into())
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SecretToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SecretToken([REDACTED])")
-    }
-}
-
-/// On-disk endpoint record read from `<dataDir>/orchestratord.json`.
-///
-/// Intentionally omits `Serialize`: only the sanitized `DaemonUiStatus` crosses into the webview.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonEndpointRecord {
-    pub pid: u32,
-    pub port: u16,
-    pub token: SecretToken,
-    pub version: String,
-    pub started_at: u64,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct RemoteCredential {
-    pub origin: String,
-    pub label: String,
-    pub token: SecretToken,
-    pub paired_at: u64,
-}
-
-impl fmt::Debug for RemoteCredential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteCredential")
-            .field("origin", &self.origin)
-            .field("label", &self.label)
-            .field("token", &"[REDACTED]")
-            .field("paired_at", &self.paired_at)
-            .finish()
-    }
-}
 
 // ---------------------------------------------------------------------------- Public IPC Types
 
@@ -355,32 +314,30 @@ pub enum ShellError {
 // ---------------------------------------------------------------------------- Core Shell State
 
 #[derive(Debug)]
-struct QuitPromptPending {
-    id: u64,
-    choice: Option<u8>,
-}
-
-#[derive(Debug)]
 struct InnerState {
     endpoint: Option<DaemonEndpointRecord>,
     connected_at: Option<u64>,
     daemon_error: Option<String>,
+    daemon_starting: bool,
     ui_settings: UiSettings,
     zoom_factor: f64,
-    power_action: PowerActionState,
     update_state: AppUpdateState,
     downloaded_update_path: Option<PathBuf>,
-    quit_ready: bool,
-    pending_quit: Option<QuitPromptPending>,
     active_target: String,
     remotes: HashMap<String, RemoteCredential>,
     next_rpc_id: u64,
+    resource_dir: Option<PathBuf>,
 }
 
 pub struct ShellState {
     inner: Mutex<InnerState>,
     http: reqwest::Client,
     data_dir: Option<PathBuf>,
+    pub power: Arc<PowerActionController>,
+    pub quit_confirmation: Arc<QuitConfirmation>,
+    quitting: AtomicBool,
+    quit_pending: AtomicBool,
+    events_stream: Mutex<Option<EventsStreamHandle>>,
 }
 
 impl fmt::Debug for ShellState {
@@ -389,31 +346,46 @@ impl fmt::Debug for ShellState {
         f.debug_struct("ShellState")
             .field("inner", &guard)
             .field("data_dir", &self.data_dir)
+            .field("power", &self.power)
+            .field("quit_confirmation", &self.quit_confirmation)
+            .field("quitting", &self.quitting.load(Ordering::Relaxed))
             .finish()
     }
 }
 
 impl ShellState {
     pub fn new(app_version: impl Into<String>, data_dir: Option<PathBuf>) -> Self {
-        let available = default_available_power_actions();
+        let executor = Arc::new(OsPowerExecutor::new(node_platform_name()));
+        Self::new_with_power_executor(app_version, data_dir, executor)
+    }
+
+    pub fn new_with_power_executor(
+        app_version: impl Into<String>,
+        data_dir: Option<PathBuf>,
+        power_executor: Arc<dyn PowerExecutor>,
+    ) -> Self {
+        let initial_settings = data_dir
+            .as_deref()
+            .map(uisettings::read_ui_settings)
+            .unwrap_or_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let power = Arc::new(PowerActionController::new(
+            node_platform_name(),
+            power_executor,
+            Arc::new(|_| {}),
+        ));
 
         Self {
             inner: Mutex::new(InnerState {
                 endpoint: None,
                 connected_at: None,
                 daemon_error: None,
-                ui_settings: UiSettings::default(),
+                daemon_starting: false,
+                ui_settings: initial_settings,
                 zoom_factor: 1.0,
-                power_action: PowerActionState {
-                    available,
-                    action: None,
-                    due_at: None,
-                    error: None,
-                },
                 update_state: AppUpdateState {
                     phase: UpdatePhase::Idle,
                     current_version: app_version.into(),
@@ -424,36 +396,50 @@ impl ShellState {
                     message: None,
                 },
                 downloaded_update_path: None,
-                quit_ready: false,
-                pending_quit: None,
                 active_target: LOCAL_TARGET.to_string(),
                 remotes: HashMap::new(),
                 next_rpc_id: 1,
+                resource_dir: None,
             }),
             http: client,
             data_dir,
+            power,
+            quit_confirmation: Arc::new(QuitConfirmation::new()),
+            quitting: AtomicBool::new(false),
+            quit_pending: AtomicBool::new(false),
+            events_stream: Mutex::new(None),
         }
     }
 
+    pub fn set_resource_dir(&self, dir: Option<PathBuf>) {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
+        s.resource_dir = dir;
+    }
+
+    pub fn resource_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .expect("shell state mutex poisoned")
+            .resource_dir
+            .clone()
+    }
+
     pub fn load_local_endpoint_from_dir(&self, dir: &Path) -> Result<bool, String> {
-        let endpoint_path = dir.join("orchestratord.json");
-        if !endpoint_path.exists() {
-            return Ok(false);
+        match read_endpoint_file(dir)? {
+            Some(record) => {
+                self.set_local_endpoint(record);
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        let raw = std::fs::read_to_string(&endpoint_path)
-            .map_err(|e| format!("failed to read orchestratord.json: {e}"))?;
-        let record: DaemonEndpointRecord = serde_json::from_str(&raw)
-            .map_err(|e| format!("failed to parse orchestratord.json: {e}"))?;
-        self.set_local_endpoint(record);
-        Ok(true)
     }
 
     pub fn set_local_endpoint(&self, endpoint: DaemonEndpointRecord) {
         let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        let now_ms = unix_now_ms();
         s.endpoint = Some(endpoint);
-        s.connected_at = Some(now_ms);
+        s.connected_at = Some(unix_now_ms());
         s.daemon_error = None;
+        s.daemon_starting = false;
     }
 
     pub fn clear_local_endpoint(&self, error_message: Option<String>) {
@@ -461,6 +447,23 @@ impl ShellState {
         s.endpoint = None;
         s.connected_at = None;
         s.daemon_error = error_message;
+        s.daemon_starting = false;
+    }
+
+    pub fn set_daemon_starting(&self, starting: bool) {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
+        s.daemon_starting = starting;
+        if starting {
+            s.daemon_error = None;
+        }
+    }
+
+    pub fn active_target_id(&self) -> String {
+        self.inner
+            .lock()
+            .expect("shell state mutex poisoned")
+            .active_target
+            .clone()
     }
 
     pub fn daemon_ui_status(&self) -> DaemonUiStatus {
@@ -472,6 +475,9 @@ impl ShellState {
                     message: "Selected remote computer is not paired.".to_string(),
                 },
             };
+        }
+        if s.daemon_starting {
+            return DaemonUiStatus::Starting;
         }
         if let Some(ep) = &s.endpoint {
             return DaemonUiStatus::Connected {
@@ -492,10 +498,14 @@ impl ShellState {
 
     pub fn targets_snapshot(&self) -> TargetsState {
         let s = self.inner.lock().expect("shell state mutex poisoned");
-        let (local_state, local_msg) = match (&s.endpoint, &s.daemon_error) {
-            (Some(_), _) => (TargetState::Connected, None),
-            (None, Some(msg)) => (TargetState::Error, Some(msg.clone())),
-            (None, None) => (TargetState::Disconnected, None),
+        let (local_state, local_msg) = if s.daemon_starting {
+            (TargetState::Connecting, None)
+        } else {
+            match (&s.endpoint, &s.daemon_error) {
+                (Some(_), _) => (TargetState::Connected, None),
+                (None, Some(msg)) => (TargetState::Error, Some(msg.clone())),
+                (None, None) => (TargetState::Disconnected, None),
+            }
         };
         let mut targets = vec![TargetSummary {
             id: LOCAL_TARGET.to_string(),
@@ -526,7 +536,7 @@ impl ShellState {
         TargetsState {
             active: s.active_target.clone(),
             targets,
-            // OS keychain sealing is not yet wired in the Gate 0 spike.
+            // OS keychain sealing is deferred past Phase 5 (see PHASE5_NOTES.md).
             can_store_credentials: false,
         }
     }
@@ -553,23 +563,32 @@ impl ShellState {
     }
 
     pub fn set_ui_settings_patch(&self, patch: UiSettingsPatch) -> UiSettings {
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        if let Some(tray) = patch.tray {
-            s.ui_settings.tray = tray;
+        let updated = {
+            let mut s = self.inner.lock().expect("shell state mutex poisoned");
+            if let Some(tray) = patch.tray {
+                s.ui_settings.tray = tray;
+            }
+            if let Some(enter_behavior) = patch.enter_behavior {
+                s.ui_settings.enter_behavior = enter_behavior;
+            }
+            if let Some(theme) = patch.theme {
+                s.ui_settings.theme = theme;
+            }
+            if let Some(notifications) = patch.notifications {
+                s.ui_settings.notifications = notifications;
+            }
+            if let Some(prevent_sleep) = patch.prevent_sleep {
+                s.ui_settings.prevent_sleep = prevent_sleep;
+            }
+            s.ui_settings.clone()
+        };
+
+        if let Some(ref dir) = self.data_dir {
+            if let Err(err) = uisettings::write_ui_settings_atomic(dir, &updated) {
+                eprintln!("warning: {err}");
+            }
         }
-        if let Some(enter_behavior) = patch.enter_behavior {
-            s.ui_settings.enter_behavior = enter_behavior;
-        }
-        if let Some(theme) = patch.theme {
-            s.ui_settings.theme = theme;
-        }
-        if let Some(notifications) = patch.notifications {
-            s.ui_settings.notifications = notifications;
-        }
-        if let Some(prevent_sleep) = patch.prevent_sleep {
-            s.ui_settings.prevent_sleep = prevent_sleep;
-        }
-        s.ui_settings.clone()
+        updated
     }
 
     pub fn get_ui_settings_copy(&self) -> UiSettings {
@@ -598,30 +617,15 @@ impl ShellState {
     }
 
     pub fn get_power_state(&self) -> PowerActionState {
-        self.inner
-            .lock()
-            .expect("shell state mutex poisoned")
-            .power_action
-            .clone()
+        self.power.state()
     }
 
     pub fn arm_power(&self, action: PowerAction) -> Result<PowerActionState, String> {
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        if !s.power_action.available.contains(&action) {
-            return Err("That power action is unavailable on this computer.".to_string());
-        }
-        s.power_action.action = Some(action);
-        s.power_action.due_at = Some(unix_now_ms() + 60_000);
-        s.power_action.error = None;
-        Ok(s.power_action.clone())
+        self.power.arm_countdown(action)
     }
 
     pub fn cancel_power(&self) -> PowerActionState {
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        s.power_action.action = None;
-        s.power_action.due_at = None;
-        s.power_action.error = None;
-        s.power_action.clone()
+        self.power.cancel()
     }
 
     pub fn get_update_state(&self) -> AppUpdateState {
@@ -632,28 +636,46 @@ impl ShellState {
             .clone()
     }
 
-    pub fn mark_quit_ready(&self) {
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        s.quit_ready = true;
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
     }
 
-    pub fn register_pending_quit(&self, id: u64) {
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        s.pending_quit = Some(QuitPromptPending { id, choice: None });
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
     }
 
-    pub fn record_quit_answer(&self, id: u64, choice: u8) -> bool {
-        if choice > 2 {
-            return false;
+    pub fn replace_events_stream(&self, handle: EventsStreamHandle) {
+        let mut slot = self
+            .events_stream
+            .lock()
+            .expect("events stream mutex poisoned");
+        if let Some(mut prev) = slot.take() {
+            prev.cancel();
         }
-        let mut s = self.inner.lock().expect("shell state mutex poisoned");
-        if let Some(pending) = &mut s.pending_quit {
-            if pending.id == id {
-                pending.choice = Some(choice);
-                return true;
-            }
+        *slot = Some(handle);
+    }
+
+    pub fn cancel_events_stream(&self) {
+        let mut slot = self
+            .events_stream
+            .lock()
+            .expect("events stream mutex poisoned");
+        if let Some(mut prev) = slot.take() {
+            prev.cancel();
         }
-        false
+    }
+
+    pub fn shutdown_background_tasks(&self) {
+        self.cancel_events_stream();
+        self.power.dispose();
+    }
+
+    pub fn has_local_endpoint(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("shell state mutex poisoned")
+            .endpoint
+            .is_some()
     }
 
     /// Resolve RPC authorization details without ever returning credentials outside Rust.
@@ -671,8 +693,21 @@ impl ShellState {
             }
         }
         if s.active_target != LOCAL_TARGET {
-            return Err("Remote RPC transport is not wired in the Gate 0 spike.".to_string());
+            return Err("Remote RPC transport is not wired yet (see PHASE5_NOTES.md).".to_string());
         }
+        let ep = s
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "orchestratord is not connected".to_string())?;
+        let url = format!("http://127.0.0.1:{}/rpc", ep.port);
+        let token = ep.token.as_str().to_string();
+        let req_id = s.next_rpc_id;
+        s.next_rpc_id += 1;
+        Ok((req_id, url, token))
+    }
+
+    fn resolve_local_rpc(&self) -> Result<(u64, String, String), String> {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
         let ep = s
             .endpoint
             .as_ref()
@@ -691,23 +726,52 @@ impl ShellState {
         target_id: Option<&str>,
     ) -> Result<Value, String> {
         let (id, url, bearer) = self.resolve_rpc_target(target_id)?;
+        self.send_rpc(id, &url, &bearer, method, params, None).await
+    }
+
+    pub async fn dispatch_local_rpc_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (id, url, bearer) = self.resolve_local_rpc()?;
+        self.send_rpc(id, &url, &bearer, method, params, Some(timeout))
+            .await
+    }
+
+    async fn send_rpc(
+        &self,
+        id: u64,
+        url: &str,
+        bearer: &str,
+        method: &str,
+        params: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
         let body = serde_json::json!({
             "id": id,
             "method": method,
             "params": params.unwrap_or(Value::Null),
         });
-        let res = self
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .json(&body)
+        let mut req = self.http.post(url).bearer_auth(bearer).json(&body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let res = req
             .send()
             .await
             .map_err(|e| format!("could not reach orchestratord for '{method}' ({e})"))?;
 
         let status = res.status();
         if !status.is_success() {
-            return Err(format!("orchestratord returned HTTP {status}"));
+            let parsed_err = res
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+                .filter(|s| !s.is_empty());
+            return Err(parsed_err.unwrap_or_else(|| format!("orchestratord returned HTTP {status}")));
         }
         let env: RpcEnvelope = res
             .json()
@@ -724,6 +788,189 @@ impl ShellState {
     }
 }
 
+struct AppEventsSink {
+    app: AppHandle,
+}
+
+impl EventsSink for AppEventsSink {
+    fn on_routed_event(&self, routed: RoutedEvent) {
+        match routed {
+            RoutedEvent::ActiveDaemonEvent(ev) => {
+                let _ = self.app.emit(events::DAEMON_EVENT_PUSH, ev);
+            }
+            RoutedEvent::LocalBackgroundEvent(bg) => {
+                let _ = self.app.emit(events::BACKGROUND_EVENT_PUSH, bg);
+            }
+            RoutedEvent::Drop => {}
+        }
+    }
+
+    fn on_status_change(&self, status: DaemonUiStatus) {
+        let state = self.app.state::<ShellState>();
+        if state.active_target_id() == LOCAL_TARGET {
+            let _ = self.app.emit(events::DAEMON_STATUS_PUSH, &status);
+        }
+        let _ = self.app.emit(events::TARGETS_PUSH, state.targets_snapshot());
+    }
+
+    fn on_endpoint_revalidated(&self, endpoint: DaemonEndpointRecord) {
+        let state = self.app.state::<ShellState>();
+        state.set_local_endpoint(endpoint);
+    }
+
+    fn on_endpoint_lost(&self) {
+        let state = self.app.state::<ShellState>();
+        state.clear_local_endpoint(None);
+    }
+}
+
+async fn start_daemon_inner(app: &AppHandle) -> DaemonUiStatus {
+    let state = app.state::<ShellState>();
+    if state.active_target_id() != LOCAL_TARGET {
+        return state.daemon_ui_status();
+    }
+
+    let Some(data_dir) = state.data_dir.clone() else {
+        state.clear_local_endpoint(Some("Could not resolve Warmstart data directory.".to_string()));
+        let status = state.daemon_ui_status();
+        let _ = app.emit(events::DAEMON_STATUS_PUSH, &status);
+        let _ = app.emit(events::TARGETS_PUSH, state.targets_snapshot());
+        return status;
+    };
+
+    state.set_daemon_starting(true);
+    let starting = state.daemon_ui_status();
+    let _ = app.emit(events::DAEMON_STATUS_PUSH, &starting);
+    let _ = app.emit(events::TARGETS_PUSH, state.targets_snapshot());
+
+    let cfg = DaemonStartConfig {
+        resource_dir: state.resource_dir(),
+        ..DaemonStartConfig::default()
+    };
+    match ensure_daemon_running(&state.http, &data_dir, &cfg).await {
+        Ok(endpoint) => {
+            state.set_local_endpoint(endpoint.clone());
+            let app_for_target = app.clone();
+            let sink = Arc::new(AppEventsSink { app: app.clone() });
+            let handle = spawn_local_events_loop(EventsStreamConfig {
+                initial_endpoint: endpoint,
+                data_dir: Some(data_dir),
+                http: state.http.clone(),
+                active_target: Arc::new(move || {
+                    app_for_target.state::<ShellState>().active_target_id()
+                }),
+                sink,
+                backoff_ms: WS_RECONNECT_BACKOFF_MS.to_vec(),
+                health_timeout: Duration::from_secs(2),
+            });
+            state.replace_events_stream(handle);
+        }
+        Err(message) => {
+            state.clear_local_endpoint(Some(message));
+        }
+    }
+
+    let status = state.daemon_ui_status();
+    let _ = app.emit(events::DAEMON_STATUS_PUSH, &status);
+    let _ = app.emit(events::TARGETS_PUSH, state.targets_snapshot());
+    status
+}
+
+async fn check_local_active_work(app: &AppHandle) -> Result<bool, String> {
+    let state = app.state::<ShellState>();
+    let tasks_val = state
+        .dispatch_local_rpc_timeout(
+            "task.list",
+            Some(serde_json::json!({})),
+            Duration::from_secs(5),
+        )
+        .await?;
+    let tasks = tasks_val.as_array().cloned().unwrap_or_default();
+
+    let sessions = match state
+        .dispatch_local_rpc_timeout("session.list", None, Duration::from_secs(5))
+        .await
+    {
+        Ok(val) => val.as_array().cloned().unwrap_or_default(),
+        Err(msg) if msg.contains("unknown method") || msg.contains("HTTP 404") => Vec::new(),
+        Err(msg) => return Err(msg),
+    };
+    Ok(has_active_work(&tasks, &sessions))
+}
+
+async fn stop_daemon_and_quit(app: AppHandle, window_label: String) {
+    let state = app.state::<ShellState>();
+    if state.is_quitting() {
+        return;
+    }
+    if state
+        .quit_pending
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let result = async {
+        let sessions_val = state
+            .dispatch_local_rpc_timeout("session.list", None, Duration::from_secs(3))
+            .await
+            .ok();
+        let working = sessions_val
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|s| {
+                        s.get("purpose").and_then(Value::as_str) == Some("work")
+                            && !matches!(
+                                s.get("state").and_then(Value::as_str),
+                                Some("closed" | "abandoned" | "failed")
+                            )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        if working > 0 {
+            focus_main_window(&app);
+            let app_emit = app.clone();
+            let label_emit = window_label.clone();
+            let rx = state
+                .quit_confirmation
+                .ask(&window_label, working, move |request| {
+                    let _ = app_emit.emit_to(
+                        tauri::EventTarget::webview_window(label_emit),
+                        events::QUIT_CONFIRMATION,
+                        request,
+                    );
+                });
+            let choice = rx.await.unwrap_or(0);
+            if choice == 0 {
+                return false;
+            }
+            if choice == 1 {
+                return true;
+            }
+        }
+
+        // Ask the daemon to stop gracefully over RPC — never kill by PID.
+        let _ = state
+            .dispatch_local_rpc_timeout("daemon.shutdown", None, Duration::from_secs(3))
+            .await;
+        true
+    }
+    .await;
+
+    state.quit_pending.store(false, Ordering::SeqCst);
+    if result {
+        state.mark_quitting();
+        state.shutdown_background_tasks();
+        app.exit(0);
+    }
+}
+
 pub fn node_platform_name() -> &'static str {
     match std::env::consts::OS {
         "windows" => "win32",
@@ -732,17 +979,9 @@ pub fn node_platform_name() -> &'static str {
     }
 }
 
-fn default_available_power_actions() -> Vec<PowerAction> {
-    match std::env::consts::OS {
-        "windows" | "linux" => vec![PowerAction::Shutdown, PowerAction::Sleep, PowerAction::Hibernate],
-        "macos" => vec![PowerAction::Shutdown, PowerAction::Sleep],
-        _ => Vec::new(),
-    }
-}
-
 fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -783,13 +1022,18 @@ fn focus_main_window(app: &AppHandle) {
 // ---------------------------------------------------------------------------- Tauri Commands
 
 #[tauri::command]
-fn signal_quit_ready(state: State<'_, ShellState>) {
-    state.mark_quit_ready();
+fn signal_quit_ready(window: WebviewWindow, state: State<'_, ShellState>) {
+    state.quit_confirmation.ready(window.label());
 }
 
 #[tauri::command]
-fn answer_quit_confirmation(state: State<'_, ShellState>, id: u64, choice: u8) -> bool {
-    state.record_quit_answer(id, choice)
+fn answer_quit_confirmation(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    id: u64,
+    choice: u8,
+) -> bool {
+    state.quit_confirmation.answer(window.label(), id, choice)
 }
 
 #[tauri::command]
@@ -807,21 +1051,28 @@ fn get_power_action(state: State<'_, ShellState>) -> PowerActionState {
 }
 
 #[tauri::command]
-fn arm_power_action(
+async fn arm_power_action(
     app: AppHandle,
     state: State<'_, ShellState>,
     action: PowerAction,
 ) -> Result<PowerActionState, String> {
-    let next = state.arm_power(action)?;
-    let _ = app.emit(events::POWER_PUSH, &next);
-    Ok(next)
+    if state.has_local_endpoint() {
+        let app_check = app.clone();
+        state
+            .power
+            .arm_when_idle(action, move || {
+                let app_c = app_check.clone();
+                async move { check_local_active_work(&app_c).await }
+            })
+            .await
+    } else {
+        state.arm_power(action)
+    }
 }
 
 #[tauri::command]
-fn cancel_power_action(app: AppHandle, state: State<'_, ShellState>) -> PowerActionState {
-    let next = state.cancel_power();
-    let _ = app.emit(events::POWER_PUSH, &next);
-    next
+fn cancel_power_action(state: State<'_, ShellState>) -> PowerActionState {
+    state.cancel_power()
 }
 
 #[tauri::command]
@@ -850,39 +1101,8 @@ fn daemon_status(state: State<'_, ShellState>) -> DaemonUiStatus {
 }
 
 #[tauri::command]
-async fn start_daemon(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-) -> Result<DaemonUiStatus, String> {
-    if let Some(dir) = &state.data_dir {
-        let _ = state.load_local_endpoint_from_dir(dir);
-    }
-    let ep_probe = {
-        let s = state.inner.lock().expect("shell state mutex poisoned");
-        s.endpoint
-            .as_ref()
-            .map(|ep| (ep.port, ep.token.as_str().to_string()))
-    };
-    if let Some((port, bearer)) = ep_probe {
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        match state.http.get(&health_url).bearer_auth(&bearer).send().await {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => {
-                state.clear_local_endpoint(Some(format!(
-                    "orchestratord /health returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            Err(err) => {
-                state.clear_local_endpoint(Some(format!(
-                    "orchestratord is not reachable: {err}"
-                )));
-            }
-        }
-    }
-    let status = state.daemon_ui_status();
-    let _ = app.emit(events::DAEMON_STATUS_PUSH, &status);
-    Ok(status)
+async fn start_daemon(app: AppHandle) -> Result<DaemonUiStatus, String> {
+    Ok(start_daemon_inner(&app).await)
 }
 
 #[tauri::command]
@@ -983,7 +1203,7 @@ fn select_target(
 #[tauri::command]
 fn pair_remote(_request: PairRemoteRequest) -> Result<TargetsState, String> {
     Err(
-        "This computer cannot store the credential encrypted (OS keychain sealing is deferred past Gate 0 Spike B), so pairing is refused rather than keeping the token in plain text."
+        "This computer cannot store the credential encrypted (OS keychain sealing is not yet implemented — see PHASE5_NOTES.md), so pairing is refused rather than keeping the token in plain text."
             .to_string(),
     )
 }
@@ -1007,7 +1227,7 @@ pub fn run() {
         let _ = shell_state.load_local_endpoint_from_dir(dir);
     }
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
         }))
@@ -1016,11 +1236,20 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
+            let state = app.state::<ShellState>();
+            state.set_resource_dir(app.path().resource_dir().ok());
+
+            let power_handle = handle.clone();
+            state.power.set_on_change(Arc::new(move |next| {
+                let _ = power_handle.emit(events::POWER_PUSH, &next);
+            }));
+
+            let notif_handle = handle.clone();
             if let Err(err) = app.notification().on_action(move |performed| {
                 if performed.action_id() != "tap" {
                     return;
                 }
-                focus_main_window(&handle);
+                focus_main_window(&notif_handle);
                 if let Some(note) = performed.notification() {
                     let extra = note.extra();
                     if let Some(task_id) = extra.get("taskId").and_then(|v| v.as_str()) {
@@ -1032,13 +1261,48 @@ pub fn run() {
                             task_id: task_id.to_string(),
                             target_id: target_id.to_string(),
                         };
-                        let _ = handle.emit(events::NOTIFICATION_ACTIVATE, payload);
+                        let _ = notif_handle.emit(events::NOTIFICATION_ACTIVATE, payload);
                     }
                 }
             }) {
                 eprintln!("warning: failed to register notification action handler: {err}");
             }
+
+            // Start/attach daemon in background so the window paints immediately.
+            let startup_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = start_daemon_inner(&startup_handle).await;
+            });
             Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let app = window.app_handle().clone();
+                let state = app.state::<ShellState>();
+                if state.is_quitting() {
+                    return;
+                }
+                if state.get_ui_settings_copy().tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
+                if !cfg!(target_os = "macos") {
+                    api.prevent_close();
+                    let label = window.label().to_string();
+                    tauri::async_runtime::spawn(async move {
+                        stop_daemon_and_quit(app, label).await;
+                    });
+                }
+            }
+            WindowEvent::Destroyed => {
+                window
+                    .app_handle()
+                    .state::<ShellState>()
+                    .quit_confirmation
+                    .forget(window.label());
+            }
+            _ => {}
         })
         .manage(shell_state)
         .invoke_handler(tauri::generate_handler![
@@ -1064,8 +1328,14 @@ pub fn run() {
             pair_remote,
             forget_remote,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Warmstart Tauri shell");
+        .build(tauri::generate_context!())
+        .expect("error while building Warmstart Tauri shell");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            app_handle.state::<ShellState>().shutdown_background_tasks();
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------- Unit Tests
@@ -1073,7 +1343,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use power::BoxFuture;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn make_temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1083,6 +1355,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("warmstart-tauri-test-{name}-{nanos}"));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    struct NoopPowerExecutor {
+        calls: Arc<Mutex<Vec<PowerAction>>>,
+    }
+
+    impl PowerExecutor for NoopPowerExecutor {
+        fn execute(&self, action: PowerAction) -> BoxFuture<'_, Result<(), String>> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.lock().unwrap().push(action);
+                Ok(())
+            })
+        }
     }
 
     #[test]
@@ -1096,14 +1382,36 @@ mod tests {
     #[test]
     fn token_is_never_exposed_in_debug_or_serialized_state() {
         const SENTINEL_TOKEN: &str = "super-secret-daemon-token-999";
-        let state = ShellState::new("0.3.18", None);
-        state.set_local_endpoint(DaemonEndpointRecord {
+        let secret = SecretToken::new(SENTINEL_TOKEN);
+        assert!(!format!("{secret:?}").contains(SENTINEL_TOKEN));
+        assert_eq!(format!("{secret:?}"), "SecretToken([REDACTED])");
+
+        let record = DaemonEndpointRecord {
             pid: 4242,
             port: 39123,
-            token: SecretToken::new(SENTINEL_TOKEN),
+            token: secret.clone(),
             version: "0.3.18".to_string(),
             started_at: 1_700_000_000_000,
-        });
+        };
+        assert!(!format!("{record:?}").contains(SENTINEL_TOKEN));
+
+        let remote = RemoteCredential {
+            origin: "https://example.ts.net".to_string(),
+            label: "Office".to_string(),
+            token: secret.clone(),
+            paired_at: 1_700_000_000_000,
+        };
+        assert!(!format!("{remote:?}").contains(SENTINEL_TOKEN));
+
+        // Invalid header chars must never leak the token inside the error string.
+        let bad_token = SecretToken::new("bad\ntoken-secret");
+        let ws_err = daemon::build_events_ws_request(39123, &bad_token)
+            .expect_err("newline in bearer token must fail");
+        assert!(!ws_err.contains("bad\ntoken-secret"));
+        assert!(!ws_err.contains("token-secret"));
+
+        let state = ShellState::new("0.3.18", None);
+        state.set_local_endpoint(record);
 
         let debug_dump = format!("{state:?}");
         assert!(
@@ -1174,9 +1482,43 @@ mod tests {
         assert!(!err.contains("tok"));
     }
 
-    #[test]
-    fn ui_settings_partial_patch_preserves_other_fields() {
+    #[tokio::test]
+    async fn rpc_parses_http_error_body_without_leaking_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"error":"body too large"}"#;
+            let resp = format!(
+                "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
         let state = ShellState::new("0.3.18", None);
+        state.set_local_endpoint(DaemonEndpointRecord {
+            pid: 10,
+            port,
+            token: SecretToken::new("secret-rpc-tok"),
+            version: "0.3.18".to_string(),
+            started_at: 1,
+        });
+        let err = state
+            .dispatch_rpc("attachment.create", None, Some(LOCAL_TARGET))
+            .await
+            .expect_err("413 must fail");
+        assert_eq!(err, "body too large");
+        assert!(!err.contains("secret-rpc-tok"));
+        server.abort();
+    }
+
+    #[test]
+    fn ui_settings_partial_patch_persists_atomically_and_reloads() {
+        let dir = make_temp_dir("uisettings");
+        let state = ShellState::new("0.3.18", Some(dir.clone()));
         let initial = state.get_ui_settings_copy();
         assert!(!initial.tray);
         assert!(initial.notifications);
@@ -1192,6 +1534,20 @@ mod tests {
         assert_eq!(updated.theme, ThemePreference::System);
         assert!(updated.notifications);
         assert!(updated.prevent_sleep);
+
+        // Fresh ShellState must reload persisted settings from ui-settings.json.
+        let reloaded = ShellState::new("0.3.18", Some(dir.clone()));
+        assert_eq!(reloaded.get_ui_settings_copy(), updated);
+
+        // Verify zero stale temp files remain.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ui-settings.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1204,9 +1560,16 @@ mod tests {
         assert!(state.clamp_and_store_zoom(f64::NAN).is_err());
     }
 
-    #[test]
-    fn power_action_arm_and_cancel_transitions() {
-        let state = ShellState::new("0.3.18", None);
+    #[tokio::test]
+    async fn power_action_arm_and_cancel_transitions_use_mock_executor() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = ShellState::new_with_power_executor(
+            "0.3.18",
+            None,
+            Arc::new(NoopPowerExecutor {
+                calls: Arc::clone(&calls),
+            }),
+        );
         let armed = state.arm_power(PowerAction::Shutdown).unwrap();
         assert_eq!(armed.action, Some(PowerAction::Shutdown));
         assert!(armed.due_at.is_some());
@@ -1214,15 +1577,26 @@ mod tests {
         let canceled = state.cancel_power();
         assert_eq!(canceled.action, None);
         assert_eq!(canceled.due_at, None);
+        assert!(calls.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn quit_confirmation_accepts_only_matching_id_and_valid_choice() {
+    #[tokio::test]
+    async fn quit_confirmation_handshake_via_shell_state() {
         let state = ShellState::new("0.3.18", None);
-        state.register_pending_quit(7);
-        assert!(!state.record_quit_answer(6, 1));
-        assert!(!state.record_quit_answer(7, 3));
-        assert!(state.record_quit_answer(7, 2));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent_c = Arc::clone(&sent);
+
+        let rx = state.quit_confirmation.ask("main", 2, move |req| {
+            sent_c.lock().unwrap().push(req);
+        });
+        assert!(sent.lock().unwrap().is_empty());
+
+        state.quit_confirmation.ready("main");
+        let id = sent.lock().unwrap()[0].id;
+        assert!(!state.quit_confirmation.answer("other", id, 1));
+        assert!(!state.quit_confirmation.answer("main", id, 3));
+        assert!(state.quit_confirmation.answer("main", id, 2));
+        assert_eq!(rx.await.unwrap(), 2);
     }
 
     #[test]
