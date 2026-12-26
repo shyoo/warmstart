@@ -39,7 +39,11 @@
     "dist:mac": "npm run build && node scripts/pack.mjs --mac",
     "dist:mac:release": "npm run build && node scripts/pack.mjs --mac -c.mac.notarize=true",
     "dist:linux": "npm run build && node scripts/pack.mjs --linux",
-    "test:pack": "node test/pack.test.mjs"
+    "test:pack": "node test/pack.test.mjs",
+    "build:rust": "node scripts/build-rust.mjs",
+    "test:rust": "cargo test --workspace && cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:rust:phase1": "node test/rust-phase1.test.mjs",
+    "test:rust:daemon": "node test/rust-daemon-l2.test.mjs"
   },
   "dependencies": {
     "@lydell/node-pty": "^1.1.0",
