@@ -1,1 +1,363 @@
 //! Zero-token stall watchdogs, runless-task recovery, and quota reset/poller updates.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Value};
+use warmstart_cost::{stamp_quota_freshness, RunQuotaSnapshot};
+use warmstart_os::stall::{sample_process_tree, TreeSample, MIN_SAMPLE_GAP_MS};
+use warmstart_protocol::{QuotaSnapshot, QuotaSource, QuotaWindow};
+use warmstart_runner::{SessionEvidence, SessionState, StallDetector, StallVerdict};
+
+use super::RuntimeTracker;
+use crate::rpc::{tasks::task_to_json, workers::dated_quota_to_flat_json, RpcState};
+
+pub const DEFAULT_RUNLESS_AFTER_MS: i64 = 120_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchdogReport {
+    pub stalled_sessions: Vec<String>,
+    pub parked_runless_tasks: Vec<String>,
+    pub resumed_quota_tasks: Vec<String>,
+    pub skipped_landing_tasks: Vec<String>,
+}
+
+pub struct WatchdogState {
+    pub stall_detector: StallDetector,
+    runless_since: HashMap<String, i64>,
+    pub runless_after_ms: i64,
+    last_samples: HashMap<String, (i64, Option<i64>)>,
+}
+
+impl Default for WatchdogState {
+    fn default() -> Self {
+        Self::with_runless_after_ms(DEFAULT_RUNLESS_AFTER_MS)
+    }
+}
+
+impl WatchdogState {
+    pub fn with_runless_after_ms(ms: i64) -> Self {
+        Self {
+            stall_detector: StallDetector::default(),
+            runless_since: HashMap::new(),
+            runless_after_ms: ms,
+            last_samples: HashMap::new(),
+        }
+    }
+}
+
+pub fn run_watchdogs_once(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    wd: &mut WatchdogState,
+    now: i64,
+) -> WatchdogReport {
+    run_watchdogs_with_sampler(state, tracker, wd, now, sample_process_tree)
+}
+
+pub fn run_watchdogs_with_sampler<F>(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    wd: &mut WatchdogState,
+    now: i64,
+    mut sample_tree: F,
+) -> WatchdogReport
+where
+    F: FnMut(u32) -> Option<TreeSample>,
+{
+    let mut report = WatchdogReport::default();
+    let sessions = state.sessions.list_live();
+    let active_ids: HashSet<_> = sessions
+        .iter()
+        .filter(|session| session.state != SessionState::Closing)
+        .map(|session| &session.session_id)
+        .collect();
+    wd.last_samples.retain(|id, _| {
+        let active = active_ids.contains(id);
+        if !active {
+            wd.stall_detector.forget(id);
+        }
+        active
+    });
+    let mut skipped_landings = HashSet::new();
+    for session in sessions {
+        let id = &session.session_id;
+        if session.state == SessionState::Closing {
+            continue;
+        }
+        if let Some(task_id) = session
+            .task_id
+            .as_deref()
+            .filter(|id| tracker.is_task_landing(id))
+        {
+            skipped_landings.insert(task_id.to_owned());
+            wd.stall_detector.forget(id);
+            wd.last_samples.remove(id);
+            continue;
+        }
+        let Some(pid) = session.pid else { continue };
+        let activity = session.last_activity_at.max(session.prompted_at);
+        if let Some(&(sampled_at, previous_activity)) = wd.last_samples.get(id) {
+            if activity != previous_activity {
+                wd.stall_detector.forget(id);
+            } else if now.saturating_sub(sampled_at) < MIN_SAMPLE_GAP_MS {
+                // A tick sooner than this cannot measure progress since a suspicion was raised.
+                continue;
+            }
+        }
+        let Some(sample) = sample_tree(pid) else {
+            continue;
+        };
+        wd.last_samples.insert(id.clone(), (now, activity));
+        let compacting = state.sessions.compaction.pending(id).is_some()
+            && state
+                .db
+                .get_session(id)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| {
+                    state.sessions.compaction.is_compaction_in_flight(
+                        id,
+                        SessionEvidence {
+                            tokens_since_compact: stored.tokens_since_compact.max(0) as u64,
+                            last_request_started_at_ms: stored.last_request_started_at,
+                        },
+                        now,
+                    )
+                });
+        let verdict = wd
+            .stall_detector
+            .record_sample(id, sample, compacting, None, None, None);
+        let StallVerdict::ConfirmedStall {
+            cpu_gain_ms,
+            gap_ms,
+        } = verdict
+        else {
+            continue;
+        };
+
+        // Sampling can take time. Check for a landing or new activity before closing.
+        if let Some(task_id) = session
+            .task_id
+            .as_deref()
+            .filter(|id| tracker.is_task_landing(id))
+        {
+            skipped_landings.insert(task_id.to_owned());
+            wd.stall_detector.forget(id);
+            wd.last_samples.remove(id);
+            continue;
+        }
+        if !state
+            .sessions
+            .get(id)
+            .is_some_and(|current| current == session)
+            || !state.sessions.close_session(id)
+        {
+            continue;
+        }
+        wd.stall_detector.forget(id);
+        wd.last_samples.remove(id);
+        if let Some(task_id) = session.task_id.as_deref() {
+            tracker.release_all_trunks_for_task(task_id);
+            let note = format!(
+                "Warmstart closed the stalled session after its process tree used only {cpu_gain_ms} ms of CPU over {gap_ms} ms. Reply to start a fresh session."
+            );
+            transition_task(state, task_id, now, TaskTransition::Stalled, &note);
+        }
+        report.stalled_sessions.push(session.session_id);
+    }
+    report.skipped_landing_tasks = skipped_landings.into_iter().collect();
+    report.skipped_landing_tasks.sort_unstable();
+
+    park_runless_tasks(state, wd, now, &mut report);
+    resume_quota_tasks(state, now, &mut report);
+    report
+}
+
+fn park_runless_tasks(
+    state: &RpcState,
+    wd: &mut WatchdogState,
+    now: i64,
+    report: &mut WatchdogReport,
+) {
+    let live_tasks: HashSet<_> = state
+        .sessions
+        .list_live()
+        .into_iter()
+        .filter_map(|session| session.task_id)
+        .collect();
+    let Some(tasks) = watchdog_candidates(
+        state,
+        "select id from tasks where status = 'running' and deleted_at is null
+         and not exists (select 1 from runs where task_id = tasks.id and ended_at is null)",
+        None,
+    ) else {
+        // Continuous absence has to be observed again after a failed scan.
+        wd.runless_since.clear();
+        return;
+    };
+    let runless: HashSet<_> = tasks
+        .iter()
+        .filter(|id| !live_tasks.contains(*id))
+        .collect();
+    wd.runless_since.retain(|id, _| runless.contains(id));
+    for task_id in tasks.iter().filter(|id| runless.contains(id)) {
+        let first_seen = *wd.runless_since.entry(task_id.clone()).or_insert(now);
+        if now.saturating_sub(first_seen) >= wd.runless_after_ms
+            && transition_task(
+                state, task_id, now, TaskTransition::Runless,
+                "This task was marked running without a live session or an open run. Warmstart parked it for human attention.",
+            )
+        {
+            wd.runless_since.remove(task_id);
+            report.parked_runless_tasks.push(task_id.clone());
+        }
+    }
+}
+
+fn resume_quota_tasks(state: &RpcState, now: i64, report: &mut WatchdogReport) {
+    let Some(tasks) = watchdog_candidates(
+        state,
+        "select id from tasks where status = 'paused_quota' and deleted_at is null
+         and not_before is not null and not_before <= ? order by seq",
+        Some(now),
+    ) else {
+        return;
+    };
+    for task_id in tasks {
+        if transition_task(
+            state, &task_id, now, TaskTransition::QuotaReset,
+            "Back in the queue: the recorded quota reset time has passed. Warmstart will check quota again before dispatch.",
+        ) {
+            report.resumed_quota_tasks.push(task_id);
+        }
+    }
+    if !report.resumed_quota_tasks.is_empty() {
+        state.nudge_scheduler();
+    }
+}
+
+fn watchdog_candidates(state: &RpcState, sql: &str, deadline: Option<i64>) -> Option<Vec<String>> {
+    match state.db.read(|conn| {
+        let mut query = conn.prepare_cached(sql)?;
+        let mut rows = match deadline {
+            Some(now) => query.query([now])?,
+            None => query.query([])?,
+        };
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            ids.push(row.get(0)?);
+        }
+        Ok(ids)
+    }) {
+        Ok(ids) => Some(ids),
+        Err(error) => {
+            tracing::warn!(%error, "watchdog task scan failed");
+            None
+        }
+    }
+}
+
+enum TaskTransition {
+    Stalled,
+    Runless,
+    QuotaReset,
+}
+
+fn transition_task(
+    state: &RpcState,
+    task_id: &str,
+    now: i64,
+    transition: TaskTransition,
+    note: &str,
+) -> bool {
+    let (status, prev_status, guard) = match transition {
+        TaskTransition::Stalled => ("awaiting_human", "running", ""),
+        TaskTransition::Runless => (
+            "awaiting_human",
+            "running",
+            "and not exists (select 1 from runs where task_id = tasks.id and ended_at is null)",
+        ),
+        TaskTransition::QuotaReset => (
+            "ready",
+            "paused_quota",
+            "and not_before is not null and not_before <= ?2",
+        ),
+    };
+    match state.db.write(|tx| {
+        let changed = tx.execute(
+            &format!(
+                "update tasks set status = ?1, updated_at = ?2, not_before = null,
+                    hold_reason = null, hold_until = null
+                 where id = ?3 and status = ?4 and deleted_at is null {guard}"
+            ),
+            (status, now, task_id, prev_status),
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "insert into task_messages (task_id, role, text, ts) values (?, 'system', ?, ?)",
+            (task_id, note, now),
+        )?;
+        Ok(true)
+    }) {
+        Ok(true) => {
+            match state.db.get_task(task_id) {
+                Ok(Some(task)) => state.broadcast(&json!({
+                    "type": "task.changed", "task": task_to_json(state, &task)
+                })),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, task_id, "could not read changed task"),
+            }
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            tracing::warn!(%error, task_id, "watchdog task transition failed");
+            false
+        }
+    }
+}
+
+/// Store the reading at its original sample time and return the flat event payload's quota.
+pub fn record_polled_quota(
+    state: &RpcState,
+    worker_id: &str,
+    snapshot: &RunQuotaSnapshot,
+    source: &str,
+    now: i64,
+) -> Result<Value, String> {
+    let source = match source {
+        "cli" => QuotaSource::Cli,
+        "config-cache" => QuotaSource::ConfigCache,
+        "stream" => QuotaSource::Stream,
+        _ => QuotaSource::Unknown,
+    };
+    let quota = QuotaSnapshot {
+        worker_id: worker_id.to_owned(),
+        sampled_at: snapshot.sampled_at,
+        source,
+        windows: snapshot
+            .windows
+            .iter()
+            .map(|window| QuotaWindow {
+                id: window.id.clone(),
+                label: window.label.clone(),
+                percent: window.percent,
+                group: window.group.clone(),
+                resets_at: None,
+                duration_ms: None,
+            })
+            .collect(),
+        error: None,
+        vendor_silent: None,
+    };
+    state
+        .db
+        .put_quota_snapshot(&quota)
+        .map_err(|error| error.to_string())?;
+    let dated = stamp_quota_freshness(quota, snapshot.stale, now);
+    let flat = dated_quota_to_flat_json(&dated);
+    state.broadcast(&json!({ "type": "quota.changed", "workerId": worker_id, "quota": flat }));
+    Ok(flat)
+}
