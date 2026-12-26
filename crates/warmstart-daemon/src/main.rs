@@ -1,7 +1,7 @@
 //! Entry point for Rust `orchestratord`.
 
 use tracing_subscriber::EnvFilter;
-use warmstart_daemon::{start_daemon, DaemonConfig, DaemonError};
+use warmstart_daemon::{DaemonConfig, DaemonError};
 
 #[tokio::main]
 async fn main() {
@@ -11,14 +11,26 @@ async fn main() {
         )
         .init();
 
-    let daemon = match start_daemon(DaemonConfig::default()).await {
+    let daemon = match warmstart_daemon::lifecycle::start_daemon_with_file_logging(
+        DaemonConfig::default(),
+    )
+    .await
+    {
         Ok(d) => d,
         Err(DaemonError::AlreadyRunning(reason)) => {
-            tracing::error!("orchestratord failed to start: {reason}");
+            let msg = format!("orchestratord failed to start: {reason}");
+            tracing::error!("{msg}");
+            let (root, _) = warmstart_daemon::paths::resolve_data_dir(None);
+            let logs_dir = warmstart_daemon::paths::DaemonPaths::new(root).logs();
+            let _ = warmstart_daemon::lifecycle::append_daemon_log(&logs_dir, "ERROR", &msg);
             std::process::exit(3);
         }
         Err(err) => {
-            tracing::error!("orchestratord failed to start: {err}");
+            let msg = format!("orchestratord failed to start: {err}");
+            tracing::error!("{msg}");
+            let (root, _) = warmstart_daemon::paths::resolve_data_dir(None);
+            let logs_dir = warmstart_daemon::paths::DaemonPaths::new(root).logs();
+            let _ = warmstart_daemon::lifecycle::append_daemon_log(&logs_dir, "ERROR", &msg);
             std::process::exit(1);
         }
     };

@@ -12,10 +12,12 @@
 //! 8. On shutdown, drain both listeners, stop scheduler and event bridge, close sessions, remove
 //!    `orchestratord.json` only if owned, and drop the lockfile.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -39,6 +41,60 @@ use crate::server::DaemonServer;
 use crate::DaemonError;
 
 const EVENTS_CHANNEL_CAPACITY: usize = 512;
+
+/// Howard Hinnant's civil-from-days algorithm: convert days since 1970-01-01 to `(year, month, day)`.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Format a `SystemTime` as `(YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS.mmmZ)` in UTC using pure `std`.
+fn utc_date_and_iso(now: SystemTime) -> (String, String) {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    let iso = format!("{date}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z");
+    (date, iso)
+}
+
+/// Append one line matching `src/daemon/log.ts` (`<ISO-8601> <LEVEL-5> <message>\n`) to the
+/// daily log file `<logs_dir>/orchestratord-YYYY-MM-DD.log`.
+///
+/// The exact `<ISO> ERROR orchestratord failed to start: <reason>` format is required by both
+/// `readStartupFailure` (`src/main/daemonexit.ts`) and `read_startup_failure` (`src-tauri/src/daemon.rs`).
+pub fn append_daemon_log(
+    logs_dir: &Path,
+    level: &str,
+    message: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(logs_dir)?;
+    let (date, iso) = utc_date_and_iso(SystemTime::now());
+    let log_path = logs_dir.join(format!("orchestratord-{date}.log"));
+    let level_padded = format!("{:<5}", level.trim().to_ascii_uppercase());
+    let line = format!("{iso} {level_padded} {message}\n");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    file.write_all(line.as_bytes())?;
+    Ok(log_path)
+}
 
 /// Configuration for launching a Rust `orchestratord` instance.
 #[derive(Clone)]
@@ -122,7 +178,26 @@ fn discover_bundled_cost_models_dirs() -> Vec<PathBuf> {
 }
 
 /// Start a daemon instance on `127.0.0.1:<config.port>`.
+///
+/// Creates `<dataDir>/logs/` without emitting a file log entry so embedded library callers
+/// (and tests expecting an empty logs directory until explicit writes) stay quiet. The binary
+/// entry point calls [`start_daemon_with_file_logging`].
 pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
+    start_daemon_inner(config, false).await
+}
+
+/// Start a daemon instance and append startup diagnostics (`ready` and `scheduler started`)
+/// to `<dataDir>/logs/orchestratord-YYYY-MM-DD.log` before publishing `orchestratord.json`.
+pub async fn start_daemon_with_file_logging(
+    config: DaemonConfig,
+) -> Result<RunningDaemon, DaemonError> {
+    start_daemon_inner(config, true).await
+}
+
+async fn start_daemon_inner(
+    config: DaemonConfig,
+    write_file_log: bool,
+) -> Result<RunningDaemon, DaemonError> {
     let (root, is_override) = resolve_data_dir(config.data_dir.as_deref());
     let paths = DaemonPaths::new(root);
     let legacy_dirs = if is_override {
@@ -144,6 +219,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
     }
 
     std::fs::create_dir_all(&paths.root)?;
+    std::fs::create_dir_all(paths.logs())?;
 
     let lock = match acquire_lock(paths.lock()) {
         LockAttempt::Acquired(guard) => guard,
@@ -225,12 +301,6 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
     if rpc_state.remote_state.start(&rpc_state).await.is_err() {
         tracing::warn!("could not start the configured remote HTTP listener");
     }
-    if let Err(err) = publish_endpoint(&paths.endpoint(), &endpoint) {
-        server.shutdown().await;
-        rpc_state.remote_state.shutdown().await;
-        drop(lock);
-        return Err(err);
-    }
 
     // Bridge RunnerEvent broadcasts onto the daemon WebSocket `/events` hub.
     let mut runner_rx = sessions.subscribe();
@@ -266,13 +336,36 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
         shutdown_tx.subscribe(),
     );
 
-    tracing::info!(
-        "orchestratord {} ready (pid {}, port {}, data {})",
+    let logs_dir = paths.logs();
+    let ready_msg = format!(
+        "orchestratord {} ready on 127.0.0.1:{} (pid {}, data {})",
         config.version,
-        std::process::id(),
         endpoint.port,
+        std::process::id(),
         paths.root.display()
     );
+    tracing::info!("{ready_msg}");
+    let scheduler_msg = format!(
+        "scheduler started (tick {}s, zero tokens)",
+        DEFAULT_SCHEDULER_INTERVAL_MS / 1_000
+    );
+    tracing::info!("{scheduler_msg}");
+    if write_file_log {
+        // Written before publishing `orchestratord.json` so any caller observing the endpoint
+        // immediately sees both startup lines on disk with zero race.
+        let _ = append_daemon_log(&logs_dir, "INFO", &ready_msg);
+        let _ = append_daemon_log(&logs_dir, "INFO", &scheduler_msg);
+    }
+
+    if let Err(err) = publish_endpoint(&paths.endpoint(), &endpoint) {
+        let _ = shutdown_tx.send(true);
+        scheduler.stop().await;
+        let _ = event_bridge.await;
+        server.shutdown().await;
+        rpc_state.remote_state.shutdown().await;
+        drop(lock);
+        return Err(err);
+    }
 
     Ok(RunningDaemon {
         paths,
@@ -346,4 +439,37 @@ async fn finish_teardown(
     let pid = std::process::id();
     let _ = clear_endpoint_if_owned(&endpoint_path, pid, &token);
     drop(lock);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_813), (2026, 12, 26));
+    }
+
+    #[test]
+    fn utc_date_and_iso_formats_epoch_and_millis() {
+        let t = UNIX_EPOCH + Duration::from_millis(123);
+        assert_eq!(
+            utc_date_and_iso(t),
+            (
+                "1970-01-01".to_string(),
+                "1970-01-01T00:00:00.123Z".to_string()
+            )
+        );
+
+        let t2 = UNIX_EPOCH + Duration::from_secs(20_813 * 86_400 + 3_723) + Duration::from_millis(45);
+        assert_eq!(
+            utc_date_and_iso(t2),
+            (
+                "2026-12-26".to_string(),
+                "2026-12-26T01:02:03.045Z".to_string()
+            )
+        );
+    }
 }
