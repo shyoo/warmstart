@@ -331,6 +331,21 @@ async function spawnDaemon(dataDir, env, options = {}) {
     })
   }
 
+  const agentRaw = async (method, params, authToken = null) => {
+    const id = nextId
+    nextId += 1
+    const payload = params === undefined ? { id, method } : { id, method, params }
+    const headers = { 'content-type': 'application/json' }
+    if (authToken) {
+      headers.authorization = `Bearer ${authToken}`
+    }
+    return httpJson(`${baseUrl}/agent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    })
+  }
+
   const rpc = async (method, params) => {
     const res = await rpcRaw(method, params)
     assert.equal(res.status, 200, `${method} HTTP status=${res.status} body=${JSON.stringify(res.body)}`)
@@ -369,6 +384,7 @@ async function spawnDaemon(dataDir, env, options = {}) {
     baseUrl,
     exitPromise,
     rpcRaw,
+    agentRaw,
     rpc,
     get,
     shutdown
@@ -703,6 +719,236 @@ async function main() {
       Array.isArray(timings?.rows) &&
         timings.rows.some((r) => r.label === 'RPC total project.add'),
       `rows=${timings?.rows?.length}`
+    )
+
+    // ---------------------------------------------------------------- (d2) Wave 4 L2 RPC surface & /agent auth
+    section('wave 4 L2 RPC surface & /agent auth')
+    const agentNoAuth = await daemon.agentRaw('agent.projectList', undefined, null)
+    const agentBadAuth = await daemon.agentRaw('agent.projectList', undefined, 'not-an-agent-token')
+    const agentDaemonTok = await daemon.agentRaw('agent.projectList', undefined, daemon.endpoint.token)
+    check(
+      'POST /agent rejects missing and invalid bearer tokens with 401',
+      agentNoAuth.status === 401 && agentBadAuth.status === 401
+    )
+    check(
+      'POST /agent rejects main daemon RPC bearer token with 401',
+      agentDaemonTok.status === 401
+    )
+
+    const w4Worker = await daemon.rpc('worker.create', {
+      adapterId: 'claude-code',
+      label: 'Wave4 Seat',
+      enabled: false
+    })
+
+    const adapters = await daemon.rpc('adapter.list')
+    check(
+      'adapter.list returns built-in adapters including claude-code',
+      Array.isArray(adapters) &&
+        adapters.length >= 3 &&
+        adapters.some((a) => a?.id === 'claude-code'),
+      `count=${adapters?.length}`
+    )
+
+    const fleet = await daemon.rpc('fleet.list')
+    check(
+      'fleet.list includes active Wave4 worker',
+      Array.isArray(fleet) && fleet.some((entry) => entry?.worker?.id === w4Worker.id),
+      `count=${fleet?.length}`
+    )
+
+    const modelOpts = await daemon.rpc('model.options')
+    const claudeOpts = Array.isArray(modelOpts)
+      ? modelOpts.find((o) => o?.adapterId === 'claude-code')
+      : null
+    check(
+      'model.options returns non-empty models for claude-code',
+      Array.isArray(claudeOpts?.models) && claudeOpts.models.length > 0,
+      `claudeModels=${claudeOpts?.models?.length}`
+    )
+
+    const costModelsList = await daemon.rpc('costmodel.list')
+    check(
+      'costmodel.list serves loaded versioned cost models',
+      Array.isArray(costModelsList) &&
+        costModelsList.length >= 5 &&
+        costModelsList.some((m) => m?.id === 'anthropic.subscription.2026-08'),
+      `count=${costModelsList?.length}`
+    )
+
+    const costReport = await daemon.rpc('cost.report')
+    const objSum =
+      (costReport?.objective?.cost ?? 0) +
+      (costReport?.objective?.velocity ?? 0) +
+      (costReport?.objective?.quality ?? 0)
+    check(
+      'cost.report returns normalized objective, reserves, and human latency',
+      Math.abs(objSum - 1.0) < 0.001 &&
+        Array.isArray(costReport?.reserves) &&
+        costReport.reserves.length > 0 &&
+        typeof costReport?.medianHumanLatencyMs === 'number' &&
+        costReport.medianHumanLatencyMs > 0,
+      `reserves=${costReport?.reserves?.length}`
+    )
+
+    const doctor = await daemon.rpc('doctor.run')
+    check(
+      'doctor.run returns structured diagnostics with warnings',
+      Array.isArray(doctor?.warnings) && doctor.warnings.length > 0,
+      `warnings=${doctor?.warnings?.length}`
+    )
+
+    const w4ProjectDir = join(tempRoot, 'wave4-project')
+    mkdirSync(w4ProjectDir, { recursive: true })
+    const w4Project = await daemon.rpc('project.add', {
+      root: w4ProjectDir,
+      name: 'Wave4 Project'
+    })
+    const w4Policy = await daemon.rpc('project.setPolicy', {
+      id: w4Project.id,
+      poolSize: 2
+    })
+    const resources = await daemon.rpc('resource.list')
+    const wsRes = Array.isArray(resources)
+      ? resources.find((r) => r?.resource?.id === `workspace:${w4Project.id}`)
+      : null
+    check(
+      'project.setPolicy and resource.list materialize workspace pool capacity',
+      w4Policy?.id === w4Project.id && wsRes?.resource?.capacity === 2,
+      `capacity=${wsRes?.resource?.capacity}`
+    )
+
+    const w4ConfigDir = join(w4ProjectDir, '.warmstart')
+    mkdirSync(w4ConfigDir, { recursive: true })
+    writeFileSync(
+      join(w4ConfigDir, 'project.json'),
+      JSON.stringify({ name: 'Wave4 Project', poolSize: 3 }),
+      'utf8'
+    )
+    const w4Reloaded = await daemon.rpc('project.reload', { id: w4Project.id })
+    const reloadedCfg =
+      typeof w4Reloaded?.config === 'object' && w4Reloaded.config !== null
+        ? w4Reloaded.config
+        : JSON.parse(w4Reloaded?.configJson ?? '{}')
+    check(
+      'project.reload loads updated .warmstart/project.json config',
+      Boolean(w4Reloaded?.configPath) && reloadedCfg?.poolSize === 3,
+      `poolSize=${reloadedCfg?.poolSize}`
+    )
+
+    const w4Task = await daemon.rpc('task.create', {
+      title: 'Wave4 primary task',
+      projectId: w4Project.id
+    })
+    const w4Dep = await daemon.rpc('task.create', {
+      title: 'Wave4 dependent task',
+      projectId: w4Project.id,
+      dependsOn: [w4Task.id]
+    })
+    const delCheck = await daemon.rpc('task.deleteCheck', { id: w4Task.id })
+    check(
+      'task.deleteCheck reports blockers for task with dependent',
+      w4Dep.status === 'blocked' &&
+        delCheck?.ok === false &&
+        Array.isArray(delCheck?.blockers) &&
+        delCheck.blockers.length > 0 &&
+        Array.isArray(delCheck?.reasons) &&
+        delCheck.reasons.length > 0
+    )
+
+    const est = await daemon.rpc('task.estimate', { id: w4Task.id })
+    check(
+      'task.estimate returns token estimate, confidence, and basis',
+      typeof est?.tokens === 'number' &&
+        est.tokens > 0 &&
+        typeof est?.confidence === 'string' &&
+        typeof est?.basis === 'string' &&
+        est.basis.length > 0,
+      `tokens=${est?.tokens} confidence=${est?.confidence}`
+    )
+
+    const w4Paused1 = await daemon.rpc('task.cancel', { id: w4Task.id })
+    const w4Resumed = await daemon.rpc('task.resume', { id: w4Task.id })
+    check(
+      'task.resume returns paused task to ready',
+      w4Paused1.status === 'paused_user' && w4Resumed.status === 'ready'
+    )
+
+    await daemon.rpc('task.cancel', { id: w4Task.id })
+    const w4Messaged = await daemon.rpc('task.message', {
+      id: w4Task.id,
+      text: 'continue wave4 task'
+    })
+    const w4TaskAfterMsg = await daemon.rpc('task.get', { id: w4Task.id })
+    check(
+      'task.message requeues paused task back to ready',
+      w4Messaged?.outcome === 'requeued' && w4TaskAfterMsg?.task?.status === 'ready'
+    )
+
+    const w4Question = await daemon.rpc('question.ask', {
+      question: 'Proceed with Wave 4?',
+      taskId: w4Task.id
+    })
+    const openQs = await daemon.rpc('question.list', { taskId: w4Task.id })
+    check(
+      'question.list returns open question for task',
+      Array.isArray(openQs) && openQs.some((q) => q?.id === w4Question.id),
+      `count=${openQs?.length}`
+    )
+
+    const rule = await daemon.rpc('approval.addRule', {
+      tool: 'bash',
+      pattern: 'git status',
+      effect: 'allow',
+      projectId: w4Project.id
+    })
+    const approvals = await daemon.rpc('approval.list')
+    check(
+      'approval.addRule records allow rule and approval.list returns array',
+      rule?.effect === 'allow' && Array.isArray(approvals)
+    )
+
+    const tick = await daemon.rpc('scheduler.tick')
+    check(
+      'scheduler.tick completes with zero dispatches on disabled seat and explanatory note',
+      tick?.dispatched === 0 && typeof tick?.note === 'string' && tick.note.length > 0,
+      `note=${tick?.note}`
+    )
+
+    const chatSend = await daemon.rpc('chat.send', { text: 'status?' })
+    const chatHistory = await daemon.rpc('chat.history')
+    check(
+      'chat.history records human prompt and system refusal when no controller is available',
+      chatSend?.ok === false &&
+        Array.isArray(chatHistory) &&
+        chatHistory.some((m) => m?.role === 'human') &&
+        chatHistory.some((m) => m?.role === 'system'),
+      `messages=${chatHistory?.length}`
+    )
+
+    const ctrlReport = await daemon.rpc('controller.report')
+    check(
+      'controller.report reports zero spent tokens, pending count, and controller list',
+      ctrlReport?.spentTokens === 0 &&
+        typeof ctrlReport?.pending === 'number' &&
+        Array.isArray(ctrlReport?.controllers)
+    )
+
+    const remoteStatus = await daemon.rpc('remote.status')
+    check(
+      'remote.status defaults to disabled and not listening',
+      remoteStatus?.enabled === false && remoteStatus?.listening === false
+    )
+
+    const phoneCode = await daemon.rpc('remote.pairingCode')
+    const desktopRefused = await daemon.rpcRaw('remote.pairingCode', { kind: 'desktop' })
+    check(
+      'remote.pairingCode issues phone pairing URL and refuses desktop while disabled',
+      typeof phoneCode?.code === 'string' &&
+        phoneCode.kind === 'phone' &&
+        typeof phoneCode?.url === 'string' &&
+        phoneCode.url.includes('/#/pair?code=') &&
+        desktopRefused.body?.ok === false
     )
 
     // ---------------------------------------------------------------- (e) graceful shutdown
