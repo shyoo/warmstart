@@ -504,7 +504,7 @@ fi
 run_pack() {
   node "$CACHE_HELPER" assert-bundle-current
   node "$CACHE_HELPER" get-repo-processes 0 0
-  npx --no-install electron-builder --dir
+  node scripts/pack.mjs --dir
 }
 invoke_step 'pack' 'Packaged app' "$PACK_IN" "$PACKED_APP" run_pack
 
@@ -518,7 +518,7 @@ if [[ "$INSTALLER" -eq 1 ]]; then
   run_installer() {
     node "$CACHE_HELPER" assert-bundle-current
     node "$CACHE_HELPER" get-repo-processes 0 0
-    npx --no-install electron-builder --mac
+    node scripts/pack.mjs --mac
   }
   invoke_step 'installer' 'Installer' "$PACK_IN" "release/warmstart-*.dmg" run_installer
 fi

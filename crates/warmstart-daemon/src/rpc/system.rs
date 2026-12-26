@@ -223,17 +223,81 @@ fn rpc_adapter_list(state: &RpcState) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+fn probe_cli_version(path: &Path, command: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let args: &[&str] = if cfg!(windows) && command.eq_ignore_ascii_case("cmd") {
+        &["/d", "/c", "ver"]
+    } else if command == "sh" {
+        &["-c", "echo sh"]
+    } else {
+        &["--version"]
+    };
+
+    let launch = warmstart_os::launchable(path);
+    let mut cmd = Command::new(&launch.command);
+    cmd.args(&launch.prefix_args);
+    cmd.args(args);
+    cmd.env_clear();
+    cmd.envs(warmstart_os::spawn_env());
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    warmstart_os::hide_window(&mut cmd);
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut buf = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut buf);
+                }
+                if buf.trim().is_empty() {
+                    if let Some(mut stderr) = child.stderr.take() {
+                        let _ = stderr.read_to_string(&mut buf);
+                    }
+                }
+                if !status.success() && buf.trim().is_empty() {
+                    return None;
+                }
+                return buf
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn rpc_adapter_detect(state: &RpcState) -> Result<Value, String> {
     let mut out = Vec::new();
     for ad in state.adapters.iter() {
         let info = ad.info();
         match warmstart_os::which(&info.command) {
-            Some(path) => out.push(json!({
-                "adapterId": info.id,
-                "found": true,
-                "path": path.to_string_lossy().into_owned(),
-                "version": Value::Null,
-            })),
+            Some(path) => {
+                let version = probe_cli_version(&path, &info.command)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                out.push(json!({
+                    "adapterId": info.id,
+                    "found": true,
+                    "path": path.to_string_lossy().into_owned(),
+                    "version": version,
+                }));
+            }
             None => out.push(json!({
                 "adapterId": info.id,
                 "found": false,

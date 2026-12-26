@@ -845,16 +845,53 @@ pub fn dispatch_planned_task(
     req.grant_dirs = grant_dirs;
     req.attachments = adapter_attachments;
 
+    let helper_opts = crate::runtime::helpers::HelperResolveOptions::from_process();
+    let mut mcp_config_written = false;
+    if info.capabilities.mcp.value {
+        match crate::runtime::helpers::write_mcp_config(
+            &state.data_dir,
+            &session_id,
+            crate::runtime::helpers::McpTier::Worker,
+            &helper_opts,
+        ) {
+            Ok(Some(mcp_path)) => {
+                mcp_config_written = true;
+                if let Ok(raw) = std::fs::read_to_string(&mcp_path) {
+                    req.mcp_servers = warmstart_adapters::parse_mcp_config(&raw);
+                }
+                req.mcp_config = Some(mcp_path);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("could not write MCP config for session {session_id}: {err}");
+            }
+        }
+    }
+
     let ctx = build_plan_context(&opts);
     let mut plan = match state.adapters.plan(&worker.adapter_id, &req, &ctx) {
         Ok(p) => p,
         Err(err) => {
+            if mcp_config_written {
+                crate::runtime::helpers::remove_mcp_config(&state.data_dir, &session_id);
+            }
             if let Some(pid) = acquired_trunk_project.as_deref() {
                 tracker.release_trunk(pid, &task.id);
             }
             return Err(err.to_string());
         }
     };
+    if info.capabilities.agent_cli.value {
+        if let Some(agent_url) = state.agent_url() {
+            let _ = crate::runtime::helpers::prepare_agent_cli_env(
+                &state.data_dir,
+                "",
+                &agent_url,
+                &mut plan.env,
+                &helper_opts,
+            );
+        }
+    }
     if opts.binary_override.is_none() && !opts.extra_args.is_empty() {
         plan.args.extend(opts.extra_args.clone());
     }
@@ -880,10 +917,28 @@ pub fn dispatch_planned_task(
         model: effective_model.clone(),
         effort: effective_effort.clone(),
     }) {
+        if mcp_config_written {
+            crate::runtime::helpers::remove_mcp_config(&state.data_dir, &session_id);
+        }
         if let Some(pid) = acquired_trunk_project.as_deref() {
             tracker.release_trunk(pid, &task.id);
         }
         return Err(err.to_string());
+    }
+
+    if info.capabilities.mints_session_id.value {
+        let tp = crate::rpc::sessions::compute_transcript_path(
+            &worker.isolation_root,
+            &claimed.path,
+            &session_id,
+        );
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions set transcript_path = ? where id = ?",
+                (&tp, &session_id),
+            )?;
+            Ok(())
+        });
     }
 
     if let Err(err) = state.db.insert_run(&NewRun {
@@ -896,6 +951,9 @@ pub fn dispatch_planned_task(
         adapter_id: Some(worker.adapter_id.clone()),
         model: effective_model.clone(),
     }) {
+        if mcp_config_written {
+            crate::runtime::helpers::remove_mcp_config(&state.data_dir, &session_id);
+        }
         if let Some(pid) = acquired_trunk_project.as_deref() {
             tracker.release_trunk(pid, &task.id);
         }
@@ -938,6 +996,9 @@ pub fn dispatch_planned_task(
     }) {
         Ok(sid) => sid,
         Err(err) => {
+            if mcp_config_written {
+                crate::runtime::helpers::remove_mcp_config(&state.data_dir, &session_id);
+            }
             let reason = format!("spawn failed: {err}");
             close_failed_dispatch(
                 state,

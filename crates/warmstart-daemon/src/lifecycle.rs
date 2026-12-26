@@ -320,6 +320,18 @@ async fn start_daemon_inner(
                             if let Ok(value) = serde_json::to_value(&event) {
                                 bridge_state.broadcast(&value);
                             }
+                            let exit_session_id = match &event {
+                                warmstart_runner::RunnerEvent::SessionExit { session_id, .. } => {
+                                    let _ = crate::runtime::transcript_tailer::poll_session(
+                                        &bridge_state,
+                                        &bridge_state.transcript_tailer,
+                                        session_id,
+                                        crate::performance::now_ms(),
+                                    );
+                                    Some(session_id.clone())
+                                }
+                                _ => None,
+                            };
                             let outcome = crate::runtime::turn_handler::handle_runner_event(
                                 &bridge_state,
                                 &bridge_state.runtime_tracker,
@@ -327,6 +339,13 @@ async fn start_daemon_inner(
                                 &event,
                                 crate::performance::now_ms(),
                             );
+                            if let Some(sid) = exit_session_id {
+                                bridge_state.transcript_tailer.forget_session(&sid);
+                                crate::runtime::helpers::remove_mcp_config(
+                                    &bridge_state.data_dir,
+                                    &sid,
+                                );
+                            }
                             if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
                                 let land_state = bridge_state.clone();
                                 tokio::task::spawn_blocking(move || {

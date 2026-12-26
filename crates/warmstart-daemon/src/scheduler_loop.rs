@@ -7,6 +7,8 @@
 //!   for clean shutdown on `daemon.stop` / `daemon.shutdown`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -658,6 +660,7 @@ impl SchedulerLoop {
             // Skip immediate first tick at startup so booting does not race tests.
             ticker.tick().await;
             let mut watchdog_state = crate::runtime::watchdogs::WatchdogState::default();
+            let quota_sweep_in_flight = Arc::new(AtomicBool::new(false));
 
             loop {
                 tokio::select! {
@@ -672,6 +675,23 @@ impl SchedulerLoop {
                 }
                 if *shutdown_rx.borrow() {
                     break;
+                }
+                let _ = crate::runtime::transcript_tailer::poll_all_live(
+                    &state,
+                    &state.transcript_tailer,
+                    now_ms(),
+                );
+                if !quota_sweep_in_flight.swap(true, Ordering::AcqRel) {
+                    let sweep_state = state.clone();
+                    let in_flight = Arc::clone(&quota_sweep_in_flight);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = crate::runtime::quota_poller::sweep_once(
+                            &sweep_state,
+                            &sweep_state.quota_poller,
+                            now_ms(),
+                        );
+                        in_flight.store(false, Ordering::Release);
+                    });
                 }
                 let _ = crate::runtime::watchdogs::run_watchdogs_once(
                     &state,

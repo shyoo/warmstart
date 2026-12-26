@@ -10,7 +10,7 @@ use uuid::Uuid;
 use warmstart_cost::stamp_quota_freshness;
 use warmstart_db::{NewWorker, Worker};
 use warmstart_os::{hide_window, launchable, spawn_env, which};
-use warmstart_protocol::{QuotaSnapshot, QuotaSource};
+use warmstart_protocol::QuotaSnapshot;
 
 use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
@@ -222,45 +222,7 @@ fn rpc_worker_retire(state: &RpcState, params: Option<&Value>) -> Result<Value, 
 
 fn rpc_worker_probe(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
-    let mut worker = state
-        .db
-        .get_worker(id)
-        .map_err(err_str)?
-        .ok_or_else(|| format!("worker '{id}' not found"))?;
-
-    let now = now_ms();
-    let existing = state.db.latest_quota_snapshot(id).map_err(err_str)?;
-    let (snapshot, force_stale) = match existing {
-        Some(snap) => {
-            if snap.error.is_none() && worker.health_json.is_some() {
-                worker.health_json = None;
-                let _ = state.db.update_worker(&worker);
-            }
-            (snap, false)
-        }
-        None => (
-            QuotaSnapshot {
-                worker_id: id.to_string(),
-                windows: Vec::new(),
-                sampled_at: now,
-                source: QuotaSource::Unknown,
-                error: Some("no quota reading recorded yet".to_string()),
-                vendor_silent: None,
-            },
-            true,
-        ),
-    };
-    let dated = stamp_quota_freshness(snapshot, force_stale, now);
-    Ok(json!({
-        "workerId": dated.snapshot.worker_id,
-        "sampledAt": dated.snapshot.sampled_at,
-        "source": dated.snapshot.source,
-        "windows": dated.snapshot.windows,
-        "error": dated.snapshot.error,
-        "vendorSilent": dated.snapshot.vendor_silent,
-        "ageMs": dated.age_ms,
-        "stale": dated.stale,
-    }))
+    crate::runtime::quota_poller::probe_worker_live(state, &state.quota_poller, id, true, now_ms())
 }
 
 fn warm_usage_refusal(label: &str) -> String {

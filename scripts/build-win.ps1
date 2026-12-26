@@ -576,9 +576,9 @@ if (-not $SkipTests) {
 Invoke-Step -Name 'pack' -Title 'Packaged app' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
   Assert-BundleIsCurrent
   Assert-OutputIsFree 'release'
-  # ⛔ electron-builder directly, not `npm run pack`, because that script re-runs `npm run build` -
-  # the redundancy this cache exists to remove. Assert-BundleIsCurrent above is what replaces it.
-  Run "npx --no-install electron-builder --dir"
+  # ⛔ scripts/pack.mjs --dir directly (not `npm run pack`, which re-runs `npm run build`) so
+  # `out/rust-bin/` sidecars are staged and `-c.extraMetadata.version` is passed consistently.
+  Run "node scripts/pack.mjs --dir"
 }
 
 if (-not $SkipTests) {
@@ -593,7 +593,7 @@ if ($Installer) {
   Invoke-Step -Name 'installer' -Title 'Installer' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
     Assert-BundleIsCurrent
     Assert-OutputIsFree 'release'
-    Run "npx --no-install electron-builder --win"
+    Run "node scripts/pack.mjs --win"
   }
 }
 

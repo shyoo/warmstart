@@ -33,7 +33,7 @@ fn encode_project_dir(cwd: &Path) -> String {
         .collect()
 }
 
-fn compute_transcript_path(isolation_root: &str, cwd: &Path, session_id: &str) -> String {
+pub(crate) fn compute_transcript_path(isolation_root: &str, cwd: &Path, session_id: &str) -> String {
     Path::new(isolation_root)
         .join("projects")
         .join(encode_project_dir(cwd))

@@ -770,12 +770,17 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   `out/rust-bin/` empty when none are built or `--no-rust` is passed.
 - **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-26`): **185/185** `RpcMap` methods
   in `src/shared/protocol.ts` routed and verified with 0 HTTP 404s (`node test/rust-rpc-coverage.test.mjs`),
-  **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
-  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows), and **604/604 passed, 4 skipped**
-  on `WARMSTART_RUST_DAEMON=1 npm run test:ui` (the 4 skips are viewport-width checks < 1050px).
+  **226/226 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
+  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows), **604/604 passed, 4 skipped**
+  on default-on `npm run test:ui` (the 4 skips are viewport-width checks < 1050px), and **21/21** on
+  `npm run test:pack` (default-on Rust sidecars + live CLI versions from `adapter.detect`).
   Wave 8 (`crates/warmstart-daemon/src/runtime/`) wires live `prompt_dispatch`, `turn_handler`,
   zero-token `watchdogs`, and `auto_land` (with `CheckPassCache` and trunk leases) into
   `scheduler_loop.rs` and `lifecycle.rs`, verified end-to-end by `tests/wave8_e2e.rs`.
+  Wave 10 adds native `helpers` (per-session MCP config with strict `WARMSTART_TIER` + pure-ASCII
+  `warmstart-agent` shims), zero-token `quota_poller` (`.claude.json`, `codex app-server`, `agy`/`muse`
+  screen parsers, empty-probe non-wipe guard), and incremental `transcript_tailer` (`claude-code`
+  `iterations[]`/`ephemeral_{1h,5m}`/`compact_boundary` and `muse-code` metering).
 
 ### The daemon's modules
 

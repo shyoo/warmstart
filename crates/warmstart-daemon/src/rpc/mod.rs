@@ -92,6 +92,8 @@ pub struct RpcState {
     pub runtime_tracker: crate::runtime::RuntimeTracker,
     pub check_cache: crate::runtime::auto_land::CheckPassCache,
     pub dispatch_override: Arc<Mutex<Option<crate::runtime::prompt_dispatch::DispatchOptions>>>,
+    pub quota_poller: crate::runtime::quota_poller::QuotaPoller,
+    pub transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer,
 }
 
 impl RpcState {
@@ -126,6 +128,8 @@ impl RpcState {
             runtime_tracker: crate::runtime::RuntimeTracker::new(),
             check_cache: crate::runtime::auto_land::CheckPassCache::default(),
             dispatch_override: Arc::new(Mutex::new(None)),
+            quota_poller: crate::runtime::quota_poller::QuotaPoller::default(),
+            transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer::default(),
         }
     }
 
