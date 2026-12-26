@@ -23,7 +23,18 @@ pub struct RemoteRpcState {
 impl RemoteRpcState {
     pub fn snapshot(&self, enabled: bool) -> RemoteStatus {
         let running = self.listening.lock().map(|g| *g).unwrap_or(false);
-        RemoteStatus { enabled, running }
+        RemoteStatus {
+            enabled,
+            desktops_enabled: false,
+            bind: warmstart_remote::config::RemoteBind::Lan,
+            port: 8787,
+            listening: running,
+            secure: false,
+            urls: Vec::new(),
+            tailscale: None,
+            projects: Vec::new(),
+            devices: Vec::new(),
+        }
     }
 }
 
@@ -123,8 +134,8 @@ fn rpc_remote_status(state: &RpcState) -> Result<Value, String> {
 
     Ok(json!({
         "enabled": typed.enabled,
-        "listening": typed.running,
-        "running": typed.running,
+        "listening": typed.listening,
+        "running": typed.listening,
         "bind": bind,
         "port": port,
         "desktopsEnabled": desktops_enabled,
