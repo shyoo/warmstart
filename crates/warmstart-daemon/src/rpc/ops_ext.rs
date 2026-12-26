@@ -674,7 +674,7 @@ fn rpc_agent_request_directory(state: &RpcState, params: Option<&Value>) -> Resu
     .map_err(err_str)?;
 
     let q_val = serde_json::to_value(&q).map_err(err_str)?;
-    state.broadcast(&json!({ "type": "question.asked", "question": q_val }));
+    state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
     Ok(json!({
         "ok": true,
         "path": canonical_str,
@@ -785,7 +785,7 @@ fn rpc_agent_add_directory(state: &RpcState, params: Option<&Value>) -> Result<V
         .map_err(err_str)?;
 
         let q_val = serde_json::to_value(&q).map_err(err_str)?;
-        state.broadcast(&json!({ "type": "question.asked", "question": q_val }));
+        state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
         return Ok(json!({
             "ok": true,
             "path": canonical_str,
@@ -1548,7 +1548,7 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
     .map_err(err_str)?;
 
     let q_val = serde_json::to_value(&q).map_err(err_str)?;
-    state.broadcast(&json!({ "type": "question.asked", "question": q_val }));
+    state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
     Ok(json!({
         "ok": true,
         "questionId": q.id,

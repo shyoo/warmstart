@@ -69,16 +69,34 @@ pub(crate) fn dispatch(
 
 // --------------------------------------------------------------------------- settings
 
-fn rpc_settings_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    if let Some(key) = opt_str(params, "key") {
-        let entry: Option<(Value, i64)> = state.db.get_setting(key).map_err(err_str)?;
-        return Ok(match entry {
-            Some((value, updated_at)) => {
-                json!({ "key": key, "value": value, "updatedAt": updated_at })
-            }
-            None => json!({ "key": key, "value": Value::Null, "updatedAt": Value::Null }),
-        });
-    }
+fn default_settings_map() -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    map.insert("autoCompact".to_string(), json!(true));
+    map.insert("autoPreempt".to_string(), json!(true));
+    map.insert("autoOverrunPreempt".to_string(), json!(true));
+    map.insert("spendCreditsPastLimit".to_string(), json!(false));
+    map.insert("autoRunawayStop".to_string(), json!(false));
+    map.insert("summariseTitles".to_string(), json!(false));
+    map.insert("autoWarmUsage".to_string(), json!(true));
+    map.insert("autoResolveRetry".to_string(), json!(true));
+    map.insert("directoryAccessMode".to_string(), json!("confirm"));
+    map.insert("finishPolicy".to_string(), json!("commit-and-merge"));
+    map.insert("sessionSharing".to_string(), json!("on"));
+    map.insert("completionMode".to_string(), json!("autonomous"));
+    map.insert(
+        "objective".to_string(),
+        json!({ "cost": 0.3, "velocity": 0.3, "quality": 0.4 }),
+    );
+    map.insert("probeIntervalMinutes".to_string(), json!(5));
+    map.insert("idleProbeIntervalMinutes".to_string(), json!(20));
+    map.insert("modelExploration".to_string(), json!(false));
+    map.insert("modelExplorationRate".to_string(), json!(0.1));
+    map.insert("liveNarration".to_string(), json!("summary"));
+    map.insert("autoModelTiers".to_string(), Value::Null);
+    map
+}
+
+pub(crate) fn load_all_settings(state: &RpcState) -> Result<Value, String> {
     let rows = state
         .db
         .read(|conn| {
@@ -92,7 +110,7 @@ fn rpc_settings_get(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             Ok(list)
         })
         .map_err(err_str)?;
-    let mut map: BTreeMap<String, Value> = BTreeMap::new();
+    let mut map = default_settings_map();
     for (k, raw) in rows {
         let val = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
         map.insert(k, val);
@@ -100,16 +118,50 @@ fn rpc_settings_get(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     serde_json::to_value(map).map_err(err_str)
 }
 
+fn rpc_settings_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    if let Some(key) = opt_str(params, "key") {
+        let entry: Option<(Value, i64)> = state.db.get_setting(key).map_err(err_str)?;
+        return Ok(match entry {
+            Some((value, updated_at)) => {
+                json!({ "key": key, "value": value, "updatedAt": updated_at })
+            }
+            None => json!({ "key": key, "value": Value::Null, "updatedAt": Value::Null }),
+        });
+    }
+    load_all_settings(state)
+}
+
 fn rpc_settings_set(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let key = req_str(params, "key")?;
-    let value = params
-        .and_then(|p| p.get("value"))
-        .ok_or_else(|| "missing 'value' param".to_string())?;
+    let obj = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| "settings.set expects an object param".to_string())?;
     let now = now_ms();
-    state.db.put_setting(key, value, now).map_err(err_str)?;
-    let out = json!({ "key": key, "value": value, "updatedAt": now });
-    state.broadcast(&json!({ "type": "settings.changed", "key": key, "value": value }));
-    Ok(out)
+
+    // Support both legacy `{ key, value }` calls and renderer `Partial<Settings>` patches.
+    if obj.len() == 2 && obj.get("key").and_then(Value::as_str).is_some() && obj.contains_key("value")
+    {
+        let key = obj.get("key").and_then(Value::as_str).unwrap();
+        let value = obj.get("value").unwrap();
+        state.db.put_setting(key, value, now).map_err(err_str)?;
+        let out = json!({ "key": key, "value": value, "updatedAt": now });
+        state.broadcast(&json!({ "type": "settings.changed", "key": key, "value": value }));
+        return Ok(out);
+    }
+
+    for (k, v) in obj {
+        let sanitized = if k == "directoryAccessMode" {
+            if v.as_str() == Some("trust") {
+                json!("trust")
+            } else {
+                json!("confirm")
+            }
+        } else {
+            v.clone()
+        };
+        state.db.put_setting(k, &sanitized, now).map_err(err_str)?;
+        state.broadcast(&json!({ "type": "settings.changed", "key": k, "value": sanitized }));
+    }
+    load_all_settings(state)
 }
 
 fn rpc_settings_delete(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -159,6 +211,9 @@ fn adapter_to_json(ad: &dyn warmstart_adapters::Adapter) -> Value {
         },
         "policy": info.policy,
         "verification": info.verification,
+        "login": info.login,
+        "usageRefresh": Value::Null,
+        "firstRun": Value::Null,
         "trustPromptMarkers": info.trust_prompt_markers,
     })
 }
@@ -202,7 +257,10 @@ fn rpc_fleet_list(state: &RpcState) -> Result<Value, String> {
             .latest_quota_snapshot(&worker.id)
             .ok()
             .flatten()
-            .map(|snap| stamp_quota_freshness(snap, false, now));
+            .map(|snap| {
+                let dated = stamp_quota_freshness(snap, false, now);
+                super::workers::dated_quota_to_flat_json(&dated)
+            });
         let sessions = state.sessions.sessions_for_worker(&worker.id);
         let adapter_json = state
             .adapters
@@ -411,6 +469,9 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
             "label": w.label,
             "remainingTokens": remaining.tokens,
             "remainingBasis": remaining.basis,
+            "windowResetsAt": Value::Null,
+            "windowResetSource": Value::Null,
+            "liveRateLimitStatus": Value::Null,
             "quotaAgeMs": quota.as_ref().map(|q| q.age_ms),
             "quotaStale": quota.as_ref().map(|q| q.stale),
         }));
@@ -459,12 +520,31 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
         })
         .collect();
 
+    let settings = load_all_settings(state).unwrap_or_else(|_| json!({}));
+
     Ok(json!({
+        "generatedAt": now,
         "objective": objective,
         "reserves": reserves,
-        "workers": workers_report,
-        "medianHumanLatencyMs": median_human_latency_ms,
         "decisions": decisions,
+        "recent": [],
+        "medianHumanLatencyMs": median_human_latency_ms,
+        "settings": settings,
+        "costFactors": {
+            "keys": [],
+            "warmFactor": 1.0,
+            "coldFactor": 1.0,
+            "warmSamples": 0,
+            "coldSamples": 0,
+            "neutralPriced": 0,
+            "neutralRaw": 0,
+            "neutralUsd": Value::Null,
+            "samples": 0,
+            "usdSamples": 0,
+            "assumed": true,
+        },
+        "spend": [],
+        "workers": workers_report,
     }))
 }
 
@@ -516,6 +596,7 @@ fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
                     "meta": meta,
                 },
                 "inUse": in_use,
+                "free": (capacity - in_use).max(0),
             })
         })
         .collect();
@@ -568,6 +649,10 @@ fn rpc_doctor_run(state: &RpcState) -> Result<Value, String> {
             }
         }
 
+        let last_quota = quota.as_ref().map(super::workers::dated_quota_to_flat_json);
+        let logged_in = account.identity.as_ref().and_then(|i| i.logged_in);
+        let root_exists = Path::new(&w.isolation_root).is_dir();
+
         workers.push(json!({
             "workerId": w.id,
             "label": w.label,
@@ -576,15 +661,94 @@ fn rpc_doctor_run(state: &RpcState) -> Result<Value, String> {
             "refusal": work_refusal,
             "issues": issues,
             "quota": quota,
+            "isolationRootExists": root_exists,
+            "loggedIn": logged_in,
+            "lastQuota": last_quota,
         }));
     }
 
     let adapters = rpc_adapter_detect(state)?;
+    let tools: Vec<Value> = [
+        ("git", "Git", "git", "required"),
+        ("gh", "GitHub CLI", "gh", "pull-request"),
+        ("jj", "Jujutsu", "jj", "remote"),
+    ]
+    .into_iter()
+    .map(|(id, label, cmd, need)| {
+        let found = warmstart_os::which(cmd);
+        json!({
+            "id": id,
+            "label": label,
+            "command": cmd,
+            "need": need,
+            "found": found.is_some(),
+            "path": found.map(|p| p.to_string_lossy().into_owned()),
+            "version": Value::Null,
+            "error": Value::Null,
+        })
+    })
+    .collect();
+
+    let projects: Vec<Value> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, name, root from projects where deleted_at is null and archived_at is null order by sort_order asc, created_at asc",
+            )?;
+            let mut out = Vec::new();
+            let mut iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for item in &mut iter {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name, root)| {
+            let root_exists = Path::new(&root).is_dir();
+            json!({
+                "projectId": id,
+                "name": name,
+                "root": root,
+                "rootExists": root_exists,
+            })
+        })
+        .collect();
+
+    let cost_models = rpc_cost_models(state).unwrap_or_else(|_| json!([]));
+    let db_path = state
+        .data_dir
+        .join("warmstart.db")
+        .to_string_lossy()
+        .into_owned();
+    let port = std::fs::read_to_string(state.data_dir.join("orchestratord.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("port").and_then(Value::as_u64))
+        .unwrap_or(0);
+
     Ok(json!({
+        "generatedAt": now,
         "ok": warnings.is_empty(),
-        "workers": workers,
-        "warnings": warnings,
+        "daemon": {
+            "version": state.version,
+            "pid": std::process::id(),
+            "port": port,
+            "uptimeMs": (now - state.started_at).max(0),
+            "dbPath": db_path,
+        },
         "adapters": adapters,
+        "tools": tools,
+        "workers": workers,
+        "projects": projects,
+        "costModels": cost_models,
+        "warnings": warnings,
     }))
 }
 

@@ -873,7 +873,7 @@ pub(crate) async fn rpc_agent_split_async(
         if let Ok(mut waiters) = state.question_waiters.lock() {
             waiters.insert(question.id.clone(), tx);
         }
-        state.broadcast(&json!({ "type": "question.asked", "question": question }));
+        state.broadcast(&json!({ "type": "question.opened", "question": question }));
 
         let answer = match tokio::time::timeout(SPLIT_APPROVAL_TIMEOUT, rx).await {
             Ok(Ok(val)) => val,

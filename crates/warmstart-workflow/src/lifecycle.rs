@@ -862,7 +862,7 @@ pub fn cancel_task(
         target,
         StatusExtra {
             cancel_json: Some(Some(cancel_json)),
-            hold_reason: Some(opts.reason.clone()),
+            hold_reason: Some(None),
             hold_until: Some(None),
             ..Default::default()
         },

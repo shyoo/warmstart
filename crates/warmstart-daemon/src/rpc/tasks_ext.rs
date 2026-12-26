@@ -127,86 +127,7 @@ fn resolve_task(state: &RpcState, id_or_seq: &str) -> Result<Task, String> {
 }
 
 fn task_json(state: &RpcState, t: &Task) -> Value {
-    let mut val = task_to_json(state, t);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "assigneeHint".to_string(),
-            t.assignee_hint
-                .as_deref()
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "sessionSharing".to_string(),
-            Value::String(t.session_sharing.clone()),
-        );
-        obj.insert(
-            "autoCompact".to_string(),
-            Value::String(t.auto_compact.clone()),
-        );
-        obj.insert(
-            "completionMode".to_string(),
-            Value::String(t.completion_mode.clone()),
-        );
-        obj.insert("excludedFromStats".to_string(), Value::Bool(t.stats_excluded));
-        obj.insert("nonGradable".to_string(), Value::Bool(t.non_gradable));
-        let objective = t
-            .objective_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or_else(|| Value::String("inherit".to_string()));
-        obj.insert("objective".to_string(), objective);
-        obj.insert(
-            "quotaOverrideUntil".to_string(),
-            t.quota_override_until
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-        );
-        let preempt = t
-            .quota_preempt_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or(Value::Null);
-        obj.insert("quotaPreemptWarning".to_string(), preempt);
-        let debate = t
-            .debate_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or(Value::Null);
-        obj.insert("debate".to_string(), debate);
-        obj.insert(
-            "landAfterTurn".to_string(),
-            t.land_after_turn
-                .as_deref()
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "landedBaseSha".to_string(),
-            t.landed_base_sha
-                .as_deref()
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "landedHeadSha".to_string(),
-            t.landed_head_sha
-                .as_deref()
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "conflictAskedAt".to_string(),
-            t.conflict_asked_at.map(Value::from).unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "resolveRetryAskedAt".to_string(),
-            t.resolve_retry_asked_at
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-        );
-    }
-    val
+    task_to_json(state, t)
 }
 
 fn broadcast_task(state: &RpcState, t: &Task) -> Value {
@@ -540,7 +461,7 @@ fn asked_tags(params: Option<&Value>) -> Result<Option<Vec<String>>, String> {
     Ok(None)
 }
 
-fn is_sha40(s: &str) -> bool {
+pub(super) fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -557,7 +478,7 @@ fn is_generated_path(path: &str) -> bool {
         || lower.starts_with("out/")
 }
 
-fn try_git_text(root: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn try_git_text(root: &Path, args: &[&str]) -> Option<String> {
     git(root, args)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -584,7 +505,7 @@ fn parse_github_repo(url: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
-fn task_commit_shas(state: &RpcState, task_id: &str) -> Result<Vec<String>, String> {
+pub(super) fn task_commit_shas(state: &RpcState, task_id: &str) -> Result<Vec<String>, String> {
     state
         .db
         .read(|conn| {
@@ -601,7 +522,7 @@ fn task_commit_shas(state: &RpcState, task_id: &str) -> Result<Vec<String>, Stri
         .map_err(err_str)
 }
 
-fn no_diff_summary(reason: &str) -> Value {
+pub(super) fn no_diff_summary(reason: &str) -> Value {
     json!({
         "ok": false,
         "reason": reason,
@@ -630,7 +551,7 @@ fn no_diff_file(path: &str, reason: &str) -> Value {
     })
 }
 
-fn cut_patch(path: &str, full: &str) -> Value {
+pub(super) fn cut_patch(path: &str, full: &str) -> Value {
     let bytes = full.len();
     if bytes <= MAX_PATCH_BYTES {
         return json!({
@@ -654,7 +575,7 @@ fn cut_patch(path: &str, full: &str) -> Value {
     })
 }
 
-fn parse_numstat(output: &str) -> (Vec<Value>, i64, i64, bool) {
+pub(super) fn parse_numstat(output: &str) -> (Vec<Value>, i64, i64, bool) {
     let mut files = Vec::new();
     let mut insertions = 0i64;
     let mut deletions = 0i64;
@@ -820,7 +741,11 @@ fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static st
 // --------------------------------------------------------------------------- 1. task.page
 
 fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let project_id = opt_str(params, "projectId").map(ToOwned::to_owned);
+    let project_filter: Option<Option<String>> = match params.and_then(|p| p.get("projectId")) {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.clone())),
+        _ => None,
+    };
     let include_deleted = opt_bool(params, "includeDeleted").unwrap_or(false);
     let sort = opt_str(params, "sort").unwrap_or("seq");
     let asc = opt_bool(params, "asc").unwrap_or(false);
@@ -847,12 +772,14 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             if !include_deleted {
                 sql.push_str(" and deleted_at is null");
             }
-            if project_id.is_some() {
-                sql.push_str(" and project_id = ?");
+            match &project_filter {
+                Some(None) => sql.push_str(" and project_id is null"),
+                Some(Some(_)) => sql.push_str(" and project_id = ?"),
+                None => {}
             }
             let mut stmt = conn.prepare(&sql)?;
             let mut mapped = Vec::new();
-            if let Some(pid) = &project_id {
+            if let Some(Some(pid)) = &project_filter {
                 let mut iter = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
                 for item in &mut iter {
                     mapped.push(item?);
@@ -965,7 +892,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
 
 // --------------------------------------------------------------------------- 2. task.pendingWork
 
-fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Value, String> {
+pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Value, String> {
     let none = |reason: &str| {
         json!({
             "supported": false,

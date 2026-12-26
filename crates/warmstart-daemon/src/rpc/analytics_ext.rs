@@ -2020,40 +2020,148 @@ fn build_queue_snapshot(state: &RpcState) -> Result<QueueSnapshot, String> {
                     checked_at: c.cache_checked_at,
                 }
             } else {
-                let res = resolve_range(
-                    state,
-                    RangeQuery {
-                        task_id: &c.id,
-                        branch: c.branch.as_deref(),
-                        landed_base_sha: c.landed_base_sha.as_deref(),
-                        landed_head_sha: c.landed_head_sha.as_deref(),
-                        project_root: &project.root,
-                        target: &target,
-                        project_target: &project_target,
-                    },
-                );
-                let (ok, reason) = match res {
-                    Ok(_) => (true, String::new()),
-                    Err(r) => (false, r),
-                };
-                let _ = state.db.write(|tx| {
-                    tx.execute(
-                        "insert into review_range_cache (task_id, fingerprint, ok, reason, checked_at)
-                         values (?, ?, ?, ?, ?)
-                         on conflict(task_id) do update set
-                           fingerprint = excluded.fingerprint,
-                           ok = excluded.ok,
-                           reason = excluded.reason,
-                           checked_at = excluded.checked_at",
-                        (&c.id, &fingerprint, if ok { 1i64 } else { 0i64 }, &reason, now),
-                    )?;
-                    Ok(())
+                // Non-blocking cache miss matching `src/daemon/reviewread.ts`:
+                // return `pending: true` immediately and resolve the Git range in the background
+                // (capped at 2 concurrent workers; unavailable repositories stay unknown for 30s).
+                const RETRY_MS: i64 = 30_000;
+                struct RangeJob {
+                    state: RpcState,
+                    task_id: String,
+                    branch: Option<String>,
+                    landed_base_sha: Option<String>,
+                    landed_head_sha: Option<String>,
+                    project_root: String,
+                    target: String,
+                    project_target: String,
+                    fingerprint: String,
+                }
+                struct RangePool {
+                    active: usize,
+                    inflight: HashSet<String>,
+                    queue: std::collections::VecDeque<RangeJob>,
+                    retries: HashMap<String, i64>,
+                }
+                static RANGE_POOL: OnceLock<Mutex<RangePool>> = OnceLock::new();
+                let pool = RANGE_POOL.get_or_init(|| {
+                    Mutex::new(RangePool {
+                        active: 0,
+                        inflight: HashSet::new(),
+                        queue: std::collections::VecDeque::new(),
+                        retries: HashMap::new(),
+                    })
                 });
+
+                fn drain_pool(pool: &'static Mutex<RangePool>) {
+                    loop {
+                        let job = {
+                            let Ok(mut p) = pool.lock() else { return };
+                            if p.active >= 2 {
+                                return;
+                            }
+                            let Some(job) = p.queue.pop_front() else {
+                                return;
+                            };
+                            p.active += 1;
+                            job
+                        };
+                        let _ = std::thread::Builder::new()
+                            .name("ws-review-range".to_string())
+                            .spawn(move || {
+                                let repo_available =
+                                    git(Path::new(&job.project_root), &["rev-parse", "--git-dir"])
+                                        .is_ok();
+                                if repo_available {
+                                    let res = resolve_range(
+                                        &job.state,
+                                        RangeQuery {
+                                            task_id: &job.task_id,
+                                            branch: job.branch.as_deref(),
+                                            landed_base_sha: job.landed_base_sha.as_deref(),
+                                            landed_head_sha: job.landed_head_sha.as_deref(),
+                                            project_root: &job.project_root,
+                                            target: &job.target,
+                                            project_target: &job.project_target,
+                                        },
+                                    );
+                                    let (ok, reason) = match res {
+                                        Ok(_) => (true, String::new()),
+                                        Err(r) => (false, r),
+                                    };
+                                    let checked_at = now_ms();
+                                    let _ = job.state.db.write(|tx| {
+                                        let exists: Option<i64> = tx
+                                            .query_row(
+                                                "select 1 from tasks where id = ?",
+                                                (&job.task_id,),
+                                                |r| r.get(0),
+                                            )
+                                            .ok();
+                                        if exists.is_some() {
+                                            tx.execute(
+                                                "insert into review_range_cache (task_id, fingerprint, ok, reason, checked_at)
+                                                 values (?, ?, ?, ?, ?)
+                                                 on conflict(task_id) do update set
+                                                   fingerprint = excluded.fingerprint,
+                                                   ok = excluded.ok,
+                                                   reason = excluded.reason,
+                                                   checked_at = excluded.checked_at",
+                                                (
+                                                    &job.task_id,
+                                                    &job.fingerprint,
+                                                    if ok { 1i64 } else { 0i64 },
+                                                    &reason,
+                                                    checked_at,
+                                                ),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    });
+                                    if let Ok(mut p) = pool.lock() {
+                                        p.retries.remove(&job.task_id);
+                                        p.inflight.remove(&job.task_id);
+                                        p.active = p.active.saturating_sub(1);
+                                    }
+                                } else if let Ok(mut p) = pool.lock() {
+                                    // Unavailable/missing repository: leave cache empty (unknown) with backoff.
+                                    p.retries.insert(job.task_id.clone(), now_ms() + RETRY_MS);
+                                    p.inflight.remove(&job.task_id);
+                                    p.active = p.active.saturating_sub(1);
+                                }
+                                drain_pool(pool);
+                            });
+                    }
+                }
+
+                let should_enqueue = pool
+                    .lock()
+                    .map(|mut p| {
+                        let retry_at = p.retries.get(&c.id).copied().unwrap_or(0);
+                        if retry_at > now || !p.inflight.insert(c.id.clone()) {
+                            false
+                        } else {
+                            p.queue.push_back(RangeJob {
+                                state: state.clone(),
+                                task_id: c.id.clone(),
+                                branch: c.branch.clone(),
+                                landed_base_sha: c.landed_base_sha.clone(),
+                                landed_head_sha: c.landed_head_sha.clone(),
+                                project_root: project.root.clone(),
+                                target: target.clone(),
+                                project_target: project_target.clone(),
+                                fingerprint: fingerprint.clone(),
+                            });
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if should_enqueue {
+                    drain_pool(pool);
+                }
                 QueueVerdict {
-                    ok,
-                    reason,
-                    pending: false,
-                    checked_at: Some(now),
+                    ok: false,
+                    reason: String::new(),
+                    pending: true,
+                    checked_at: None,
                 }
             }
         } else {

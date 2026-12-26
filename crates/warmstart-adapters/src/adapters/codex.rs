@@ -8,7 +8,7 @@ use super::{s, strings};
 use crate::capabilities::*;
 use crate::registry::Adapter;
 use crate::spawn::{finish_plan, path_arg, push_unique, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -85,6 +85,9 @@ impl OpenAiCompatible {
                     "codex-cli 0.180.0 on Windows: doctor --json, app-server rate limits, exec --help and exec \
                      resume --help re-verified. `-p` on codex is `--profile`, never print mode; headless is `exec --json`.",
                 ),
+                login: AdapterLogin::Cli {
+                    argv: strings(&["login"]),
+                },
                 trust_prompt_markers: strings(&[
                     "do you trust the contents of this directory",
                     "set up the codex agent sandbox",

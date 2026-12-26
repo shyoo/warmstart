@@ -479,10 +479,10 @@ fn rpc_quota_record(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     let snapshot: QuotaSnapshot = serde_json::from_value(raw.clone()).map_err(err_str)?;
     state.db.put_quota_snapshot(&snapshot).map_err(err_str)?;
     let dated = stamp_quota_freshness(snapshot, false, now_ms());
-    let out = serde_json::to_value(&dated).map_err(err_str)?;
-    state.broadcast(&json!({ "type": "quota.changed", "quota": out }));
+    let flat = dated_quota_to_flat_json(&dated);
+    state.broadcast(&json!({ "type": "quota.changed", "quota": flat }));
     state.nudge_scheduler();
-    Ok(out)
+    serde_json::to_value(&dated).map_err(err_str)
 }
 
 fn rpc_quota_latest(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -503,36 +503,57 @@ fn rpc_quota_latest(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     }))
 }
 
+pub(crate) fn dated_quota_to_flat_json(dated: &warmstart_cost::DatedQuota) -> Value {
+    let mut map = serde_json::to_value(&dated.snapshot)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("ageMs".to_string(), json!(dated.age_ms));
+    map.insert("stale".to_string(), json!(dated.stale));
+    map.insert("basis".to_string(), json!(dated.basis));
+    Value::Object(map)
+}
+
 pub(crate) fn worker_to_json(w: &Worker) -> Value {
-    let identity: Value = w
-        .identity_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
-    let health: Value = w
-        .health_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
-    json!({
-        "id": w.id,
-        "adapterId": w.adapter_id,
-        "label": w.label,
-        "isolationRoot": w.isolation_root,
-        "enabled": w.enabled,
-        "humanOccupied": w.human_occupied,
-        "maxConcurrent": w.max_concurrent,
-        "defaultModel": w.default_model,
-        "defaultEffort": w.default_effort,
-        "role": w.role,
-        "identity": identity,
-        "health": health,
-        "unattendedAuthority": w.unattended_authority,
-        "gradingEnabled": w.grading_enabled,
-        "createdAt": w.created_at,
-        "retiredAt": w.retired_at,
-        "sortOrder": w.sort_order,
-    })
+    let parse_opt = |s: &Option<String>| -> Value {
+        s.as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(Value::Null)
+    };
+    let mut map = serde_json::Map::with_capacity(32);
+    map.insert("id".to_string(), json!(w.id));
+    map.insert("adapterId".to_string(), json!(w.adapter_id));
+    map.insert("label".to_string(), json!(w.label));
+    map.insert("isolationRoot".to_string(), json!(w.isolation_root));
+    map.insert("enabled".to_string(), json!(w.enabled));
+    map.insert("humanOccupied".to_string(), json!(w.human_occupied));
+    map.insert("maxConcurrent".to_string(), json!(w.max_concurrent));
+    map.insert("defaultModel".to_string(), json!(w.default_model));
+    map.insert("defaultEffort".to_string(), json!(w.default_effort));
+    map.insert("defaultModels".to_string(), parse_opt(&w.default_models_json));
+    map.insert("role".to_string(), json!(w.role));
+    map.insert("identity".to_string(), parse_opt(&w.identity_json));
+    map.insert("health".to_string(), parse_opt(&w.health_json));
+    map.insert("credits".to_string(), parse_opt(&w.credits_json));
+    map.insert("creditsIntent".to_string(), parse_opt(&w.credits_intent_json));
+    map.insert("routableModels".to_string(), parse_opt(&w.routable_models_json));
+    map.insert("modelClasses".to_string(), parse_opt(&w.model_classes_json));
+    map.insert("modelEfforts".to_string(), parse_opt(&w.model_efforts_json));
+    map.insert("modelRoutes".to_string(), parse_opt(&w.model_routes_json));
+    map.insert("gradingModel".to_string(), json!(w.grading_model));
+    map.insert("gradingEffort".to_string(), json!(w.grading_effort));
+    map.insert("gradingEnabled".to_string(), json!(w.grading_enabled));
+    map.insert("summarisingModel".to_string(), json!(w.summarising_model));
+    map.insert("summarisingEffort".to_string(), json!(w.summarising_effort));
+    map.insert("judgmentModel".to_string(), json!(w.judgment_model));
+    map.insert("judgmentEffort".to_string(), json!(w.judgment_effort));
+    map.insert("outage".to_string(), parse_opt(&w.outage_json));
+    map.insert("pricingOverride".to_string(), parse_opt(&w.pricing_override_json));
+    map.insert("unattendedAuthority".to_string(), json!(w.unattended_authority));
+    map.insert("createdAt".to_string(), json!(w.created_at));
+    map.insert("retiredAt".to_string(), json!(w.retired_at));
+    map.insert("sortOrder".to_string(), json!(w.sort_order));
+    Value::Object(map)
 }
 
 #[cfg(test)]

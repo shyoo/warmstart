@@ -536,9 +536,9 @@ function DirectoryStep({
   onClone: () => void
 }): React.JSX.Element {
   const missingDocs = inspection
-    ? Object.entries(inspection.docs)
-        .filter(([, present]) => !present)
-        .map(([name]) => name)
+    ? (['README.md', 'AGENTS.md', 'HANDOFF.md'] as const).filter(
+        (name) => inspection.docs[name] === false
+      )
     : []
   const cloning = draft.source === 'clone'
   const awaitingClone = cloning && !draft.clonedRoot

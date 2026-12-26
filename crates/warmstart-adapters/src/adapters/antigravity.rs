@@ -6,7 +6,7 @@ use super::{s, strings};
 use crate::capabilities::*;
 use crate::registry::Adapter;
 use crate::spawn::{finish_plan, path_arg, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -87,6 +87,11 @@ impl AntigravityCli {
                     "agy 1.1.21 on Windows. ⛔ `-p` takes the prompt as its value (a string flag), so a bare `-p` \
                      swallowed the next token and every dispatch exited 2; print mode is `--print=`.",
                 ),
+                login: AdapterLogin::External {
+                    reason: "Antigravity has no CLI login. Sign in once with the Antigravity app on this machine; \
+                             the credential goes to the OS keyring and `agy` reads it from there. That is also why \
+                             one machine holds one account.".into(),
+                },
                 trust_prompt_markers: strings(&["do you trust the contents of this project", "yes, i trust this folder"]),
                 headless_markers: strings(&["-p", "--print=", "--prompt="]),
             },

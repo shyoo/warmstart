@@ -541,10 +541,8 @@ fn propose_checks_for_root(root: &Path) -> Vec<String> {
                 if let Some(scripts) = v.get("scripts").and_then(Value::as_object) {
                     for script in ["typecheck", "lint", "test", "build"] {
                         if scripts.contains_key(script) {
-                            let cmd = if pm == "npm" && script != "test" {
+                            let cmd = if pm == "npm" {
                                 format!("npm run {script}")
-                            } else if pm == "npm" {
-                                "npm test".to_string()
                             } else {
                                 format!("{pm} {script}")
                             };
@@ -641,6 +639,44 @@ fn relative_forward_path(base: &Path, target: &Path) -> Option<String> {
     }
 }
 
+fn managed_workspace_root_for(state: &RpcState, root: &Path) -> PathBuf {
+    let canonical = root.to_string_lossy();
+    let norm = if cfg!(windows) {
+        canonical.to_ascii_lowercase()
+    } else {
+        canonical.into_owned()
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let digest = format!("{hash:012x}");
+    let label: String = root
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let label = if label.is_empty() {
+        "project".to_string()
+    } else {
+        label
+    };
+    state
+        .data_dir
+        .join("workspaces")
+        .join(format!("{label}-{}", &digest[..12]))
+}
+
 fn inspect_workspace_root(
     state: &RpcState,
     root: &Path,
@@ -650,19 +686,18 @@ fn inspect_workspace_root(
 ) -> Result<Value, String> {
     let canonical_root = canonical_path(root);
     let default_ws = canonical_path(default_workspace_root_for(&canonical_root));
-    let use_custom = workspace_location == Some("custom")
-        || requested_ws_root.is_some_and(|s| !s.trim().is_empty());
+    let use_managed = workspace_location == Some("managed")
+        || (workspace_location.is_none()
+            && requested_ws_root.is_none_or(|s| s.trim().is_empty()));
 
-    let candidate = if use_custom {
-        if let Some(raw) = requested_ws_root.filter(|s| !s.trim().is_empty()) {
-            let p = Path::new(raw.trim());
-            if p.is_absolute() {
-                canonical_path(p)
-            } else {
-                canonical_path(canonical_root.join(p))
-            }
+    let candidate = if use_managed {
+        canonical_path(managed_workspace_root_for(state, &canonical_root))
+    } else if let Some(raw) = requested_ws_root.filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(raw.trim());
+        if p.is_absolute() {
+            canonical_path(p)
         } else {
-            default_ws.clone()
+            canonical_path(canonical_root.join(p))
         }
     } else {
         default_ws.clone()
@@ -736,7 +771,7 @@ fn inspect_workspace_root(
         }
     };
 
-    let is_default = same_path(&candidate, &default_ws);
+    let is_default = use_managed || same_path(&candidate, &default_ws);
     let relative = if is_default || !same_drive {
         None
     } else {
@@ -1077,7 +1112,7 @@ fn rpc_project_doc_templates(params: Option<&Value>) -> Result<Value, String> {
                 "# {name}\n\nProject overview.\n\n## Checks\n\n{checks_block}\n"
             ),
             "AGENTS.md" => format!(
-                "# {name} — Agent Guide\n\n- Landing target: `{landing_target}`\n- Run these checks before finishing:\n{checks_block}\n"
+                "# {name} — Agent Guide\n\n## Checks\n\nRun these and make them pass before you report done:\n\n{checks_block}\n\n## When you commit\n\n- Work on a branch, never directly on `{landing_target}`.\n- One coherent commit per task where it is safe to squash; explain *why*, not *what*.\n"
             ),
             "HANDOFF.md" => format!(
                 "# {name} — Handoff\n\nCurrent state: initial setup.\n"
@@ -1177,16 +1212,26 @@ fn rpc_project_create(state: &RpcState, params: Option<&Value>) -> Result<Value,
     if !config_val.is_object() {
         config_val = json!({});
     }
-    if let Some(ws_rel) = ws_report.get("relative").and_then(Value::as_str) {
+    let use_managed = ws_loc == Some("managed")
+        || (ws_loc.is_none() && ws_root_req.is_none_or(|s| s.trim().is_empty()));
+    if use_managed {
         let obj = config_val.as_object_mut().expect("object");
         let ws_entry = obj.entry("workspaces").or_insert_with(|| json!({}));
         if !ws_entry.is_object() {
             *ws_entry = json!({});
         }
-        ws_entry
-            .as_object_mut()
-            .expect("object")
-            .insert("root".to_string(), Value::String(ws_rel.to_string()));
+        let ws_obj = ws_entry.as_object_mut().expect("object");
+        ws_obj.insert("location".to_string(), Value::String("managed".to_string()));
+        ws_obj.remove("root");
+    } else if let Some(ws_rel) = ws_report.get("relative").and_then(Value::as_str) {
+        let obj = config_val.as_object_mut().expect("object");
+        let ws_entry = obj.entry("workspaces").or_insert_with(|| json!({}));
+        if !ws_entry.is_object() {
+            *ws_entry = json!({});
+        }
+        let ws_obj = ws_entry.as_object_mut().expect("object");
+        ws_obj.remove("location");
+        ws_obj.insert("root".to_string(), Value::String(ws_rel.to_string()));
     }
     if let Some(Value::Object(policy_map)) = params.and_then(|p| p.get("policy")) {
         let obj = config_val.as_object_mut().expect("object");
@@ -1197,7 +1242,7 @@ fn rpc_project_create(state: &RpcState, params: Option<&Value>) -> Result<Value,
     if let Some(checks_val) = params.and_then(|p| p.get("checks")) {
         if let Some(arr) = checks_val.as_array() {
             let obj = config_val.as_object_mut().expect("object");
-            obj.insert("checks".to_string(), Value::Array(arr.clone()));
+            obj.insert("check".to_string(), Value::Array(arr.clone()));
         }
     }
 

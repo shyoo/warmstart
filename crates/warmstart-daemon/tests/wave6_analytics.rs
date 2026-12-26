@@ -740,15 +740,23 @@ async fn quality_methods_and_batch_lifecycle() {
     .await;
     assert_eq!(ungraded.as_array().unwrap().len(), 2);
 
-    // quality.queue
-    let queue_none = rpc_ok(
-        &client,
-        port,
-        &tok,
-        "quality.queue",
-        Some(json!({ "filter": "none", "gradableOnly": true })),
-    )
-    .await;
+    // quality.queue (async range cache check matching src/daemon/reviewread.ts)
+    let mut queue_none = json!({});
+    for _ in 0..40 {
+        queue_none = rpc_ok(
+            &client,
+            port,
+            &tok,
+            "quality.queue",
+            Some(json!({ "filter": "none", "gradableOnly": true })),
+        )
+        .await;
+        if queue_none["pending"] == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(queue_none["pending"], 0);
     assert_eq!(queue_none["total"], 2);
     assert_eq!(queue_none["rows"].as_array().unwrap().len(), 2);
     assert!(queue_none["rows"].as_array().unwrap().iter().all(|r| r["eligible"] == true));
@@ -794,7 +802,15 @@ async fn quality_methods_and_batch_lifecycle() {
         Some(json!({ "adapterId": "antigravity-cli", "label": "Gemini", "enabled": true })),
     )
     .await;
-    let cov = rpc_ok(&client, port, &tok, "quality.coverage", None).await;
+    // Wait for the async range cache check to resolve for t_graded now that it has an eligible peer.
+    let mut cov = json!({});
+    for _ in 0..40 {
+        cov = rpc_ok(&client, port, &tok, "quality.coverage", None).await;
+        if cov.get("pending").is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(cov["none"], 2);
     assert_eq!(cov["one"], 1);
     assert_eq!(cov["many"], 0);

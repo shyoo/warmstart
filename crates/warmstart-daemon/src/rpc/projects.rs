@@ -108,9 +108,21 @@ fn rpc_project_add(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                 .unwrap_or_else(|| root_str.clone())
         });
 
+    let config_vcs = config_val
+        .get("vcs")
+        .and_then(Value::as_str)
+        .filter(|v| matches!(*v, "git" | "jj" | "none"));
+    let detected = detect_vcs(&canonical);
     let vcs = opt_str(params, "vcs")
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| detect_vcs(&canonical));
+        .or_else(|| {
+            if detected == "none" {
+                config_vcs.map(ToOwned::to_owned)
+            } else {
+                Some(detected)
+            }
+        })
+        .unwrap_or_else(|| "none".to_string());
 
     let id = opt_str(params, "id")
         .map(ToOwned::to_owned)
@@ -167,6 +179,28 @@ fn rpc_project_set_archived(
         .get_project(id)
         .map_err(err_str)?
         .ok_or_else(|| format!("project '{id}' not found"))?;
+    if archived {
+        let open_count: i64 = state
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "select count(*) from tasks
+                      where project_id = ?
+                        and deleted_at is null
+                        and status not in ('completed', 'failed', 'cancelled')",
+                    (id,),
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(err_str)?;
+        if open_count > 0 {
+            let noun = if open_count == 1 { "task" } else { "tasks" };
+            return Err(format!(
+                "cannot archive '{}': {open_count} unfinished {noun} (finish or cancel first)",
+                project.name
+            ));
+        }
+    }
     project.archived_at = archived.then(now_ms);
     state.db.update_project(&project).map_err(err_str)?;
     let out = project_to_json(&project);
@@ -204,23 +238,143 @@ fn rpc_project_set_policy(state: &RpcState, params: Option<&Value>) -> Result<Va
     let mut pool_size: Option<usize> = None;
 
     if let Some(Value::Object(map)) = params {
-        for (k, v) in map {
-            if k == "id" {
-                continue;
+        fn ensure_obj<'a>(
+            root: &'a mut serde_json::Map<String, Value>,
+            key: &str,
+        ) -> &'a mut serde_json::Map<String, Value> {
+            let entry = root.entry(key.to_string()).or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
             }
-            if k == "poolSize" {
-                if let Some(n) = v.as_u64() {
-                    if n == 0 {
-                        return Err("poolSize must be at least 1".to_string());
+            entry.as_object_mut().expect("object guaranteed")
+        }
+        for (k, v) in map {
+            match k.as_str() {
+                "id" => continue,
+                "finish" => {
+                    ensure_obj(obj, "landing").insert("finish".to_string(), v.clone());
+                }
+                "landingTarget" => {
+                    ensure_obj(obj, "landing").insert("target".to_string(), v.clone());
+                }
+                "pushRemote" => {
+                    let landing = ensure_obj(obj, "landing");
+                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty() || s.trim() == "origin") {
+                        landing.remove("pushRemote");
+                    } else {
+                        landing.insert("pushRemote".to_string(), v.clone());
                     }
-                    pool_size = Some(n as usize);
+                }
+                "upstreamRemote" => {
+                    let landing = ensure_obj(obj, "landing");
+                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        landing.remove("upstreamRemote");
+                    } else {
+                        landing.insert("upstreamRemote".to_string(), v.clone());
+                    }
+                }
+                "forkOnly" => {
+                    let landing = ensure_obj(obj, "landing");
+                    if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
+                        landing.remove("forkOnly");
+                    } else {
+                        landing.insert("forkOnly".to_string(), v.clone());
+                    }
+                }
+                "finishInstruction" => {
+                    let landing = ensure_obj(obj, "landing");
+                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        landing.remove("finishInstruction");
+                    } else {
+                        landing.insert("finishInstruction".to_string(), v.clone());
+                    }
+                }
+                "sessionShare" => {
+                    ensure_obj(obj, "session").insert("share".to_string(), v.clone());
+                }
+                "completion" => {
+                    ensure_obj(obj, "session").insert("completion".to_string(), v.clone());
+                }
+                "workspaceMode" => {
+                    let ws = ensure_obj(obj, "workspaces");
+                    if v.as_str() == Some("worktree") {
+                        ws.remove("mode");
+                    } else {
+                        ws.insert("mode".to_string(), v.clone());
+                    }
+                }
+                "workspaceLocation" => {
+                    let ws = ensure_obj(obj, "workspaces");
+                    if v.as_str() == Some("managed") {
+                        ws.insert("location".to_string(), json!("managed"));
+                        ws.remove("root");
+                    } else {
+                        ws.remove("location");
+                    }
+                }
+                "pruneOnRelease" => {
+                    let ws = ensure_obj(obj, "workspaces");
+                    if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
+                        ws.remove("pruneOnRelease");
+                    } else {
+                        ws.insert("pruneOnRelease".to_string(), v.clone());
+                    }
+                }
+                "dependencyStore" => {
+                    let ws = ensure_obj(obj, "workspaces");
+                    let empty = v.is_null()
+                        || v.as_object().is_some_and(|o| {
+                            o.get("mode")
+                                .and_then(Value::as_str)
+                                .is_none_or(|m| m.trim().is_empty() || m == "off")
+                        });
+                    if empty {
+                        ws.remove("dependencyStore");
+                    } else {
+                        ws.insert("dependencyStore".to_string(), v.clone());
+                    }
+                }
+                "cow" => {
+                    let ws = ensure_obj(obj, "workspaces");
+                    let has_enabled = v.get("enabled").and_then(Value::as_bool) == Some(true);
+                    let has_seeds = v
+                        .get("seedPaths")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if v.is_null() || (!has_enabled && !has_seeds) {
+                        ws.remove("cow");
+                    } else {
+                        ws.insert("cow".to_string(), v.clone());
+                    }
+                }
+                "poolSize" => {
+                    if let Some(n) = v.as_u64() {
+                        if n == 0 {
+                            return Err("poolSize must be at least 1".to_string());
+                        }
+                        pool_size = Some(n as usize);
+                        ensure_obj(obj, "workspaces").insert("poolSize".to_string(), v.clone());
+                    }
+                }
+                _ => {
+                    obj.insert(k.clone(), v.clone());
                 }
             }
-            obj.insert(k.clone(), v.clone());
         }
     }
 
+    let serialized = serde_json::to_string_pretty(&config).map_err(err_str)?;
     project.config_json = serde_json::to_string(&config).map_err(err_str)?;
+    let cfg_path = project
+        .config_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&project.root).join(".warmstart").join("project.json"));
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&cfg_path, format!("{serialized}\n"));
+    project.config_path = Some(cfg_path.to_string_lossy().into_owned());
     state.db.update_project(&project).map_err(err_str)?;
 
     if let Some(size) = pool_size {

@@ -73,7 +73,11 @@ fn resolve_task_id(state: &RpcState, id_or_seq: &str) -> Result<Task, String> {
 }
 
 fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let project_id = opt_str(params, "projectId").map(ToOwned::to_owned);
+    let project_filter: Option<Option<String>> = match params.and_then(|p| p.get("projectId")) {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.clone())),
+        _ => None,
+    };
     let include_deleted = opt_bool(params, "includeDeleted").unwrap_or(false);
 
     let ids = state
@@ -83,13 +87,15 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             if !include_deleted {
                 sql.push_str(" and deleted_at is null");
             }
-            if project_id.is_some() {
-                sql.push_str(" and project_id = ?");
+            match &project_filter {
+                Some(None) => sql.push_str(" and project_id is null"),
+                Some(Some(_)) => sql.push_str(" and project_id = ?"),
+                None => {}
             }
             sql.push_str(" order by seq asc");
             let mut stmt = conn.prepare(&sql)?;
             let mut mapped = Vec::new();
-            if let Some(pid) = &project_id {
+            if let Some(Some(pid)) = &project_filter {
                 let mut iter = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
                 for item in &mut iter {
                     mapped.push(item?);
@@ -129,8 +135,31 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             let mut rows = stmt.query((&task.id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
+                let msg_id = r.get::<_, i64>(0)?;
+                let mut att_stmt = conn.prepare_cached(
+                    "select id, message_id, task_id, kind, media_type, file, bytes, width, height, created_at
+                       from attachments
+                      where message_id = ?
+                      order by created_at asc",
+                )?;
+                let mut att_rows = att_stmt.query((msg_id,))?;
+                let mut attachments = Vec::new();
+                while let Some(a) = att_rows.next()? {
+                    attachments.push(json!({
+                        "id": a.get::<_, String>(0)?,
+                        "messageId": a.get::<_, Option<i64>>(1)?,
+                        "taskId": a.get::<_, Option<String>>(2)?,
+                        "kind": a.get::<_, String>(3)?,
+                        "mediaType": a.get::<_, String>(4)?,
+                        "file": a.get::<_, String>(5)?,
+                        "bytes": a.get::<_, i64>(6)?,
+                        "width": a.get::<_, Option<i64>>(7)?,
+                        "height": a.get::<_, Option<i64>>(8)?,
+                        "createdAt": a.get::<_, i64>(9)?,
+                    }));
+                }
                 out.push(json!({
-                    "id": r.get::<_, i64>(0)?,
+                    "id": msg_id,
                     "taskId": r.get::<_, String>(1)?,
                     "role": r.get::<_, String>(2)?,
                     "text": r.get::<_, String>(3)?,
@@ -140,6 +169,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                     "event": r.get::<_, Option<String>>(7)?,
                     "detail": r.get::<_, Option<String>>(8)?,
                     "queued": r.get::<_, i64>(9)? != 0,
+                    "attachments": attachments,
                 }));
             }
             Ok(out)
@@ -150,7 +180,10 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, worker_id, session_id, adapter_id, model, started_at, ended_at, outcome, note, kind
+                "select id, worker_id, session_id, adapter_id, model, started_at, ended_at,
+                        outcome, note, kind, task_id, prompt, input_tokens, output_tokens,
+                        cache_read_tokens, cache_write_tokens, quota_unverified, cost_model_id,
+                        started_warm, plan_id, plan_source, list_usd
                    from runs
                   where task_id = ?
                   order by started_at desc",
@@ -158,18 +191,30 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             let mut rows = stmt.query((&task.id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                out.push(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "workerId": r.get::<_, String>(1)?,
-                    "sessionId": r.get::<_, Option<String>>(2)?,
-                    "adapterId": r.get::<_, Option<String>>(3)?,
-                    "model": r.get::<_, Option<String>>(4)?,
-                    "startedAt": r.get::<_, i64>(5)?,
-                    "endedAt": r.get::<_, Option<i64>>(6)?,
-                    "outcome": r.get::<_, Option<String>>(7)?,
-                    "note": r.get::<_, Option<String>>(8)?,
-                    "kind": r.get::<_, String>(9)?,
-                }));
+                let mut m = serde_json::Map::with_capacity(24);
+                m.insert("id".to_string(), json!(r.get::<_, String>(0)?));
+                m.insert("workerId".to_string(), json!(r.get::<_, String>(1)?));
+                m.insert("sessionId".to_string(), json!(r.get::<_, Option<String>>(2)?));
+                m.insert("adapterId".to_string(), json!(r.get::<_, Option<String>>(3)?));
+                m.insert("model".to_string(), json!(r.get::<_, Option<String>>(4)?));
+                m.insert("startedAt".to_string(), json!(r.get::<_, i64>(5)?));
+                m.insert("endedAt".to_string(), json!(r.get::<_, Option<i64>>(6)?));
+                m.insert("outcome".to_string(), json!(r.get::<_, Option<String>>(7)?));
+                m.insert("note".to_string(), json!(r.get::<_, Option<String>>(8)?));
+                m.insert("kind".to_string(), json!(r.get::<_, String>(9)?));
+                m.insert("taskId".to_string(), json!(r.get::<_, Option<String>>(10)?));
+                m.insert("prompt".to_string(), json!(r.get::<_, Option<String>>(11)?));
+                m.insert("inputTokens".to_string(), json!(r.get::<_, i64>(12)?));
+                m.insert("outputTokens".to_string(), json!(r.get::<_, i64>(13)?));
+                m.insert("cacheReadTokens".to_string(), json!(r.get::<_, i64>(14)?));
+                m.insert("cacheWriteTokens".to_string(), json!(r.get::<_, i64>(15)?));
+                m.insert("quotaUnverified".to_string(), json!(r.get::<_, i64>(16)? != 0));
+                m.insert("costModelId".to_string(), json!(r.get::<_, Option<String>>(17)?));
+                m.insert("startedWarm".to_string(), json!(r.get::<_, Option<i64>>(18)?.map(|v| v != 0)));
+                m.insert("planId".to_string(), json!(r.get::<_, Option<String>>(19)?));
+                m.insert("planSource".to_string(), json!(r.get::<_, Option<String>>(20)?));
+                m.insert("listUsd".to_string(), json!(r.get::<_, Option<f64>>(21)?));
+                out.push(Value::Object(m));
             }
             Ok(out)
         })
@@ -196,14 +241,307 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     let questions = open_questions(&state.db, Some(&task.id)).unwrap_or_default();
     let approvals = open_approvals(&state.db, Some(&task.id)).unwrap_or_default();
 
-    Ok(json!({
-        "task": task_to_json(state, &task),
-        "messages": messages,
-        "runs": runs,
-        "deps": deps,
-        "questions": questions,
-        "approvals": approvals,
-    }))
+    let (dependencies, dependents, blocking, children, parent) = {
+        let (dep_ids, dependent_ids, blocking_count, child_ids) = state
+            .db
+            .read(|conn| {
+                let mut dep_stmt = conn.prepare(
+                    "select depends_on from task_deps where task_id = ? order by depends_on asc",
+                )?;
+                let mut dep_rows = dep_stmt.query((&task.id,))?;
+                let mut dep_ids = Vec::new();
+                while let Some(r) = dep_rows.next()? {
+                    dep_ids.push(r.get::<_, String>(0)?);
+                }
+
+                let mut rev_stmt = conn.prepare(
+                    "select d.task_id
+                       from task_deps d
+                       join tasks t on t.id = d.task_id
+                      where d.depends_on = ? and t.deleted_at is null
+                      order by t.seq asc",
+                )?;
+                let mut rev_rows = rev_stmt.query((&task.id,))?;
+                let mut dependent_ids = Vec::new();
+                while let Some(r) = rev_rows.next()? {
+                    dependent_ids.push(r.get::<_, String>(0)?);
+                }
+
+                let blocking_count: i64 = conn
+                    .query_row(
+                        "select count(*)
+                           from task_deps d
+                           join tasks t on t.id = d.task_id
+                          where d.depends_on = ? and t.deleted_at is null and t.status = 'blocked'",
+                        (&task.id,),
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+
+                let mut ch_stmt = conn.prepare(
+                    "select id from tasks where parent_task_id = ? and deleted_at is null order by seq asc",
+                )?;
+                let mut ch_rows = ch_stmt.query((&task.id,))?;
+                let mut child_ids = Vec::new();
+                while let Some(r) = ch_rows.next()? {
+                    child_ids.push(r.get::<_, String>(0)?);
+                }
+
+                Ok((dep_ids, dependent_ids, blocking_count, child_ids))
+            })
+            .unwrap_or_default();
+
+        let dependencies: Vec<Value> = dep_ids
+            .into_iter()
+            .filter_map(|did| state.db.get_task(&did).ok().flatten())
+            .map(|t| task_to_json(state, &t))
+            .collect();
+        let dependents: Vec<Value> = dependent_ids
+            .into_iter()
+            .filter_map(|did| state.db.get_task(&did).ok().flatten())
+            .map(|t| task_to_json(state, &t))
+            .collect();
+        let children: Vec<Value> = child_ids
+            .into_iter()
+            .filter_map(|cid| state.db.get_task(&cid).ok().flatten())
+            .map(|t| task_to_json(state, &t))
+            .collect();
+        let parent: Value = task
+            .parent_task_id
+            .as_deref()
+            .and_then(|pid| state.db.get_task(pid).ok().flatten())
+            .map(|t| task_to_json(state, &t))
+            .unwrap_or(Value::Null);
+        (dependencies, dependents, blocking_count, children, parent)
+    };
+
+    let project = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten());
+    let project_cfg: Value = project
+        .as_ref()
+        .and_then(|p| serde_json::from_str(&p.config_json).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let fleet_settings = super::system::load_all_settings(state).unwrap_or_else(|_| json!({}));
+    let fleet_finish = fleet_settings
+        .get("finishPolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("commit-and-merge");
+    let fleet_sharing = fleet_settings
+        .get("sessionSharing")
+        .and_then(Value::as_str)
+        .unwrap_or("on");
+    let fleet_completion = fleet_settings
+        .get("completionMode")
+        .and_then(Value::as_str)
+        .unwrap_or("autonomous");
+    let fleet_auto_compact = fleet_settings
+        .get("autoCompact")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let fleet_objective = fleet_settings
+        .get("objective")
+        .cloned()
+        .unwrap_or_else(|| json!({ "cost": 0.3, "velocity": 0.3, "quality": 0.4 }));
+
+    let proj_finish = project_cfg
+        .get("landing")
+        .and_then(|l| l.get("finishPolicy"))
+        .and_then(Value::as_str)
+        .or_else(|| project_cfg.get("finishPolicy").and_then(Value::as_str))
+        .filter(|s| *s != "inherit");
+    let proj_sharing = project_cfg
+        .get("sessionSharing")
+        .and_then(Value::as_str)
+        .filter(|s| *s != "inherit");
+    let proj_completion = project_cfg
+        .get("completionMode")
+        .and_then(Value::as_str)
+        .filter(|s| *s != "inherit");
+    let proj_ws_mode = project_cfg
+        .get("workspaces")
+        .and_then(|w| w.get("mode"))
+        .and_then(Value::as_str)
+        .or_else(|| project_cfg.get("workspaceMode").and_then(Value::as_str))
+        .unwrap_or("worktree");
+    let proj_pool_size = project_cfg
+        .get("workspaces")
+        .and_then(|w| w.get("poolSize"))
+        .and_then(Value::as_u64);
+    let inherited_workspace_mode = if proj_ws_mode == "trunk" || proj_pool_size == Some(0) {
+        "trunk"
+    } else {
+        "worktree"
+    };
+    let upstream_remote = project_cfg
+        .get("landing")
+        .and_then(|l| l.get("upstreamRemote"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let landing_target = project.as_ref().map(|_| {
+        task.landing_target
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                project_cfg
+                    .get("landing")
+                    .and_then(|l| l.get("target"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("main")
+            .to_string()
+    });
+
+    let inherited_finish = match proj_finish {
+        Some(p) => json!({ "policy": p, "source": "project", "instruction": Value::Null }),
+        None => json!({ "policy": fleet_finish, "source": "fleet", "instruction": Value::Null }),
+    };
+    let resolved_finish = if task.finish_policy != "inherit" && !task.finish_policy.is_empty() {
+        json!({ "policy": task.finish_policy, "source": "task", "instruction": Value::Null })
+    } else {
+        inherited_finish.clone()
+    };
+
+    let inherited_sharing = match proj_sharing {
+        Some(s) => json!({ "sharing": s, "source": "project" }),
+        None => json!({ "sharing": fleet_sharing, "source": "fleet" }),
+    };
+    let resolved_sharing = if task.session_sharing != "inherit" && !task.session_sharing.is_empty() {
+        json!({ "sharing": task.session_sharing, "source": "task" })
+    } else {
+        inherited_sharing.clone()
+    };
+
+    let inherited_completion = match proj_completion {
+        Some(m) => json!({ "mode": m, "source": "project" }),
+        None => json!({ "mode": fleet_completion, "source": "fleet" }),
+    };
+    let inherited_auto_compact = json!({
+        "autoCompact": if fleet_auto_compact { "on" } else { "off" },
+        "source": "fleet",
+    });
+
+    let proj_obj = project_cfg.get("objective").filter(|v| v.is_object()).cloned();
+    let inherited_objective = proj_obj.unwrap_or_else(|| fleet_objective.clone());
+    let task_obj = task
+        .objective_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object());
+    let resolved_objective = task_obj.unwrap_or_else(|| inherited_objective.clone());
+
+    let adapter_id = {
+        let constraints: Value =
+            serde_json::from_str(&task.constraints_json).unwrap_or_else(|_| json!({}));
+        let worker_id = constraints
+            .get("workerId")
+            .and_then(Value::as_str)
+            .or(task.assignee.as_deref());
+        worker_id
+            .and_then(|wid| state.db.get_worker(wid).ok().flatten())
+            .map(|w| w.adapter_id)
+            .unwrap_or_else(|| "claude-code".to_string())
+    };
+    let compaction_capable = state
+        .adapters
+        .get(&adapter_id)
+        .map(|ad| ad.info().capabilities.manual_compact.value)
+        .unwrap_or(false);
+
+    let mut preview_parts = vec![task.title.clone()];
+    for msg in &messages {
+        if msg.get("role").and_then(Value::as_str) == Some("human") {
+            if let Some(t) = msg.get("text").and_then(Value::as_str) {
+                if !t.is_empty() && t != task.title {
+                    preview_parts.push(t.to_string());
+                }
+            }
+        }
+        if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
+            for att in atts {
+                if let Some(file) = att.get("file").and_then(Value::as_str) {
+                    let kind = att.get("kind").and_then(Value::as_str).unwrap_or("file");
+                    if kind == "folder" {
+                        preview_parts.push(format!("Attached folder: {file}"));
+                    } else {
+                        preview_parts.push(format!("Attached file: {file}"));
+                    }
+                }
+            }
+        }
+    }
+    let preview_prompt = preview_parts.join("\n\n");
+
+    let commits: Vec<Value> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select sha, subject, authored_at, target, recorded_at, source
+                   from task_commits
+                  where task_id = ?
+                  order by (select min(coalesce(g.authored_at, g.recorded_at)) from task_commits g
+                             where g.task_id = task_commits.task_id and g.recorded_at = task_commits.recorded_at),
+                           recorded_at,
+                           coalesce(position, 1073741824),
+                           coalesce(authored_at, recorded_at),
+                           sha",
+            )?;
+            let mut rows = stmt.query((&task.id,))?;
+            let mut list = Vec::new();
+            while let Some(r) = rows.next()? {
+                let raw_source: String = r.get(5)?;
+                let source = match raw_source.as_str() {
+                    "salvage" => "salvage",
+                    "pull-request" => "pull-request",
+                    _ => "landing",
+                };
+                list.push(json!({
+                    "sha": r.get::<_, String>(0)?,
+                    "subject": r.get::<_, Option<String>>(1)?,
+                    "authoredAt": r.get::<_, Option<i64>>(2)?,
+                    "target": r.get::<_, Option<String>>(3)?,
+                    "recordedAt": r.get::<_, i64>(4)?,
+                    "source": source,
+                }));
+            }
+            Ok(list)
+        })
+        .unwrap_or_default();
+
+    let mut out = serde_json::Map::with_capacity(32);
+    out.insert("task".to_string(), task_to_json(state, &task));
+    out.insert("messages".to_string(), Value::Array(messages));
+    out.insert("runs".to_string(), Value::Array(runs));
+    out.insert("sessions".to_string(), json!([]));
+    out.insert("compactions".to_string(), json!([]));
+    out.insert("commits".to_string(), Value::Array(commits));
+    out.insert("activity".to_string(), json!([]));
+    out.insert("reviews".to_string(), json!([]));
+    out.insert("manualReviews".to_string(), json!([]));
+    out.insert("blocking".to_string(), json!(blocking));
+    out.insert("deps".to_string(), Value::Array(deps));
+    out.insert("dependencies".to_string(), Value::Array(dependencies));
+    out.insert("dependents".to_string(), Value::Array(dependents));
+    out.insert("parent".to_string(), parent);
+    out.insert("children".to_string(), Value::Array(children));
+    out.insert("questions".to_string(), json!(questions));
+    out.insert("approvals".to_string(), json!(approvals));
+    out.insert("resolvedFinish".to_string(), resolved_finish);
+    out.insert("resolvedSharing".to_string(), resolved_sharing);
+    out.insert("inheritedFinish".to_string(), inherited_finish);
+    out.insert("inheritedSharing".to_string(), inherited_sharing);
+    out.insert("inheritedCompletion".to_string(), inherited_completion);
+    out.insert("inheritedWorkspaceMode".to_string(), json!(inherited_workspace_mode));
+    out.insert("upstreamRemote".to_string(), json!(upstream_remote));
+    out.insert("landingTarget".to_string(), json!(landing_target));
+    out.insert("inheritedAutoCompact".to_string(), inherited_auto_compact);
+    out.insert("compactionCapable".to_string(), json!(compaction_capable));
+    out.insert("inheritedObjective".to_string(), inherited_objective);
+    out.insert("resolvedObjective".to_string(), resolved_objective);
+    out.insert("previewPrompt".to_string(), json!(preview_prompt));
+    Ok(Value::Object(out))
 }
 
 /// Every model this task could actually be dispatched on when it pins none of its own.
@@ -479,11 +817,19 @@ fn rpc_task_create(
     let mandate_json = params
         .and_then(|p| p.get("mandate"))
         .map(|v| v.to_string())
-        .unwrap_or_else(|| "{}".to_string());
+        .unwrap_or_else(|| {
+            json!({
+                "allowed": ["read", "write", "commit", "push", "spawn_tasks", "land"],
+                "projectIds": "creator",
+                "maxLineageDepth": 3,
+                "maxChildren": 5,
+            })
+            .to_string()
+        });
     let budget_json = params
         .and_then(|p| p.get("budget"))
         .map(|v| v.to_string())
-        .unwrap_or_else(|| "{}".to_string());
+        .unwrap_or_else(|| json!({ "grantedTokens": 0, "spentTokens": 0 }).to_string());
     let requires_json = params
         .and_then(|p| p.get("requires"))
         .map(|v| v.to_string())
@@ -519,9 +865,24 @@ fn rpc_task_create(
     )
     .map_err(err_str)?;
 
-    if let Some(prompt) = opt_str(params, "prompt").filter(|s| !s.trim().is_empty()) {
-        append_task_message(&state.db, &task.id, "human", prompt, None, None, None, now)
+    let attachment_ids: Vec<String> = params
+        .and_then(|p| p.get("attachmentIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_prompt = opt_str(params, "prompt").filter(|s| !s.trim().is_empty());
+    if initial_prompt.is_some() || !attachment_ids.is_empty() {
+        let msg_text = initial_prompt.unwrap_or(&task.title);
+        let msg_id = append_task_message(&state.db, &task.id, "human", msg_text, None, None, None, now)
             .map_err(err_str)?;
+        if !attachment_ids.is_empty() {
+            bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+        }
     }
 
     if let Some(dep_arr) = params
@@ -557,7 +918,6 @@ fn rpc_task_create(
         .unwrap_or(task);
     let out = task_to_json(state, &fresh);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    state.nudge_scheduler();
     Ok(out)
 }
 
@@ -803,8 +1163,21 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     let now = now_ms();
 
     // Record the person's own message verbatim (never add a restating system line).
-    append_task_message(&state.db, &task.id, "human", text, None, None, None, now)
+    let msg_id = append_task_message(&state.db, &task.id, "human", text, None, None, None, now)
         .map_err(err_str)?;
+    let attachment_ids: Vec<String> = params
+        .and_then(|p| p.get("attachmentIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !attachment_ids.is_empty() {
+        bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+    }
 
     let current = parse_status(&task.status).map_err(err_str)?;
     let (outcome, updated) = match current {
@@ -997,88 +1370,398 @@ fn next_branch_name(task: &Task, current_branch: &str, next_unit: i64) -> String
     format!("warmstart/t{}.{next_unit}-{clean_slug}", task.seq)
 }
 
+struct DiffSpec {
+    spec: String,
+    is_root: bool,
+}
+
+struct ResolvedTaskDiff {
+    base: Option<String>,
+    head: String,
+    from: &'static str,
+    separate_commits: usize,
+    specs: Vec<DiffSpec>,
+}
+
+fn task_landing_target_name(state: &RpcState, task: &Task) -> String {
+    if let Some(t) = task.landing_target.as_deref() {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(pid) = task.project_id.as_deref() {
+        if let Ok(Some(p)) = state.db.get_project(pid) {
+            let cfg: Value = serde_json::from_str(&p.config_json).unwrap_or_else(|_| json!({}));
+            if let Some(t) = cfg
+                .get("landing")
+                .and_then(|l| l.get("target"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    "main".to_string()
+}
+
+fn is_git_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+    git(root, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
+}
+
+fn resolve_task_diff_range(
+    state: &RpcState,
+    task: &Task,
+    root_path: &Path,
+) -> Result<ResolvedTaskDiff, String> {
+    let target = task_landing_target_name(state, task);
+    let trunk_sha = super::tasks_ext::try_git_text(
+        root_path,
+        &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    // Level 1: recorded commits in task_commits.
+    let recorded = super::tasks_ext::task_commit_shas(state, &task.id).unwrap_or_default();
+    if !recorded.is_empty() {
+        let mut reachable = Vec::new();
+        for sha in &recorded {
+            let Some(resolved) = super::tasks_ext::try_git_text(
+                root_path,
+                &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")],
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if trunk_sha
+                .as_deref()
+                .is_some_and(|t| is_git_ancestor(root_path, &resolved, t))
+            {
+                reachable.push(resolved);
+            }
+        }
+        if !reachable.is_empty() && reachable.len() == recorded.len() {
+            let oldest = reachable[0].clone();
+            let head = reachable[reachable.len() - 1].clone();
+            let base = super::tasks_ext::try_git_text(
+                root_path,
+                &["rev-parse", "--verify", "--quiet", &format!("{oldest}^{{commit}}^")],
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+            if reachable.len() == 1 {
+                let spec = if base.is_some() {
+                    DiffSpec {
+                        spec: format!("{head}^!"),
+                        is_root: false,
+                    }
+                } else {
+                    DiffSpec {
+                        spec: head.clone(),
+                        is_root: true,
+                    }
+                };
+                return Ok(ResolvedTaskDiff {
+                    base,
+                    head,
+                    from: "commits",
+                    separate_commits: 0,
+                    specs: vec![spec],
+                });
+            }
+            if let Some(ref b) = base {
+                let range_shas: Vec<String> = super::tasks_ext::try_git_text(
+                    root_path,
+                    &["rev-list", "--reverse", &format!("{b}..{head}")],
+                )
+                .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+                .unwrap_or_default();
+                if range_shas == reachable {
+                    let spec = format!("{b}..{head}");
+                    return Ok(ResolvedTaskDiff {
+                        base,
+                        head,
+                        from: "commits",
+                        separate_commits: 0,
+                        specs: vec![DiffSpec {
+                            spec,
+                            is_root: false,
+                        }],
+                    });
+                }
+            }
+            let separate_commits = reachable.len();
+            let specs = reachable
+                .into_iter()
+                .map(|sha| {
+                    let has_parent = super::tasks_ext::try_git_text(
+                        root_path,
+                        &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}^")],
+                    )
+                    .is_some();
+                    if has_parent {
+                        DiffSpec {
+                            spec: format!("{sha}^!"),
+                            is_root: false,
+                        }
+                    } else {
+                        DiffSpec {
+                            spec: sha,
+                            is_root: true,
+                        }
+                    }
+                })
+                .collect();
+            return Ok(ResolvedTaskDiff {
+                base,
+                head,
+                from: "commits",
+                separate_commits,
+                specs,
+            });
+        }
+    }
+
+    // Level 2: landed_base_sha..landed_head_sha.
+    if let (Some(raw_base), Some(raw_head)) = (
+        task.landed_base_sha.as_deref(),
+        task.landed_head_sha.as_deref(),
+    ) {
+        let base = super::tasks_ext::try_git_text(
+            root_path,
+            &["rev-parse", "--verify", "--quiet", &format!("{raw_base}^{{commit}}")],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        let head = super::tasks_ext::try_git_text(
+            root_path,
+            &["rev-parse", "--verify", "--quiet", &format!("{raw_head}^{{commit}}")],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        if let (Some(b), Some(h)) = (base, head) {
+            if is_git_ancestor(root_path, &b, &h)
+                && trunk_sha
+                    .as_deref()
+                    .is_some_and(|t| is_git_ancestor(root_path, &h, t))
+            {
+                return Ok(ResolvedTaskDiff {
+                    base: Some(b.clone()),
+                    head: h.clone(),
+                    from: "landed",
+                    separate_commits: 0,
+                    specs: vec![DiffSpec {
+                        spec: format!("{b}..{h}"),
+                        is_root: false,
+                    }],
+                });
+            }
+        }
+    }
+
+    if trunk_sha.is_none() {
+        return Err(format!("the landing target '{target}' does not resolve"));
+    }
+
+    // Level 3: task branch still exists.
+    if let Some(branch) = task.branch.as_deref() {
+        if let Some(head) = super::tasks_ext::try_git_text(
+            root_path,
+            &["rev-parse", "--verify", "--quiet", &format!("{branch}^{{commit}}")],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        {
+            if let Some(base) = super::tasks_ext::try_git_text(
+                root_path,
+                &["merge-base", &target, branch],
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            {
+                return Ok(ResolvedTaskDiff {
+                    base: Some(base.clone()),
+                    head: head.clone(),
+                    from: "branch",
+                    separate_commits: 0,
+                    specs: vec![DiffSpec {
+                        spec: format!("{base}..{head}"),
+                        is_root: false,
+                    }],
+                });
+            }
+        }
+    }
+
+    Err("no commits or branch remain for this task to diff".to_string())
+}
+
+fn apply_pending_facts(out: &mut Value, pending: &Result<Value, String>) {
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    match pending {
+        Ok(p) if p.get("supported").and_then(Value::as_bool) == Some(true) => {
+            let dirty = p.get("dirtyFiles").and_then(Value::as_i64).unwrap_or(0);
+            let untracked = p.get("untrackedFiles").and_then(Value::as_i64).unwrap_or(0);
+            let unlanded = p.get("unlandedCommits").and_then(Value::as_i64).unwrap_or(0);
+            obj.insert("uncommittedFiles".to_string(), json!(dirty + untracked));
+            obj.insert("unlandedCommits".to_string(), json!(unlanded));
+            obj.insert("workspaceReadable".to_string(), json!(true));
+            if let Some(arts) = p.get("uncommittedArtifacts").and_then(Value::as_array) {
+                if !arts.is_empty() {
+                    obj.insert("uncommittedArtifacts".to_string(), Value::Array(arts.clone()));
+                }
+            }
+        }
+        _ => {
+            obj.insert("uncommittedFiles".to_string(), json!(0));
+            obj.insert("unlandedCommits".to_string(), json!(0));
+            obj.insert("workspaceReadable".to_string(), json!(false));
+        }
+    }
+}
+
 fn rpc_task_diff_summary(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
-    let root = task_project_root(state, &task)?;
+    let pending = super::tasks_ext::compute_pending_work(state, &task);
+    let root = match task_project_root(state, &task) {
+        Ok(r) => r,
+        Err(reason) => {
+            let mut out = super::tasks_ext::no_diff_summary(&reason);
+            apply_pending_facts(&mut out, &pending);
+            return Ok(out);
+        }
+    };
     let root_path = Path::new(&root);
     ensure_jj_exported(state, &task, root_path);
 
-    let output = match task.branch.as_deref() {
-        Some(branch) => {
-            let base = task.landing_target.as_deref().unwrap_or("main");
-            let range = format!("{base}...{branch}");
-            git(root_path, &["diff", "--numstat", &range])
+    let resolved = match resolve_task_diff_range(state, &task, root_path) {
+        Ok(r) => r,
+        Err(reason) => {
+            let mut out = super::tasks_ext::no_diff_summary(&reason);
+            apply_pending_facts(&mut out, &pending);
+            return Ok(out);
         }
-        None => git(root_path, &["diff", "--numstat"]),
-    }
-    .map_err(err_str)?;
+    };
 
-    let mut files = Vec::new();
-    let mut total_ins = 0i64;
-    let mut total_del = 0i64;
-    let output = String::from_utf8_lossy(&output).into_owned();
-    for line in output.lines() {
-        let mut parts = line.split('\t');
-        let (Some(ins_s), Some(del_s), Some(file_path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
+    let mut combined = String::new();
+    for spec in &resolved.specs {
+        let out = if spec.is_root {
+            git(root_path, &["show", "--numstat", "--format=", &spec.spec])
+        } else {
+            git(root_path, &["diff", "--numstat", &spec.spec])
         };
-        let ins = ins_s.parse::<i64>().unwrap_or(0);
-        let del = del_s.parse::<i64>().unwrap_or(0);
-        total_ins += ins;
-        total_del += del;
-        files.push(json!({
-            "path": file_path,
-            "insertions": ins,
-            "deletions": del,
-        }));
+        let bytes = match out {
+            Ok(b) => b,
+            Err(err) => {
+                let mut res = super::tasks_ext::no_diff_summary(&err_str(err));
+                apply_pending_facts(&mut res, &pending);
+                return Ok(res);
+            }
+        };
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&bytes));
     }
 
-    Ok(json!({
+    let (mut files, insertions, deletions, files_truncated) =
+        super::tasks_ext::parse_numstat(&combined);
+    files.sort_by(|a, b| {
+        let a_tot = a.get("added").and_then(Value::as_i64).unwrap_or(0)
+            + a.get("removed").and_then(Value::as_i64).unwrap_or(0);
+        let b_tot = b.get("added").and_then(Value::as_i64).unwrap_or(0)
+            + b.get("removed").and_then(Value::as_i64).unwrap_or(0);
+        b_tot.cmp(&a_tot)
+    });
+
+    let mut out = json!({
         "ok": true,
-        "taskId": task.id,
-        "branch": task.branch,
-        "base": task.landing_target.unwrap_or_else(|| "main".to_string()),
+        "reason": "",
+        "base": resolved.base,
+        "head": resolved.head,
+        "from": resolved.from,
+        "separateCommits": resolved.separate_commits,
         "files": files,
-        "totalInsertions": total_ins,
-        "totalDeletions": total_del,
-    }))
+        "insertions": insertions,
+        "deletions": deletions,
+        "filesTruncated": files_truncated,
+        "uncommittedFiles": 0,
+        "unlandedCommits": 0,
+        "workspaceReadable": false,
+    });
+    apply_pending_facts(&mut out, &pending);
+    Ok(out)
+}
+
+fn diff_file_refusal(path: &str, reason: &str) -> Value {
+    json!({
+        "ok": false,
+        "reason": reason,
+        "path": path,
+        "patch": "",
+        "diff": "",
+        "truncated": false,
+        "bytes": 0,
+    })
 }
 
 fn rpc_task_diff_file(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let rel_path = req_str(params, "path")?;
     let task = resolve_task_id(state, id)?;
-    let root = task_project_root(state, &task)?;
+    let root = match task_project_root(state, &task) {
+        Ok(r) => r,
+        Err(reason) => return Ok(diff_file_refusal(rel_path, &reason)),
+    };
     let root_path = Path::new(&root);
     let candidate = root_path.join(rel_path);
     if !warmstart_os::within_path(root_path, &candidate) {
         return Err(format!("path '{rel_path}' escapes the project root"));
     }
     if is_internal_vcs_path(rel_path) {
-        return Ok(json!({ "ok": false, "reason": "invalid file path" }));
+        return Ok(diff_file_refusal(rel_path, "invalid file path"));
     }
     ensure_jj_exported(state, &task, root_path);
 
-    let diff = match task.branch.as_deref() {
-        Some(branch) => {
-            let base = task.landing_target.as_deref().unwrap_or("main");
-            let range = format!("{base}...{branch}");
-            git(root_path, &["diff", &range, "--", rel_path])
-        }
-        None => git(root_path, &["diff", "--", rel_path]),
-    }
-    .map_err(err_str)?;
+    let resolved = match resolve_task_diff_range(state, &task, root_path) {
+        Ok(r) => r,
+        Err(reason) => return Ok(diff_file_refusal(rel_path, &reason)),
+    };
 
-    let diff = String::from_utf8_lossy(&diff).into_owned();
-    Ok(json!({
-        "ok": true,
-        "path": rel_path,
-        "patch": diff,
-        "diff": diff,
-    }))
+    let mut patch = String::new();
+    for spec in &resolved.specs {
+        let out = if spec.is_root {
+            git(root_path, &["show", "--format=", &spec.spec, "--", rel_path])
+        } else {
+            git(root_path, &["diff", &spec.spec, "--", rel_path])
+        };
+        let bytes = match out {
+            Ok(b) => b,
+            Err(err) => return Ok(diff_file_refusal(rel_path, &err_str(err))),
+        };
+        let part = String::from_utf8_lossy(&bytes);
+        if !part.is_empty() {
+            if !patch.is_empty() && !patch.ends_with('\n') {
+                patch.push('\n');
+            }
+            patch.push_str(&part);
+        }
+    }
+
+    let mut out = super::tasks_ext::cut_patch(rel_path, &patch);
+    if let Some(obj) = out.as_object_mut() {
+        let p = obj.get("patch").cloned().unwrap_or_else(|| json!(""));
+        obj.insert("diff".to_string(), p);
+    }
+    Ok(out)
 }
 
 fn rpc_task_file_content(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -1180,6 +1863,28 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
         }));
     }
 
+    let base_sha = super::tasks_ext::try_git_text(
+        root_path,
+        &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+    let branch_shas: Vec<String> = match base_sha.as_deref() {
+        Some(base) => super::tasks_ext::try_git_text(
+            root_path,
+            &["rev-list", "--reverse", &format!("{base}..{branch}")],
+        )
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| super::tasks_ext::is_sha40(l))
+                .map(|l| l.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     let vcs = project.as_ref().map(|p| p.vcs.as_str()).unwrap_or("git");
     if vcs == "jj" {
         let root_str = root_path.to_string_lossy().into_owned();
@@ -1197,15 +1902,72 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
         let _ = git(root_path, &["branch", "-d", branch]);
     }
 
+    let head_sha = super::tasks_ext::try_git_text(
+        root_path,
+        &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let commit_meta: Vec<(String, Option<String>, Option<i64>)> = branch_shas
+        .into_iter()
+        .map(|sha| {
+            let subject = super::tasks_ext::try_git_text(
+                root_path,
+                &["log", "-1", "--format=%s", &sha],
+            )
+            .map(|s| s.trim().to_string());
+            let authored_at = super::tasks_ext::try_git_text(
+                root_path,
+                &["log", "-1", "--format=%at", &sha],
+            )
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|sec| sec * 1000);
+            (sha, subject, authored_at)
+        })
+        .collect();
+
     let next_unit = task.branch_unit.unwrap_or(1) + 1;
     let next_branch = next_branch_name(&task, branch, next_unit);
     let now = now_ms();
     state
         .db
         .write(|tx| {
+            for (idx, (sha, subject, authored_at)) in commit_meta.iter().enumerate() {
+                tx.execute(
+                    "insert or ignore into task_commits
+                       (task_id, sha, subject, authored_at, target, recorded_at, source, position)
+                     select ?, ?, ?, ?, ?, ?, 'landing', ?
+                      where not exists (select 1 from disowned_commits d where d.task_id = ? and d.sha = ?)",
+                    (
+                        &task.id,
+                        sha,
+                        subject,
+                        authored_at,
+                        &target,
+                        now,
+                        idx as i64,
+                        &task.id,
+                        sha,
+                    ),
+                )?;
+            }
             tx.execute(
-                "update tasks set branch_unit = ?, branch = ?, updated_at = ? where id = ?",
-                (next_unit, &next_branch, now, &task.id),
+                "update tasks
+                    set branch_unit = ?,
+                        branch = ?,
+                        landed_base_sha = coalesce(?, landed_base_sha),
+                        landed_head_sha = coalesce(?, landed_head_sha),
+                        updated_at = ?
+                  where id = ?",
+                (
+                    next_unit,
+                    &next_branch,
+                    &base_sha,
+                    &head_sha,
+                    now,
+                    &task.id,
+                ),
             )?;
             Ok(())
         })
@@ -1228,7 +1990,81 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
     }))
 }
 
+fn bind_attachments_to_message(
+    state: &RpcState,
+    task_id: &str,
+    message_id: i64,
+    attachment_ids: &[String],
+) -> Result<(), String> {
+    let pending_dir = state.data_dir.join("attachments").join("pending");
+    let task_dir = state.data_dir.join("attachments").join(task_id);
+    for att_id in attachment_ids {
+        let row: Option<(String, String)> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "select kind, file from attachments where id = ? and task_id is null",
+                )?;
+                let mut rows = stmt.query((att_id,))?;
+                match rows.next()? {
+                    Some(r) => Ok(Some((r.get::<_, String>(0)?, r.get::<_, String>(1)?))),
+                    None => Ok(None),
+                }
+            })
+            .map_err(err_str)?;
+        let Some((kind, old_file)) = row else {
+            continue;
+        };
+        let mut new_file = old_file.clone();
+        if kind != "folder" {
+            let old_path = Path::new(&old_file);
+            if old_path.starts_with(&pending_dir) || old_file.contains("pending") {
+                if let Some(fname) = old_path.file_name() {
+                    std::fs::create_dir_all(&task_dir).map_err(err_str)?;
+                    let dest = task_dir.join(fname);
+                    if old_path.exists()
+                        && std::fs::rename(old_path, &dest).is_err()
+                    {
+                        std::fs::copy(old_path, &dest).map_err(err_str)?;
+                        let _ = std::fs::remove_file(old_path);
+                    }
+                    new_file = dest.to_string_lossy().into_owned();
+                }
+            }
+        }
+        state
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "update attachments set task_id = ?, message_id = ?, file = ? where id = ?",
+                    (task_id, message_id, &new_file, att_id),
+                )?;
+                Ok(())
+            })
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
+    let created_by: Value =
+        serde_json::from_str(&t.created_by_json).unwrap_or_else(|_| json!({ "kind": "human" }));
+    let mut mandate: Value =
+        serde_json::from_str(&t.mandate_json).unwrap_or_else(|_| json!({}));
+    if let Some(m) = mandate.as_object_mut() {
+        m.entry("allowed").or_insert_with(|| {
+            json!(["read", "write", "commit", "push", "spawn_tasks", "land"])
+        });
+        m.entry("projectIds").or_insert_with(|| json!("creator"));
+        m.entry("maxLineageDepth").or_insert_with(|| json!(3));
+        m.entry("maxChildren").or_insert_with(|| json!(5));
+    }
+    let mut budget: Value = serde_json::from_str(&t.budget_json).unwrap_or_else(|_| json!({}));
+    if let Some(b) = budget.as_object_mut() {
+        b.entry("grantedTokens").or_insert_with(|| json!(0));
+        b.entry("spentTokens").or_insert_with(|| json!(0));
+    }
+    let requires: Value = serde_json::from_str(&t.requires_json).unwrap_or_else(|_| json!([]));
     let constraints: Value =
         serde_json::from_str(&t.constraints_json).unwrap_or_else(|_| json!({}));
     let cancel: Value = t
@@ -1236,51 +2072,162 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
-    let ran_on: Option<String> = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select worker_id from runs where task_id = ? order by started_at desc limit 1",
-            )?;
-            let mut rows = stmt.query((&t.id,))?;
-            match rows.next()? {
-                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
-                None => Ok(None),
-            }
-        })
-        .ok()
-        .flatten();
+    let objective: Value = t
+        .objective_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| Value::String("inherit".to_string()));
+    let quota_preempt_warning: Value = t
+        .quota_preempt_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let child_defaults: Value = t
+        .child_defaults_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let debate: Value = t
+        .debate_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+
+    let (depends_on, ran_on, ran_model, ran_effort, first_run_at, last_run_ended_at, quality_manual_count) =
+        state
+            .db
+            .read(|conn| {
+                let mut dep_stmt = conn.prepare(
+                    "select depends_on from task_deps where task_id = ? order by depends_on asc",
+                )?;
+                let mut dep_rows = dep_stmt.query((&t.id,))?;
+                let mut deps = Vec::new();
+                while let Some(r) = dep_rows.next()? {
+                    deps.push(r.get::<_, String>(0)?);
+                }
+
+                let mut last_stmt = conn.prepare(
+                    "select r.worker_id, r.model, s.effort
+                       from runs r
+                  left join sessions s on s.id = r.session_id
+                      where r.task_id = ?
+                      order by r.started_at desc
+                      limit 1",
+                )?;
+                let mut last_rows = last_stmt.query((&t.id,))?;
+                let (ran_on, ran_model, ran_effort) = match last_rows.next()? {
+                    Some(r) => (
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ),
+                    None => (None, None, None),
+                };
+
+                let (first_run_at, last_run_ended_at): (Option<i64>, Option<i64>) = conn
+                    .query_row(
+                        "select min(started_at),
+                                case when sum(case when ended_at is null then 1 else 0 end) > 0
+                                     then null
+                                     else max(ended_at)
+                                end
+                           from runs
+                          where task_id = ?",
+                        (&t.id,),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((None, None));
+
+                let manual_count: i64 = conn
+                    .query_row(
+                        "select count(*) from manual_reviews where task_id = ?",
+                        (&t.id,),
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+
+                Ok((
+                    deps,
+                    ran_on,
+                    ran_model,
+                    ran_effort,
+                    first_run_at,
+                    last_run_ended_at,
+                    manual_count,
+                ))
+            })
+            .unwrap_or_else(|_| (Vec::new(), None, None, None, None, None, 0));
+
     let status_norm = parse_status(&t.status)
         .map(status_to_str)
         .unwrap_or(t.status.as_str());
 
-    json!({
-        "id": t.id,
-        "seq": t.seq,
-        "title": t.title,
-        "status": status_norm,
-        "kind": t.kind,
-        "priority": t.priority,
-        "projectId": t.project_id,
-        "parentTaskId": t.parent_task_id,
-        "assignee": t.assignee,
-        "ranOn": ran_on,
-        "notBefore": t.not_before,
-        "deadline": t.deadline,
-        "handoffNote": t.handoff_note,
-        "holdReason": t.hold_reason,
-        "holdUntil": t.hold_until,
-        "cancel": cancel,
-        "constraints": constraints,
-        "branch": t.branch,
-        "branchUnit": t.branch_unit,
-        "finishPolicy": t.finish_policy,
-        "landingTarget": t.landing_target,
-        "workspaceMode": t.workspace_mode,
-        "createdAt": t.created_at,
-        "updatedAt": t.updated_at,
-        "deletedAt": t.deleted_at,
-    })
+    let mut map = serde_json::Map::with_capacity(64);
+    map.insert("id".to_string(), json!(t.id));
+    map.insert("seq".to_string(), json!(t.seq));
+    map.insert("projectId".to_string(), json!(t.project_id));
+    map.insert("title".to_string(), json!(t.title));
+    map.insert("titleSummary".to_string(), json!(t.title_summary));
+    map.insert("kind".to_string(), json!(t.kind));
+    map.insert("status".to_string(), json!(status_norm));
+    map.insert("priority".to_string(), json!(t.priority));
+    map.insert("createdBy".to_string(), created_by);
+    map.insert("parentTaskId".to_string(), json!(t.parent_task_id));
+    map.insert("lineageDepth".to_string(), json!(t.lineage_depth));
+    map.insert("assignee".to_string(), json!(t.assignee));
+    map.insert("assigneeHint".to_string(), json!(t.assignee_hint));
+    map.insert("mandate".to_string(), mandate);
+    map.insert("budget".to_string(), budget);
+    map.insert("dependsOn".to_string(), json!(depends_on));
+    map.insert("notBefore".to_string(), json!(t.not_before));
+    map.insert("deadline".to_string(), json!(t.deadline));
+    map.insert("requires".to_string(), requires);
+    map.insert("constraints".to_string(), constraints);
+    map.insert("verification".to_string(), json!(t.verification));
+    map.insert("finishPolicy".to_string(), json!(t.finish_policy));
+    map.insert("sessionSharing".to_string(), json!(t.session_sharing));
+    map.insert("completionMode".to_string(), json!(t.completion_mode));
+    map.insert("workspaceMode".to_string(), json!(t.workspace_mode));
+    map.insert("objective".to_string(), objective);
+    map.insert("autoCompact".to_string(), json!(t.auto_compact));
+    map.insert("finishAskedAt".to_string(), json!(t.finish_asked_at));
+    map.insert("conflictAskedAt".to_string(), json!(t.conflict_asked_at));
+    map.insert("resolveRetryAskedAt".to_string(), json!(t.resolve_retry_asked_at));
+    map.insert("preemptible".to_string(), json!(t.preemptible));
+    map.insert("estTokens".to_string(), json!(t.est_tokens));
+    map.insert("cancel".to_string(), cancel);
+    map.insert("handoffNote".to_string(), json!(t.handoff_note));
+    map.insert("holdReason".to_string(), json!(t.hold_reason));
+    map.insert("holdUntil".to_string(), json!(t.hold_until));
+    map.insert("quotaOverrideUntil".to_string(), json!(t.quota_override_until));
+    map.insert("quotaPreemptWarning".to_string(), quota_preempt_warning);
+    map.insert("branch".to_string(), json!(t.branch));
+    map.insert("branchUnit".to_string(), json!(t.branch_unit.unwrap_or(1)));
+    map.insert("landAfterTurn".to_string(), json!(t.land_after_turn));
+    map.insert("landingTarget".to_string(), json!(t.landing_target));
+    map.insert("childDefaults".to_string(), child_defaults);
+    map.insert("debate".to_string(), debate);
+    map.insert("firstRunAt".to_string(), json!(first_run_at));
+    map.insert("lastRunEndedAt".to_string(), json!(last_run_ended_at));
+    map.insert("activeMs".to_string(), json!(0));
+    map.insert("activeSince".to_string(), Value::Null);
+    map.insert("ranOn".to_string(), json!(ran_on));
+    map.insert("ranModel".to_string(), json!(ran_model));
+    map.insert("ranEffort".to_string(), json!(ran_effort));
+    map.insert("landedBaseSha".to_string(), json!(t.landed_base_sha));
+    map.insert("landedHeadSha".to_string(), json!(t.landed_head_sha));
+    map.insert("qualityReviewId".to_string(), json!(t.quality_review_id));
+    map.insert("qualityScore".to_string(), json!(t.quality_review_score));
+    map.insert("qualityReviewCount".to_string(), json!(t.quality_review_count));
+    map.insert("qualityReviewedAt".to_string(), json!(t.quality_review_at));
+    map.insert("qualityReviewer".to_string(), json!(t.quality_reviewer));
+    map.insert("qualityManualCount".to_string(), json!(quality_manual_count));
+    map.insert("excludedFromStats".to_string(), json!(t.stats_excluded));
+    map.insert("nonGradable".to_string(), json!(t.non_gradable));
+    map.insert("deletedAt".to_string(), json!(t.deleted_at));
+    map.insert("createdAt".to_string(), json!(t.created_at));
+    map.insert("updatedAt".to_string(), json!(t.updated_at));
+    Value::Object(map)
 }
 
 #[cfg(test)]

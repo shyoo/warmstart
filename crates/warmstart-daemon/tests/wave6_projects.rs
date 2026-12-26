@@ -177,7 +177,7 @@ async fn projects_ext_inspect_create_reorder_relocate_config_checks() {
     assert_eq!(insp["workspace"]["state"], "free");
     assert_eq!(insp["workspace"]["usable"], true);
     let proposed = insp["proposedChecks"].as_array().unwrap();
-    assert!(proposed.iter().any(|v| v == "npm test"));
+    assert!(proposed.iter().any(|v| v == "npm run test"));
 
     // project.workspaceRoot rejects inside-project
     let inside = repo_a.join("nested_ws");

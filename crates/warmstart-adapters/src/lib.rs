@@ -27,7 +27,7 @@ pub use spawn::{
     parse_mcp_config, Attachment, AttachmentKind, InlineImage, McpServerSpec, OrchestratorPreset, PlanContext, SpawnPlan,
     SpawnRequest,
 };
-pub use spec::{AdapterInfo, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+pub use spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 pub use stream::{turn_reply, DecodeOptions, StreamDecoder, StreamEvent, StreamParser, StreamUsage, TurnReply};
 pub use trust::{detect_for, detect_trust_prompt, TrustPrompt};
 

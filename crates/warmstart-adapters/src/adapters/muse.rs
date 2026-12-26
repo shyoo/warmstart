@@ -12,7 +12,7 @@ use super::{s, strings};
 use crate::capabilities::*;
 use crate::registry::Adapter;
 use crate::spawn::{finish_plan, path_arg, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -85,6 +85,9 @@ impl MuseCode {
                     "Muse Code 1.0.3 on Linux (2026-09-06) and 1.3.0 native Windows (2026-09-19): exec --json, \
                      session-id resume, /usage, muse login, first-run screens, --image. No stdin prompt channel.",
                 ),
+                login: AdapterLogin::Cli {
+                    argv: strings(&["login"]),
+                },
                 trust_prompt_markers: strings(&["do you trust this workspace", "trust target"]),
                 headless_markers: strings(&["exec"]),
             },

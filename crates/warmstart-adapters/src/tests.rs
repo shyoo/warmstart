@@ -104,6 +104,7 @@ impl Bare {
                 capabilities: AdapterCapabilities::default(),
                 policy: Default::default(),
                 verification: Verification::default(),
+                login: crate::spec::AdapterLogin::Cli { argv: sv(&["login"]) },
                 trust_prompt_markers: Vec::new(),
                 headless_markers: sv(&["--print"]),
             },

@@ -692,7 +692,7 @@ fn rpc_question_ask(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         if let Ok(mut waiters) = state.question_waiters.lock() {
             waiters.insert(record.id.clone(), tx);
         }
-        state.broadcast(&json!({ "type": "question.asked", "question": out }));
+        state.broadcast(&json!({ "type": "question.opened", "question": out }));
 
         let timeout_ms = opt_u64(params, "waitTimeoutMs")
             .or_else(|| wait_ms.filter(|&v| v > 0).map(|v| v as u64))
@@ -726,7 +726,7 @@ fn rpc_question_ask(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         };
     }
 
-    state.broadcast(&json!({ "type": "question.asked", "question": out }));
+    state.broadcast(&json!({ "type": "question.opened", "question": out }));
     Ok(out)
 }
 

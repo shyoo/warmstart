@@ -7,7 +7,7 @@ use crate::capabilities::*;
 use super::{s, strings};
 use crate::registry::Adapter;
 use crate::spawn::{base64_encode, finish_plan, path_arg, push_unique, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -93,6 +93,9 @@ impl ClaudeCode {
                      /usage` spends a real turn, `--print` will not start under a PTY, and `auth status` exits 1 \
                      while printing valid JSON.",
                 ),
+                login: AdapterLogin::Cli {
+                    argv: strings(&["auth", "login"]),
+                },
                 trust_prompt_markers: strings(&[
                     "do you trust the files in this folder",
                     "yes, i trust this folder",

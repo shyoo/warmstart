@@ -762,10 +762,11 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   when `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` points to an existing regular file, or when
   `WARMSTART_RUST_BINARIES=1` finds a built binary beside the script, under Electron `resources/`,
   `bin/`, or `target/{release,debug}/`.
-- **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-25`): **185/185** `RpcMap` methods
+- **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-26`): **185/185** `RpcMap` methods
   in `src/shared/protocol.ts` routed and verified with 0 HTTP 404s (`node test/rust-rpc-coverage.test.mjs`),
-  and **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
-  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows).
+  **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
+  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows), and **604/604 passed, 4 skipped**
+  on `WARMSTART_RUST_DAEMON=1 npm run test:ui` (the 4 skips are viewport-width checks < 1050px).
 
 ### The daemon's modules
 

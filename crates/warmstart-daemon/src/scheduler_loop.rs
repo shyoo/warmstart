@@ -305,10 +305,10 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                 .map_err(|e| e.to_string())?;
                 decomposed += 1;
                 notes.push(format!("queued decomposition for t{}", updated.seq));
+                let task_json = crate::rpc::tasks::task_to_json(state, &updated);
                 state.broadcast(&json!({
                     "type": "task.changed",
-                    "taskId": updated.id,
-                    "status": updated.status,
+                    "task": task_json,
                 }));
             }
             continue;
@@ -479,13 +479,23 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                 hold_until,
                 ..
             } => {
-                let _ = state.db.write(|tx| {
-                    tx.execute(
-                        "update tasks set hold_reason = ?, hold_until = ?, updated_at = ? where id = ?",
-                        (reason, hold_until, now, task_id),
-                    )?;
-                    Ok(())
-                });
+                let changed = state
+                    .db
+                    .write(|tx| {
+                        let rows = tx.execute(
+                            "update tasks set hold_reason = ?, hold_until = ?, updated_at = ?
+                              where id = ? and (hold_reason is not ? or hold_until is not ?)",
+                            (reason, hold_until, now, task_id, reason, hold_until),
+                        )?;
+                        Ok(rows > 0)
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    if let Ok(Some(updated)) = state.db.get_task(task_id) {
+                        let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                        state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+                    }
+                }
                 notes.push(format!("t{task_seq} held: {reason}"));
             }
             TickAction::Dispatch {

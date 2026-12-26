@@ -43,6 +43,9 @@ a suite in this repository has reported a confident pass for code that was broke
 - **`WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs`** — swaps the Node daemon in the
   full L2 suite for `warmstart-daemon` (**224/224 passed, 2 skipped** for POSIX-only PTY checks
   on Windows at `v0.3.18`).
+- **`WARMSTART_RUST_DAEMON=1 npm run test:ui`** — swaps the Node daemon in the full L3 UI oracle
+  for `warmstart-daemon` (**604/604 passed, 4 skipped** for viewport width < 1050px on Windows at
+  `v0.3.18`).
 
 Desktop native-dialog prevention has two guards: L1 parses every production main/preload/renderer
 source for browser dialogs and Electron message boxes (comments and string fixtures are excluded);
