@@ -80,6 +80,47 @@ pub struct RunningDaemon {
     lock: Option<LockGuard>,
 }
 
+/// Discover bundled `costmodels/` directories when callers do not pass explicit paths.
+///
+/// Checks `WARMSTART_COSTMODELS_DIR`, walks up to 4 parent levels from `current_exe()`
+/// (covering `target/debug/warmstart-daemon` -> repo root and packaged `resources/costmodels`),
+/// and checks `<cwd>/costmodels`. Deduplicates via `warmstart_os::fspath::same_path`.
+fn discover_bundled_cost_models_dirs() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if candidate.is_dir()
+            && !found
+                .iter()
+                .any(|existing| warmstart_os::fspath::same_path(existing, &candidate))
+        {
+            found.push(candidate);
+        }
+    };
+
+    if let Some(env_dir) = std::env::var_os("WARMSTART_COSTMODELS_DIR") {
+        let s = env_dir.to_string_lossy();
+        if !s.trim().is_empty() {
+            push_unique(PathBuf::from(env_dir));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cursor = exe.parent();
+        for _ in 0..4 {
+            let Some(dir) = cursor else { break };
+            push_unique(dir.join("costmodels"));
+            push_unique(dir.join("resources").join("costmodels"));
+            cursor = dir.parent();
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd.join("costmodels"));
+    }
+
+    found
+}
+
 /// Start a daemon instance on `127.0.0.1:<config.port>`.
 pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
     let (root, is_override) = resolve_data_dir(config.data_dir.as_deref());
@@ -121,8 +162,13 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
     }
 
     let mut cost_dirs = vec![(paths.cost_models(), CostModelSource::User)];
-    for dir in &config.cost_models_dirs {
-        cost_dirs.push((dir.clone(), CostModelSource::Bundled));
+    let bundled_dirs = if config.cost_models_dirs.is_empty() {
+        discover_bundled_cost_models_dirs()
+    } else {
+        config.cost_models_dirs.clone()
+    };
+    for dir in bundled_dirs {
+        cost_dirs.push((dir, CostModelSource::Bundled));
     }
     let cost_models = Arc::new(
         CostModelCatalog::load_from_dirs(cost_dirs)

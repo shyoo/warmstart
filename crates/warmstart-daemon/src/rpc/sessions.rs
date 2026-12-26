@@ -1,12 +1,13 @@
 //! Live session RPC handlers (`session.*`) backed by `warmstart_runner::SessionRegistry`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 use warmstart_adapters::{DecodeOptions, PlanContext, SpawnRequest, Transport};
 use warmstart_db::NewSession;
-use warmstart_runner::{OutputFraming, PtySpawnSpec, SessionRecord, StreamSpawnSpec};
+use warmstart_runner::{OutputFraming, PtySpawnSpec, RunnerEvent, SessionRecord, StreamSpawnSpec};
 
 use super::{err_str, opt_str, opt_u64, req_str, RpcState};
 use crate::performance::now_ms;
@@ -25,7 +26,23 @@ pub(crate) fn dispatch(
     }
 }
 
-fn session_to_json(rec: &SessionRecord) -> Value {
+fn encode_project_dir(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn compute_transcript_path(isolation_root: &str, cwd: &Path, session_id: &str) -> String {
+    Path::new(isolation_root)
+        .join("projects")
+        .join(encode_project_dir(cwd))
+        .join(format!("{session_id}.jsonl"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn session_to_json(rec: &SessionRecord, transcript_path: Option<&str>) -> Value {
     json!({
         "id": rec.session_id,
         "sessionId": rec.session_id,
@@ -37,6 +54,7 @@ fn session_to_json(rec: &SessionRecord) -> Value {
         "runId": rec.run_id,
         "state": rec.state,
         "pid": rec.pid,
+        "transcriptPath": transcript_path,
         "startedAt": rec.started_at,
         "closedAt": rec.closed_at,
     })
@@ -47,7 +65,15 @@ fn rpc_session_list(state: &RpcState) -> Result<Value, String> {
         .sessions
         .list_live()
         .iter()
-        .map(session_to_json)
+        .map(|rec| {
+            let transcript_path = state
+                .db
+                .get_session(&rec.session_id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.transcript_path);
+            session_to_json(rec, transcript_path.as_deref())
+        })
         .collect();
     Ok(Value::Array(out))
 }
@@ -105,12 +131,28 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         })
         .filter(|v| !v.is_empty());
 
+    let minted_session_id = uuid::Uuid::new_v4().to_string();
+    let mints_session_id = state
+        .adapters
+        .get(&worker.adapter_id)
+        .map(|a| a.info().capabilities.mints_session_id.value)
+        .unwrap_or(false);
+    let transcript_path = if custom_argv.is_none() && mints_session_id {
+        Some(compute_transcript_path(
+            &worker.isolation_root,
+            &cwd,
+            &minted_session_id,
+        ))
+    } else {
+        None
+    };
+
     let (command, args, env_overrides) = if let Some(argv) = custom_argv {
         let (cmd, args) = resolve_argv_command(&argv);
         (cmd, args, BTreeMap::new())
     } else {
         let req = SpawnRequest::new(
-            uuid::Uuid::new_v4().to_string(),
+            minted_session_id.clone(),
             &worker.isolation_root,
             &cwd,
             transport,
@@ -134,12 +176,19 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         )
     };
 
+    // Subscribe BEFORE spawning so fast-exiting login probes never slip past the watcher.
+    let login_rx = if purpose == "login" {
+        Some(state.sessions.subscribe())
+    } else {
+        None
+    };
+
     let agent_url = state.agent_url();
     let session_id = match transport {
         Transport::Pty => state
             .sessions
             .spawn_pty(PtySpawnSpec {
-                session_id: None,
+                session_id: Some(minted_session_id.clone()),
                 worker_id: worker.id.clone(),
                 adapter_id: worker.adapter_id.clone(),
                 command,
@@ -162,7 +211,7 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
             state
                 .sessions
                 .spawn_stream(StreamSpawnSpec {
-                    session_id: None,
+                    session_id: Some(minted_session_id.clone()),
                     worker_id: worker.id.clone(),
                     adapter_id: worker.adapter_id.clone(),
                     command: PathBuf::from(command),
@@ -180,7 +229,7 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     };
 
     let now = now_ms();
-    let _ = state.db.insert_session(&NewSession {
+    if let Ok(mut row) = state.db.insert_session(&NewSession {
         id: session_id.clone(),
         worker_id: worker.id.clone(),
         adapter_id: worker.adapter_id.clone(),
@@ -191,13 +240,69 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         project_id: opt_str(params, "projectId").map(ToOwned::to_owned),
         model: worker.default_model.clone(),
         effort: worker.default_effort.clone(),
-    });
+    }) {
+        if transcript_path.is_some() || purpose != "work" {
+            row.transcript_path = transcript_path.clone();
+            row.purpose = purpose.to_string();
+            let _ = state.db.update_session(&row);
+        }
+    }
+
+    if let Some(mut rx) = login_rx {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let watcher_state = state.clone();
+            let watched_session_id = session_id.clone();
+            let watched_worker_id = worker.id.clone();
+            handle.spawn(async move {
+                let mut shutdown_rx = watcher_state.shutdown_tx.subscribe();
+                let mut exited = watcher_state.sessions.get(&watched_session_id).is_none();
+                while !exited {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        ev = rx.recv() => {
+                            match ev {
+                                Ok(RunnerEvent::SessionExit { session_id, .. })
+                                    if session_id == watched_session_id =>
+                                {
+                                    exited = true;
+                                }
+                                Ok(_) => {}
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if watcher_state.sessions.get(&watched_session_id).is_none() {
+                                        exited = true;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                    }
+                }
+                if let Ok(Some(mut row)) = watcher_state.db.get_session(&watched_session_id) {
+                    if row.closed_at.is_none() {
+                        row.state = "closed".to_string();
+                        row.closed_at = Some(now_ms());
+                        let _ = watcher_state.db.update_session(&row);
+                    }
+                }
+                let refresh_state = watcher_state.clone();
+                let refresh_worker = watched_worker_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = super::workers::refresh_worker_identity(&refresh_state, &refresh_worker);
+                })
+                .await;
+            });
+        }
+    }
 
     let rec = state
         .sessions
         .get(&session_id)
         .ok_or_else(|| format!("session '{session_id}' vanished after spawn"))?;
-    Ok(session_to_json(&rec))
+    Ok(session_to_json(&rec, transcript_path.as_deref()))
 }
 
 fn rpc_session_backscroll(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -210,9 +315,34 @@ fn rpc_session_close(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     let id = req_str(params, "id")?;
     let closed = state.sessions.close_session(id);
     if let Ok(Some(mut row)) = state.db.get_session(id) {
+        let was_login = row.purpose == "login";
+        let worker_id = row.worker_id.clone();
         row.state = "closed".to_string();
         row.closed_at = Some(now_ms());
         let _ = state.db.update_session(&row);
+        if was_login && !closed {
+            let _ = super::workers::refresh_worker_identity(state, &worker_id);
+        }
     }
     Ok(json!({ "ok": true, "id": id, "closed": closed }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_project_dir_replaces_non_alphanumeric() {
+        let cwd = Path::new(r"C:\Dev\my_repo.v2");
+        assert_eq!(encode_project_dir(cwd), "C--Dev-my-repo-v2");
+    }
+
+    #[test]
+    fn compute_transcript_path_contains_session_id_and_jsonl() {
+        let sid = "12345678-1234-4123-8123-123456789abc";
+        let path = compute_transcript_path("/tmp/iso", Path::new("/tmp/work repo"), sid);
+        assert!(path.contains("projects"), "path: {path}");
+        assert!(path.contains("-tmp-work-repo"), "path: {path}");
+        assert!(path.ends_with(&format!("{sid}.jsonl")), "path: {path}");
+    }
 }

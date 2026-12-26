@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde_json::{json, Value};
-use warmstart_db::Task;
+use warmstart_db::{Task, Worker};
 use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend};
 use warmstart_workflow::approvals::open_approvals;
@@ -206,6 +206,58 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     }))
 }
 
+/// Every model this task could actually be dispatched on when it pins none of its own.
+fn inherited_models(worker: Option<&Worker>) -> Vec<String> {
+    let Some(worker) = worker else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    if let Some(raw) = worker.default_models_json.as_deref() {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            for val in map.values() {
+                if let Some(m) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !models.iter().any(|existing| existing == m) {
+                        models.push(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = worker
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !models.iter().any(|existing| existing == m) {
+            models.push(m.to_string());
+        }
+    }
+    models
+}
+
+/// Settle pending consults that have been overtaken by a task status transition.
+/// Mirrors `questionStillStands` in `src/daemon/judgment.ts`.
+fn settle_overtaken_consults(
+    state: &RpcState,
+    task_id: &str,
+    kinds: &[&str],
+    reason: &str,
+    now: i64,
+) {
+    let outcome = format!("Dropped: {reason}");
+    let _ = state.db.write(|tx| {
+        for kind in kinds {
+            tx.execute(
+                "update consults set status = 'failed', outcome = ?, ended_at = ?
+                  where subject_id = ? and status = 'pending' and kind = ?",
+                (&outcome, now, task_id, *kind),
+            )?;
+        }
+        Ok(())
+    });
+}
+
 fn validate_and_normalize_constraints(
     state: &RpcState,
     raw: Option<&Value>,
@@ -215,10 +267,88 @@ fn validate_and_normalize_constraints(
     };
     let mut normalized = map.clone();
 
+    if let Some(Value::Object(models_by_worker)) = map.get("modelsByWorker") {
+        for (w_id, val) in models_by_worker {
+            let Some(model) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let w = state
+                .db
+                .get_worker(w_id)
+                .map_err(err_str)?
+                .ok_or_else(|| format!("unknown worker '{w_id}'"))?;
+            let ad = state
+                .adapters
+                .get(&w.adapter_id)
+                .map_err(|e| format!("unknown adapter '{}': {e}", w.adapter_id))?;
+            let info = ad.info();
+            let cm = state
+                .cost_models
+                .get(&info.policy.cost_model_id)
+                .ok_or_else(|| format!("'{model}' is not a model known to {}", info.label))?;
+            if cm.model_spec(model).is_none() {
+                return Err(format!(
+                    "'{model}' is not a model {} can be priced for",
+                    info.label
+                ));
+            }
+        }
+    }
+
+    if let Some(Value::Object(efforts_by_worker)) = map.get("effortsByWorker") {
+        let models_map = map.get("modelsByWorker").and_then(Value::as_object);
+        for (w_id, val) in efforts_by_worker {
+            let Some(effort) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let w = state
+                .db
+                .get_worker(w_id)
+                .map_err(err_str)?
+                .ok_or_else(|| format!("unknown worker '{w_id}'"))?;
+            let ad = state
+                .adapters
+                .get(&w.adapter_id)
+                .map_err(|e| format!("unknown adapter '{}': {e}", w.adapter_id))?;
+            let info = ad.info();
+            if !info.capabilities.selectable_effort.value {
+                return Err(format!(
+                    "{} takes no effort flag — effort is set inside the session",
+                    info.label
+                ));
+            }
+            if let Some(model) = models_map
+                .and_then(|m| m.get(w_id))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cm = state
+                    .cost_models
+                    .get(&info.policy.cost_model_id)
+                    .ok_or_else(|| format!("'{model}' is not a model known to {}", info.label))?;
+                let spec = cm.model_spec(model).ok_or_else(|| {
+                    format!("'{model}' is not a model {} can be priced for", info.label)
+                })?;
+                if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == effort)
+                {
+                    return Err(format!("'{model}' has no effort level '{effort}'"));
+                }
+            }
+        }
+    }
+
+    if let Some(pc @ Value::Object(_)) = map.get("pieceConstraints") {
+        let pc_json = validate_and_normalize_constraints(state, Some(pc))?;
+        let pc_val: Value = serde_json::from_str(&pc_json).map_err(err_str)?;
+        normalized.insert("pieceConstraints".to_string(), pc_val);
+    }
+
     let mut resolved_adapter_id = map
         .get("adapterId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let mut resolved_worker: Option<Worker> = None;
 
     if let Some(worker_id) = map.get("workerId").and_then(Value::as_str) {
         let worker = state
@@ -234,51 +364,84 @@ fn validate_and_normalize_constraints(
             "adapterId".to_string(),
             Value::String(worker.adapter_id.clone()),
         );
-        resolved_adapter_id = Some(worker.adapter_id);
+        resolved_adapter_id = Some(worker.adapter_id.clone());
+        resolved_worker = Some(worker);
     }
 
-    if let Some(model_id) = map.get("model").and_then(Value::as_str) {
-        let adapter_id = resolved_adapter_id
-            .as_deref()
-            .ok_or_else(|| "model pin requires a workerId or adapterId".to_string())?;
+    let model_opt = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort_opt = map
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if model_opt.is_some() || effort_opt.is_some() {
+        let adapter_id = resolved_adapter_id.as_deref().ok_or_else(|| {
+            "choose a worker before choosing a model — the model list belongs to its CLI"
+                .to_string()
+        })?;
         let ad = state
             .adapters
             .get(adapter_id)
             .map_err(|e| format!("unknown adapter '{adapter_id}': {e}"))?;
         let info = ad.info();
-        let cm = state
-            .cost_models
-            .get(&info.policy.cost_model_id)
-            .ok_or_else(|| {
-                format!("'{model_id}' is not a model known to {}", info.label)
-            })?;
-        let spec = cm.model_spec(model_id).ok_or_else(|| {
-            format!("'{model_id}' is not a model priced for {}", info.label)
-        })?;
-        if let Some(effort) = map.get("effort").and_then(Value::as_str) {
-            if !info.capabilities.selectable_effort.value {
-                return Err(format!(
-                    "{} has no effort level flag for '{model_id}'",
-                    info.label
-                ));
-            }
-            if spec.effort_levels.is_empty()
-                || !spec.effort_levels.iter().any(|e| e == effort)
-            {
-                return Err(format!(
-                    "model '{model_id}' has no effort level '{effort}'"
-                ));
-            }
+
+        if effort_opt.is_some() && !info.capabilities.selectable_effort.value {
+            return Err(format!(
+                "{} takes no effort flag — effort is set inside the session",
+                info.label
+            ));
         }
-    } else if let Some(effort) = map.get("effort").and_then(Value::as_str) {
-        if let Some(adapter_id) = resolved_adapter_id.as_deref() {
-            if let Ok(ad) = state.adapters.get(adapter_id) {
-                if !ad.info().capabilities.selectable_effort.value {
-                    return Err(format!(
-                        "{} has no effort level flag '{effort}'",
-                        ad.info().label
-                    ));
+
+        if let Some(model_id) = model_opt {
+            let cm = state
+                .cost_models
+                .get(&info.policy.cost_model_id)
+                .ok_or_else(|| format!("'{model_id}' is not a model known to {}", info.label))?;
+            let spec = cm.model_spec(model_id).ok_or_else(|| {
+                format!("'{model_id}' is not a model priced for {}", info.label)
+            })?;
+            if let Some(effort) = effort_opt {
+                if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == effort)
+                {
+                    return Err(format!("'{model_id}' has no effort level '{effort}'"));
                 }
+            }
+        } else if let Some(effort) = effort_opt {
+            let inherited = inherited_models(resolved_worker.as_ref());
+            if inherited.is_empty() {
+                return Err(
+                    "an effort level means nothing without a model to apply it to".to_string(),
+                );
+            }
+            let cm = state
+                .cost_models
+                .get(&info.policy.cost_model_id)
+                .ok_or_else(|| {
+                    format!("'{}' is not a model known to {}", inherited[0], info.label)
+                })?;
+            let mut takes_effort = false;
+            for m in &inherited {
+                let spec = cm.model_spec(m).ok_or_else(|| {
+                    format!("'{m}' is not a model {} can be priced for", info.label)
+                })?;
+                if spec.effort_levels.is_empty() {
+                    continue;
+                }
+                if !spec.effort_levels.iter().any(|e| e == effort) {
+                    return Err(format!("'{m}' has no effort level '{effort}'"));
+                }
+                takes_effort = true;
+            }
+            if !takes_effort {
+                return Err(format!(
+                    "'{}' has no effort level '{effort}'",
+                    inherited.join("', '")
+                ));
             }
         }
     }
@@ -444,6 +607,46 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         // Always route status transitions through `set_status` so `admit_dependents` runs inside it.
         task = set_status(&state.db, &task.id, target, StatusExtra::default(), now)
             .map_err(err_str)?;
+        let reason = format!("the task is {}", status_to_str(target));
+        match target {
+            TaskStatus::Completed | TaskStatus::Cancelled => {
+                settle_overtaken_consults(
+                    state,
+                    &task.id,
+                    &["decompose", "route", "gate", "title", "triage"],
+                    &reason,
+                    now,
+                );
+            }
+            TaskStatus::Failed => {
+                settle_overtaken_consults(
+                    state,
+                    &task.id,
+                    &["decompose", "route", "gate", "title"],
+                    &reason,
+                    now,
+                );
+            }
+            TaskStatus::AwaitingHuman => {
+                settle_overtaken_consults(
+                    state,
+                    &task.id,
+                    &["decompose", "route", "gate"],
+                    &reason,
+                    now,
+                );
+            }
+            TaskStatus::Blocked | TaskStatus::Running | TaskStatus::Scheduled => {
+                settle_overtaken_consults(
+                    state,
+                    &task.id,
+                    &["decompose", "route", "gate", "triage"],
+                    &reason,
+                    now,
+                );
+            }
+            _ => {}
+        }
     } else if params.and_then(|p| p.get("dependsOn")).is_some() {
         admit(&state.db, &task.id, now).map_err(err_str)?;
         task = state.db.get_task(&task.id).map_err(err_str)?.unwrap_or(task);
@@ -484,6 +687,24 @@ fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         now,
     )
     .map_err(err_str)?;
+
+    match res.status {
+        TaskStatus::Cancelled => settle_overtaken_consults(
+            state,
+            &task.id,
+            &["decompose", "route", "gate", "title", "triage"],
+            "the task is cancelled",
+            now,
+        ),
+        TaskStatus::PausedUser => settle_overtaken_consults(
+            state,
+            &task.id,
+            &["decompose", "route", "triage"],
+            "the task is paused_user",
+            now,
+        ),
+        _ => {}
+    }
 
     let text = match res.status {
         TaskStatus::Cancelled => "Task cancelled",
@@ -548,6 +769,14 @@ fn rpc_task_delete(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         now,
     )
     .map_err(err_str)?;
+
+    settle_overtaken_consults(
+        state,
+        &task.id,
+        &["decompose", "route", "gate", "title", "triage"],
+        "the task was deleted",
+        now,
+    );
 
     if hard {
         state.broadcast(&json!({ "type": "task.deleted", "id": task.id }));
@@ -649,6 +878,14 @@ fn rpc_task_resolve(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     )
     .map_err(err_str)?;
 
+    settle_overtaken_consults(
+        state,
+        &task.id,
+        &["decompose", "route", "gate", "title", "triage"],
+        "the task is completed",
+        now,
+    );
+
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
     state.nudge_scheduler();
@@ -718,11 +955,54 @@ fn task_project_root(state: &RpcState, task: &Task) -> Result<String, String> {
     Ok(proj.root)
 }
 
+fn is_internal_vcs_path(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .any(|part| part == ".jj" || part == ".git")
+}
+
+fn task_project_vcs(state: &RpcState, task: &Task) -> String {
+    task.project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten())
+        .map(|p| p.vcs)
+        .unwrap_or_else(|| "none".to_string())
+}
+
+fn ensure_jj_exported(state: &RpcState, task: &Task, root_path: &Path) {
+    if task_project_vcs(state, task) == "jj" && warmstart_os::which("jj").is_some() {
+        let root_str = root_path.to_string_lossy().into_owned();
+        let _ = super::projects::run_jj(
+            root_path,
+            &["--ignore-working-copy", "-R", &root_str, "git", "export"],
+        );
+    }
+}
+
+fn next_branch_name(task: &Task, current_branch: &str, next_unit: i64) -> String {
+    let prefix_plain = format!("warmstart/t{}-", task.seq);
+    let prefix_unit = format!("warmstart/t{}.", task.seq);
+    let slug = if let Some(rest) = current_branch.strip_prefix(&prefix_unit) {
+        rest.split_once('-').map(|(_, s)| s).unwrap_or(rest)
+    } else if let Some(rest) = current_branch.strip_prefix(&prefix_plain) {
+        rest
+    } else {
+        current_branch
+    };
+    let clean_slug = if slug.trim().is_empty() {
+        "task"
+    } else {
+        slug
+    };
+    format!("warmstart/t{}.{next_unit}-{clean_slug}", task.seq)
+}
+
 fn rpc_task_diff_summary(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
     let root = task_project_root(state, &task)?;
     let root_path = Path::new(&root);
+    ensure_jj_exported(state, &task, root_path);
 
     let output = match task.branch.as_deref() {
         Some(branch) => {
@@ -757,6 +1037,7 @@ fn rpc_task_diff_summary(state: &RpcState, params: Option<&Value>) -> Result<Val
     }
 
     Ok(json!({
+        "ok": true,
         "taskId": task.id,
         "branch": task.branch,
         "base": task.landing_target.unwrap_or_else(|| "main".to_string()),
@@ -776,6 +1057,10 @@ fn rpc_task_diff_file(state: &RpcState, params: Option<&Value>) -> Result<Value,
     if !warmstart_os::within_path(root_path, &candidate) {
         return Err(format!("path '{rel_path}' escapes the project root"));
     }
+    if is_internal_vcs_path(rel_path) {
+        return Ok(json!({ "ok": false, "reason": "invalid file path" }));
+    }
+    ensure_jj_exported(state, &task, root_path);
 
     let diff = match task.branch.as_deref() {
         Some(branch) => {
@@ -789,7 +1074,9 @@ fn rpc_task_diff_file(state: &RpcState, params: Option<&Value>) -> Result<Value,
 
     let diff = String::from_utf8_lossy(&diff).into_owned();
     Ok(json!({
+        "ok": true,
         "path": rel_path,
+        "patch": diff,
         "diff": diff,
     }))
 }
@@ -804,9 +1091,30 @@ fn rpc_task_file_content(state: &RpcState, params: Option<&Value>) -> Result<Val
     if !warmstart_os::within_path(root_path, &candidate) {
         return Err(format!("path '{rel_path}' escapes the project root"));
     }
+    if is_internal_vcs_path(rel_path) {
+        return Ok(json!({ "ok": false, "reason": "invalid file path" }));
+    }
+    ensure_jj_exported(state, &task, root_path);
 
-    let bytes = std::fs::read(&candidate)
-        .map_err(|e| format!("could not read '{rel_path}': {e}"))?;
+    let bytes = if let Some(branch) = task.branch.as_deref() {
+        let git_rel = rel_path.replace('\\', "/");
+        match git(root_path, &["show", &format!("{branch}:{git_rel}")]) {
+            Ok(b) => b,
+            Err(show_err) => {
+                if candidate.is_file() {
+                    std::fs::read(&candidate)
+                        .map_err(|e| format!("could not read '{rel_path}': {e}"))?
+                } else {
+                    return Err(format!(
+                        "could not read '{rel_path}' on branch '{branch}': {show_err}"
+                    ));
+                }
+            }
+        }
+    } else {
+        std::fs::read(&candidate).map_err(|e| format!("could not read '{rel_path}': {e}"))?
+    };
+
     let truncated = bytes.len() > MAX_FILE_READ_BYTES;
     let slice = if truncated {
         &bytes[..MAX_FILE_READ_BYTES]
@@ -815,6 +1123,7 @@ fn rpc_task_file_content(state: &RpcState, params: Option<&Value>) -> Result<Val
     };
     let content = String::from_utf8_lossy(slice).into_owned();
     Ok(json!({
+        "ok": true,
         "path": rel_path,
         "content": content,
         "truncated": truncated,
@@ -824,8 +1133,20 @@ fn rpc_task_file_content(state: &RpcState, params: Option<&Value>) -> Result<Val
 fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
+    let project = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten());
+    let proj_target = project.as_ref().and_then(|p| {
+        let cfg: Value = serde_json::from_str(&p.config_json).unwrap_or_else(|_| json!({}));
+        cfg.get("landing")
+            .and_then(|l| l.get("target"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    });
     let target = opt_str(params, "target")
         .or(task.landing_target.as_deref())
+        .or(proj_target.as_deref())
         .unwrap_or("main")
         .to_string();
 
@@ -842,6 +1163,7 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
 
     let root = task_project_root(state, &task)?;
     let root_path = Path::new(&root);
+    ensure_jj_exported(state, &task, root_path);
     let backend = GitBackend;
     let ref_name = landed_ref(&backend, root_path, &target).map_err(err_str)?;
     let unique = commits_only_on(&backend, root_path, branch, &ref_name, &[]).map_err(err_str)?;
@@ -858,14 +1180,51 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
         }));
     }
 
+    let vcs = project.as_ref().map(|p| p.vcs.as_str()).unwrap_or("git");
+    if vcs == "jj" {
+        let root_str = root_path.to_string_lossy().into_owned();
+        super::projects::run_jj(
+            root_path,
+            &["-R", &root_str, "bookmark", "set", &target, "-r", branch],
+        )?;
+        let _ = super::projects::run_jj(root_path, &["-R", &root_str, "bookmark", "delete", branch]);
+        super::projects::run_jj(root_path, &["-R", &root_str, "new", &target])?;
+        let _ = super::projects::run_jj(root_path, &["-R", &root_str, "git", "export"]);
+    } else {
+        if git(root_path, &["merge", "--ff-only", branch]).is_err() {
+            git(root_path, &["merge", "--no-edit", branch]).map_err(err_str)?;
+        }
+        let _ = git(root_path, &["branch", "-d", branch]);
+    }
+
+    let next_unit = task.branch_unit.unwrap_or(1) + 1;
+    let next_branch = next_branch_name(&task, branch, next_unit);
+    let now = now_ms();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update tasks set branch_unit = ?, branch = ?, updated_at = ? where id = ?",
+                (next_unit, &next_branch, now, &task.id),
+            )?;
+            Ok(())
+        })
+        .map_err(err_str)?;
+
+    if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+        let out = task_to_json(state, &updated);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    }
+
     Ok(json!({
         "ok": true,
         "taskId": task.id,
-        "branch": branch,
+        "branch": next_branch,
+        "branchUnit": next_unit,
         "target": ref_name,
         "commitsOnlyOn": unique,
-        "landed": false,
-        "reason": format!("{unique} commit(s) ready to land from '{branch}' onto '{ref_name}'"),
+        "landed": true,
+        "reason": format!("landed {unique} commit(s) onto '{ref_name}'"),
     }))
 }
 
@@ -914,6 +1273,7 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
         "cancel": cancel,
         "constraints": constraints,
         "branch": t.branch,
+        "branchUnit": t.branch_unit,
         "finishPolicy": t.finish_policy,
         "landingTarget": t.landing_target,
         "workspaceMode": t.workspace_mode,
@@ -921,4 +1281,228 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
         "updatedAt": t.updated_at,
         "deletedAt": t.deleted_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, watch};
+    use uuid::Uuid;
+    use warmstart_adapters::AdapterRegistry;
+    use warmstart_cost::CostModelCatalog;
+    use warmstart_db::{Db, NewWorker};
+    use warmstart_runner::{AgentTokenStore, SessionRegistry};
+
+    use crate::performance::TimingMetrics;
+
+    struct TestState {
+        dir: PathBuf,
+        state: RpcState,
+    }
+
+    impl TestState {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("warmstart-tasks-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let db = Arc::new(Db::open(dir.join("warmstart.db")).expect("open db"));
+            let cm_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../costmodels");
+            let cost_models = Arc::new(CostModelCatalog::load_from_dir(&cm_dir).expect("load costmodels"));
+            let adapters = Arc::new(AdapterRegistry::builtin());
+            let tokens = Arc::new(AgentTokenStore::new());
+            let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+            let timings = Arc::new(TimingMetrics::default());
+            let (events_tx, _) = broadcast::channel(32);
+            let (shutdown_tx, _) = watch::channel(false);
+            let state = RpcState::new(
+                db,
+                cost_models,
+                adapters,
+                sessions,
+                timings,
+                events_tx,
+                "test".to_string(),
+                now_ms(),
+                shutdown_tx,
+                dir.clone(),
+            );
+            Self { dir, state }
+        }
+
+        fn insert_worker(&self, id: &str, adapter_id: &str, default_model: Option<&str>) {
+            let mut w = self
+                .state
+                .db
+                .insert_worker(&NewWorker {
+                    id: id.to_string(),
+                    adapter_id: adapter_id.to_string(),
+                    label: id.to_string(),
+                    isolation_root: self.dir.join(id).to_string_lossy().into_owned(),
+                    created_at: now_ms(),
+                })
+                .expect("insert worker");
+            if default_model.is_some() {
+                w.default_model = default_model.map(ToOwned::to_owned);
+                self.state.db.update_worker(&w).expect("update worker");
+            }
+        }
+    }
+
+    impl Drop for TestState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn effort_validation_accepts_supported_and_refuses_unsupported_and_empty() {
+        let t = TestState::new();
+        t.insert_worker("w-claude", "claude-code", None);
+
+        let ok = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-claude", "model": "claude-opus-5-5", "effort": "max" })),
+        );
+        assert!(ok.is_ok(), "expected opus-5-5 max to pass, got {ok:?}");
+
+        let haiku_err = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-claude", "model": "claude-haiku-4-5", "effort": "max" })),
+        )
+        .unwrap_err();
+        assert!(
+            haiku_err.contains("no effort level"),
+            "unexpected haiku error: {haiku_err}"
+        );
+
+        let bad_level = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-claude", "model": "claude-opus-5-5", "effort": "ultra" })),
+        )
+        .unwrap_err();
+        assert!(
+            bad_level.contains("no effort level"),
+            "unexpected bad level error: {bad_level}"
+        );
+    }
+
+    #[test]
+    fn effort_without_model_checks_inherited_and_refuses_missing_or_unsupported() {
+        let t = TestState::new();
+        t.insert_worker("w-none", "claude-code", None);
+        t.insert_worker("w-haiku", "claude-code", Some("claude-haiku-4-5"));
+        t.insert_worker("w-opus", "claude-code", Some("claude-opus-5-5"));
+        t.insert_worker("w-agy", "antigravity-cli", None);
+
+        let no_adapter = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "effort": "max" })),
+        )
+        .unwrap_err();
+        assert!(no_adapter.contains("choose a worker"));
+
+        let no_model = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-none", "effort": "max" })),
+        )
+        .unwrap_err();
+        assert!(
+            no_model.contains("without a model"),
+            "unexpected no-model error: {no_model}"
+        );
+
+        let haiku_default = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-haiku", "effort": "max" })),
+        )
+        .unwrap_err();
+        assert!(
+            haiku_default.contains("no effort level"),
+            "unexpected haiku default error: {haiku_default}"
+        );
+
+        let opus_default = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-opus", "effort": "max" })),
+        );
+        assert!(
+            opus_default.is_ok(),
+            "expected inherited opus-5-5 max to pass, got {opus_default:?}"
+        );
+
+        let agy_effort = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({ "workerId": "w-agy", "effort": "high" })),
+        )
+        .unwrap_err();
+        assert!(
+            agy_effort.contains("without a model"),
+            "unexpected agy error: {agy_effort}"
+        );
+
+        let by_worker_err = validate_and_normalize_constraints(
+            &t.state,
+            Some(&json!({
+                "modelsByWorker": { "w-none": "claude-haiku-4-5" },
+                "effortsByWorker": { "w-none": "max" }
+            })),
+        )
+        .unwrap_err();
+        assert!(
+            by_worker_err.contains("no effort level"),
+            "unexpected effortsByWorker error: {by_worker_err}"
+        );
+    }
+
+    #[test]
+    fn cancel_to_cancelled_settles_pending_decompose_consult() {
+        let t = TestState::new();
+        let created = rpc_task_create(
+            &t.state,
+            Some(&json!({ "title": "plan to cancel" })),
+            "plan",
+        )
+        .expect("create plan task");
+        let task_id = created["id"].as_str().unwrap();
+
+        t.state
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "insert into consults (id, kind, subject_id, status, question, created_at)
+                     values ('c-1', 'decompose', ?, 'pending', 'Decompose?', ?)",
+                    (task_id, now_ms()),
+                )?;
+                Ok(())
+            })
+            .expect("insert consult");
+
+        let cancelled = rpc_task_cancel(
+            &t.state,
+            Some(&json!({ "id": task_id, "restingState": "cancelled" })),
+        )
+        .expect("cancel task");
+        assert_eq!(cancelled["status"], "cancelled");
+
+        let (pending, status): (i64, String) = t
+            .state
+            .db
+            .read(|conn| {
+                let pending: i64 = conn.query_row(
+                    "select count(*) from consults where status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let status: String = conn.query_row(
+                    "select status from consults where id = 'c-1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((pending, status))
+            })
+            .expect("read consult");
+        assert_eq!(pending, 0);
+        assert_eq!(status, "failed");
+    }
 }

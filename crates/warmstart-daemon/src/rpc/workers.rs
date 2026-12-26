@@ -1,13 +1,21 @@
 //! Worker and quota RPC handlers (`worker.*`, `quota.*`).
 
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_cost::stamp_quota_freshness;
 use warmstart_db::{NewWorker, Worker};
+use warmstart_os::{hide_window, launchable, spawn_env, which};
 use warmstart_protocol::{QuotaSnapshot, QuotaSource};
 
 use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
+
+const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -96,16 +104,18 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     let id = opt_str(params, "id")
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let isolation_root = opt_str(params, "isolationRoot")
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            state
-                .data_dir
-                .join("workers")
-                .join(&id)
-                .to_string_lossy()
-                .into_owned()
-        });
+    let explicit_isolation_root = opt_str(params, "isolationRoot").map(ToOwned::to_owned);
+    let isolation_root = explicit_isolation_root.clone().unwrap_or_else(|| {
+        state
+            .data_dir
+            .join("workers")
+            .join(&id)
+            .to_string_lossy()
+            .into_owned()
+    });
+    if explicit_isolation_root.is_none() {
+        let _ = std::fs::create_dir_all(&isolation_root);
+    }
     let enabled = opt_bool(params, "enabled").unwrap_or(true);
     let role = opt_str(params, "role").unwrap_or("both").to_string();
     let max_concurrent = opt_i64(params, "maxConcurrent").unwrap_or(1).max(1);
@@ -124,31 +134,26 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         })
         .map_err(err_str)?;
 
-    // Apply requested enabled/role/concurrency immediately so a disabled worker has zero dispatch window.
-    let mut dirty = false;
+    // Apply requested enabled/role/concurrency and initial identity immediately so a disabled
+    // worker has zero dispatch window.
     if worker.enabled != enabled {
         worker.enabled = enabled;
-        dirty = true;
     }
     if worker.role != role {
         worker.role = role;
-        dirty = true;
     }
     if worker.max_concurrent != max_concurrent {
         worker.max_concurrent = max_concurrent;
-        dirty = true;
     }
     if default_model.is_some() {
         worker.default_model = default_model;
-        dirty = true;
     }
     if default_effort.is_some() {
         worker.default_effort = default_effort;
-        dirty = true;
     }
-    if dirty {
-        state.db.update_worker(&worker).map_err(err_str)?;
-    }
+    let identity = probe_identity_for_worker(state, &worker, None);
+    worker.identity_json = Some(identity.to_string());
+    state.db.update_worker(&worker).map_err(err_str)?;
 
     let out = worker_to_json(&worker);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
@@ -258,19 +263,215 @@ fn rpc_worker_probe(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     }))
 }
 
+fn warm_usage_refusal(label: &str) -> String {
+    format!(
+        "{label} declares no usage warm-up: there is no turn this app can spend to make it publish a reading. Probe reads whatever it already reports."
+    )
+}
+
 fn rpc_worker_warm_usage(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
-    let _worker = state
+    let worker = state
         .db
         .get_worker(id)
         .map_err(err_str)?
         .ok_or_else(|| format!("worker '{id}' not found"))?;
-    Ok(json!({
-        "ok": true,
-        "workerId": id,
-        "skipped": true,
-        "reason": "usage warm-up runs only on live interactive sessions",
-    }))
+    let label = state
+        .adapters
+        .get(&worker.adapter_id)
+        .map(|a| a.info().label.clone())
+        .unwrap_or_else(|_| worker.adapter_id.clone());
+    Err(warm_usage_refusal(&label))
+}
+
+fn run_command_bounded(
+    bin: &std::path::Path,
+    args: &[&str],
+    env_overrides: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let launch = launchable(bin);
+    let mut cmd = Command::new(&launch.command);
+    cmd.args(&launch.prefix_args);
+    cmd.args(args);
+    cmd.env_clear();
+    let mut env = spawn_env();
+    for (k, v) in env_overrides {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
+    cmd.envs(&env);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(err_str)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("identity probe timed out after {}s", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    Ok((
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+fn parse_claude_auth_status_json(stdout: &str, stderr: &str, checked_at: i64) -> Value {
+    let trimmed = stdout.trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        let logged_in = map.get("loggedIn").and_then(Value::as_bool);
+        let mut out = json!({
+            "loggedIn": logged_in,
+            "signedIn": logged_in,
+            "checkedAt": checked_at,
+            "raw": trimmed,
+        });
+        if logged_in == Some(false) {
+            out["reason"] = Value::String("not signed in".to_string());
+        }
+        if let Some(email) = map.get("email").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out["account"] = Value::String(email.to_string());
+        }
+        if let Some(org) = map.get("orgName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out["organization"] = Value::String(org.to_string());
+        }
+        if let Some(sub) = map
+            .get("subscriptionType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out["subscriptionType"] = Value::String(sub.to_string());
+        }
+        return out;
+    }
+
+    let fallback = if !trimmed.is_empty() {
+        trimmed.chars().take(400).collect::<String>()
+    } else if !stderr.trim().is_empty() {
+        stderr.trim().chars().take(400).collect::<String>()
+    } else {
+        "auth status returned no JSON output".to_string()
+    };
+    json!({
+        "loggedIn": Value::Null,
+        "signedIn": Value::Null,
+        "checkedAt": checked_at,
+        "raw": fallback,
+    })
+}
+
+pub(crate) fn probe_identity_for_worker(
+    state: &RpcState,
+    worker: &Worker,
+    prev_checked_at: Option<i64>,
+) -> Value {
+    let checked_at = prev_checked_at.map_or_else(now_ms, |prev| now_ms().max(prev + 1));
+    let Ok(adapter) = state.adapters.get(&worker.adapter_id) else {
+        return json!({
+            "loggedIn": Value::Null,
+            "signedIn": Value::Null,
+            "checkedAt": checked_at,
+            "raw": format!("adapter '{}' does not report sign-in state", worker.adapter_id),
+        });
+    };
+    let info = adapter.info();
+    let Some(bin) = which(&info.command) else {
+        return json!({
+            "loggedIn": Value::Null,
+            "signedIn": Value::Null,
+            "checkedAt": checked_at,
+            "raw": format!("'{}' is not on PATH", info.command),
+        });
+    };
+
+    if info.command == "claude" {
+        let mut overrides: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref var) = info.isolation_env_var {
+            overrides.push((var.as_str(), worker.isolation_root.as_str()));
+        }
+        return match run_command_bounded(
+            &bin,
+            &["auth", "status", "--json"],
+            &overrides,
+            IDENTITY_PROBE_TIMEOUT,
+        ) {
+            Ok((stdout, stderr)) => parse_claude_auth_status_json(&stdout, &stderr, checked_at),
+            Err(err) => json!({
+                "loggedIn": Value::Null,
+                "signedIn": Value::Null,
+                "checkedAt": checked_at,
+                "raw": err,
+            }),
+        };
+    }
+
+    json!({
+        "loggedIn": Value::Null,
+        "signedIn": Value::Null,
+        "checkedAt": checked_at,
+        "raw": format!("{} identity probe not declared", info.label),
+    })
+}
+
+pub(crate) fn refresh_worker_identity(
+    state: &RpcState,
+    worker_id: &str,
+) -> Result<Option<Value>, String> {
+    let Some(mut worker) = state.db.get_worker(worker_id).map_err(err_str)? else {
+        return Ok(None);
+    };
+    if worker.retired_at.is_some() {
+        return Ok(None);
+    }
+    let prev_checked_at = worker
+        .identity_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("checkedAt").and_then(Value::as_i64));
+    let identity = probe_identity_for_worker(state, &worker, prev_checked_at);
+    worker.identity_json = Some(identity.to_string());
+    state.db.update_worker(&worker).map_err(err_str)?;
+    let out = worker_to_json(&worker);
+    state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
+    Ok(Some(identity))
 }
 
 fn rpc_quota_record(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -332,4 +533,38 @@ pub(crate) fn worker_to_json(w: &Worker) -> Value {
         "retiredAt": w.retired_at,
         "sortOrder": w.sort_order,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_auth_status_parses_logged_out_json_with_raw() {
+        let raw = r#"{"loggedIn": false, "authMethod": "none"}"#;
+        let parsed = parse_claude_auth_status_json(raw, "", 1234);
+        assert_eq!(parsed["loggedIn"], false);
+        assert_eq!(parsed["signedIn"], false);
+        assert_eq!(parsed["reason"], "not signed in");
+        assert_eq!(parsed["checkedAt"], 1234);
+        assert!(parsed["raw"].as_str().unwrap().contains(r#""loggedIn": false"#));
+    }
+
+    #[test]
+    fn parse_claude_auth_status_empty_or_non_json_is_unknown() {
+        let empty = parse_claude_auth_status_json("", "boom", 42);
+        assert!(empty["loggedIn"].is_null());
+        assert!(empty["signedIn"].is_null());
+        assert_eq!(empty["raw"], "boom");
+
+        let garbage = parse_claude_auth_status_json("not json", "", 43);
+        assert!(garbage["loggedIn"].is_null());
+        assert_eq!(garbage["raw"], "not json");
+    }
+
+    #[test]
+    fn warm_usage_refusal_mentions_no_usage_warm_up() {
+        let msg = warm_usage_refusal("Claude Code");
+        assert!(msg.contains("no usage warm-up"), "msg: {msg}");
+    }
 }

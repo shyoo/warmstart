@@ -20,14 +20,18 @@ use warmstart_runner::SessionRegistry;
 use crate::performance::TimingMetrics;
 
 pub mod agent;
+pub mod analytics_ext;
 pub mod chat_controller;
+pub mod ops_ext;
 pub mod projects;
+pub mod projects_ext;
 pub mod remote_rpc;
 pub mod sessions;
 pub mod system;
 pub mod tasks;
-pub mod workflow;
+pub mod tasks_ext;
 pub mod workers;
+pub mod workflow;
 
 /// Pending async question waiters keyed by question id (used by `agent.split` approval).
 pub type PendingQuestionWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
@@ -252,6 +256,124 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         "chat.history" | "chat.send" | "controller.report" | "controller.drain" => {
             chat_controller::dispatch
         }
+
+        // ---- Wave 6 extended task.* (30 methods)
+        "task.page"
+        | "task.pendingWork"
+        | "task.commitDiff"
+        | "task.commitFile"
+        | "task.commitConversation"
+        | "task.overrideQuota"
+        | "task.restore"
+        | "task.startNow"
+        | "task.addDependency"
+        | "task.removeDependency"
+        | "task.setFinishPolicy"
+        | "task.setModel"
+        | "task.setWorker"
+        | "task.setPriority"
+        | "task.setSessionSharing"
+        | "task.setAutoCompact"
+        | "task.setStatsExcluded"
+        | "task.setWorkspaceMode"
+        | "task.setCompletionMode"
+        | "task.setObjective"
+        | "task.land"
+        | "task.upstreamPreview"
+        | "task.proposeUpstream"
+        | "task.resolveConflict"
+        | "task.resolveRetry"
+        | "task.resolveChecks"
+        | "task.resolveCommit"
+        | "task.debate"
+        | "task.debateState"
+        | "task.estimatePreview" => tasks_ext::dispatch,
+
+        // ---- Wave 6 extended project.*, looseend.*, scratchpad.*, attachment.* (33 methods)
+        "project.reorder"
+        | "project.relocate"
+        | "project.inspect"
+        | "project.workspaceRoot"
+        | "project.docTemplates"
+        | "project.create"
+        | "project.cloneReadiness"
+        | "project.clone"
+        | "project.makeForkHome"
+        | "project.syncUpstream"
+        | "project.listArchived"
+        | "project.writeConfig"
+        | "project.flow"
+        | "project.poolSizes"
+        | "project.poolStorage"
+        | "project.activity"
+        | "project.proposeChecks"
+        | "project.setChecks"
+        | "project.setPostLanding"
+        | "project.pruneWorktrees"
+        | "looseend.list"
+        | "looseend.dismiss"
+        | "looseend.reclaim"
+        | "looseend.delegateAll"
+        | "looseend.retire"
+        | "looseend.cleanup"
+        | "looseend.delete"
+        | "looseend.checkMerged"
+        | "scratchpad.get"
+        | "scratchpad.save"
+        | "scratchpad.setPath"
+        | "attachment.create"
+        | "attachment.folder"
+        | "attachment.read" => projects_ext::dispatch,
+
+        // ---- Wave 6 extended agent.*, session.*, approval.*, worker.*, log.* & misc (23 methods)
+        "agent.requestDirectory"
+        | "agent.addDirectory"
+        | "agent.projectAdd"
+        | "agent.projectUpdateSettings"
+        | "agent.subtaskBrief"
+        | "agent.subtaskBriefAlarm"
+        | "agent.debateRound"
+        | "agent.land"
+        | "session.write"
+        | "session.resize"
+        | "session.streamlog"
+        | "session.attach"
+        | "approval.request"
+        | "approval.rules"
+        | "approval.removeRule"
+        | "worker.setCreditsIntent"
+        | "worker.reorder"
+        | "log.tail"
+        | "log.files"
+        | "question.forTask"
+        | "tool.detect"
+        | "conversation.list"
+        | "delivery.pending" => ops_ext::dispatch,
+
+        // ---- Wave 6 extended review.*, quality.*, routing.*, remote.*, statistics, diagnostics & chat (23 methods)
+        "review.eligibility"
+        | "review.request"
+        | "review.cancel"
+        | "review.delete"
+        | "review.manual.create"
+        | "review.manual.update"
+        | "review.manual.delete"
+        | "quality.report"
+        | "quality.ungraded"
+        | "quality.queue"
+        | "quality.coverage"
+        | "quality.batch.start"
+        | "quality.batch"
+        | "quality.batch.cancel"
+        | "routing.decisions"
+        | "routing.velocity"
+        | "routing.models"
+        | "remote.pushKey"
+        | "remote.subscribe"
+        | "remote.unsubscribe"
+        | "statistics.report"
+        | "diagnostics.performance"
+        | "chat.clear" => analytics_ext::dispatch,
 
         _ => return None,
     };

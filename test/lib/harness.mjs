@@ -11,7 +11,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 /**
@@ -286,13 +286,37 @@ export async function detectClis(daemon) {
  * "stale": a missing `out/` is a different problem with a different fix, and accusing a good build of
  * being old is how a guard gets switched off.
  */
+export function isRustDaemonEnabled() {
+  return process.env.WARMSTART_TEST_RUST_DAEMON === '1'
+}
+
+export function rustDaemonBinary() {
+  const override = process.env.WARMSTART_DAEMON_BIN?.trim()
+  if (override) {
+    const abs = resolve(REPO, override)
+    if (existsSync(abs)) return abs
+    throw new Error(
+      `WARMSTART_DAEMON_BIN does not exist: ${abs}\n` +
+        'Build it with: cargo build -p warmstart-daemon'
+    )
+  }
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const bin = join(REPO, 'target', 'debug', `warmstart-daemon${ext}`)
+  if (existsSync(bin)) return bin
+  throw new Error(
+    `Rust daemon binary is missing at ${bin}; run:\n` +
+      '  cargo build -p warmstart-daemon'
+  )
+}
+
 export function checkBuildIsCurrent() {
-  const newest = (dir) => {
+  const newest = (dir, skipDirs = new Set()) => {
     if (!existsSync(dir)) return null
     let found = 0
     const walk = (d, depth) => {
       if (depth > 8) return
       for (const name of readdirSync(d)) {
+        if (skipDirs.has(name)) continue
         const full = join(d, name)
         let stat
         try {
@@ -306,6 +330,26 @@ export function checkBuildIsCurrent() {
     }
     walk(dir, 0)
     return found
+  }
+
+  if (isRustDaemonEnabled()) {
+    let bin
+    try {
+      bin = rustDaemonBinary()
+    } catch (err) {
+      return check('the build under test is current', false, err instanceof Error ? err.message : String(err))
+    }
+    const built = statSync(bin).mtimeMs
+    const source = newest(join(REPO, 'crates'), new Set(['target', '.git']))
+    return check(
+      'the build under test is current',
+      source === null || built >= source,
+      source === null || built >= source
+        ? `built ${new Date(built).toISOString()}`
+        : `⛔ STALE: ${bin} was built ${new Date(built).toISOString()} but crates/ changed ` +
+          `${new Date(source).toISOString()} — run \`cargo build -p warmstart-daemon\`. Everything below would be ` +
+          'testing code that is no longer in the tree.'
+    )
   }
 
   const built = newest(join(REPO, 'out'))
@@ -351,18 +395,37 @@ export const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 // ---------------------------------------------------------------------------- the daemon
 
 export class Daemon {
-  constructor() {
+  constructor(options = {}) {
     this.dataDir = mkdtempSync(join(tmpdir(), 'agentyard-test-'))
     this.child = null
     this.endpoint = null
+    this.rust = options.rust ?? isRustDaemonEnabled()
+    this.processMarker = this.rust ? 'warmstart-daemon' : 'orchestratord'
   }
 
   async start() {
-    const script = join(REPO, 'out', 'main', 'orchestratord.js')
-    if (!existsSync(script)) throw new Error(`${script} is missing - run npm run build first`)
+    let bin
+    let args
+    let env
+    let label
+    if (this.rust) {
+      bin = rustDaemonBinary()
+      args = []
+      env = { ...process.env, WARMSTART_DATA_DIR: this.dataDir }
+      this.processMarker = 'warmstart-daemon'
+      label = 'warmstart-daemon'
+    } else {
+      const script = join(REPO, 'out', 'main', 'orchestratord.js')
+      if (!existsSync(script)) throw new Error(`${script} is missing - run npm run build first`)
+      bin = electronBinary()
+      args = [script]
+      env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', WARMSTART_DATA_DIR: this.dataDir }
+      this.processMarker = 'orchestratord'
+      label = 'orchestratord'
+    }
 
-    this.child = spawn(electronBinary(), [script], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', WARMSTART_DATA_DIR: this.dataDir },
+    this.child = spawn(bin, args, {
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     })
@@ -379,7 +442,7 @@ export class Daemon {
         // Not up yet.
       }
     }
-    throw new Error('orchestratord did not start within 30s')
+    throw new Error(`${label} did not start within 30s`)
   }
 
   async healthy() {
@@ -394,7 +457,7 @@ export class Daemon {
     }
   }
 
-  async rpc(method, params) {
+  async rpcRaw(method, params) {
     const res = await fetch(`http://127.0.0.1:${this.endpoint.port}/rpc`, {
       method: 'POST',
       headers: {
@@ -404,6 +467,11 @@ export class Daemon {
       body: JSON.stringify({ id: Date.now(), method, params })
     })
     const body = await res.json()
+    return { status: res.status, body }
+  }
+
+  async rpc(method, params) {
+    const { body } = await this.rpcRaw(method, params)
     if (!body.ok) throw new Error(`${method}: ${body.error.message}`)
     return body.result
   }
@@ -419,11 +487,31 @@ export class Daemon {
 
   stop() {
     // ⛔ By pid, never by image name. See the rule at the top of this file.
-    // ⚠️ `orchestratord`, not `agentyard`. The daemon runs as `electron <path>/orchestratord.js`, so
-    // that script name is what identifies it - the product name appears nowhere in its command line.
-    // Getting this wrong does not fail loudly; it leaks a daemon and prints one SKIP line.
-    killTree(this.child?.pid, 'orchestratord')
+    // ⚠️ `orchestratord` for Electron/Node or `warmstart-daemon` for the Rust binary — the marker
+    // identifies the spawned command line so `killTree` never touches unrelated processes.
+    killTree(this.child?.pid, this.processMarker)
     this.child = null
+  }
+
+  async shutdown(timeoutMs = 10_000) {
+    const child = this.child
+    if (!child) return
+    if (child.exitCode === null && this.endpoint) {
+      try {
+        await this.rpc('daemon.shutdown')
+      } catch {
+        // Fall through to exit polling / pid-verified killTree below.
+      }
+      const deadline = Date.now() + timeoutMs
+      while (child.exitCode === null && Date.now() < deadline) {
+        await wait(50)
+      }
+    }
+    if (child.exitCode === null) {
+      this.stop()
+    } else {
+      this.child = null
+    }
   }
 
   cleanup() {

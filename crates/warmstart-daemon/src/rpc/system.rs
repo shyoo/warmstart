@@ -2,11 +2,14 @@
 //! and scheduler RPC handlers.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 use warmstart_adapters::capabilities::Metering;
-use warmstart_cost::{stamp_quota_freshness, PriceVerdict, RunUsage};
+use warmstart_cost::{
+    stamp_quota_freshness, CostModelCatalog, CostModelSource, PriceVerdict, RunUsage,
+};
 use warmstart_protocol::ObjectivePreset;
 use warmstart_scheduler::eligibility::{check_eligibility, EligibilityPurpose};
 use warmstart_scheduler::reserve::{
@@ -33,8 +36,9 @@ pub(crate) fn dispatch(
             "uptimeMs": (now_ms() - state.started_at).max(0),
         })),
         "daemon.stop" | "daemon.shutdown" => {
+            let live_sessions = state.sessions.list_live().len();
             state.request_shutdown();
-            Ok(json!({ "stopping": true }))
+            Ok(json!({ "stopping": true, "liveSessions": live_sessions }))
         }
         "daemon.timings" => serde_json::to_value(state.timings.snapshot()).map_err(err_str),
         "settings.get" => rpc_settings_get(state, params),
@@ -250,9 +254,65 @@ fn rpc_model_options(state: &RpcState) -> Result<Value, String> {
 
 // --------------------------------------------------------------------------- cost
 
+static BUNDLED_COST_MODELS: OnceLock<CostModelCatalog> = OnceLock::new();
+
+fn discover_bundled_costmodels_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidate.is_dir() {
+            return;
+        }
+        if dirs
+            .iter()
+            .any(|existing| warmstart_os::same_path(existing, &candidate))
+        {
+            return;
+        }
+        dirs.push(candidate);
+    };
+
+    if let Some(env_dir) = std::env::var_os("WARMSTART_COSTMODELS_DIR") {
+        if !env_dir.is_empty() {
+            push_unique(PathBuf::from(env_dir));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd.join("costmodels"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cursor else { break };
+            push_unique(dir.join("costmodels"));
+            push_unique(dir.join("resources").join("costmodels"));
+            cursor = dir.parent();
+        }
+    }
+    dirs
+}
+
+fn load_bundled_cost_models() -> CostModelCatalog {
+    let dirs = discover_bundled_costmodels_dirs();
+    if dirs.is_empty() {
+        return CostModelCatalog::default();
+    }
+    let sources: Vec<_> = dirs
+        .into_iter()
+        .map(|d| (d, CostModelSource::Bundled))
+        .collect();
+    CostModelCatalog::load_from_dirs(sources).unwrap_or_default()
+}
+
+fn effective_cost_models(state: &RpcState) -> &CostModelCatalog {
+    if !state.cost_models.all().is_empty() {
+        &state.cost_models
+    } else {
+        BUNDLED_COST_MODELS.get_or_init(load_bundled_cost_models)
+    }
+}
+
 fn rpc_cost_models(state: &RpcState) -> Result<Value, String> {
-    let summaries: Vec<_> = state
-        .cost_models
+    let summaries: Vec<_> = effective_cost_models(state)
         .all()
         .into_iter()
         .map(|m| m.summary())
@@ -263,7 +323,7 @@ fn rpc_cost_models(state: &RpcState) -> Result<Value, String> {
 fn rpc_cost_lookup(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let cost_model_id = req_str(params, "costModelId")?;
     let model_id = req_str(params, "modelId")?;
-    let verdict: PriceVerdict<_> = state.cost_models.lookup_model(cost_model_id, model_id);
+    let verdict: PriceVerdict<_> = effective_cost_models(state).lookup_model(cost_model_id, model_id);
     serde_json::to_value(verdict).map_err(err_str)
 }
 
@@ -275,7 +335,7 @@ fn rpc_cost_price_window(state: &RpcState, params: Option<&Value>) -> Result<Val
         .and_then(Value::as_f64)
         .ok_or_else(|| "missing numeric 'percent' param".to_string())?;
     let pool = opt_str(params, "pool");
-    let Some(cm) = state.cost_models.get(cost_model_id) else {
+    let Some(cm) = effective_cost_models(state).get(cost_model_id) else {
         return serde_json::to_value(PriceVerdict::<f64>::unpriced(
             warmstart_cost::UnpricedReason::UnknownAdapter,
             format!("no cost model '{cost_model_id}' is loaded"),
@@ -294,7 +354,7 @@ fn rpc_cost_list_price(state: &RpcState, params: Option<&Value>) -> Result<Value
         cache_read_tokens: opt_u64(params, "cacheReadTokens").unwrap_or(0),
         cache_write_tokens: opt_u64(params, "cacheWriteTokens").unwrap_or(0),
     };
-    let Some(cm) = state.cost_models.get(cost_model_id) else {
+    let Some(cm) = effective_cost_models(state).get(cost_model_id) else {
         return serde_json::to_value(PriceVerdict::<f64>::unpriced(
             warmstart_cost::UnpricedReason::UnknownAdapter,
             format!("no cost model '{cost_model_id}' is loaded"),
@@ -580,4 +640,19 @@ fn active_worker_ids(state: &RpcState) -> Result<Vec<String>, String> {
             Ok(rows)
         })
         .map_err(err_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_cost_models_are_discoverable_from_repo() {
+        let dirs = discover_bundled_costmodels_dirs();
+        assert!(!dirs.is_empty(), "expected at least one costmodels directory");
+        let catalog = load_bundled_cost_models();
+        let all = catalog.all();
+        assert!(!all.is_empty(), "expected at least one loaded cost model");
+        assert!(!all[0].summary().id.is_empty());
+    }
 }

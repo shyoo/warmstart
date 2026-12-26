@@ -8,7 +8,7 @@ use warmstart_scheduler::eligibility::{check_eligibility, EligibilityPurpose};
 
 use super::{err_str, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
-use crate::scheduler_loop::build_account_eligibility;
+use crate::scheduler_loop::build_dispatch_eligibility;
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -48,18 +48,23 @@ fn evaluate_controllers(state: &RpcState) -> Result<(Vec<Value>, bool, String), 
         let Some(w) = state.db.get_worker(&id).map_err(err_str)? else {
             continue;
         };
-        let account = build_account_eligibility(&w, &state.adapters);
+        let account = build_dispatch_eligibility(&w, &state.adapters);
         let refusal = check_eligibility(&account, EligibilityPurpose::Judgment);
         let available = refusal.is_none();
         if available {
             any_available = true;
         }
-        let reason = refusal.map(|r| r.why).unwrap_or_default();
+        let reason = match refusal {
+            Some(r) if !r.why.trim().is_empty() => r.why,
+            Some(_) => format!("{} unavailable for judgment", w.label),
+            None => String::new(),
+        };
         if !reason.is_empty() {
             reasons.push(reason.clone());
         }
         controllers.push(json!({
             "id": w.id,
+            "workerId": w.id,
             "label": w.label,
             "role": w.role,
             "available": available,
@@ -180,7 +185,33 @@ fn rpc_controller_report(state: &RpcState) -> Result<Value, String> {
     }))
 }
 
+fn drop_overtaken_consults(state: &RpcState, now: i64) {
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update consults
+                set status = 'failed',
+                    outcome = 'Dropped: subject task settled',
+                    ended_at = coalesce(ended_at, ?)
+              where status = 'pending'
+                and subject_id is not null
+                and (
+                    not exists (
+                        select 1 from tasks t where t.id = consults.subject_id and t.deleted_at is null
+                    )
+                    or exists (
+                        select 1 from tasks t
+                         where t.id = consults.subject_id
+                           and t.status in ('completed', 'failed', 'cancelled')
+                    )
+                )",
+            (now,),
+        )?;
+        Ok(())
+    });
+}
+
 fn rpc_controller_drain(state: &RpcState) -> Result<Value, String> {
+    drop_overtaken_consults(state, now_ms());
     let (_controllers, any_available, summary) = evaluate_controllers(state)?;
     let pending = pending_consult_count(state);
     let note = if !any_available {

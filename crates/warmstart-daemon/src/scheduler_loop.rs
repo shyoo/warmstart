@@ -70,7 +70,10 @@ pub fn build_account_eligibility(
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .map(|v| WorkerIdentityCheck {
-            logged_in: v.get("loggedIn").and_then(Value::as_bool),
+            logged_in: v
+                .get("loggedIn")
+                .and_then(Value::as_bool)
+                .or_else(|| v.get("signedIn").and_then(Value::as_bool)),
             subscription_expired: v.get("subscriptionExpired").and_then(Value::as_bool),
             setup_complete: v.get("setupComplete").and_then(Value::as_bool),
         });
@@ -171,6 +174,29 @@ pub fn build_account_eligibility(
     }
 }
 
+/// Build the strict [`AccountEligibilityInput`] used by both work dispatch and judgment routing.
+///
+/// For adapters with an isolatable credential root (`isolation_env_var.is_some()`), anything other
+/// than `Some(true)` (including unprobed `None`) is treated as not signed in so an un-commissioned
+/// seat is never dispatched to or selected as a controller. OS-keyring adapters
+/// (`isolation_env_var.is_none()`) preserve `None` (unknown) by design.
+pub(crate) fn build_dispatch_eligibility(
+    worker: &Worker,
+    adapters: &AdapterRegistry,
+) -> AccountEligibilityInput {
+    let mut account = build_account_eligibility(worker, adapters);
+    let isolatable = adapters
+        .get(&worker.adapter_id)
+        .ok()
+        .is_some_and(|ad| ad.info().isolation_env_var.is_some());
+    if isolatable && account.identity.as_ref().and_then(|id| id.logged_in) != Some(true) {
+        let mut id = account.identity.unwrap_or_default();
+        id.logged_in = Some(false);
+        account.identity = Some(id);
+    }
+    account
+}
+
 /// Read the active default objective from `settings`, falling back to `DEFAULT_OBJECTIVE`.
 pub fn load_default_objective(db: &Db) -> Objective {
     if let Ok(Some((val, _))) = db.get_setting::<Value>("defaultObjective") {
@@ -228,54 +254,63 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
             continue;
         };
 
-        if task.kind == "plan" {
-            let already_pending = state
+        if task.kind == "plan" && task.project_id.is_none() {
+            let queued = state
                 .db
-                .read(|conn| {
-                    let mut stmt = conn.prepare(
+                .write(|tx| {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "select status from tasks where id = ? and deleted_at is null",
+                            (&task.id,),
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if status.as_deref() != Some("ready") {
+                        return Ok(false);
+                    }
+                    let mut stmt = tx.prepare(
                         "select 1 from consults where kind = 'decompose' and subject_id = ? and status = 'pending' limit 1",
                     )?;
                     let mut rows = stmt.query((&task.id,))?;
-                    Ok(rows.next()?.is_some())
+                    if rows.next()?.is_some() {
+                        return Ok(false);
+                    }
+                    drop(rows);
+                    drop(stmt);
+
+                    let consult_id = format!("consult-{}", Uuid::new_v4().simple());
+                    let question = format!("Decompose plan task t{}: {}", task.seq, task.title);
+                    tx.execute(
+                        "insert into consults (id, kind, subject_id, status, question, created_at)
+                         values (?, 'decompose', ?, 'pending', ?, ?)",
+                        (&consult_id, &task.id, &question, now),
+                    )?;
+                    Ok(true)
                 })
                 .map_err(|e| e.to_string())?;
 
-            if !already_pending {
-                let consult_id = format!("consult-{}", Uuid::new_v4().simple());
-                let question = format!("Decompose plan task t{}: {}", task.seq, task.title);
-                state
-                    .db
-                    .write(|tx| {
-                        tx.execute(
-                            "insert into consults (id, kind, subject_id, status, question, created_at)
-                             values (?, 'decompose', ?, 'pending', ?, ?)",
-                            (&consult_id, &task.id, &question, now),
-                        )?;
-                        Ok(())
-                    })
-                    .map_err(|e| e.to_string())?;
+            if queued {
+                let updated = set_status(
+                    &state.db,
+                    &task.id,
+                    TaskStatus::Assigned,
+                    StatusExtra {
+                        assignee: Some(Some("controller".to_string())),
+                        hold_reason: Some(None),
+                        hold_until: Some(None),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+                decomposed += 1;
+                notes.push(format!("queued decomposition for t{}", updated.seq));
+                state.broadcast(&json!({
+                    "type": "task.changed",
+                    "taskId": updated.id,
+                    "status": updated.status,
+                }));
             }
-
-            let updated = set_status(
-                &state.db,
-                &task.id,
-                TaskStatus::Assigned,
-                StatusExtra {
-                    assignee: Some(Some("controller".to_string())),
-                    hold_reason: Some(None),
-                    hold_until: Some(None),
-                    ..Default::default()
-                },
-                now,
-            )
-            .map_err(|e| e.to_string())?;
-            decomposed += 1;
-            notes.push(format!("queued decomposition for t{}", updated.seq));
-            state.broadcast(&json!({
-                "type": "task.changed",
-                "taskId": updated.id,
-                "status": updated.status,
-            }));
             continue;
         }
 
@@ -346,7 +381,7 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
         let Some(w) = state.db.get_worker(&wid).map_err(|e| e.to_string())? else {
             continue;
         };
-        let account = build_account_eligibility(&w, &state.adapters);
+        let account = build_dispatch_eligibility(&w, &state.adapters);
         let slots_in_use = state.sessions.sessions_for_worker(&w.id).len();
         let quota = state
             .db
@@ -582,5 +617,123 @@ impl SchedulerLoop {
     /// Wait for the scheduler loop to exit after shutdown has been signaled.
     pub async fn stop(self) {
         let _ = self.handle.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warmstart_scheduler::eligibility::{check_eligibility, EligibilityPurpose};
+
+    fn sample_worker(adapter_id: &str, enabled: bool, identity_json: Option<&str>) -> Worker {
+        Worker {
+            id: "w-test".to_string(),
+            adapter_id: adapter_id.to_string(),
+            label: "fresh seat".to_string(),
+            isolation_root: "/tmp/iso".to_string(),
+            created_at: 0,
+            enabled,
+            human_occupied: false,
+            max_concurrent: 1,
+            identity_json: identity_json.map(ToOwned::to_owned),
+            policy_json: "{}".to_string(),
+            retired_at: None,
+            role: "both".to_string(),
+            health_json: None,
+            default_model: None,
+            default_effort: None,
+            default_models_json: None,
+            sort_order: 0,
+            grading_model: None,
+            grading_enabled: true,
+            routable_models_json: None,
+            credits_json: None,
+            credits_intent_json: None,
+            grading_effort: None,
+            summarising_model: None,
+            unattended_authority: None,
+            model_classes_json: None,
+            model_efforts_json: None,
+            model_routes_json: None,
+            judgment_model: None,
+            judgment_effort: None,
+            summarising_effort: None,
+            outage_json: None,
+            pricing_override_json: None,
+            orchestrator_presets_json: None,
+        }
+    }
+
+    #[test]
+    fn dispatch_eligibility_gates_disabled_and_uninstalled() {
+        let adapters = AdapterRegistry::builtin();
+
+        let disabled = sample_worker("claude-code", false, None);
+        let acc = build_dispatch_eligibility(&disabled, &adapters);
+        let why = check_eligibility(&acc, EligibilityPurpose::Work)
+            .expect("disabled refused")
+            .why;
+        assert!(why.contains("disabled"), "got: {why}");
+
+        let unknown = sample_worker("no-such-cli", true, None);
+        let acc = build_dispatch_eligibility(&unknown, &adapters);
+        let why = check_eligibility(&acc, EligibilityPurpose::Judgment)
+            .expect("uninstalled refused")
+            .why;
+        assert!(why.contains("not installed"), "got: {why}");
+    }
+
+    #[test]
+    fn dispatch_eligibility_checks_signed_in_for_isolatable_adapters() {
+        let adapters = AdapterRegistry::builtin();
+        let claude_installed = adapters
+            .get("claude-code")
+            .ok()
+            .is_some_and(|a| warmstart_os::which(&a.info().command).is_some());
+
+        let unprobed = sample_worker("claude-code", true, None);
+        let acc = build_dispatch_eligibility(&unprobed, &adapters);
+        let why = check_eligibility(&acc, EligibilityPurpose::Work)
+            .expect("unprobed isolated seat refused")
+            .why;
+        if claude_installed {
+            assert!(why.contains("not signed in"), "got: {why}");
+        } else {
+            assert!(why.contains("not installed"), "got: {why}");
+        }
+
+        let signed_out = sample_worker("claude-code", true, Some(r#"{"signedIn":false}"#));
+        let acc = build_dispatch_eligibility(&signed_out, &adapters);
+        let why = check_eligibility(&acc, EligibilityPurpose::Judgment)
+            .expect("signedIn:false refused")
+            .why;
+        if claude_installed {
+            assert!(why.contains("not signed in"), "got: {why}");
+        } else {
+            assert!(why.contains("not installed"), "got: {why}");
+        }
+
+        let signed_in = sample_worker("claude-code", true, Some(r#"{"loggedIn":true}"#));
+        let acc = build_dispatch_eligibility(&signed_in, &adapters);
+        let ref_work = check_eligibility(&acc, EligibilityPurpose::Work);
+        if claude_installed {
+            assert!(ref_work.is_none(), "unexpected refusal: {ref_work:?}");
+        } else {
+            assert!(ref_work.unwrap().why.contains("not installed"));
+        }
+    }
+
+    #[test]
+    fn dispatch_eligibility_allows_unknown_identity_on_keyring_adapter() {
+        let adapters = AdapterRegistry::builtin();
+        let agy = sample_worker("antigravity-cli", true, None);
+        let acc = build_dispatch_eligibility(&agy, &adapters);
+        if let Some(refusal) = check_eligibility(&acc, EligibilityPurpose::Work) {
+            assert!(
+                !refusal.why.contains("not signed in"),
+                "keyring adapter should not be refused as not signed in: {}",
+                refusal.why
+            );
+        }
     }
 }
