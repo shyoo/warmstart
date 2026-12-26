@@ -347,6 +347,9 @@ no supported install predates 2026-09-09.
 | `WARMSTART_E2E` | `test/e2e.test.mjs` | the only gate on the only suite that spends tokens |
 | `WARMSTART_AUTO_TRUST` | `sessions.ts` | on unless set to `0`; pre-answers the trust dialog for `scratch/` only |
 | `ELECTRON_RUN_AS_NODE` | `main/daemon.ts` | turns the Electron binary into plain Node for the daemon |
+| `WARMSTART_RUST_BINARIES` | `src/daemon/rustbin.ts` | set to `1` to opt into resolving native `warmstart-agent` / `warmstart-mcp` binaries instead of Node scripts |
+| `WARMSTART_AGENT_BIN` / `_MCP_BIN` / `_DAEMON_BIN` | `rustbin.ts`, `src-tauri/src/daemon.rs` | explicit path overrides for the Rust CLI helper, MCP server, and daemon binaries |
+| `WARMSTART_TEST_RUST_DAEMON` | `test/daemon.test.mjs` | set to `1` to point the L2 daemon suite at `warmstart-daemon` instead of Node `orchestratord` |
 
 ⛔ **Two tiers means two prompt-cache prefixes on an install.** Adding a third tier adds a third; do
 not add one casually.
@@ -729,15 +732,40 @@ produces a question nobody can reply to.
 
 ```
 src/main, src/preload   Electron shell. A window host and nothing more
+src-tauri/              Tauri 2 desktop shell (28-method AgentyardApi + lifecycle)
 src/renderer            React UI. Tokens in src/renderer/src/styles/tokens.css  → ui.md
 src/daemon              orchestratord: scheduler, PTYs, store, adapters
 src/mcp                 the MCP server the agent CLI spawns                     → mcp.md
 src/shared              types crossing a process boundary (protocol, ipc, tasks)
+crates/warmstart-*      15-crate Rust backend workspace (daemon, agent, mcp, core, …)
 costmodels/             versioned pricing data                                  → cost-model.md
 test/                   the .mjs suites that drive a built app                  → testing.md
-scripts/                ensure-electron, icons, build-mac.sh, build-win.ps1     → development.md
+scripts/                ensure-electron, build-rust, build-mac.sh, build-win.ps1 → development.md
 .claude/skills/         /commit commits locally, /push publishes                → development.md
 ```
+
+## 6. Rust backend & Tauri 2 shell
+
+Alongside the Electron + Node runtime, Warmstart maintains a 15-crate Rust workspace under
+`crates/warmstart-*` (`protocol`, `core`, `os`, `db`, `pty`, `agent`, `mcp`, `vcs`, `cost`,
+`adapters`, `scheduler`, `workflow`, `runner`, `remote`, `daemon`) and an optional Tauri 2 desktop
+shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it builds independently).
+
+- **Tauri 2 shell & renderer bridge**: `src-tauri/` exposes the 28-method `window.agentyard`
+  (`AgentyardApi`) surface and daemon lifecycle while preserving the token security boundary
+  (token types omit `Serialize` and redact `Debug`). Before React mounts, `src/renderer/src/main.tsx`
+  calls `installTauriAgentyardBridge()` from `src/renderer/src/lib/tauri-bridge.ts`, which installs
+  the Tauri invoke bridge only under `__TAURI_INTERNALS__` and leaves Electron's preload API
+  untouched.
+- **Opt-in native helper resolution**: `src/daemon/rustbin.ts` keeps `warmstart-agent` and
+  `warmstart-mcp` on their Node scripts by default. Resolution switches to the Rust binaries only
+  when `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` points to an existing regular file, or when
+  `WARMSTART_RUST_BINARIES=1` finds a built binary beside the script, under Electron `resources/`,
+  `bin/`, or `target/{release,debug}/`.
+- **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-25`): **185/185** `RpcMap` methods
+  in `src/shared/protocol.ts` routed and verified with 0 HTTP 404s (`node test/rust-rpc-coverage.test.mjs`),
+  and **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
+  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows).
 
 ### The daemon's modules
 

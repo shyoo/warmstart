@@ -19,8 +19,30 @@ a suite in this repository has reported a confident pass for code that was broke
 | **L4** | `npm run test:e2e` | an agent in the loop | ⛔ **real tokens** |
 | — | `npm run test:pack` | the **packaged** app in `release/win-unpacked` | nothing |
 | — | `npm run coverage` | L1 again, instrumented — see §4 | nothing |
+| — | `npm run test:rust` | `cargo test --workspace` + `src-tauri/Cargo.toml` | nothing |
+| — | `npm run test:rust:phase1` | compiled `warmstart-agent` + `warmstart-mcp` against mock HTTP/stdio | nothing |
+| — | `npm run test:rust:daemon` | `target/debug/warmstart-daemon` HTTP/WS L2 smoke & parity suite | nothing |
 
 `npm run test:all` is L1 + L2 + L3. That is the pre-commit set.
+
+### Rust & cross-language verification
+
+- **`npm run test:rust`** — runs all Rust unit and integration tests across the 15-crate workspace
+  and `src-tauri/`. Requires `out/renderer` built (`npm run build`) when running `src-tauri` tests.
+- **`src/shared/golden-parity.test.ts`** — runs inside L1 (`npm test`) and asserts that live TS
+  functions in `src/shared/` match the JSON golden fixtures under `test/fixtures/shared-golden/`
+  shared with `warmstart-core`.
+- **`npm run test:rust:phase1`** (`test/rust-phase1.test.mjs`) — exercises compiled `warmstart-agent`
+  and `warmstart-mcp` binaries against ephemeral `127.0.0.1:0` HTTP and stdio JSON-RPC mocks
+  (bearer auth, `--args-file`, `--not-before`, exit codes, `WARMSTART_TIER` isolation).
+- **`npm run test:rust:daemon`** (`test/rust-daemon-l2.test.mjs`) — drives `target/debug/warmstart-daemon`
+  over HTTP/WS RPC and SSE streams.
+- **`node test/rust-rpc-coverage.test.mjs`** — scans `src/shared/protocol.ts` `RpcMap` and
+  `crates/warmstart-daemon/src/rpc/` and exercises every RPC method against `warmstart-daemon`
+  (**185/185** verified with 0 HTTP 404s at `v0.3.18`).
+- **`WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs`** — swaps the Node daemon in the
+  full L2 suite for `warmstart-daemon` (**224/224 passed, 2 skipped** for POSIX-only PTY checks
+  on Windows at `v0.3.18`).
 
 Desktop native-dialog prevention has two guards: L1 parses every production main/preload/renderer
 source for browser dialogs and Electron message boxes (comments and string fixtures are excluded);

@@ -27,7 +27,9 @@ not a missing download.** ⚠️ This is not npm blocking a script; there is no 
 is no npm setting that fixes it. It is idempotent — safe to run when you are unsure.
 
 Requirements: Node 22+ (to build; the app runs on the Node inside Electron), Git 2.40+, and at least
-one agent CLI on `PATH` for anything beyond L1.
+one agent CLI on `PATH` for anything beyond L1. Rust toolchain components (`rustc`/`cargo`, plus
+`cargo-tauri` and platform WebView prerequisites for `src-tauri/`) are needed only when building
+or testing the Rust crates or Tauri shell.
 
 **Pulling source does not refresh dependencies.** When `package.json` or `package-lock.json` changes,
 run `npm ci` before building (or `npm install` only when deliberately changing the resolved dependencies),
@@ -73,7 +75,26 @@ npm run test:e2e     # ⛔ spends real tokens; WARMSTART_E2E=1 required
 
 npm run pack         # electron-builder --dir → release/win-unpacked
 npm run dist         # installers for the current platform (dist:win / dist:mac / dist:linux)
+
+npm run build:rust   # cargo build for warmstart-agent, warmstart-mcp, warmstart-daemon
 ```
+
+### Rust workspace & Tauri 2 builds
+
+The 15 backend crates live in `crates/warmstart-*` (managed by root `Cargo.toml`), while the
+Tauri 2 shell lives separately in `src-tauri/` (`src-tauri/Cargo.toml`).
+
+- `scripts/build-rust.mjs` (invoked by `npm run build:rust`) builds `warmstart-agent`,
+  `warmstart-mcp`, and `warmstart-daemon` into `target/{debug,release}/`. Useful flags:
+  - `--release` — release profile instead of debug
+  - `--tauri` — also builds `src-tauri/Cargo.toml` into `src-tauri/target/{debug,release}/`
+    (requires `npm run build` first so `out/renderer` exists for `frontendDist`)
+  - `--check` — runs `cargo check` instead of `cargo build`
+- Opt-in runtime env vars (all unset / Node-default unless set):
+  - `WARMSTART_RUST_BINARIES=1` — enables discovery of built `warmstart-agent` and `warmstart-mcp`
+    binaries via `src/daemon/rustbin.ts`
+  - `WARMSTART_AGENT_BIN`, `WARMSTART_MCP_BIN` — explicit file overrides for the CLI and MCP binaries
+  - `WARMSTART_DAEMON_BIN` — explicit path override for `warmstart-daemon` in `src-tauri/`
 
 ### `scripts/generate-readme-assets.mjs` — the README screenshots
 
