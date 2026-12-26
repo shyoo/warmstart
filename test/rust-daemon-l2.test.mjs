@@ -940,11 +940,23 @@ async function main() {
       remoteStatus?.enabled === false && remoteStatus?.listening === false
     )
 
-    const phoneCode = await daemon.rpc('remote.pairingCode')
-    const desktopRefused = await daemon.rpcRaw('remote.pairingCode', { kind: 'desktop' })
+    const phoneDisabled = await daemon.rpcRaw('remote.pairingCode', { kind: 'phone' })
     check(
-      'remote.pairingCode issues phone pairing URL and refuses desktop while disabled',
-      typeof phoneCode?.code === 'string' &&
+      'remote.pairingCode refuses phone pairing while listener is disabled',
+      phoneDisabled.body?.ok === false
+    )
+
+    await daemon.rpc('remote.setBind', { bind: 'loopback', port: 0 })
+    await daemon.rpc('remote.setEnabled', { enabled: true })
+    const remoteListening = await daemon.rpc('remote.status')
+    const phoneCode = await daemon.rpc('remote.pairingCode', { kind: 'phone' })
+    const desktopRefused = await daemon.rpcRaw('remote.pairingCode', { kind: 'desktop' })
+    await daemon.rpc('remote.setEnabled', { enabled: false })
+    check(
+      'remote.pairingCode issues phone pairing URL once listening and refuses desktop without TLS',
+      remoteListening?.enabled === true &&
+        remoteListening?.listening === true &&
+        typeof phoneCode?.code === 'string' &&
         phoneCode.kind === 'phone' &&
         typeof phoneCode?.url === 'string' &&
         phoneCode.url.includes('/#/pair?code=') &&
