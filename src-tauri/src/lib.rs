@@ -14,18 +14,34 @@ use tauri_plugin_opener::OpenerExt;
 
 pub mod daemon;
 pub mod env;
+pub mod keystore;
 pub mod power;
 pub mod quit;
+pub mod remoteclient;
+pub mod sleep;
 pub mod uisettings;
+pub mod updates;
 
 pub use daemon::{DaemonEndpointRecord, RemoteCredential, SecretToken};
 
 use daemon::{
     ensure_daemon_running, read_endpoint_file, spawn_local_events_loop, DaemonStartConfig,
-    EventsSink, EventsStreamConfig, EventsStreamHandle, RoutedEvent, WS_RECONNECT_BACKOFF_MS,
+    EventsSink, EventsStreamConfig, EventsStreamHandle, RoutedEvent, StartupRetryController,
+    WS_RECONNECT_BACKOFF_MS,
 };
-use power::{has_active_work, OsPowerExecutor, PowerActionController, PowerExecutor};
+use keystore::{
+    default_remote_label, read_remotes, write_remotes_atomic, CredentialSealer,
+    OsCredentialSealer, RemotesFile, StoredRemote,
+};
+use power::{has_active_work, BoxFuture, OsPowerExecutor, PowerActionController, PowerExecutor};
 use quit::QuitConfirmation;
+use remoteclient::{
+    pair_remote_exchange, parse_desktop_pairing, remote_rpc, spawn_remote_events_loop,
+    RemoteClientState, RemoteEventsConfig, RemoteEventsSink, RemoteRpcError,
+    REMOTE_RECONNECT_BACKOFF_MS,
+};
+use sleep::{OsSleepBlocker, SleepInhibitor};
+use updates::{UpdateConfig, UpdateManager};
 
 pub const APP_NAME: &str = "Warmstart";
 pub const LOCAL_TARGET: &str = "local";
@@ -325,19 +341,50 @@ struct InnerState {
     downloaded_update_path: Option<PathBuf>,
     active_target: String,
     remotes: HashMap<String, RemoteCredential>,
+    stored_remotes: Vec<StoredRemote>,
+    remote_states: HashMap<String, RemoteClientState>,
     next_rpc_id: u64,
     resource_dir: Option<PathBuf>,
+}
+
+/// Wraps a [`PowerExecutor`] so Sleep/Hibernate pause OS sleep inhibition during the transition.
+struct SleepAwarePowerExecutor {
+    inner: Arc<dyn PowerExecutor>,
+    sleep: Arc<SleepInhibitor>,
+}
+
+impl PowerExecutor for SleepAwarePowerExecutor {
+    fn execute(&self, action: PowerAction) -> BoxFuture<'_, Result<(), String>> {
+        let inner = Arc::clone(&self.inner);
+        let sleep = Arc::clone(&self.sleep);
+        Box::pin(async move {
+            let pausing = matches!(action, PowerAction::Sleep | PowerAction::Hibernate);
+            if pausing {
+                sleep.set_power_transition(true);
+            }
+            let res = inner.execute(action).await;
+            if pausing && res.is_err() {
+                sleep.set_power_transition(false);
+            }
+            res
+        })
+    }
 }
 
 pub struct ShellState {
     inner: Mutex<InnerState>,
     http: reqwest::Client,
     data_dir: Option<PathBuf>,
+    pub sealer: Arc<dyn CredentialSealer>,
+    pub sleep: Arc<SleepInhibitor>,
+    pub startup_retry: Arc<StartupRetryController>,
+    pub updates: Option<Arc<UpdateManager>>,
     pub power: Arc<PowerActionController>,
     pub quit_confirmation: Arc<QuitConfirmation>,
     quitting: AtomicBool,
     quit_pending: AtomicBool,
     events_stream: Mutex<Option<EventsStreamHandle>>,
+    remote_stream: Mutex<Option<EventsStreamHandle>>,
 }
 
 impl fmt::Debug for ShellState {
@@ -346,6 +393,9 @@ impl fmt::Debug for ShellState {
         f.debug_struct("ShellState")
             .field("inner", &guard)
             .field("data_dir", &self.data_dir)
+            .field("sealer", &self.sealer)
+            .field("sleep", &self.sleep)
+            .field("startup_retry", &self.startup_retry)
             .field("power", &self.power)
             .field("quit_confirmation", &self.quit_confirmation)
             .field("quitting", &self.quitting.load(Ordering::Relaxed))
@@ -364,6 +414,17 @@ impl ShellState {
         data_dir: Option<PathBuf>,
         power_executor: Arc<dyn PowerExecutor>,
     ) -> Self {
+        let sealer: Arc<dyn CredentialSealer> = Arc::new(OsCredentialSealer::new());
+        Self::new_with_deps(app_version, data_dir, power_executor, sealer)
+    }
+
+    pub fn new_with_deps(
+        app_version: impl Into<String>,
+        data_dir: Option<PathBuf>,
+        power_executor: Arc<dyn PowerExecutor>,
+        sealer: Arc<dyn CredentialSealer>,
+    ) -> Self {
+        let version_str = app_version.into();
         let initial_settings = data_dir
             .as_deref()
             .map(uisettings::read_ui_settings)
@@ -372,11 +433,65 @@ impl ShellState {
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let sleep = Arc::new(SleepInhibitor::new(Arc::new(OsSleepBlocker::new())));
+        let wrapped_executor: Arc<dyn PowerExecutor> = Arc::new(SleepAwarePowerExecutor {
+            inner: power_executor,
+            sleep: Arc::clone(&sleep),
+        });
         let power = Arc::new(PowerActionController::new(
             node_platform_name(),
-            power_executor,
+            wrapped_executor,
             Arc::new(|_| {}),
         ));
+        let updates = data_dir.clone().map(|dir| {
+            Arc::new(UpdateManager::new(
+                UpdateConfig::production(version_str.clone(), dir),
+                client.clone(),
+            ))
+        });
+
+        let mut stored_remotes = Vec::new();
+        let mut remotes = HashMap::new();
+        let mut remote_states = HashMap::new();
+        let mut active_target = LOCAL_TARGET.to_string();
+
+        if let Some(dir) = data_dir.as_deref() {
+            let file = read_remotes(dir);
+            for sr in file.remotes {
+                match sealer.open(&sr.sealed_token) {
+                    Ok(plain) => {
+                        remotes.insert(
+                            sr.id.clone(),
+                            RemoteCredential {
+                                origin: sr.origin.clone(),
+                                label: sr.label.clone(),
+                                device_id: sr.device_id.clone(),
+                                token: SecretToken::new(plain),
+                                paired_at: sr.paired_at,
+                            },
+                        );
+                        remote_states.insert(sr.id.clone(), RemoteClientState::Disconnected);
+                    }
+                    Err(err) => {
+                        remote_states.insert(
+                            sr.id.clone(),
+                            RemoteClientState::Refused {
+                                message: format!(
+                                    "The stored credential could not be unlocked ({err}). Forget this computer and pair again."
+                                ),
+                                app_version: None,
+                            },
+                        );
+                    }
+                }
+                stored_remotes.push(sr);
+            }
+            if file.selected != LOCAL_TARGET
+                && stored_remotes.iter().any(|r| r.id == file.selected)
+            {
+                active_target = file.selected;
+            }
+        }
 
         Self {
             inner: Mutex::new(InnerState {
@@ -388,7 +503,7 @@ impl ShellState {
                 zoom_factor: 1.0,
                 update_state: AppUpdateState {
                     phase: UpdatePhase::Idle,
-                    current_version: app_version.into(),
+                    current_version: version_str,
                     version: None,
                     asset_name: None,
                     downloaded_bytes: 0,
@@ -396,18 +511,25 @@ impl ShellState {
                     message: None,
                 },
                 downloaded_update_path: None,
-                active_target: LOCAL_TARGET.to_string(),
-                remotes: HashMap::new(),
+                active_target,
+                remotes,
+                stored_remotes,
+                remote_states,
                 next_rpc_id: 1,
                 resource_dir: None,
             }),
             http: client,
             data_dir,
+            sealer,
+            sleep,
+            startup_retry: Arc::new(StartupRetryController::new()),
+            updates,
             power,
             quit_confirmation: Arc::new(QuitConfirmation::new()),
             quitting: AtomicBool::new(false),
             quit_pending: AtomicBool::new(false),
             events_stream: Mutex::new(None),
+            remote_stream: Mutex::new(None),
         }
     }
 
@@ -469,11 +591,43 @@ impl ShellState {
     pub fn daemon_ui_status(&self) -> DaemonUiStatus {
         let s = self.inner.lock().expect("shell state mutex poisoned");
         if s.active_target != LOCAL_TARGET {
-            return match s.remotes.get(&s.active_target) {
-                Some(_) => DaemonUiStatus::Stopped,
-                None => DaemonUiStatus::Error {
+            let Some(remote) = s.stored_remotes.iter().find(|r| r.id == s.active_target) else {
+                return DaemonUiStatus::Error {
                     message: "Selected remote computer is not paired.".to_string(),
+                };
+            };
+            let st = s
+                .remote_states
+                .get(&remote.id)
+                .cloned()
+                .unwrap_or(RemoteClientState::Disconnected);
+            return match st {
+                RemoteClientState::Connected {
+                    app_version,
+                    connected_at,
+                    ..
+                } => {
+                    let port = url::Url::parse(&remote.origin)
+                        .ok()
+                        .and_then(|u| u.port())
+                        .unwrap_or(443);
+                    DaemonUiStatus::Connected {
+                        pid: 0,
+                        port,
+                        version: app_version,
+                        connected_at,
+                        remote: Some(RemoteUiEndpoint {
+                            label: remote.label.clone(),
+                            url: remote.origin.clone(),
+                        }),
+                    }
+                }
+                RemoteClientState::Refused { message, .. }
+                | RemoteClientState::Error { message } => DaemonUiStatus::Error {
+                    message: format!("{}: {message}", remote.label),
                 },
+                RemoteClientState::Connecting => DaemonUiStatus::Starting,
+                RemoteClientState::Disconnected => DaemonUiStatus::Stopped,
             };
         }
         if s.daemon_starting {
@@ -519,45 +673,163 @@ impl ShellState {
             remote_needs_upgrade: false,
             paired_at: None,
         }];
-        for (id, remote) in &s.remotes {
+        for remote in &s.stored_remotes {
+            let rstate = if remote.id == s.active_target {
+                s.remote_states
+                    .get(&remote.id)
+                    .cloned()
+                    .unwrap_or(RemoteClientState::Disconnected)
+            } else {
+                RemoteClientState::Disconnected
+            };
+            let (state, message, remote_app_version, rpc_version, remote_needs_upgrade) =
+                match rstate {
+                    RemoteClientState::Connected {
+                        app_version,
+                        rpc_version,
+                        remote_needs_upgrade,
+                        ..
+                    } => {
+                        let msg = remote_needs_upgrade.then(|| {
+                            format!(
+                                "{} runs Warmstart {app_version}, which speaks an older protocol than this app. It works for now — upgrade Warmstart on that computer.",
+                                remote.label
+                            )
+                        });
+                        (
+                            TargetState::Connected,
+                            msg,
+                            Some(app_version),
+                            Some(rpc_version),
+                            remote_needs_upgrade,
+                        )
+                    }
+                    RemoteClientState::Connecting => (TargetState::Connecting, None, None, None, false),
+                    RemoteClientState::Refused {
+                        message,
+                        app_version,
+                    } => (TargetState::Refused, Some(message), app_version, None, false),
+                    RemoteClientState::Error { message } => {
+                        (TargetState::Error, Some(message), None, None, false)
+                    }
+                    RemoteClientState::Disconnected => {
+                        (TargetState::Disconnected, None, None, None, false)
+                    }
+                };
             targets.push(TargetSummary {
-                id: id.clone(),
+                id: remote.id.clone(),
                 label: remote.label.clone(),
                 kind: TargetKind::Remote,
                 url: Some(remote.origin.clone()),
-                state: TargetState::Disconnected,
-                message: None,
-                remote_app_version: None,
-                rpc_version: None,
-                remote_needs_upgrade: false,
+                state,
+                message,
+                remote_app_version,
+                rpc_version,
+                remote_needs_upgrade,
                 paired_at: Some(remote.paired_at),
             });
         }
         TargetsState {
             active: s.active_target.clone(),
             targets,
-            // OS keychain sealing is deferred past Phase 5 (see PHASE5_NOTES.md).
-            can_store_credentials: false,
+            can_store_credentials: self.sealer.available(),
         }
+    }
+
+    pub fn persist_remotes_file(&self) {
+        let Some(ref dir) = self.data_dir else {
+            return;
+        };
+        let file = {
+            let s = self.inner.lock().expect("shell state mutex poisoned");
+            RemotesFile {
+                selected: s.active_target.clone(),
+                remotes: s.stored_remotes.clone(),
+            }
+        };
+        if let Err(err) = write_remotes_atomic(dir, &file) {
+            eprintln!("warning: {err}");
+        }
+    }
+
+    pub fn set_remote_state(&self, id: &str, state: RemoteClientState) {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
+        s.remote_states.insert(id.to_string(), state);
+    }
+
+    pub fn remote_credential(&self, id: &str) -> Option<RemoteCredential> {
+        self.inner
+            .lock()
+            .expect("shell state mutex poisoned")
+            .remotes
+            .get(id)
+            .cloned()
+    }
+
+    pub fn insert_paired_remote(
+        &self,
+        origin: String,
+        label: String,
+        device_id: String,
+        token: SecretToken,
+        paired_at: u64,
+    ) -> Result<TargetsState, String> {
+        let sealed_token = self.sealer.seal(token.as_str())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let stored = StoredRemote {
+            id: id.clone(),
+            label: label.clone(),
+            origin: origin.clone(),
+            device_id: device_id.clone(),
+            sealed_token,
+            paired_at,
+        };
+        {
+            let mut s = self.inner.lock().expect("shell state mutex poisoned");
+            s.stored_remotes.push(stored);
+            s.remotes.insert(
+                id.clone(),
+                RemoteCredential {
+                    origin,
+                    label,
+                    device_id,
+                    token,
+                    paired_at,
+                },
+            );
+            s.remote_states.insert(id, RemoteClientState::Disconnected);
+        }
+        self.persist_remotes_file();
+        Ok(self.targets_snapshot())
     }
 
     pub fn select_target_by_id(&self, id: &str) -> Result<TargetsState, String> {
         {
             let mut s = self.inner.lock().expect("shell state mutex poisoned");
-            if id != LOCAL_TARGET && !s.remotes.contains_key(id) {
+            if id != LOCAL_TARGET && !s.stored_remotes.iter().any(|r| r.id == id) {
                 return Err("That computer is not paired with this one.".to_string());
             }
             s.active_target = id.to_string();
         }
+        self.persist_remotes_file();
         Ok(self.targets_snapshot())
     }
 
     pub fn forget_remote_by_id(&self, id: &str) -> TargetsState {
-        {
+        let removed = {
             let mut s = self.inner.lock().expect("shell state mutex poisoned");
-            if s.remotes.remove(id).is_some() && s.active_target == id {
+            let before = s.stored_remotes.len();
+            s.stored_remotes.retain(|r| r.id != id);
+            s.remotes.remove(id);
+            s.remote_states.remove(id);
+            let changed = s.stored_remotes.len() != before;
+            if changed && s.active_target == id {
                 s.active_target = LOCAL_TARGET.to_string();
             }
+            changed
+        };
+        if removed {
+            self.persist_remotes_file();
         }
         self.targets_snapshot()
     }
@@ -665,8 +937,32 @@ impl ShellState {
         }
     }
 
+    pub fn replace_remote_stream(&self, handle: EventsStreamHandle) {
+        let mut slot = self
+            .remote_stream
+            .lock()
+            .expect("remote stream mutex poisoned");
+        if let Some(mut prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(handle);
+    }
+
+    pub fn cancel_remote_stream(&self) {
+        let mut slot = self
+            .remote_stream
+            .lock()
+            .expect("remote stream mutex poisoned");
+        if let Some(mut prev) = slot.take() {
+            prev.cancel();
+        }
+    }
+
     pub fn shutdown_background_tasks(&self) {
+        self.startup_retry.dispose();
         self.cancel_events_stream();
+        self.cancel_remote_stream();
+        self.sleep.dispose();
         self.power.dispose();
     }
 
@@ -682,7 +978,7 @@ impl ShellState {
     fn resolve_rpc_target(
         &self,
         expected_target_id: Option<&str>,
-    ) -> Result<(u64, String, String), String> {
+    ) -> Result<RpcDispatchPlan, String> {
         let mut s = self.inner.lock().expect("shell state mutex poisoned");
         if let Some(tid) = expected_target_id {
             if tid != s.active_target {
@@ -693,7 +989,26 @@ impl ShellState {
             }
         }
         if s.active_target != LOCAL_TARGET {
-            return Err("Remote RPC transport is not wired yet (see PHASE5_NOTES.md).".to_string());
+            let active_id = s.active_target.clone();
+            let cred = s
+                .remotes
+                .get(&active_id)
+                .cloned()
+                .ok_or_else(|| "not connected to the selected computer".to_string())?;
+            let rpc_version = match s.remote_states.get(&active_id) {
+                Some(RemoteClientState::Connected { rpc_version, .. }) => *rpc_version,
+                Some(RemoteClientState::Refused { message, .. })
+                | Some(RemoteClientState::Error { message }) => return Err(message.clone()),
+                _ => return Err(format!("not connected to {}", cred.origin)),
+            };
+            let req_id = s.next_rpc_id;
+            s.next_rpc_id += 1;
+            return Ok(RpcDispatchPlan::Remote {
+                id: req_id,
+                origin: cred.origin,
+                token: cred.token,
+                rpc_version,
+            });
         }
         let ep = s
             .endpoint
@@ -703,7 +1018,11 @@ impl ShellState {
         let token = ep.token.as_str().to_string();
         let req_id = s.next_rpc_id;
         s.next_rpc_id += 1;
-        Ok((req_id, url, token))
+        Ok(RpcDispatchPlan::Local {
+            id: req_id,
+            url,
+            token,
+        })
     }
 
     fn resolve_local_rpc(&self) -> Result<(u64, String, String), String> {
@@ -725,8 +1044,33 @@ impl ShellState {
         params: Option<Value>,
         target_id: Option<&str>,
     ) -> Result<Value, String> {
-        let (id, url, bearer) = self.resolve_rpc_target(target_id)?;
-        self.send_rpc(id, &url, &bearer, method, params, None).await
+        match self.resolve_rpc_target(target_id)? {
+            RpcDispatchPlan::Local { id, url, token } => {
+                self.send_rpc(id, &url, &token, method, params, None).await
+            }
+            RpcDispatchPlan::Remote {
+                id,
+                origin,
+                token,
+                rpc_version,
+            } => remote_rpc(
+                &self.http,
+                &origin,
+                &token,
+                rpc_version,
+                id,
+                method,
+                params,
+                None,
+            )
+            .await
+            .map_err(|e| match e {
+                RemoteRpcError::Unauthorized(m)
+                | RemoteRpcError::UpgradeRequired(m)
+                | RemoteRpcError::Refused(m)
+                | RemoteRpcError::Transport(m) => m,
+            }),
+        }
     }
 
     pub async fn dispatch_local_rpc_timeout(
@@ -788,6 +1132,20 @@ impl ShellState {
     }
 }
 
+enum RpcDispatchPlan {
+    Local {
+        id: u64,
+        url: String,
+        token: String,
+    },
+    Remote {
+        id: u64,
+        origin: String,
+        token: SecretToken,
+        rpc_version: u32,
+    },
+}
+
 struct AppEventsSink {
     app: AppHandle,
 }
@@ -824,7 +1182,144 @@ impl EventsSink for AppEventsSink {
     }
 }
 
+struct AppRemoteEventsSink {
+    app: AppHandle,
+    target_id: String,
+}
+
+impl RemoteEventsSink for AppRemoteEventsSink {
+    fn on_state(&self, next: RemoteClientState) {
+        let state = self.app.state::<ShellState>();
+        state.set_remote_state(&self.target_id, next);
+        if state.active_target_id() == self.target_id {
+            let _ = self.app.emit(events::DAEMON_STATUS_PUSH, &state.daemon_ui_status());
+        }
+        let _ = self.app.emit(events::TARGETS_PUSH, state.targets_snapshot());
+    }
+
+    fn on_event(&self, event: Value) {
+        let state = self.app.state::<ShellState>();
+        if state.active_target_id() == self.target_id {
+            let _ = self.app.emit(events::DAEMON_EVENT_PUSH, event);
+        }
+    }
+}
+
+fn open_remote_stream(app: &AppHandle, target_id: &str) {
+    let state = app.state::<ShellState>();
+    let Some(cred) = state.remote_credential(target_id) else {
+        state.cancel_remote_stream();
+        return;
+    };
+    let sink = Arc::new(AppRemoteEventsSink {
+        app: app.clone(),
+        target_id: target_id.to_string(),
+    });
+    let handle = spawn_remote_events_loop(RemoteEventsConfig {
+        origin: cred.origin,
+        token: cred.token,
+        http: state.http.clone(),
+        sink,
+        backoff_ms: REMOTE_RECONNECT_BACKOFF_MS.to_vec(),
+    });
+    state.replace_remote_stream(handle);
+}
+
+fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Warmstart Desktop".to_string())
+}
+
+const TRAY_ICON_ID: &str = "warmstart-tray";
+const TRAY_OPEN_ID: &str = "tray-open";
+const TRAY_QUIT_ID: &str = "tray-quit";
+
+fn sync_tray(app: &AppHandle, enabled: bool) {
+    if !enabled {
+        let _ = app.remove_tray_by_id(TRAY_ICON_ID);
+        return;
+    }
+    if app.tray_by_id(TRAY_ICON_ID).is_some() {
+        return;
+    }
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let Ok(open_item) = MenuItem::with_id(app, TRAY_OPEN_ID, "Open Warmstart", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(sep) = PredefinedMenuItem::separator(app) else {
+        return;
+    };
+    let Ok(quit_item) =
+        MenuItem::with_id(app, TRAY_QUIT_ID, "Quit and stop the daemon", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&open_item, &sep, &quit_item]) else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+        .tooltip(APP_NAME)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            TRAY_OPEN_ID => focus_main_window(app),
+            TRAY_QUIT_ID => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    stop_daemon_and_quit(handle, "main".to_string()).await;
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    if let Err(err) = builder.build(app) {
+        eprintln!("warning: failed to create system tray icon: {err}");
+    }
+}
+
 async fn start_daemon_inner(app: &AppHandle) -> DaemonUiStatus {
+    let status = start_daemon_attempt(app).await;
+    if !matches!(status, DaemonUiStatus::Connected { .. }) {
+        let state = app.state::<ShellState>();
+        if state.active_target_id() == LOCAL_TARGET && state.data_dir.is_some() {
+            let app_connected = app.clone();
+            let app_retry = app.clone();
+            state.startup_retry.schedule(
+                move || app_connected.state::<ShellState>().has_local_endpoint(),
+                move || {
+                    let h = app_retry.clone();
+                    async move {
+                        let next = start_daemon_attempt(&h).await;
+                        matches!(next, DaemonUiStatus::Connected { .. })
+                    }
+                },
+            );
+        }
+    }
+    status
+}
+
+async fn start_daemon_attempt(app: &AppHandle) -> DaemonUiStatus {
     let state = app.state::<ShellState>();
     if state.active_target_id() != LOCAL_TARGET {
         return state.daemon_ui_status();
@@ -849,6 +1344,7 @@ async fn start_daemon_inner(app: &AppHandle) -> DaemonUiStatus {
     };
     match ensure_daemon_running(&state.http, &data_dir, &cfg).await {
         Ok(endpoint) => {
+            state.startup_retry.note_connected();
             state.set_local_endpoint(endpoint.clone());
             let app_for_target = app.clone();
             let sink = Arc::new(AppEventsSink { app: app.clone() });
@@ -866,7 +1362,7 @@ async fn start_daemon_inner(app: &AppHandle) -> DaemonUiStatus {
             state.replace_events_stream(handle);
         }
         Err(message) => {
-            state.clear_local_endpoint(Some(message));
+            state.clear_local_endpoint(Some(format!("{message} - retrying")));
         }
     }
 
@@ -1123,8 +1619,11 @@ fn get_ui_settings(state: State<'_, ShellState>) -> UiSettings {
 }
 
 #[tauri::command]
-fn set_ui_settings(state: State<'_, ShellState>, patch: UiSettingsPatch) -> UiSettings {
-    state.set_ui_settings_patch(patch)
+fn set_ui_settings(app: AppHandle, state: State<'_, ShellState>, patch: UiSettingsPatch) -> UiSettings {
+    let updated = state.set_ui_settings_patch(patch);
+    sync_tray(&app, updated.tray);
+    state.sleep.set_desired(updated.prevent_sleep);
+    updated
 }
 
 #[tauri::command]
@@ -1195,25 +1694,94 @@ fn select_target(
     id: String,
 ) -> Result<TargetsState, String> {
     let next = state.select_target_by_id(&id)?;
+    if id == LOCAL_TARGET {
+        state.cancel_remote_stream();
+    } else {
+        open_remote_stream(&app, &id);
+    }
     let _ = app.emit(events::TARGETS_PUSH, &next);
     let _ = app.emit(events::DAEMON_STATUS_PUSH, &state.daemon_ui_status());
     Ok(next)
 }
 
 #[tauri::command]
-fn pair_remote(_request: PairRemoteRequest) -> Result<TargetsState, String> {
-    Err(
-        "This computer cannot store the credential encrypted (OS keychain sealing is not yet implemented — see PHASE5_NOTES.md), so pairing is refused rather than keeping the token in plain text."
-            .to_string(),
-    )
+async fn pair_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    request: PairRemoteRequest,
+) -> Result<TargetsState, String> {
+    if !state.sealer.available() {
+        return Err(
+            "This computer cannot store the credential encrypted (no OS keychain is available), so pairing is refused rather than keeping it in plain text."
+                .to_string(),
+        );
+    }
+    let parsed = parse_desktop_pairing(&request.address, request.code.as_deref())?;
+    {
+        let s = state.inner.lock().expect("shell state mutex poisoned");
+        if s.stored_remotes.iter().any(|r| r.origin == parsed.origin) {
+            return Err(format!(
+                "{} is already paired. Forget it first to pair it again.",
+                parsed.origin
+            ));
+        }
+    }
+    let paired = pair_remote_exchange(&state.http, &parsed.origin, &parsed.code, &local_hostname())
+        .await?;
+    let label = request
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_remote_label(&parsed.origin));
+    let next = state.insert_paired_remote(
+        parsed.origin,
+        label,
+        paired.device_id,
+        paired.token,
+        unix_now_ms(),
+    )?;
+    let _ = app.emit(events::TARGETS_PUSH, &next);
+    Ok(next)
 }
 
 #[tauri::command]
-fn forget_remote(app: AppHandle, state: State<'_, ShellState>, id: String) -> TargetsState {
+async fn forget_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<TargetsState, String> {
+    let was_active = state.active_target_id() == id;
+    if was_active {
+        if let Some(cred) = state.remote_credential(&id) {
+            let rpc_ver = {
+                let s = state.inner.lock().expect("shell state mutex poisoned");
+                match s.remote_states.get(&id) {
+                    Some(RemoteClientState::Connected { rpc_version, .. }) => Some(*rpc_version),
+                    _ => None,
+                }
+            };
+            if let Some(ver) = rpc_ver {
+                let _ = remote_rpc(
+                    &state.http,
+                    &cred.origin,
+                    &cred.token,
+                    ver,
+                    0,
+                    "remote.revokeDevice",
+                    Some(serde_json::json!({ "id": cred.device_id })),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+            }
+        }
+        state.cancel_remote_stream();
+    }
     let next = state.forget_remote_by_id(&id);
     let _ = app.emit(events::TARGETS_PUSH, &next);
     let _ = app.emit(events::DAEMON_STATUS_PUSH, &state.daemon_ui_status());
-    next
+    Ok(next)
 }
 
 // ---------------------------------------------------------------------------- App Entrypoint
@@ -1243,6 +1811,28 @@ pub fn run() {
             state.power.set_on_change(Arc::new(move |next| {
                 let _ = power_handle.emit(events::POWER_PUSH, &next);
             }));
+
+            let initial_settings = state.get_ui_settings_copy();
+            sync_tray(&handle, initial_settings.tray);
+            state.sleep.set_desired(initial_settings.prevent_sleep);
+
+            if let Some(ref updater) = state.updates {
+                let upd_handle = handle.clone();
+                updater.set_on_state(Arc::new(move |next_state, path| {
+                    {
+                        let st = upd_handle.state::<ShellState>();
+                        let mut inner = st.inner.lock().expect("shell state mutex poisoned");
+                        inner.update_state = next_state.clone();
+                        inner.downloaded_update_path = path;
+                    }
+                    let _ = upd_handle.emit(events::UPDATE_PUSH, &next_state);
+                }));
+            }
+
+            let active = state.active_target_id();
+            if active != LOCAL_TARGET {
+                open_remote_stream(&handle, &active);
+            }
 
             let notif_handle = handle.clone();
             if let Err(err) = app.notification().on_action(move |performed| {
@@ -1398,6 +1988,7 @@ mod tests {
         let remote = RemoteCredential {
             origin: "https://example.ts.net".to_string(),
             label: "Office".to_string(),
+            device_id: "dev-1".to_string(),
             token: secret.clone(),
             paired_at: 1_700_000_000_000,
         };
@@ -1605,7 +2196,25 @@ mod tests {
         assert!(state.select_target_by_id("remote-missing").is_err());
         let local = state.select_target_by_id(LOCAL_TARGET).unwrap();
         assert_eq!(local.active, LOCAL_TARGET);
-        assert!(!local.can_store_credentials);
+        assert_eq!(local.can_store_credentials, state.sealer.available());
+
+        // Fail-closed sealer must report canStoreCredentials = false and refuse sealing.
+        let unavail = ShellState::new_with_deps(
+            "0.3.18",
+            None,
+            Arc::new(OsPowerExecutor::new(node_platform_name())),
+            Arc::new(keystore::UnavailableSealer::new("basic_text")),
+        );
+        assert!(!unavail.targets_snapshot().can_store_credentials);
+        assert!(unavail
+            .insert_paired_remote(
+                "https://desk.tail.ts.net:8787".into(),
+                "Desk".into(),
+                "dev-1".into(),
+                SecretToken::new("tok-secret"),
+                1,
+            )
+            .is_err());
 
         let payload = NotificationActivatePayload {
             task_id: "t123".to_string(),

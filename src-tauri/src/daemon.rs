@@ -85,6 +85,8 @@ pub struct DaemonEndpointRecord {
 pub struct RemoteCredential {
     pub origin: String,
     pub label: String,
+    #[serde(default)]
+    pub device_id: String,
     pub token: SecretToken,
     pub paired_at: u64,
 }
@@ -94,6 +96,7 @@ impl fmt::Debug for RemoteCredential {
         f.debug_struct("RemoteCredential")
             .field("origin", &self.origin)
             .field("label", &self.label)
+            .field("device_id", &self.device_id)
             .field("token", &"[REDACTED]")
             .field("paired_at", &self.paired_at)
             .finish()
@@ -426,6 +429,13 @@ impl fmt::Debug for EventsStreamHandle {
 }
 
 impl EventsStreamHandle {
+    pub(crate) fn new(cancel_tx: watch::Sender<bool>, join: JoinHandle<()>) -> Self {
+        Self {
+            cancel_tx,
+            join: Some(join),
+        }
+    }
+
     /// Signal the background `/events` loop to stop without blocking.
     pub fn cancel(&mut self) {
         let _ = self.cancel_tx.send(true);
@@ -581,6 +591,210 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------- Startup Retry Backoff
+
+#[derive(Default)]
+struct RetryInner {
+    attempt: usize,
+    disposed: bool,
+    timer: Option<JoinHandle<()>>,
+}
+
+/// Bounded local startup retry controller matching `DaemonClient.scheduleEnsureRetry`
+/// in `src/main/daemon.ts` (`[2s, 5s, 15s, 30s]`).
+///
+/// Never spawns two concurrent retry timers, resets backoff after a successful connection,
+/// and cancels cleanly on dispose.
+pub struct StartupRetryController {
+    backoff_ms: Vec<u64>,
+    inner: Arc<std::sync::Mutex<RetryInner>>,
+}
+
+impl fmt::Debug for StartupRetryController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.inner.lock();
+        match guard {
+            Ok(inner) => f
+                .debug_struct("StartupRetryController")
+                .field("attempt", &inner.attempt)
+                .field("disposed", &inner.disposed)
+                .field("timer_active", &inner.timer.is_some())
+                .field("backoff_ms", &self.backoff_ms)
+                .finish(),
+            Err(_) => f.write_str("StartupRetryController(<poisoned>)"),
+        }
+    }
+}
+
+impl Default for StartupRetryController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StartupRetryController {
+    pub fn new() -> Self {
+        Self::with_backoff(ENSURE_RETRY_BACKOFF_MS.to_vec())
+    }
+
+    pub fn with_backoff(backoff_ms: Vec<u64>) -> Self {
+        let steps = if backoff_ms.is_empty() {
+            ENSURE_RETRY_BACKOFF_MS.to_vec()
+        } else {
+            backoff_ms
+        };
+        Self {
+            backoff_ms: steps,
+            inner: Arc::new(std::sync::Mutex::new(RetryInner::default())),
+        }
+    }
+
+    pub fn current_attempt(&self) -> usize {
+        self.inner.lock().expect("retry mutex poisoned").attempt
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("retry mutex poisoned")
+            .timer
+            .is_some()
+    }
+
+    pub fn next_delay_for(&self, attempt: usize) -> Duration {
+        let ms = self.backoff_ms[attempt.min(self.backoff_ms.len() - 1)];
+        Duration::from_millis(ms)
+    }
+
+    /// Clear any pending retry timer and reset backoff to the fast initial step.
+    pub fn note_connected(&self) {
+        let mut inner = self.inner.lock().expect("retry mutex poisoned");
+        inner.attempt = 0;
+        if let Some(handle) = inner.timer.take() {
+            handle.abort();
+        }
+    }
+
+    /// Cancel any pending retry timer without changing `disposed`.
+    pub fn cancel(&self) {
+        let mut inner = self.inner.lock().expect("retry mutex poisoned");
+        if let Some(handle) = inner.timer.take() {
+            handle.abort();
+        }
+    }
+
+    /// Permanently stop scheduling retries and abort any active timer.
+    pub fn dispose(&self) {
+        let mut inner = self.inner.lock().expect("retry mutex poisoned");
+        inner.disposed = true;
+        if let Some(handle) = inner.timer.take() {
+            handle.abort();
+        }
+    }
+
+    /// Schedule one retry attempt after the bounded backoff delay if none is already pending.
+    ///
+    /// Returns `true` if a new timer was scheduled, `false` if disposed or already scheduled.
+    pub fn schedule<C, R, Fut>(&self, is_connected: C, run_ensure: R) -> bool
+    where
+        C: Fn() -> bool + Send + Sync + 'static,
+        R: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        let delay = {
+            let mut inner = self.inner.lock().expect("retry mutex poisoned");
+            if inner.disposed || inner.timer.is_some() {
+                return false;
+            }
+            let d = self.next_delay_for(inner.attempt);
+            inner.attempt += 1;
+            d
+        };
+
+        let inner_arc = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let should_run = {
+                let mut inner = inner_arc.lock().expect("retry mutex poisoned");
+                inner.timer = None;
+                !inner.disposed
+            };
+            if !should_run || is_connected() {
+                return;
+            }
+            let connected = run_ensure().await;
+            if connected {
+                let mut inner = inner_arc.lock().expect("retry mutex poisoned");
+                inner.attempt = 0;
+            }
+        });
+
+        let mut inner = self.inner.lock().expect("retry mutex poisoned");
+        if inner.disposed {
+            handle.abort();
+            return false;
+        }
+        inner.timer = Some(handle);
+        true
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ensure_retry_backoff_is_bounded() {
+        let ctrl = StartupRetryController::new();
+        assert_eq!(ctrl.next_delay_for(0), Duration::from_secs(2));
+        assert_eq!(ctrl.next_delay_for(1), Duration::from_secs(5));
+        assert_eq!(ctrl.next_delay_for(2), Duration::from_secs(15));
+        assert_eq!(ctrl.next_delay_for(3), Duration::from_secs(30));
+        assert_eq!(ctrl.next_delay_for(99), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn startup_retry_deduplicates_resets_on_connect_and_stops_on_dispose() {
+        let ctrl = StartupRetryController::with_backoff(vec![15, 25]);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Scheduling twice must only launch one timer.
+        let c1 = Arc::clone(&calls);
+        assert!(ctrl.schedule(|| false, move || {
+            let c = Arc::clone(&c1);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        }));
+        assert!(!ctrl.schedule(|| false, || async { false }));
+        assert!(ctrl.is_scheduled());
+        assert_eq!(ctrl.current_attempt(), 1);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!ctrl.is_scheduled());
+
+        // Second attempt advances backoff counter; succeeding resets to 0.
+        let c2 = Arc::clone(&calls);
+        assert!(ctrl.schedule(|| false, move || {
+            let c = Arc::clone(&c2);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ctrl.current_attempt(), 0);
+
+        // Dispose blocks further scheduling.
+        ctrl.dispose();
+        assert!(!ctrl.schedule(|| false, || async { false }));
+    }
 }
 
 #[cfg(test)]
