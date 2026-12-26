@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { ensureDir, paths } from './paths.js'
 import { log } from './log.js'
 import { appEnv, appEnvName } from '@shared/env.js'
+import { resolveRustMcpBin } from './rustbin.js'
 
 /**
  * The server name under which these tools are registered with a vendor CLI.
@@ -51,6 +52,29 @@ export type McpTier = 'worker' | 'controller'
 
 /** Written per session, identical within a tier. Cleaned up on session exit. */
 export function writeMcpConfig(sessionId: string, tier: McpTier = 'worker'): string | null {
+  const rustBin = resolveRustMcpBin()
+  const baseEnv: Record<string, string> = {
+    [appEnvName('SESSION_ID')]: sessionId,
+    [appEnvName('TIER')]: tier,
+    ...(appEnv('DATA_DIR') ? { [appEnvName('DATA_DIR')]: appEnv('DATA_DIR') as string } : {})
+  }
+
+  if (rustBin !== null) {
+    ensureDir(mcpConfigDir())
+    const path = join(mcpConfigDir(), `${sessionId}.json`)
+    const config = {
+      mcpServers: {
+        [MCP_SERVER_NAME]: {
+          command: rustBin,
+          args: [],
+          env: baseEnv
+        }
+      }
+    }
+    writeFileSync(path, JSON.stringify(config, null, 2))
+    return path
+  }
+
   const script = mcpServerScript()
   if (!existsSync(script)) {
     log.warn(`MCP server bundle missing at ${script}; sessions will run without controller tools`)
@@ -67,9 +91,7 @@ export function writeMcpConfig(sessionId: string, tier: McpTier = 'worker'): str
         args: [script],
         env: {
           ELECTRON_RUN_AS_NODE: '1',
-          [appEnvName('SESSION_ID')]: sessionId,
-          [appEnvName('TIER')]: tier,
-          ...(appEnv('DATA_DIR') ? { [appEnvName('DATA_DIR')]: appEnv('DATA_DIR') as string } : {})
+          ...baseEnv
         }
       }
     }

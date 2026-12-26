@@ -6,6 +6,7 @@ import type { RpcMethod } from '@shared/protocol.js'
 import { appEnvName } from '@shared/env.js'
 import { ensureDir, paths } from './paths.js'
 import { mcpServerScript } from './mcpconfig.js'
+import { resolveRustAgentBin } from './rustbin.js'
 import { pathKey } from './which.js'
 import { lastRunForSession, runForSession } from './tasks.js'
 import { log } from './log.js'
@@ -252,6 +253,26 @@ const SH_SHIM =
   '#!/bin/sh\n' +
   `ELECTRON_RUN_AS_NODE=1 exec "$${appEnvName('AGENT_NODE')}" "$${appEnvName('AGENT_SCRIPT')}" "$@"\n`
 
+/** Fixed-text shims invoking the native Rust `warmstart-agent` binary without Node or ELECTRON_RUN_AS_NODE. */
+const NATIVE_CMD_SHIM =
+  '@echo off\r\n' +
+  'setlocal\r\n' +
+  `"%${appEnvName('AGENT_BIN')}%" %*\r\n`
+
+const NATIVE_PS1_SHIM = [
+  'if ($MyInvocation.ExpectingInput) {',
+  `  $input | & $env:${appEnvName('AGENT_BIN')} @args`,
+  '} else {',
+  `  & $env:${appEnvName('AGENT_BIN')} @args`,
+  '}',
+  'exit $LASTEXITCODE',
+  ''
+].join('\r\n')
+
+const NATIVE_SH_SHIM =
+  '#!/bin/sh\n' +
+  `exec "$${appEnvName('AGENT_BIN')}" "$@"\n`
+
 function writeIfChanged(path: string, content: string, mode?: number): void {
   let current: string | null
   try {
@@ -281,7 +302,8 @@ export function agentCliEnv(
   env: Record<string, string>,
   script = agentCliScript()
 ): Record<string, string> | null {
-  if (!existsSync(script)) {
+  const rustBin = resolveRustAgentBin()
+  if (rustBin === null && !existsSync(script)) {
     log.warn(`${AGENT_CLI_COMMAND} bundle missing at ${script}; this session keeps its text contracts only`)
     return null
   }
@@ -290,17 +312,32 @@ export function agentCliEnv(
     return null
   }
   const bin = ensureDir(agentCliBinDir())
-  writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.cmd`), CMD_SHIM)
-  writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.ps1`), PS1_SHIM)
-  writeIfChanged(join(bin, AGENT_CLI_COMMAND), SH_SHIM, 0o755)
+  if (rustBin !== null) {
+    writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.cmd`), NATIVE_CMD_SHIM)
+    writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.ps1`), NATIVE_PS1_SHIM)
+    writeIfChanged(join(bin, AGENT_CLI_COMMAND), NATIVE_SH_SHIM, 0o755)
+  } else {
+    writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.cmd`), CMD_SHIM)
+    writeIfChanged(join(bin, `${AGENT_CLI_COMMAND}.ps1`), PS1_SHIM)
+    writeIfChanged(join(bin, AGENT_CLI_COMMAND), SH_SHIM, 0o755)
+  }
 
   const key = pathKey(env)
   const current = env[key]
-  return {
+  const baseEnv: Record<string, string> = {
     ...env,
     [key]: current ? `${bin}${delimiter}${current}` : bin,
     [appEnvName('AGENT_TOKEN')]: mintAgentToken(sessionId),
-    [appEnvName('AGENT_URL')]: `http://127.0.0.1:${endpointPort}/agent`,
+    [appEnvName('AGENT_URL')]: `http://127.0.0.1:${endpointPort}/agent`
+  }
+  if (rustBin !== null) {
+    return {
+      ...baseEnv,
+      [appEnvName('AGENT_BIN')]: rustBin
+    }
+  }
+  return {
+    ...baseEnv,
     [appEnvName('AGENT_NODE')]: process.execPath,
     [appEnvName('AGENT_SCRIPT')]: script
   }
