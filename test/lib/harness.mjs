@@ -139,7 +139,8 @@ export function killTree(pid, expect) {
   if (!pid) return
   // ⛔ No default. A wrong-but-plausible default silently declines to kill and leaks a process; being
   // forced to name what you expect is what makes the check honest rather than decorative.
-  if (!expect) throw new Error('killTree needs a string that must appear in the target command line')
+  const expected = (Array.isArray(expect) ? expect : [expect]).filter((token) => typeof token === 'string' && token.length > 0)
+  if (expected.length === 0) throw new Error('killTree needs a string that must appear in the target command line')
 
   // ⛔ Identity before force, and the harness is held to the same rule as the product.
   //
@@ -156,8 +157,8 @@ export function killTree(pid, expect) {
     console.log(`SKIP  not stopping pid ${pid}: its command line could not be read`)
     return
   }
-  if (!line.includes(expect)) {
-    console.log(`SKIP  not stopping pid ${pid}: it is not ours any more (expected '${expect}')`)
+  if (!expected.some((token) => line.includes(token))) {
+    console.log(`SKIP  not stopping pid ${pid}: it is not ours any more (expected ${expected.map((t) => `'${t}'`).join(' or ')})`)
     return
   }
 

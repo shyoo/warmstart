@@ -250,7 +250,11 @@ async fn start_daemon_inner(
         CostModelCatalog::load_from_dirs(cost_dirs)
             .map_err(|e| DaemonError::Message(e.to_string()))?,
     );
-    let adapters = Arc::new(AdapterRegistry::builtin());
+    let mut registry = AdapterRegistry::builtin();
+    for problem in registry.load_external_dir(&paths.adapters()) {
+        tracing::warn!("external adapter skipped: {problem}");
+    }
+    let adapters = Arc::new(registry);
     let timings = Arc::new(TimingMetrics::default());
     let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
     let (shutdown_tx, _) = watch::channel(false);

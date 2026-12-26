@@ -57,6 +57,10 @@ impl DaemonPaths {
     pub fn backups(&self) -> PathBuf {
         self.root.join("backups")
     }
+
+    pub fn adapters(&self) -> PathBuf {
+        self.root.join("adapters")
+    }
 }
 
 /// Resolve the data directory for one platform name.

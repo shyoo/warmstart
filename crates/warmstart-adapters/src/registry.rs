@@ -6,6 +6,7 @@
 //! ⛔ The scheduler asks `info().capabilities` and `info().policy`. It never asks which adapter it
 //! holds; every difference between CLIs is expressed inside a concrete adapter or as a capability.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::capabilities::Transport;
@@ -78,17 +79,34 @@ pub struct AdapterRegistry {
 }
 
 impl AdapterRegistry {
-    /// The four CLI adapters ported so far: `claude-code`, `openai-compatible`, `antigravity-cli`,
-    /// `muse-code`. (`local-llm` and declarative adapters are not part of this crate yet.)
+    /// The five built-in adapters: `claude-code`, `antigravity-cli`, `openai-compatible`,
+    /// `local-llm`, and `muse-code`.
     pub fn builtin() -> Self {
         let adapters: Vec<Arc<dyn Adapter>> = vec![
             Arc::new(crate::adapters::claude::ClaudeCode::new()),
             Arc::new(crate::adapters::antigravity::AntigravityCli::new()),
             Arc::new(crate::adapters::codex::OpenAiCompatible::new()),
+            Arc::new(crate::adapters::local_llm::LocalLlm::new()),
             Arc::new(crate::adapters::muse::MuseCode::new()),
         ];
         let builtin_count = adapters.len();
         Self { adapters, builtin_count }
+    }
+
+    /// Load declarative external adapters from `<dataDir>/adapters/*.json`.
+    ///
+    /// Returns human-readable problem strings for any skipped file; built-ins can never be shadowed.
+    pub fn load_external_dir(&mut self, dir: &Path) -> Vec<String> {
+        let (loaded, mut problems) = crate::adapters::external::load_external_adapters_from_dir(dir);
+        for adapter in loaded {
+            let id = adapter.info().id.clone();
+            if let Err(AdapterError::Duplicate(_)) = self.register(adapter) {
+                problems.push(format!(
+                    "declared adapter '{id}' ignored: a built-in or earlier adapter of the same id already exists"
+                ));
+            }
+        }
+        problems
     }
 
     /// Add an extra adapter.

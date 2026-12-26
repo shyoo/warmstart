@@ -79,11 +79,23 @@ function electronResourcesPath(): string | undefined {
 }
 
 /**
- * Resolve an opt-in native Rust `warmstart-daemon` binary path, or `null` to keep the Node daemon.
+ * Controls automatic discovery of a bundled or workspace-built native Rust `warmstart-daemon`.
  *
- * Returns `null` unless `WARMSTART_DAEMON_BIN` points to an existing regular file, or
- * `WARMSTART_RUST_DAEMON=1` is set and `warmstart-daemon(.exe)` exists under Electron
- * `resourcesPath`, `<appRoot>/resources/bin/`, `<appRoot>/bin/`, or `<appRoot>/target/{release,debug}/`.
+ * Enabled by default so built binaries are used automatically; set `WARMSTART_RUST_DAEMON=0`
+ * to force the Node `orchestratord.js` daemon.
+ */
+export function isRustDaemonEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[appEnvName('RUST_DAEMON')]?.trim() !== '0'
+}
+
+/**
+ * Resolve a native Rust `warmstart-daemon` binary path, or `null` to fall back to the Node daemon.
+ *
+ * Honors an explicit `WARMSTART_DAEMON_BIN` override first (returning `null` if it does not point
+ * to an existing regular file). Otherwise, unless `WARMSTART_RUST_DAEMON=0`, searches Electron
+ * `resourcesPath`, `<appRoot>/resources/bin/`, `<appRoot>/bin/`, and
+ * `<appRoot>/target/{release,debug}/`, returning `null` when no binary is present so clean
+ * profiles and Node-only CI runs fall back seamlessly to `orchestratord.js`.
  */
 export function resolveRustDaemonBinary(options: ResolveRustDaemonOptions = {}): string | null {
   const env = options.env ?? process.env
@@ -95,7 +107,7 @@ export function resolveRustDaemonBinary(options: ResolveRustDaemonOptions = {}):
     return isRegularFile(abs) ? abs : null
   }
 
-  if (env[appEnvName('RUST_DAEMON')] !== '1') {
+  if (!isRustDaemonEnabled(env)) {
     return null
   }
 
@@ -205,9 +217,9 @@ export class DaemonClient extends EventEmitter {
       return this.status
     }
 
-    // Opt-in native Rust daemon binary when `WARMSTART_DAEMON_BIN` or `WARMSTART_RUST_DAEMON=1`
-    // resolves one; otherwise ELECTRON_RUN_AS_NODE turns this same binary into a plain Node
-    // process so a packaged app needs no system Node and native modules match the shipped ABI.
+    // Prefer the native Rust daemon binary when present (unless `WARMSTART_RUST_DAEMON=0`);
+    // otherwise ELECTRON_RUN_AS_NODE turns this same binary into a plain Node process so a
+    // packaged app or clean checkout needs no Rust build and native modules match the shipped ABI.
     // detached + unref lets the fleet outlive the window that started it.
     const spawnedAt = Date.now()
     const child = rustDaemonBin

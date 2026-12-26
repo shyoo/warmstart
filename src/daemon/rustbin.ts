@@ -39,18 +39,23 @@ export function rustBinaryFilename(
   return platform === 'win32' ? `${name}.exe` : name
 }
 
-/** Opt-in flag controlling automatic discovery of bundled or workspace-built Rust binaries. */
+/**
+ * Controls automatic discovery of bundled or workspace-built Rust helper binaries.
+ *
+ * Enabled by default; set `WARMSTART_RUST_BINARIES=0` to force the Node helper scripts.
+ */
 export function isRustBinariesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env[appEnvName('RUST_BINARIES')] === '1'
+  return env[appEnvName('RUST_BINARIES')]?.trim() !== '0'
 }
 
 /**
  * Resolve an optional native Rust helper binary (`warmstart-agent` or `warmstart-mcp`).
  *
- * Opt-in only: returns `null` unless an explicit `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN`
- * override points to an existing regular file, or `WARMSTART_RUST_BINARIES=1` is set and a
- * matching binary is found beside the script, under Electron `resourcesPath`, or in
- * `target/{release,debug}/` relative to the app root.
+ * Honors an explicit `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` override first (returning `null`
+ * if it does not point to an existing regular file). Otherwise, unless `WARMSTART_RUST_BINARIES=0`,
+ * searches beside the script, under Electron `resourcesPath`, and in `target/{release,debug}/`
+ * relative to the app root, returning `null` when no binary is present so clean profiles and
+ * Node-only CI runs fall back to the JS helper scripts.
  */
 export function resolveRustBinary(
   name: RustBinaryName,

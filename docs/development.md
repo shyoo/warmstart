@@ -90,11 +90,14 @@ Tauri 2 shell lives separately in `src-tauri/` (`src-tauri/Cargo.toml`).
   - `--tauri` — also builds `src-tauri/Cargo.toml` into `src-tauri/target/{debug,release}/`
     (requires `npm run build` first so `out/renderer` exists for `frontendDist`)
   - `--check` — runs `cargo check` instead of `cargo build`
-- Opt-in runtime env vars (all unset / Node-default unless set):
-  - `WARMSTART_RUST_BINARIES=1` — enables discovery of built `warmstart-agent` and `warmstart-mcp`
-    binaries via `src/daemon/rustbin.ts`
-  - `WARMSTART_AGENT_BIN`, `WARMSTART_MCP_BIN` — explicit file overrides for the CLI and MCP binaries
-  - `WARMSTART_DAEMON_BIN` — explicit path override for `warmstart-daemon` in `src-tauri/`
+- Rust runtime env vars (default-on whenever matching binaries exist, with automatic Node fallback when absent):
+  - `WARMSTART_RUST_DAEMON=0` — forces the Node `orchestratord.js` daemon instead of a present `warmstart-daemon` binary
+  - `WARMSTART_RUST_BINARIES=0` — forces the Node helper scripts instead of present `warmstart-agent` / `warmstart-mcp` binaries via `src/daemon/rustbin.ts`
+  - `WARMSTART_AGENT_BIN`, `WARMSTART_MCP_BIN`, `WARMSTART_DAEMON_BIN` — explicit file overrides for the CLI, MCP, and daemon binaries
+- `scripts/pack.mjs` stages built `target/release/warmstart-{daemon,agent,mcp}(.exe)` binaries into
+  `out/rust-bin/` (`resources/bin/` in the packaged app, beside `costmodels/` and `benchmarks/`). Pass
+  `--build-rust` to run `scripts/build-rust.mjs --release` first, or `--no-rust` (or
+  `WARMSTART_PACK_NO_RUST=1`) to package the Node fallback only.
 
 ### `scripts/generate-readme-assets.mjs` — the README screenshots
 

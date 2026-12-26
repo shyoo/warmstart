@@ -3,6 +3,8 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod external;
+pub mod local_llm;
 pub mod muse;
 
 pub(crate) fn s(v: &str) -> String {

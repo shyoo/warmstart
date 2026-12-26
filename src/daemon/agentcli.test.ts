@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { Task } from '@shared/tasks.js'
 import type { Worker } from '@shared/protocol.js'
 
@@ -410,6 +410,17 @@ describe('the helper is named only where it exists', () => {
 })
 
 describe('the shims', () => {
+  // Force Node shims here even when workspace-built native `warmstart-agent` exists in `target/`.
+  let savedRustBins: string | undefined
+  beforeEach(() => {
+    savedRustBins = process.env.WARMSTART_RUST_BINARIES
+    process.env.WARMSTART_RUST_BINARIES = '0'
+  })
+  afterEach(() => {
+    if (savedRustBins === undefined) delete process.env.WARMSTART_RUST_BINARIES
+    else process.env.WARMSTART_RUST_BINARIES = savedRustBins
+  })
+
   it('carry nothing about this machine, so a tampered copy is simply rewritten', () => {
     // ⚠️ The bundle is not built in an L1 run, so a stand-in file plays it.
     const script = join(dir, 'warmstart-agent.js')
@@ -501,6 +512,16 @@ describe('the shims', () => {
 })
 
 describe('a checkout with no helper bundle', () => {
+  let savedRustBins: string | undefined
+  beforeEach(() => {
+    savedRustBins = process.env.WARMSTART_RUST_BINARIES
+    process.env.WARMSTART_RUST_BINARIES = '0'
+  })
+  afterEach(() => {
+    if (savedRustBins === undefined) delete process.env.WARMSTART_RUST_BINARIES
+    else process.env.WARMSTART_RUST_BINARIES = savedRustBins
+  })
+
   it('keeps its text contracts rather than putting a broken command on PATH', () => {
     expect(agentcli.agentCliEnv('no-bundle', { PATH: '/usr/bin' }, join(dir, 'missing.js'))).toBeNull()
   })

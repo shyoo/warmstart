@@ -43,9 +43,14 @@ a suite in this repository has reported a confident pass for code that was broke
 - **`WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs`** — swaps the Node daemon in the
   full L2 suite for `warmstart-daemon` (**224/224 passed, 2 skipped** for POSIX-only PTY checks
   on Windows at `v0.3.18`).
-- **`WARMSTART_RUST_DAEMON=1 npm run test:ui`** — swaps the Node daemon in the full L3 UI oracle
-  for `warmstart-daemon` (**604/604 passed, 4 skipped** for viewport width < 1050px on Windows at
-  `v0.3.18`).
+- **`npm run test:ui`** — uses the default-on Rust `warmstart-daemon` automatically whenever a
+  built binary is present (`target/{release,debug}/` or `resources/bin/`); set
+  `WARMSTART_RUST_DAEMON=0` to exercise the Node daemon fallback (**604/604 passed, 4 skipped** for
+  viewport width < 1050px on Windows at `v0.3.18`).
+- **`npm run test:pack`** — verifies `resources/costmodels` is shipped and, when `resources/bin/`
+  contains `warmstart-daemon`, confirms `warmstart-agent` and `warmstart-mcp` are staged beside it
+  and drives the packaged native daemon (or Node fallback via `WARMSTART_RUST_DAEMON=0`). Requests
+  graceful `daemon.shutdown` before falling back to pid-verified `killTree`.
 - **Tauri 2 headless smoke & idle memory benchmark (`src-tauri`, Windows 11, `2026-12-26`)** —
   `WARMSTART_HEADLESS=1` keeps the `"main"` window hidden (starting `"visible": false` in
   `src-tauri/tauri.conf.json`), skips tray registration, and skips `single_instance` (also skipped

@@ -140,12 +140,97 @@ impl Adapter for Bare {
 #[test]
 fn registry_lists_builtins_and_refuses_unknown_and_shadowing() {
     let mut r = reg();
-    assert_eq!(r.ids(), vec!["claude-code", "antigravity-cli", "openai-compatible", "muse-code"]);
+    assert_eq!(
+        r.ids(),
+        vec!["claude-code", "antigravity-cli", "openai-compatible", "local-llm", "muse-code"]
+    );
+    assert!(r.builtin_ids().contains(&"local-llm"));
     assert!(matches!(r.get("gemini-cli"), Err(AdapterError::Unknown(_))));
     assert!(matches!(r.register(Arc::new(Bare::new("claude-code", false))), Err(AdapterError::Duplicate(_))));
     r.register(Arc::new(Bare::new("custom", false))).unwrap();
     assert!(r.contains("custom"));
-    assert_eq!(r.builtin_ids().len(), 4);
+    assert_eq!(r.builtin_ids().len(), 5);
+}
+
+#[test]
+fn external_adapters_load_validate_and_cannot_shadow_builtins() {
+    let dir = std::env::temp_dir().join(format!(
+        "warmstart-ext-adapters-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Valid pack-pty-probe shape
+    std::fs::write(
+        dir.join("pack-pty-probe.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "id": "pack-pty-probe",
+            "label": "test probe (not an agent)",
+            "command": "cmd",
+            "version_args": ["/d", "/c", "ver"],
+            "cost_model_id": "anthropic.subscription.2026-08"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Invalid shell characters in command
+    std::fs::write(
+        dir.join("bad-cmd.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "id": "bad-cmd",
+            "label": "bad",
+            "command": "cmd & echo pwned",
+            "cost_model_id": "anthropic.subscription.2026-08"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Unsupported schema_version
+    std::fs::write(
+        dir.join("bad-ver.json"),
+        serde_json::json!({
+            "schema_version": 2,
+            "id": "bad-ver",
+            "label": "bad ver",
+            "command": "sh",
+            "cost_model_id": "anthropic.subscription.2026-08"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Attempts to shadow built-in claude-code
+    std::fs::write(
+        dir.join("claude-code.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "id": "claude-code",
+            "label": "fake claude",
+            "command": "sh",
+            "cost_model_id": "anthropic.subscription.2026-08"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut r = reg();
+    let problems = r.load_external_dir(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(r.contains("pack-pty-probe"));
+    let probe = r.get("pack-pty-probe").unwrap();
+    assert_eq!(probe.info().command, "cmd");
+    assert!(!probe.info().capabilities.mcp.value);
+    assert!(!probe.info().capabilities.agent_cli.value);
+    assert_eq!(probe.info().capabilities.metering.value, Metering::None);
+    assert!(!r.contains("bad-cmd"));
+    assert!(!r.contains("bad-ver"));
+    assert_eq!(r.get("claude-code").unwrap().info().label, "Claude Code");
+    assert_eq!(problems.len(), 3, "expected 3 problems, got: {problems:?}");
 }
 
 #[test]
@@ -173,8 +258,11 @@ fn missing_binary_is_reported_not_guessed() {
 #[test]
 fn every_builtin_pty_plan_carries_no_headless_flag() {
     for id in reg().ids() {
-        let p = build(id, &req(Transport::Pty));
         let info = reg().get(id).unwrap().info().clone();
+        if !info.capabilities.supports(Transport::Pty) {
+            continue;
+        }
+        let p = build(id, &req(Transport::Pty));
         assert!(!p.args.iter().any(|a| info.is_headless_token(a)), "{id}: {:?}", p.args);
         assert!(!p.args.iter().any(|a| a == "-p" || a.starts_with("--print")), "{id}: {:?}", p.args);
     }
@@ -183,7 +271,11 @@ fn every_builtin_pty_plan_carries_no_headless_flag() {
 #[test]
 fn every_builtin_env_is_scrubbed() {
     for id in reg().ids() {
+        let info = reg().get(id).unwrap().info().clone();
         for t in [Transport::Pty, Transport::Stream] {
+            if !info.capabilities.supports(t) {
+                continue;
+            }
             let p = build(id, &req(t));
             assert_no_denied_keys(&p.env, &["CLAUDE_CONFIG_DIR"]);
             assert_eq!(p.env.get("PATH").map(String::as_str), Some("/usr/bin"), "{id}");
@@ -219,8 +311,9 @@ fn every_builtin_capability_carries_dated_evidence() {
             }
         }
         assert!(info.capabilities.supports(Transport::Stream));
-        assert!(info.capabilities.supports(Transport::Pty));
-        assert!(!info.trust_prompt_markers.is_empty(), "{}", info.id);
+        if info.capabilities.supports(Transport::Pty) {
+            assert!(!info.trust_prompt_markers.is_empty(), "{}", info.id);
+        }
         if let Some(ro) = &info.capabilities.read_only_permission_mode.value {
             assert!(info.capabilities.has_permission_mode(ro), "{}: {ro}", info.id);
         }

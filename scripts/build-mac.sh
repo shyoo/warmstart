@@ -448,7 +448,7 @@ VERSION_IN=".build-cache/version.txt"
 VERSION=$(node scripts/version.mjs)
 printf '%s' "$VERSION" > "$REPO/$VERSION_IN"
 BUNDLE_IN="src costmodels electron.vite.config.ts scripts/version.mjs $VERSION_IN version.json package.json $LOCK $TSCONFIGS"
-PACK_IN="out electron-builder.yml scripts/pack.mjs scripts/version.mjs $VERSION_IN version.json package.json resources $LOCK"
+PACK_IN="out costmodels benchmarks electron-builder.yml scripts/pack.mjs scripts/version.mjs $VERSION_IN version.json package.json resources $LOCK"
 BUNDLE_OUT="out/main/index.js;out/main/orchestratord.js;out/main/agentyard-mcp.js;out/preload/index.cjs;out/renderer/index.html"
 if [[ "$(uname -m)" == "arm64" ]]; then
   PACKED_APP="release/mac-arm64/Warmstart.app"

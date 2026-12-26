@@ -59,7 +59,7 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-describe('rustBinaryFilename & opt-in flag', () => {
+describe('rustBinaryFilename & default-on flag', () => {
   it('appends .exe on win32 and leaves bare names on unix', () => {
     expect(rustBinaryFilename('warmstart-agent', 'win32')).toBe('warmstart-agent.exe')
     expect(rustBinaryFilename('warmstart-mcp', 'win32')).toBe('warmstart-mcp.exe')
@@ -67,24 +67,31 @@ describe('rustBinaryFilename & opt-in flag', () => {
     expect(rustBinaryFilename('warmstart-mcp', 'darwin')).toBe('warmstart-mcp')
   })
 
-  it('enables auto-discovery only when WARMSTART_RUST_BINARIES === "1"', () => {
-    expect(isRustBinariesEnabled({})).toBe(false)
-    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: '0' })).toBe(false)
-    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: 'true' })).toBe(false)
-    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: '' })).toBe(false)
+  it('enables auto-discovery by default and disables only when WARMSTART_RUST_BINARIES === "0"', () => {
+    expect(isRustBinariesEnabled({})).toBe(true)
     expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: '1' })).toBe(true)
+    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: '' })).toBe(true)
+    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: 'true' })).toBe(true)
+    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: '0' })).toBe(false)
+    expect(isRustBinariesEnabled({ WARMSTART_RUST_BINARIES: ' 0 ' })).toBe(false)
   })
 })
 
 describe('resolveRustBinary', () => {
-  it('returns null by default even when target/{release,debug} binaries exist', () => {
-    const appRoot = join(dir, 'default-off')
+  it('auto-discovers target/{release,debug} by default and returns null when WARMSTART_RUST_BINARIES=0', () => {
+    const appRoot = join(dir, 'default-on')
     const scriptPath = join(appRoot, 'out', 'main', 'agentyard-mcp.js')
-    touchFile(join(appRoot, 'target', 'release', 'warmstart-agent'))
-    touchFile(join(appRoot, 'target', 'debug', 'warmstart-mcp'))
+    const agentBin = touchFile(join(appRoot, 'target', 'release', 'warmstart-agent'))
+    const mcpBin = touchFile(join(appRoot, 'target', 'debug', 'warmstart-mcp'))
 
     expect(
       resolveRustAgentBin({ env: {}, platform: 'linux', scriptPath })
+    ).toBe(agentBin)
+    expect(
+      resolveRustMcpBin({ env: {}, platform: 'linux', scriptPath })
+    ).toBe(mcpBin)
+    expect(
+      resolveRustAgentBin({ env: { WARMSTART_RUST_BINARIES: '0' }, platform: 'linux', scriptPath })
     ).toBeNull()
     expect(
       resolveRustMcpBin({ env: { WARMSTART_RUST_BINARIES: '0' }, platform: 'linux', scriptPath })
@@ -103,12 +110,12 @@ describe('resolveRustBinary', () => {
     expect(resolveRustMcpBin({ env: { WARMSTART_MCP_BIN: directoryPath } })).toBeNull()
   })
 
-  it('returns null when enabled with WARMSTART_RUST_BINARIES=1 and no binary exists', () => {
+  it('returns null by default when no binary exists', () => {
     const emptyRoot = join(dir, 'empty-app')
     const scriptPath = join(emptyRoot, 'out', 'main', 'agentyard-mcp.js')
     expect(
       resolveRustBinary('warmstart-agent', {
-        env: { WARMSTART_RUST_BINARIES: '1' },
+        env: {},
         platform: 'win32',
         scriptPath,
         resourcesPath: join(emptyRoot, 'resources')
@@ -121,7 +128,7 @@ describe('resolveRustBinary', () => {
     const scriptDir = join(appRoot, 'out', 'main')
     const scriptPath = join(scriptDir, 'agentyard-mcp.js')
     const resourcesPath = join(appRoot, 'packaged-resources')
-    const env = { WARMSTART_RUST_BINARIES: '1' }
+    const env = {}
 
     const debugBin = touchFile(join(appRoot, 'target', 'debug', 'warmstart-agent.exe'))
     expect(resolveRustAgentBin({ env, platform: 'win32', scriptPath, resourcesPath })).toBe(debugBin)
@@ -179,7 +186,8 @@ describe('writeMcpConfig with optional Rust binary', () => {
     mcpconfig.removeMcpConfig('sess-rust-ctrl')
   })
 
-  it('falls back to existing Node script behavior when Rust MCP binary is unset', () => {
+  it('falls back to existing Node script behavior when WARMSTART_RUST_BINARIES=0', () => {
+    process.env.WARMSTART_RUST_BINARIES = '0'
     const script = mcpconfig.mcpServerScript()
     let createdFallbackScript = false
     if (!existsSync(script)) {
@@ -231,7 +239,8 @@ describe('agentCliEnv with optional Rust binary', () => {
     expect(ps1).toContain('$MyInvocation.ExpectingInput')
   })
 
-  it('keeps Node shims when Rust binary override is unset', () => {
+  it('keeps Node shims when WARMSTART_RUST_BINARIES=0', () => {
+    process.env.WARMSTART_RUST_BINARIES = '0'
     const script = touchFile(join(dir, 'warmstart-agent.js'))
     const env = agentcli.agentCliEnv('node-agent-sess', { PATH: '/usr/bin' }, script)
     expect(env).not.toBeNull()

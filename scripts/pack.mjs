@@ -23,17 +23,76 @@
 // the platform where that shim is a batch file.
 
 import { spawnSync } from 'node:child_process'
+import { chmodSync, copyFileSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { resolveVersion } from './version.mjs'
 
 const REPO = resolve(import.meta.dirname, '..')
+const RUST_BINS = ['warmstart-daemon', 'warmstart-agent', 'warmstart-mcp']
+const EXT = process.platform === 'win32' ? '.exe' : ''
+const STAGE_DIR = join(REPO, 'out', 'rust-bin')
+
 const require = createRequire(import.meta.url)
 const manifest = require('electron-builder/package.json')
 const entry = join(dirname(require.resolve('electron-builder/package.json')), manifest.bin['electron-builder'])
 
+let buildRust = false
+let noRust = process.env.WARMSTART_PACK_NO_RUST === '1'
+const forwarded = []
+for (const arg of process.argv.slice(2)) {
+  if (arg === '--build-rust') {
+    buildRust = true
+  } else if (arg === '--no-rust') {
+    noRust = true
+  } else {
+    forwarded.push(arg)
+  }
+}
+
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+if (buildRust && !noRust) {
+  const buildScript = join(REPO, 'scripts', 'build-rust.mjs')
+  const built = spawnSync(process.execPath, [buildScript, '--release'], { cwd: REPO, stdio: 'inherit' })
+  if (built.error) throw built.error
+  if (built.signal) throw new Error(`build-rust.mjs was killed by ${built.signal}`)
+  if ((built.status ?? 1) !== 0) process.exit(built.status ?? 1)
+}
+
+// Always recreate `out/rust-bin/` cleanly so electron-builder sees an existing directory even when
+// packaging without Rust binaries (leaving tracked `resources/` untouched).
+rmSync(STAGE_DIR, { recursive: true, force: true })
+mkdirSync(STAGE_DIR, { recursive: true })
+
+if (noRust) {
+  console.log('skipping Rust sidecar staging (--no-rust / WARMSTART_PACK_NO_RUST=1); packaging Node fallback')
+} else {
+  const releaseDir = join(REPO, 'target', 'release')
+  const staged = []
+  for (const name of RUST_BINS) {
+    const filename = `${name}${EXT}`
+    const src = join(releaseDir, filename)
+    if (!isRegularFile(src)) continue
+    const dest = join(STAGE_DIR, filename)
+    copyFileSync(src, dest)
+    if (process.platform !== 'win32') chmodSync(dest, 0o755)
+    staged.push(filename)
+  }
+  if (staged.length > 0) {
+    console.log(`staged Rust sidecars into out/rust-bin: ${staged.join(', ')}`)
+  } else {
+    console.log('no release Rust sidecars found in target/release; packaging with Node fallback')
+  }
+}
+
 const version = resolveVersion({ cwd: REPO })
-const forwarded = process.argv.slice(2)
 
 // ⚠️ Printed before the packager says anything, so a log that stops here names the version it was
 // about to build — the Windows CI failure above produced no line of its own at all.

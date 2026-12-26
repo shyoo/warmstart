@@ -347,8 +347,9 @@ no supported install predates 2026-09-09.
 | `WARMSTART_E2E` | `test/e2e.test.mjs` | the only gate on the only suite that spends tokens |
 | `WARMSTART_AUTO_TRUST` | `sessions.ts` | on unless set to `0`; pre-answers the trust dialog for `scratch/` only |
 | `ELECTRON_RUN_AS_NODE` | `main/daemon.ts` | turns the Electron binary into plain Node for the daemon |
-| `WARMSTART_RUST_BINARIES` | `src/daemon/rustbin.ts` | set to `1` to opt into resolving native `warmstart-agent` / `warmstart-mcp` binaries instead of Node scripts |
-| `WARMSTART_AGENT_BIN` / `_MCP_BIN` / `_DAEMON_BIN` | `rustbin.ts`, `src-tauri/src/daemon.rs` | explicit path overrides for the Rust CLI helper, MCP server, and daemon binaries |
+| `WARMSTART_RUST_DAEMON` | `src/main/daemon.ts` | default-on when a native `warmstart-daemon` binary is present; set to `0` to force the Node `orchestratord.js` daemon |
+| `WARMSTART_RUST_BINARIES` | `src/daemon/rustbin.ts` | default-on when native `warmstart-agent` / `warmstart-mcp` binaries are present; set to `0` to force the Node helper scripts |
+| `WARMSTART_AGENT_BIN` / `_MCP_BIN` / `_DAEMON_BIN` | `rustbin.ts`, `main/daemon.ts`, `src-tauri/src/daemon.rs` | explicit path overrides for the Rust CLI helper, MCP server, and daemon binaries |
 | `WARMSTART_TEST_RUST_DAEMON` | `test/daemon.test.mjs` | set to `1` to point the L2 daemon suite at `warmstart-daemon` instead of Node `orchestratord` |
 
 ⛔ **Two tiers means two prompt-cache prefixes on an install.** Adding a third tier adds a third; do
@@ -757,11 +758,16 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   calls `installTauriAgentyardBridge()` from `src/renderer/src/lib/tauri-bridge.ts`, which installs
   the Tauri invoke bridge only under `__TAURI_INTERNALS__` and leaves Electron's preload API
   untouched.
-- **Opt-in native helper resolution**: `src/daemon/rustbin.ts` keeps `warmstart-agent` and
-  `warmstart-mcp` on their Node scripts by default. Resolution switches to the Rust binaries only
-  when `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` points to an existing regular file, or when
-  `WARMSTART_RUST_BINARIES=1` finds a built binary beside the script, under Electron `resources/`,
-  `bin/`, or `target/{release,debug}/`.
+- **Default-on native binary resolution & Node fallback (Wave 9)**: `src/main/daemon.ts`
+  (`resolveRustDaemonBinary`) and `src/daemon/rustbin.ts` (`resolveRustBinary`) prefer native
+  `warmstart-daemon`, `warmstart-agent`, and `warmstart-mcp` binaries by default whenever present
+  under Electron `resources/bin/`, `bin/`, or `target/{release,debug}/` (or via explicit
+  `WARMSTART_DAEMON_BIN` / `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` overrides), and fall back
+  transparently to the Node scripts when absent (clean profiles, Node-only CI). Set
+  `WARMSTART_RUST_DAEMON=0` or `WARMSTART_RUST_BINARIES=0` to force the Node path explicitly.
+  `scripts/pack.mjs` stages available `target/release/` sidecars into `out/rust-bin/` (`resources/bin/`
+  via `electron-builder.yml` `extraResources`, alongside `costmodels/` and `benchmarks/`), leaving
+  `out/rust-bin/` empty when none are built or `--no-rust` is passed.
 - **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-26`): **185/185** `RpcMap` methods
   in `src/shared/protocol.ts` routed and verified with 0 HTTP 404s (`node test/rust-rpc-coverage.test.mjs`),
   **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the

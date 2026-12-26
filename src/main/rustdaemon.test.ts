@@ -24,7 +24,8 @@ vi.mock('./daemonexit.js', () => ({
   readStartupFailure: (): null => null
 }))
 
-const { DaemonClient, buildRustDaemonEnv, resolveRustDaemonBinary } = await import('./daemon.js')
+const { DaemonClient, buildRustDaemonEnv, isRustDaemonEnabled, resolveRustDaemonBinary } =
+  await import('./daemon.js')
 
 function touchFile(filePath: string): string {
   mkdirSync(resolve(filePath, '..'), { recursive: true })
@@ -43,13 +44,23 @@ describe('resolveRustDaemonBinary', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  it('returns null by default or when WARMSTART_RUST_DAEMON is not "1"', () => {
-    const filename = process.platform === 'win32' ? 'warmstart-daemon.exe' : 'warmstart-daemon'
-    touchFile(join(root, 'target', 'release', filename))
+  it('is enabled by default and disabled only when WARMSTART_RUST_DAEMON is "0"', () => {
+    expect(isRustDaemonEnabled({})).toBe(true)
+    expect(isRustDaemonEnabled({ WARMSTART_RUST_DAEMON: '1' })).toBe(true)
+    expect(isRustDaemonEnabled({ WARMSTART_RUST_DAEMON: '' })).toBe(true)
+    expect(isRustDaemonEnabled({ WARMSTART_RUST_DAEMON: '0' })).toBe(false)
+    expect(isRustDaemonEnabled({ WARMSTART_RUST_DAEMON: ' 0 ' })).toBe(false)
+  })
 
-    expect(resolveRustDaemonBinary({ env: {}, appRoot: root })).toBeNull()
+  it('auto-discovers target/release by default, honors WARMSTART_RUST_DAEMON=0, and returns null when absent', () => {
+    const filename = process.platform === 'win32' ? 'warmstart-daemon.exe' : 'warmstart-daemon'
+    const emptyRoot = join(root, 'empty')
+    expect(resolveRustDaemonBinary({ env: {}, appRoot: emptyRoot })).toBeNull()
+
+    const releaseBin = touchFile(join(root, 'target', 'release', filename))
+    expect(resolveRustDaemonBinary({ env: {}, appRoot: root })).toBe(releaseBin)
+    expect(resolveRustDaemonBinary({ env: { WARMSTART_RUST_DAEMON: '1' }, appRoot: root })).toBe(releaseBin)
     expect(resolveRustDaemonBinary({ env: { WARMSTART_RUST_DAEMON: '0' }, appRoot: root })).toBeNull()
-    expect(resolveRustDaemonBinary({ env: { WARMSTART_RUST_DAEMON: 'true' }, appRoot: root })).toBeNull()
   })
 
   it('honors WARMSTART_DAEMON_BIN for existing regular files and returns null otherwise', () => {
@@ -85,10 +96,10 @@ describe('resolveRustDaemonBinary', () => {
     ['win32', 'warmstart-daemon.exe'],
     ['linux', 'warmstart-daemon']
   ] as const)(
-    'discovers %s binary in order: resources/bin > bin > target/release > target/debug',
+    'discovers %s binary by default in order: resources/bin > bin > target/release > target/debug',
     (platform, filename) => {
       const appRoot = join(root, platform)
-      const env = { WARMSTART_RUST_DAEMON: '1' }
+      const env = {}
 
       const debugBin = touchFile(join(appRoot, 'target', 'debug', filename))
       expect(resolveRustDaemonBinary({ env, appRoot, platform })).toBe(debugBin)
@@ -176,7 +187,8 @@ describe('DaemonClient.ensure spawn seam', () => {
     }
   })
 
-  it('preserves the default Node orchestratord.js spawn verbatim', async () => {
+  it('falls back to Node orchestratord.js when WARMSTART_RUST_DAEMON=0', async () => {
+    process.env.WARMSTART_RUST_DAEMON = '0'
     const client = new DaemonClient()
     const ensurePromise = client.ensure(existingScript)
     await vi.advanceTimersByTimeAsync(21_000)
@@ -191,6 +203,42 @@ describe('DaemonClient.ensure spawn seam', () => {
     expect(call.options.stdio).toBe('ignore')
     expect(call.options.windowsHide).toBe(true)
     expect(call.options.env?.ELECTRON_RUN_AS_NODE).toBe('1')
+  })
+
+  it('falls back to Node orchestratord.js by default when no Rust binary exists', async () => {
+    const script = touchFile(join(tempDir, 'out', 'main', 'orchestratord.js'))
+    const client = new DaemonClient()
+    const ensurePromise = client.ensure(script)
+    await vi.advanceTimersByTimeAsync(21_000)
+    await ensurePromise
+    client.dispose()
+
+    expect(spawnedCalls).toHaveLength(1)
+    const call = spawnedCalls[0]!
+    expect(call.cmd).toBe(process.execPath)
+    expect(call.args).toEqual([script])
+    expect(call.options.env?.ELECTRON_RUN_AS_NODE).toBe('1')
+  })
+
+  it('auto-discovers and spawns the Rust daemon binary by default when present under appRoot', async () => {
+    const filename = process.platform === 'win32' ? 'warmstart-daemon.exe' : 'warmstart-daemon'
+    const rustBin = touchFile(join(tempDir, 'target', 'release', filename))
+    const script = touchFile(join(tempDir, 'out', 'main', 'orchestratord.js'))
+    process.env.CLAUDECODE = '1'
+    process.env.ELECTRON_RUN_AS_NODE = '1'
+
+    const client = new DaemonClient()
+    const ensurePromise = client.ensure(script)
+    await vi.advanceTimersByTimeAsync(21_000)
+    await ensurePromise
+    client.dispose()
+
+    expect(spawnedCalls).toHaveLength(1)
+    const call = spawnedCalls[0]!
+    expect(call.cmd).toBe(rustBin)
+    expect(call.args).toEqual([])
+    expect(call.options.env?.CLAUDECODE).toBeUndefined()
+    expect(call.options.env?.ELECTRON_RUN_AS_NODE).toBeUndefined()
   })
 
   it('spawns the resolved Rust binary directly with scrubbed env even when orchestratord.js is absent', async () => {

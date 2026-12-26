@@ -83,7 +83,7 @@ let app = null
 const budget = startDeadline(15 * 60 * 1000, 'pack', () => {
   killTree(app?.pid, EXECUTABLE)
   try {
-    killTree(JSON.parse(readFileSync(join(dataDir, 'orchestratord.json'), 'utf8')).pid, 'orchestratord')
+    killTree(JSON.parse(readFileSync(join(dataDir, 'orchestratord.json'), 'utf8')).pid, ['orchestratord', 'warmstart-daemon'])
   } catch {
     // No endpoint file means it never started.
   }
@@ -198,6 +198,24 @@ try {
 
   const resources = join(dir, process.platform === 'darwin' ? `${PRODUCT}.app/Contents/Resources` : 'resources')
   check('the app is archived into an asar', existsSync(join(resources, 'app.asar')))
+  const costmodelsDir = join(resources, 'costmodels')
+  check(
+    'costmodels directory is shipped beside the app',
+    existsSync(costmodelsDir),
+    costmodelsDir
+  )
+  const binExt = process.platform === 'win32' ? '.exe' : ''
+  const rustDaemonPath = join(resources, 'bin', `warmstart-daemon${binExt}`)
+  const hasRustDaemon = existsSync(rustDaemonPath)
+  if (hasRustDaemon) {
+    const rustAgentPath = join(resources, 'bin', `warmstart-agent${binExt}`)
+    const rustMcpPath = join(resources, 'bin', `warmstart-mcp${binExt}`)
+    check(
+      'Rust helper sidecars are staged beside warmstart-daemon',
+      existsSync(rustAgentPath) && existsSync(rustMcpPath),
+      `daemon=${existsSync(rustDaemonPath)} agent=${existsSync(rustAgentPath)} mcp=${existsSync(rustMcpPath)}`
+    )
+  }
 
   // ---------------------------------------------------------------- the icon
   section('the icon')
@@ -297,11 +315,14 @@ try {
   while (Date.now() < deadline && !existsSync(endpointFile)) await wait(500)
 
   const launched = existsSync(endpointFile)
+  const usingRustMode = hasRustDaemon && process.env.WARMSTART_RUST_DAEMON !== '0'
   check(
-    'the packaged app launches orchestratord with no system Node installed',
+    'the packaged app launches its daemon with no system Node installed',
     launched,
     launched
-      ? 'ELECTRON_RUN_AS_NODE on its own binary - the reason M1 chose this topology'
+      ? usingRustMode
+        ? 'native Rust warmstart-daemon sidecar (Node fallback via WARMSTART_RUST_DAEMON=0)'
+        : 'ELECTRON_RUN_AS_NODE on its own binary (Node fallback)'
       : `exited ${app.exitCode}; it said: ${appOutput.join('').trim().slice(-1500) || '(nothing)'}`
   )
 
@@ -436,9 +457,30 @@ try {
   //
   // ⚠️ Its pid is not a guess: the daemon publishes it in its own endpoint file, and killTree
   // re-reads the command line before doing anything.
+  // ⛔ Ask the detached daemon to stop gracefully first, then fall back to pid-verified killTree.
   try {
     const endpoint = JSON.parse(readFileSync(join(dataDir, 'orchestratord.json'), 'utf8'))
-    killTree(endpoint.pid, 'orchestratord')
+    await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(3_000),
+      headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 1, method: 'daemon.shutdown' })
+    }).catch(() => {})
+    const stopBy = Date.now() + 3_000
+    while (Date.now() < stopBy) {
+      try {
+        process.kill(endpoint.pid, 0)
+        await wait(150)
+      } catch {
+        break
+      }
+    }
+    try {
+      process.kill(endpoint.pid, 0)
+      killTree(endpoint.pid, ['orchestratord', 'warmstart-daemon'])
+    } catch {
+      // Exited cleanly after daemon.shutdown.
+    }
   } catch {
     // No endpoint file means it never started, which the checks above have already reported.
   }

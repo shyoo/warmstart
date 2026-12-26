@@ -42,6 +42,12 @@ extraResources:
     to: icon.png
   - from: resources/icon.ico
     to: icon.ico
+  - from: costmodels
+    to: costmodels
+  - from: benchmarks
+    to: benchmarks
+  - from: out/rust-bin
+    to: bin
 
 asar: true
 asarUnpack:
@@ -52,13 +58,11 @@ asarUnpack:
   # bump nobody connects to a PTY that stopped opening.
   - '**/node_modules/@lydell/**'
 
-# ⚠️ Not shipped, deliberately: `costmodels/` is compiled into the daemon bundle rather than copied
-# beside it, so a packaging slip cannot leave the scheduler unable to price anything. A user file in
-# their data directory still wins at runtime. See costmodel.ts.
-#
-# `benchmarks/` follows the identical rule for the same reason, and its loader (benchmarks.ts) is
-# built the same way costmodel.ts is: a prior that vanished in the packaged app because a directory
-# was not copied is not a failure worth having.
+# `costmodels/` and `benchmarks/` remain compiled into the Node daemon bundle so Node fallback can
+# never lose them; they are also copied into `extraResources` above so the native Rust
+# `warmstart-daemon` (staged in `resources/bin/` from `out/rust-bin/`) discovers them beside the
+# binary. `scripts/pack.mjs` always recreates `out/rust-bin/` cleanly (empty when no release Rust
+# binaries exist or `--no-rust` is passed), keeping Node-only CI packaging green.
 
 win:
   target:
