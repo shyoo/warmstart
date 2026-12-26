@@ -8,6 +8,7 @@ pub mod lifecycle;
 pub mod paths;
 pub mod performance;
 pub mod rpc;
+pub mod runtime;
 pub mod scheduler_loop;
 pub mod server;
 
