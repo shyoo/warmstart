@@ -1,1 +1,1019 @@
 //! Live prompt assembly, workspace claiming, and session dispatch for planned tasks.
+//!
+//! Mirrors `src/daemon/prompt.ts` and the dispatch path of `src/daemon/scheduler.ts`:
+//! - A contended resource (trunk lease or workspace pool) is a hold, never a failure.
+//! - Spawned CLIs always receive `warmstart_os::spawn_env()` (scrubbed `CLAUDE*`/`ANTHROPIC_*`)
+//!   plus a per-session `/agent` bearer token minted by `warmstart-runner`.
+//! - Spawn/write failures release any acquired trunk lease and close out the run row cleanly.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use uuid::Uuid;
+use warmstart_adapters::{
+    Attachment as AdapterAttachment, AttachmentKind, DecodeOptions, PlanContext, SpawnRequest,
+    Transport,
+};
+use warmstart_db::{NewRun, NewSession, Project, Task};
+use warmstart_os::same_path;
+use warmstart_protocol::TaskStatus;
+use warmstart_runner::{OutputFraming, StreamSpawnSpec};
+use warmstart_vcs::{
+    resolve_workspace_mode, GitBackend, JjBackend, VcsBackend, WorkspaceMode, WorktreePool,
+};
+use warmstart_workflow::lifecycle::{set_status, StatusExtra};
+
+use super::RuntimeTracker;
+use crate::performance::now_ms;
+use crate::rpc::tasks::task_to_json;
+use crate::rpc::RpcState;
+
+const MAX_SLUG_CHARS: usize = 40;
+const MAX_PRIOR_MESSAGES: usize = 5;
+const MAX_RECAP_CHARS: usize = 1_200;
+
+/// Options overriding binary resolution or workspace mode (primarily for tests).
+#[derive(Debug, Clone, Default)]
+pub struct DispatchOptions {
+    pub binary_override: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub is_trunk_override: Option<bool>,
+}
+
+/// Workspace checkout claimed for one task dispatch.
+#[derive(Debug, Clone)]
+pub struct ClaimedWorkspace {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub is_trunk: bool,
+}
+
+/// A contended workspace resource hold (never a task failure).
+#[derive(Debug, Clone)]
+pub struct WorkspaceHold {
+    pub reason: String,
+}
+
+impl fmt::Display for WorkspaceHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// Result of a live task dispatch.
+#[derive(Debug, Clone)]
+pub struct DispatchOutcome {
+    pub task_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub worker_id: String,
+    pub workspace_path: PathBuf,
+    pub branch: Option<String>,
+    pub is_trunk: bool,
+    pub warm_resume: bool,
+}
+
+struct MessageRow {
+    id: i64,
+    role: String,
+    text: String,
+    delivered_at: Option<i64>,
+}
+
+struct AttachmentRow {
+    kind: String,
+    media_type: String,
+    file: String,
+    message_id: Option<i64>,
+}
+
+struct PriorRunRow {
+    id: String,
+    outcome: Option<String>,
+    note: Option<String>,
+}
+
+fn load_task_messages(state: &RpcState, task_id: &str) -> Vec<MessageRow> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, role, text, delivered_at
+                   from task_messages
+                  where task_id = ?
+                  order by ts asc, id asc",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query((task_id,))?;
+            while let Some(r) = rows.next()? {
+                out.push(MessageRow {
+                    id: r.get(0)?,
+                    role: r.get(1)?,
+                    text: r.get(2)?,
+                    delivered_at: r.get(3)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
+fn load_task_attachments(state: &RpcState, task_id: &str) -> Vec<AttachmentRow> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select kind, media_type, file, message_id
+                   from attachments
+                  where task_id = ?
+                  order by created_at asc",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query((task_id,))?;
+            while let Some(r) = rows.next()? {
+                out.push(AttachmentRow {
+                    kind: r.get(0)?,
+                    media_type: r.get(1)?,
+                    file: r.get(2)?,
+                    message_id: r.get(3)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_attachment_path(state: &RpcState, task_id: &str, file: &str) -> PathBuf {
+    let p = Path::new(file);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        state
+            .data_dir
+            .join("attachments")
+            .join(task_id)
+            .join(file)
+    }
+}
+
+fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !out.iter().any(|existing| same_path(existing, &dir)) {
+        out.push(dir);
+    }
+}
+
+fn load_granted_dirs(
+    state: &RpcState,
+    task_id: &str,
+    attachments: &[AttachmentRow],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for att in attachments {
+        if att.kind == "folder" && !att.file.trim().is_empty() {
+            push_unique_dir(&mut dirs, PathBuf::from(&att.file));
+        }
+    }
+
+    // `task_dir_grants` may not exist in older baselines; fail gracefully if absent or empty.
+    let db_grants: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare("select path from task_dir_grants where task_id = ?")?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query((task_id,))?;
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for path in db_grants {
+        if !path.trim().is_empty() {
+            push_unique_dir(&mut dirs, PathBuf::from(path));
+        }
+    }
+
+    dirs
+}
+
+fn load_prior_runs(state: &RpcState, task_id: &str) -> Vec<PriorRunRow> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, outcome, note
+                   from runs
+                  where task_id = ?
+                  order by started_at asc",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query((task_id,))?;
+            while let Some(r) = rows.next()? {
+                out.push(PriorRunRow {
+                    id: r.get(0)?,
+                    outcome: r.get(1)?,
+                    note: r.get(2)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn branch_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= MAX_SLUG_CHARS {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "task".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_task_branch(task: &Task) -> String {
+    format!("warmstart/t{}-{}", task.seq, branch_slug(&task.title))
+}
+
+/// Assemble the prompt delivered to an agent session for `task`.
+///
+/// Handles cold start, cold successor (when prior runs exist and `!warm_resume`), and warm resume
+/// (incremental undelivered human messages since last delivery).
+pub fn build_task_prompt(
+    state: &RpcState,
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+    is_trunk: bool,
+    warm_resume: bool,
+) -> String {
+    let messages = load_task_messages(state, &task.id);
+    let attachments = load_task_attachments(state, &task.id);
+    let file_attachments: Vec<&AttachmentRow> =
+        attachments.iter().filter(|a| a.kind != "folder").collect();
+
+    if warm_resume {
+        let undelivered: Vec<&MessageRow> = messages
+            .iter()
+            .filter(|m| m.role == "human" && m.delivered_at.is_none())
+            .collect();
+        let undelivered_ids: Vec<i64> = undelivered.iter().map(|m| m.id).collect();
+        let mut parts = Vec::new();
+        if !undelivered.is_empty() {
+            for msg in undelivered {
+                parts.push(msg.text.clone());
+            }
+        } else if let Some(last_human) = messages.iter().rev().find(|m| m.role == "human") {
+            parts.push(last_human.text.clone());
+        } else {
+            parts.push(task.title.clone());
+        }
+
+        let bound_atts: Vec<&&AttachmentRow> = file_attachments
+            .iter()
+            .filter(|a| a.message_id.is_some_and(|mid| undelivered_ids.contains(&mid)))
+            .collect();
+        if !bound_atts.is_empty() {
+            let mut lines = vec!["## Attached files".to_string()];
+            for att in bound_atts {
+                let resolved = resolve_attachment_path(state, &task.id, &att.file);
+                lines.push(format!(
+                    "- {} ({}, {})",
+                    resolved.display(),
+                    att.kind,
+                    att.media_type
+                ));
+            }
+            parts.push(lines.join("\n"));
+        }
+        return parts.join("\n\n");
+    }
+
+    let granted_dirs = load_granted_dirs(state, &task.id, &attachments);
+    let prior_runs = load_prior_runs(state, &task.id);
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(format!("# Task t{}: {}", task.seq, task.title));
+
+    // Workspace contract.
+    let mut ws_lines = Vec::new();
+    ws_lines.push("## Workspace".to_string());
+    if is_trunk {
+        let target = task
+            .landing_target
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .or_else(|| project.and_then(project_landing_target_owned))
+            .unwrap_or_else(|| "main".to_string());
+        ws_lines.push(format!(
+            "You are working directly in the trunk checkout at `{}` under a one-holder trunk lease (target `{target}`).",
+            workspace_path.display()
+        ));
+        ws_lines.push(
+            "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
+                .to_string(),
+        );
+    } else {
+        let branch_name = task
+            .branch
+            .clone()
+            .unwrap_or_else(|| default_task_branch(task));
+        if let Some(proj) = project {
+            ws_lines.push(format!(
+                "You are working in a pooled worktree at `{}` (separate from the main checkout at `{}`). Your branch is `{branch_name}`.",
+                workspace_path.display(),
+                proj.root
+            ));
+        } else {
+            ws_lines.push(format!(
+                "You are working in workspace `{}` on branch `{branch_name}`.",
+                workspace_path.display()
+            ));
+        }
+        ws_lines.push(
+            "Commit your work on this branch and do not push or modify the main checkout directly."
+                .to_string(),
+        );
+    }
+    ws_lines.push(
+        "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
+            .to_string(),
+    );
+    sections.push(ws_lines.join("\n"));
+
+    // Cold successor recap.
+    if !prior_runs.is_empty() {
+        let mut recap = vec!["## Prior run summary".to_string()];
+        for run in &prior_runs {
+            let short_id: String = run.id.chars().take(8).collect();
+            let outcome = run.outcome.as_deref().unwrap_or("open");
+            match run.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(note) => recap.push(format!(
+                    "- Run `{short_id}` ({outcome}): {}",
+                    truncate_chars(note, MAX_RECAP_CHARS)
+                )),
+                None => recap.push(format!("- Run `{short_id}` ({outcome})")),
+            }
+        }
+        if let Some(note) = task
+            .handoff_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            recap.push(format!(
+                "\nHandoff note: {}",
+                truncate_chars(note, MAX_RECAP_CHARS)
+            ));
+        }
+        let prior_replies: Vec<&MessageRow> = messages
+            .iter()
+            .filter(|m| m.role == "assistant" || m.role == "agent")
+            .collect();
+        let start = prior_replies.len().saturating_sub(MAX_PRIOR_MESSAGES);
+        for msg in &prior_replies[start..] {
+            recap.push(format!(
+                "- [{}] {}",
+                msg.role,
+                truncate_chars(&msg.text, MAX_RECAP_CHARS)
+            ));
+        }
+        sections.push(recap.join("\n"));
+    }
+
+    // Request body (human messages or title fallback).
+    let human_messages: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == "human")
+        .map(|m| m.text.as_str())
+        .collect();
+    if !human_messages.is_empty() {
+        sections.push(format!("## Request\n{}", human_messages.join("\n\n")));
+    } else {
+        sections.push(format!("## Request\n{}", task.title));
+    }
+
+    // Attached files.
+    if !file_attachments.is_empty() {
+        let mut att_lines = vec!["## Attached files".to_string()];
+        for att in file_attachments {
+            let resolved = resolve_attachment_path(state, &task.id, &att.file);
+            att_lines.push(format!(
+                "- {} ({}, {})",
+                resolved.display(),
+                att.kind,
+                att.media_type
+            ));
+        }
+        sections.push(att_lines.join("\n"));
+    }
+
+    // Granted directories.
+    if !granted_dirs.is_empty() {
+        let mut dir_lines = vec!["## Granted directories".to_string()];
+        for dir in granted_dirs {
+            dir_lines.push(format!("- {}", dir.display()));
+        }
+        sections.push(dir_lines.join("\n"));
+    }
+
+    sections.join("\n\n")
+}
+
+fn parse_workspace_mode(raw: &str) -> Option<WorkspaceMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "trunk" => Some(WorkspaceMode::Trunk),
+        "worktree" => Some(WorkspaceMode::Worktree),
+        _ => None,
+    }
+}
+
+fn project_workspace_mode(project: &Project) -> Option<WorkspaceMode> {
+    let val: Value = serde_json::from_str(&project.config_json).ok()?;
+    val.get("workspaceMode")
+        .or_else(|| val.get("workspace_mode"))
+        .and_then(Value::as_str)
+        .and_then(parse_workspace_mode)
+}
+
+fn project_landing_target_owned(project: &Project) -> Option<String> {
+    let val: Value = serde_json::from_str(&project.config_json).ok()?;
+    val.get("landing")
+        .and_then(|l| l.get("target"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_pool_size(state: &RpcState, project: &Project) -> usize {
+    let resource_id = format!("workspace:{}", project.id);
+    if let Ok(Some(cap)) = state.db.read(|conn| {
+        let mut stmt = conn.prepare("select capacity from resources where id = ? limit 1")?;
+        let mut rows = stmt.query((&resource_id,))?;
+        match rows.next()? {
+            Some(r) => Ok(Some(r.get::<_, i64>(0)?)),
+            None => Ok(None),
+        }
+    }) {
+        if cap > 0 {
+            return cap as usize;
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&project.config_json) {
+        if let Some(n) = val
+            .get("poolSize")
+            .or_else(|| val.get("pool_size"))
+            .and_then(Value::as_u64)
+        {
+            if n > 0 {
+                return n as usize;
+            }
+        }
+    }
+    1
+}
+
+fn resolve_base_ref(backend: &dyn VcsBackend, root: &Path, task: &Task, project: &Project) -> String {
+    let configured = task
+        .landing_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| project_landing_target_owned(project));
+    if let Some(target) = configured {
+        if backend.branch_exists(root, &target).unwrap_or(false) {
+            return target;
+        }
+    }
+    "HEAD".to_string()
+}
+
+fn claim_trunk_workspace(
+    tracker: &RuntimeTracker,
+    task: &Task,
+    project: &Project,
+) -> Result<ClaimedWorkspace, WorkspaceHold> {
+    if let Err(holder) = tracker.try_acquire_trunk(&project.id, &task.id) {
+        return Err(WorkspaceHold {
+            reason: format!(
+                "trunk of '{}' is currently held by task '{holder}'",
+                project.name
+            ),
+        });
+    }
+    let root = PathBuf::from(&project.root);
+    let branch = match project.vcs.as_str() {
+        "jj" => JjBackend.current_branch(&root).ok().flatten(),
+        "git" => GitBackend.current_branch(&root).ok().flatten(),
+        _ => None,
+    };
+    Ok(ClaimedWorkspace {
+        path: root,
+        branch,
+        is_trunk: true,
+    })
+}
+
+fn claim_worktree_workspace(
+    state: &RpcState,
+    task: &Task,
+    project: &Project,
+) -> Result<ClaimedWorkspace, WorkspaceHold> {
+    let root = PathBuf::from(&project.root);
+    let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
+    let pool_size = resolve_pool_size(state, project);
+    let branch = task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| default_task_branch(task));
+
+    let jj = JjBackend;
+    let git = GitBackend;
+    let backend: &dyn VcsBackend = if project.vcs == "jj" { &jj } else { &git };
+    let base = resolve_base_ref(backend, &root, task, project);
+
+    let mut pool = WorktreePool::new(backend, &root, &pool_dir).map_err(|e| WorkspaceHold {
+        reason: format!("could not open workspace pool for '{}': {e}", project.name),
+    })?;
+    let slots = pool.ensure(pool_size, &base).map_err(|e| WorkspaceHold {
+        reason: format!("could not ensure workspace pool for '{}': {e}", project.name),
+    })?;
+
+    let live_cwds: Vec<PathBuf> = state
+        .sessions
+        .list_live()
+        .into_iter()
+        .map(|s| s.cwd)
+        .collect();
+    let ws_entries = backend.list_workspaces(&root).unwrap_or_default();
+
+    let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
+    for (idx, slot_path) in slots.into_iter().enumerate() {
+        let busy = live_cwds.iter().any(|cwd| same_path(cwd, &slot_path));
+        if busy {
+            continue;
+        }
+        let slot_branch = ws_entries
+            .iter()
+            .find(|entry| same_path(&entry.path, &slot_path))
+            .and_then(|entry| entry.branch.clone());
+        free_slots.push((idx + 1, slot_path, slot_branch));
+    }
+
+    if free_slots.is_empty() {
+        return Err(WorkspaceHold {
+            reason: format!(
+                "all {pool_size} workspace slot(s) for '{}' are currently in use",
+                project.name
+            ),
+        });
+    }
+
+    // Prefer a free slot already checked out on this task's branch.
+    let (slot_idx, slot_path, _) = free_slots
+        .iter()
+        .find(|(_, _, b)| b.as_deref() == Some(branch.as_str()))
+        .cloned()
+        .unwrap_or_else(|| free_slots[0].clone());
+
+    pool.prepare(slot_idx, &branch, &base)
+        .map_err(|e| WorkspaceHold {
+            reason: format!("could not prepare workspace slot ws{slot_idx}: {e}"),
+        })?;
+
+    if task.branch.is_none() {
+        if let Ok(Some(mut stored)) = state.db.get_task(&task.id) {
+            stored.branch = Some(branch.clone());
+            stored.updated_at = now_ms();
+            let _ = state.db.update_task(&stored);
+        }
+    }
+
+    Ok(ClaimedWorkspace {
+        path: slot_path,
+        branch: Some(branch),
+        is_trunk: false,
+    })
+}
+
+/// Claim a workspace for `task` in `project`.
+///
+/// A contended trunk lease or full worktree pool returns `Err(WorkspaceHold)` — never a task failure.
+pub fn claim_task_workspace(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task: &Task,
+    project: &Project,
+) -> Result<ClaimedWorkspace, WorkspaceHold> {
+    let uses_branches = project.vcs == "git" || project.vcs == "jj";
+    if !uses_branches {
+        return Ok(ClaimedWorkspace {
+            path: PathBuf::from(&project.root),
+            branch: None,
+            is_trunk: true,
+        });
+    }
+    let task_mode = parse_workspace_mode(&task.workspace_mode);
+    let project_mode = project_workspace_mode(project);
+    let (mode, _) = resolve_workspace_mode(uses_branches, task_mode, project_mode);
+
+    match mode {
+        WorkspaceMode::Trunk => claim_trunk_workspace(tracker, task, project),
+        WorkspaceMode::Worktree => claim_worktree_workspace(state, task, project),
+    }
+}
+
+fn close_failed_dispatch(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    acquired_trunk_project: Option<&str>,
+    task_id: &str,
+    run_id: &str,
+    session_id: &str,
+    reason: &str,
+) {
+    if let Some(pid) = acquired_trunk_project {
+        tracker.release_trunk(pid, task_id);
+    }
+    let now = now_ms();
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update runs set ended_at = coalesce(ended_at, ?), outcome = 'failed', note = ? where id = ?",
+            (now, reason, run_id),
+        )?;
+        tx.execute(
+            "update sessions set state = 'failed', closed_at = coalesce(closed_at, ?) where id = ?",
+            (now, session_id),
+        )?;
+        Ok(())
+    });
+}
+
+fn build_plan_context(opts: &DispatchOptions) -> PlanContext {
+    let Some(binary_override) = opts.binary_override.clone() else {
+        return PlanContext::host();
+    };
+    let extra = opts.extra_args.clone();
+    PlanContext {
+        resolve: Arc::new(move |_name: &str| {
+            let mut launch = warmstart_os::launchable(&binary_override);
+            launch.prefix_args.extend(extra.clone());
+            Some(launch)
+        }),
+        base_env: Arc::new(warmstart_os::spawn_env),
+        windows: cfg!(windows),
+    }
+}
+
+/// Dispatch a planned task onto `worker_id` using a live piped stream session.
+///
+/// Releases any acquired trunk lease and closes out the `runs`/`sessions` rows on spawn or write
+/// failure without leaving the task stuck in `running`.
+pub fn dispatch_planned_task(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
+    worker_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    opts: DispatchOptions,
+) -> Result<DispatchOutcome, String> {
+    let task = state
+        .db
+        .get_task(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task '{task_id}' not found"))?;
+    let worker = state
+        .db
+        .get_worker(worker_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("worker '{worker_id}' not found"))?;
+
+    if worker.retired_at.is_some() {
+        return Err(format!("worker '{}' is retired", worker.label));
+    }
+    if !worker.enabled {
+        return Err(format!("worker '{}' is disabled", worker.label));
+    }
+    if worker.human_occupied {
+        return Err(format!("worker '{}' is human-occupied", worker.label));
+    }
+
+    let project = match task.project_id.as_deref() {
+        Some(pid) => state.db.get_project(pid).map_err(|e| e.to_string())?,
+        None => None,
+    };
+
+    let mut acquired_trunk_project: Option<String> = None;
+    let claimed = match (&project, opts.is_trunk_override) {
+        (Some(proj), Some(true)) => {
+            let ws = claim_trunk_workspace(tracker, &task, proj)
+                .map_err(|h| format!("workspace held: {}", h.reason))?;
+            acquired_trunk_project = Some(proj.id.clone());
+            ws
+        }
+        (Some(proj), Some(false)) => {
+            let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
+            if uses_branches {
+                claim_worktree_workspace(state, &task, proj)
+                    .map_err(|h| format!("workspace held: {}", h.reason))?
+            } else {
+                ClaimedWorkspace {
+                    path: PathBuf::from(&proj.root),
+                    branch: None,
+                    is_trunk: false,
+                }
+            }
+        }
+        (Some(proj), None) => {
+            let ws = claim_task_workspace(state, tracker, &task, proj)
+                .map_err(|h| format!("workspace held: {}", h.reason))?;
+            let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
+            if ws.is_trunk && uses_branches {
+                acquired_trunk_project = Some(proj.id.clone());
+            }
+            ws
+        }
+        (None, _) => {
+            let scratch = state.data_dir.join("scratch");
+            let _ = std::fs::create_dir_all(&scratch);
+            ClaimedWorkspace {
+                path: scratch,
+                branch: None,
+                is_trunk: false,
+            }
+        }
+    };
+
+    let mut task_for_prompt = task.clone();
+    if task_for_prompt.branch.is_none() {
+        task_for_prompt.branch = claimed.branch.clone();
+    }
+
+    let warm_resume = false;
+    let prompt_text = build_task_prompt(
+        state,
+        &task_for_prompt,
+        project.as_ref(),
+        &claimed.path,
+        claimed.is_trunk,
+        warm_resume,
+    );
+
+    let run_id = Uuid::new_v4().to_string();
+    let session_id = Uuid::new_v4().to_string();
+    let now = now_ms();
+
+    let adapter = match state.adapters.get(&worker.adapter_id) {
+        Ok(ad) => ad,
+        Err(err) => {
+            if let Some(pid) = acquired_trunk_project.as_deref() {
+                tracker.release_trunk(pid, &task.id);
+            }
+            return Err(err.to_string());
+        }
+    };
+
+    let info = adapter.info();
+    let effective_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| worker.default_model.clone());
+    let effective_effort = if info.capabilities.selectable_effort.value {
+        effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| worker.default_effort.clone())
+    } else {
+        None
+    };
+
+    let attachments_rows = load_task_attachments(state, &task.id);
+    let grant_dirs = load_granted_dirs(state, &task.id, &attachments_rows);
+    let adapter_attachments: Vec<AdapterAttachment> = attachments_rows
+        .iter()
+        .map(|a| AdapterAttachment {
+            kind: match a.kind.as_str() {
+                "image" => AttachmentKind::Image,
+                "folder" => AttachmentKind::Folder,
+                _ => AttachmentKind::File,
+            },
+            file: resolve_attachment_path(state, &task.id, &a.file),
+        })
+        .collect();
+
+    let mut req = SpawnRequest::new(
+        session_id.clone(),
+        &worker.isolation_root,
+        &claimed.path,
+        Transport::Stream,
+    );
+    req.model = effective_model.clone();
+    req.effort = effective_effort.clone();
+    req.grant_dirs = grant_dirs;
+    req.attachments = adapter_attachments;
+
+    let ctx = build_plan_context(&opts);
+    let mut plan = match state.adapters.plan(&worker.adapter_id, &req, &ctx) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(pid) = acquired_trunk_project.as_deref() {
+                tracker.release_trunk(pid, &task.id);
+            }
+            return Err(err.to_string());
+        }
+    };
+    if opts.binary_override.is_none() && !opts.extra_args.is_empty() {
+        plan.args.extend(opts.extra_args.clone());
+    }
+    for dir in &plan.prepare_dirs {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut encoded_prompt = adapter.encode_stream_prompt(&prompt_text, &[]);
+    if !encoded_prompt.ends_with('\n') {
+        encoded_prompt.push('\n');
+    }
+
+    // Persist session & open run rows before spawning so spawn failures are recorded cleanly.
+    if let Err(err) = state.db.insert_session(&NewSession {
+        id: session_id.clone(),
+        worker_id: worker.id.clone(),
+        adapter_id: worker.adapter_id.clone(),
+        transport: "stream".to_string(),
+        cwd: claimed.path.to_string_lossy().into_owned(),
+        state: "live".to_string(),
+        started_at: now,
+        project_id: task.project_id.clone(),
+        model: effective_model.clone(),
+        effort: effective_effort.clone(),
+    }) {
+        if let Some(pid) = acquired_trunk_project.as_deref() {
+            tracker.release_trunk(pid, &task.id);
+        }
+        return Err(err.to_string());
+    }
+
+    if let Err(err) = state.db.insert_run(&NewRun {
+        id: run_id.clone(),
+        worker_id: worker.id.clone(),
+        started_at: now,
+        task_id: Some(task.id.clone()),
+        project_id: task.project_id.clone(),
+        session_id: Some(session_id.clone()),
+        adapter_id: Some(worker.adapter_id.clone()),
+        model: effective_model.clone(),
+    }) {
+        if let Some(pid) = acquired_trunk_project.as_deref() {
+            tracker.release_trunk(pid, &task.id);
+        }
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions set state = 'failed', closed_at = ? where id = ?",
+                (now, &session_id),
+            )?;
+            Ok(())
+        });
+        return Err(err.to_string());
+    }
+
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update runs set prompt = ? where id = ?",
+            (&prompt_text, &run_id),
+        )?;
+        Ok(())
+    });
+
+    let decoder = adapter.stream_decoder(DecodeOptions::default());
+    let framing = match info.capabilities.output_framing.value {
+        warmstart_adapters::capabilities::OutputFraming::Message => OutputFraming::Message,
+        warmstart_adapters::capabilities::OutputFraming::Delta => OutputFraming::Delta,
+    };
+    let spawned_sid = match state.sessions.spawn_stream(StreamSpawnSpec {
+        session_id: Some(session_id.clone()),
+        worker_id: worker.id.clone(),
+        adapter_id: worker.adapter_id.clone(),
+        command: plan.command,
+        args: plan.args,
+        cwd: claimed.path.clone(),
+        env_overrides: plan.env,
+        task_id: Some(task.id.clone()),
+        run_id: Some(run_id.clone()),
+        output_framing: framing,
+        decoder,
+        agent_url: state.agent_url(),
+    }) {
+        Ok(sid) => sid,
+        Err(err) => {
+            let reason = format!("spawn failed: {err}");
+            close_failed_dispatch(
+                state,
+                tracker,
+                acquired_trunk_project.as_deref(),
+                &task.id,
+                &run_id,
+                &session_id,
+                &reason,
+            );
+            return Err(reason);
+        }
+    };
+
+    if let Err(err) = state
+        .sessions
+        .write_input(&spawned_sid, encoded_prompt.as_bytes())
+    {
+        let reason = format!("prompt write failed: {err}");
+        state.sessions.close_session(&spawned_sid);
+        close_failed_dispatch(
+            state,
+            tracker,
+            acquired_trunk_project.as_deref(),
+            &task.id,
+            &run_id,
+            &spawned_sid,
+            &reason,
+        );
+        return Err(reason);
+    }
+
+    if let Some(pid) = state.sessions.get(&spawned_sid).and_then(|s| s.pid) {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions set pid = ? where id = ?",
+                (pid as i64, &spawned_sid),
+            )?;
+            Ok(())
+        });
+    }
+
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update task_messages set delivered_at = ?
+              where task_id = ? and role = 'human' and delivered_at is null",
+            (now, &task.id),
+        )?;
+        Ok(())
+    });
+
+    let updated = set_status(
+        &state.db,
+        &task.id,
+        TaskStatus::Running,
+        StatusExtra {
+            assignee: Some(Some(worker.id.clone())),
+            hold_reason: Some(None),
+            hold_until: Some(None),
+            ..Default::default()
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let out = task_to_json(state, &updated);
+    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+
+    Ok(DispatchOutcome {
+        task_id: task.id,
+        run_id,
+        session_id: spawned_sid,
+        worker_id: worker.id,
+        workspace_path: claimed.path,
+        branch: claimed.branch,
+        is_trunk: claimed.is_trunk,
+        warm_resume,
+    })
+}
