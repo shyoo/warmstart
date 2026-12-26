@@ -33,9 +33,12 @@ const dryRunOut = execFileSync(process.execPath, [PACK_SCRIPT, '--dry-run'], {
 })
 const overlay = JSON.parse(dryRunOut)
 
+const buildMeta = overlay?.version?.split('+')[1]
 check(
-  '--dry-run emits valid SemVer version',
-  typeof overlay?.version === 'string' && SEMVER_RE.test(overlay.version),
+  '--dry-run emits MSI-safe SemVer version',
+  typeof overlay?.version === 'string' &&
+    SEMVER_RE.test(overlay.version) &&
+    (buildMeta === undefined || (/^\d+$/.test(buildMeta) && Number(buildMeta) <= 65535)),
   overlay?.version
 )
 check(
@@ -75,10 +78,11 @@ const overrideOut = execFileSync(process.execPath, [PACK_SCRIPT, '--dry-run'], {
 const overrideOverlay = JSON.parse(overrideOut)
 check('WARMSTART_VERSION override reaches overlay config', overrideOverlay.version === '1.2.3')
 assert.equal(toTauriSemver('0.3.18'), '0.3.18')
-assert.equal(toTauriSemver('0.3.18+53.gbd32a5a30'), '0.3.18-alpha.53+gbd32a5a30')
-assert.equal(toTauriSemver('0.3.18-rc.1+4.gabc1234'), '0.3.18-rc.1+4.gabc1234')
-assert.equal(toTauriSemver('0.3.18+dirty'), '0.3.18+dirty')
-check('toTauriSemver normalizes git describe metadata cleanly', true)
+assert.equal(toTauriSemver('0.3.18+53.gbd32a5a30'), '0.3.18+53')
+assert.equal(toTauriSemver('0.3.18-rc.1+4.gabc1234'), '0.3.18-rc.1')
+assert.equal(toTauriSemver('0.3.18+dirty'), '0.3.18')
+assert.equal(toTauriSemver('0.3.18+42'), '0.3.18+42')
+check('toTauriSemver normalizes git describe metadata to MSI-safe SemVer', true)
 
 // 3. Tracked src-tauri/tauri.conf.json remains free of externalBin.
 const tauriConf = JSON.parse(readFileSync(TAURI_CONF, 'utf8'))

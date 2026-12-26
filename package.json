@@ -45,7 +45,8 @@
     "dist:tauri": "node scripts/pack-tauri.mjs",
     "test:rust": "cargo test --workspace && cargo test --manifest-path src-tauri/Cargo.toml",
     "test:rust:phase1": "node test/rust-phase1.test.mjs",
-    "test:rust:daemon": "node test/rust-daemon-l2.test.mjs"
+    "test:rust:daemon": "node test/rust-daemon-l2.test.mjs",
+    "test:tauri:smoke": "node test/tauri-smoke.test.mjs"
   },
   "dependencies": {
     "@lydell/node-pty": "^1.1.0",

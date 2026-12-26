@@ -94,6 +94,13 @@ Tauri 2 shell lives separately in `src-tauri/` (`src-tauri/Cargo.toml`).
   - `WARMSTART_RUST_DAEMON=0` — forces the Node `orchestratord.js` daemon instead of a present `warmstart-daemon` binary
   - `WARMSTART_RUST_BINARIES=0` — forces the Node helper scripts instead of present `warmstart-agent` / `warmstart-mcp` binaries via `src/daemon/rustbin.ts`
   - `WARMSTART_AGENT_BIN`, `WARMSTART_MCP_BIN`, `WARMSTART_DAEMON_BIN` — explicit file overrides for the CLI, MCP, and daemon binaries
+- `scripts/pack-tauri.mjs` (`npm run pack:tauri` / `npm run dist:tauri`) stages release/debug sidecars
+  into `src-tauri/binaries/`, normalizes `scripts/version.mjs` via MSI-safe `toTauriSemver()` (emitting
+  numeric `+count` build metadata for ahead-of-tag commits and passing `--bundles nsis` on Windows
+  when a non-numeric `-prerelease` like `-rc.1` is present), and builds via a temporary `--config`
+  overlay leaving tracked `src-tauri/tauri.conf.json` free of `externalBin`. On Windows 11 (`0.3.18+82`),
+  `npm run dist:tauri` produced **11.31 MiB** NSIS (`Warmstart_0.3.18+82_x64-setup.exe`) and
+  **15.05 MiB** MSI (`Warmstart_0.3.18+82_x64_en-US.msi`) bundles (`warmstart-tauri.exe` 16.62 MiB).
 - `scripts/pack.mjs` stages built `target/release/warmstart-{daemon,agent,mcp}(.exe)` binaries into
   `out/rust-bin/` (`resources/bin/` in the packaged app, beside `costmodels/` and `benchmarks/`). Pass
   `--build-rust` to run `scripts/build-rust.mjs --release` first, or `--no-rust` (or

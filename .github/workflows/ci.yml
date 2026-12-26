@@ -271,3 +271,6 @@ jobs:
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: node test/tauri-pack.test.mjs
+      - name: Build Tauri 2 sidecars and desktop bundle (manual / tag)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        run: npm run pack:tauri

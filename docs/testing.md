@@ -51,6 +51,12 @@ a suite in this repository has reported a confident pass for code that was broke
   contains `warmstart-daemon`, confirms `warmstart-agent` and `warmstart-mcp` are staged beside it
   and drives the packaged native daemon (or Node fallback via `WARMSTART_RUST_DAEMON=0`). Requests
   graceful `daemon.shutdown` before falling back to pid-verified `killTree`.
+- **`npm run test:tauri:smoke`** (`test/tauri-smoke.test.mjs`) — spawns the built
+  `src-tauri/target/{release,debug}/warmstart-tauri(.exe)` headlessly (`WARMSTART_HEADLESS=1`) with an
+  isolated `WARMSTART_DATA_DIR`, confirming it starts its co-bundled `warmstart-daemon` sidecar,
+  answers `/health`, serves all 5 cost models and all 5 built-in adapters (+ declarative probe), and
+  reports the temp `dbPath` in `doctor.run` (**5/5** on Windows 11 release binary, `2026-12-26`). Skips
+  visibly if no `warmstart-tauri` binary is built.
 - **Tauri 2 headless smoke & idle memory benchmark (`src-tauri`, Windows 11, `2026-12-26`)** —
   `WARMSTART_HEADLESS=1` keeps the `"main"` window hidden (starting `"visible": false` in
   `src-tauri/tauri.conf.json`), skips tray registration, and skips `single_instance` (also skipped

@@ -27,10 +27,13 @@ export const RESOURCE_DIRS = ['../costmodels', '../benchmarks']
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/
 
 /**
- * Convert a version from `scripts/version.mjs` into a valid Tauri 2 SemVer string.
+ * Convert a version from `scripts/version.mjs` into an MSI-safe Tauri 2 SemVer string.
  *
- * `git describe` output like `0.3.18+53.gbd32a5a30` becomes `0.3.18-alpha.53+gbd32a5a30`
- * (pre-release channel + build metadata), while exact tags and existing pre-releases stay intact.
+ * WiX/MSI rejects non-numeric `+build` metadata, non-numeric `-prerelease` identifiers, and
+ * numeric build/prerelease values > 65535.
+ * `git describe` output like `0.3.18+53.gbd32a5a30` becomes `0.3.18+53` (dropping if > 65535),
+ * `0.3.18-rc.1+4.gabc1234` becomes `0.3.18-rc.1`, `0.3.18+dirty` becomes `0.3.18`,
+ * and pure numeric build metadata `<= 65535` (e.g. `0.3.18+42`) is preserved.
  */
 export function toTauriSemver(rawVersion) {
   const cleaned = String(rawVersion ?? '').trim().replace(/^v/, '')
@@ -39,17 +42,30 @@ export function toTauriSemver(rawVersion) {
     throw new Error(`Invalid SemVer version for Tauri: ${JSON.stringify(rawVersion)}`)
   }
   const [, major, minor, patch, prerelease, build] = match
+  const isMsiNumericBuild = Boolean(build && /^\d+$/.test(build) && Number(build) <= 65535)
   if (!prerelease && build) {
+    if (isMsiNumericBuild) {
+      return `${major}.${minor}.${patch}+${build}`
+    }
     const parts = build.split('.')
     if (/^\d+$/.test(parts[0])) {
-      const count = String(Number(parts[0]))
-      const rest = parts.slice(1).join('.')
-      return rest
-        ? `${major}.${minor}.${patch}-alpha.${count}+${rest}`
-        : `${major}.${minor}.${patch}-alpha.${count}`
+      const count = Number(parts[0])
+      if (count <= 65535) {
+        return `${major}.${minor}.${patch}+${count}`
+      }
     }
+    return `${major}.${minor}.${patch}`
+  }
+  if (prerelease && build && !isMsiNumericBuild) {
+    return `${major}.${minor}.${patch}-${prerelease}`
   }
   return cleaned
+}
+
+function hasNonNumericPrerelease(version) {
+  const match = SEMVER_RE.exec(String(version ?? ''))
+  const prerelease = match?.[4]
+  return Boolean(prerelease && !/^\d+$/.test(prerelease))
 }
 
 /** Detect the host Rust target triple via `rustc -vV`. */
@@ -195,7 +211,11 @@ function main() {
   const overlayPath = join(tmpdir(), `warmstart-tauri-overlay-${process.pid}-${Date.now()}.json`)
   try {
     writeFileSync(overlayPath, `${JSON.stringify(overlay, null, 2)}\n`, 'utf8')
-    const args = ['tauri', 'build', '--config', overlayPath, ...(opts.debug ? ['--debug'] : [])]
+    const bundleArgs =
+      process.platform === 'win32' && hasNonNumericPrerelease(version)
+        ? ['--bundles', 'nsis']
+        : []
+    const args = ['tauri', 'build', '--config', overlayPath, ...bundleArgs, ...(opts.debug ? ['--debug'] : [])]
     runCmd('cargo', args, `cargo tauri build (${opts.debug ? 'debug' : 'release'})`)
   } finally {
     rmSync(overlayPath, { force: true })
