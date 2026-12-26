@@ -46,6 +46,19 @@ a suite in this repository has reported a confident pass for code that was broke
 - **`WARMSTART_RUST_DAEMON=1 npm run test:ui`** — swaps the Node daemon in the full L3 UI oracle
   for `warmstart-daemon` (**604/604 passed, 4 skipped** for viewport width < 1050px on Windows at
   `v0.3.18`).
+- **Tauri 2 headless smoke & idle memory benchmark (`src-tauri`, Windows 11, `2026-12-26`)** —
+  `WARMSTART_HEADLESS=1` keeps the `"main"` window hidden (starting `"visible": false` in
+  `src-tauri/tauri.conf.json`), skips tray registration, and skips `single_instance` (also skipped
+  whenever `WARMSTART_DATA_DIR` is set). Release binaries total **31.54 MB** (`warmstart-tauri.exe`
+  16.62 MB, `warmstart-daemon.exe` 13.20 MB, `warmstart-agent.exe` 0.58 MB, `warmstart-mcp.exe`
+  1.14 MB) vs `electron.exe` alone at **233.12 MB**. With `DETACHED_PROCESS |
+  CREATE_NEW_PROCESS_GROUP` (eliminating the hidden `conhost.exe` child, ~7.1 MB WS), idle 5s-settled
+  measurements across the same 11 startup RPCs:
+  - Tauri 2 + Rust daemon (cold): **1,124 ms** `/health`, **1,445 ms** RPCs, **398.60 MB WS / 330.68 MB priv** (8 procs; `gpu-process` 216.71 MB priv).
+  - Tauri 2 + Rust daemon (warm): **324 ms** `/health`, **629 ms** RPCs, **382.43 MB WS / 308.39 MB priv** (8 procs; daemon 11.19 MB WS / 4.18 MB priv).
+  - Tauri 2 + Rust daemon (warm, `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-gpu`): **322 ms** `/health`, **627 ms** RPCs, **408.40 MB WS / 131.20 MB priv** (7 procs; `gpu-process` drops to 23.40 MB priv).
+  - Electron + Rust daemon (warm): **168 ms** `/health`, **473 ms** RPCs, **331.85 MB WS / 167.75 MB priv** (5 procs; daemon 11.27 MB WS / 4.19 MB priv).
+  - Electron + Node daemon (prior cold baseline, same day): **937 ms** `/health`, **397.41 MB WS / 232.20 MB priv** (5 procs; daemon 76.12 MB WS / 68.41 MB priv).
 
 Desktop native-dialog prevention has two guards: L1 parses every production main/preload/renderer
 source for browser dialogs and Electron message boxes (comments and string fixtures are excluded);

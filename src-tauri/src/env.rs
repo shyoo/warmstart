@@ -114,12 +114,12 @@ pub fn configure_detached_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW (CreateProcess rejects/ignores
-        // that combination). CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW detaches Ctrl events
-        // and prevents flashing a console window on Windows.
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP detaches without flashing a console or
+        // allocating a hidden conhost.exe (~7 MB WS), matching libuv's `detached: true`.
+        // Never combine DETACHED_PROCESS with CREATE_NO_WINDOW.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     #[cfg(unix)]

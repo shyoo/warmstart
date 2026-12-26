@@ -1482,6 +1482,20 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn is_headless_value(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("1")
+}
+
+pub fn is_headless() -> bool {
+    is_headless_value(std::env::var("WARMSTART_HEADLESS").ok().as_deref())
+}
+
+pub fn has_data_dir_override() -> bool {
+    std::env::var("WARMSTART_DATA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 pub fn resolve_data_dir() -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var("WARMSTART_DATA_DIR") {
         let trimmed = override_dir.trim();
@@ -1788,6 +1802,8 @@ async fn forget_remote(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let headless = is_headless();
+    let isolated_profile = has_data_dir_override();
     let data_dir = resolve_data_dir();
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let shell_state = ShellState::new(app_version, data_dir.clone());
@@ -1795,14 +1811,18 @@ pub fn run() {
         let _ = shell_state.load_local_endpoint_from_dir(dir);
     }
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    if !headless && !isolated_profile {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
-        }))
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             let state = app.state::<ShellState>();
             state.set_resource_dir(app.path().resource_dir().ok());
@@ -1813,7 +1833,12 @@ pub fn run() {
             }));
 
             let initial_settings = state.get_ui_settings_copy();
-            sync_tray(&handle, initial_settings.tray);
+            if !headless {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                }
+                sync_tray(&handle, initial_settings.tray);
+            }
             state.sleep.set_desired(initial_settings.prevent_sleep);
 
             if let Some(ref updater) = state.updates {
@@ -2223,5 +2248,15 @@ mod tests {
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["taskId"], "t123");
         assert_eq!(json["targetId"], LOCAL_TARGET);
+    }
+
+    #[test]
+    fn is_headless_matches_exact_one_only() {
+        assert!(is_headless_value(Some("1")));
+        assert!(is_headless_value(Some(" 1 ")));
+        assert!(!is_headless_value(Some("0")));
+        assert!(!is_headless_value(Some("true")));
+        assert!(!is_headless_value(Some("")));
+        assert!(!is_headless_value(None));
     }
 }
