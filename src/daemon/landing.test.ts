@@ -527,6 +527,131 @@ describe('landing without a remote', () => {
     expect(readFileSync(trace, 'utf8').split('\n').filter(Boolean)).toEqual(['s', 'e', 's', 'e'])
   })
 
+  it('emits live queued_checks progress with active holder details and advances after first completes', async () => {
+    const releaseFile = join(dir, 'queued-progress.release')
+    const holderScript = join(dir, 'queued-holder.cjs')
+    writeFileSync(
+      holderScript,
+      `const fs = require('node:fs');\n` +
+        `const release = process.argv[2];\n` +
+        `const timer = setInterval(() => { if (fs.existsSync(release)) { clearInterval(timer); process.exit(0); } }, 25);\n`
+    )
+    const firstSeed = seedLocal('warmstart/t188-holder')
+    const secondSeed = seedLocal('warmstart/t189-waiter')
+    writeFileSync(
+      join(firstSeed.root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'holder-proj',
+        vcs: 'git',
+        check: [`"${process.execPath}" "${holderScript}" "${releaseFile}"`],
+        landing: { target: 'main' }
+      })
+    )
+    writeFileSync(
+      join(secondSeed.root, '.warmstart', 'project.json'),
+      JSON.stringify({ schema_version: 1, name: 'waiter-proj', vcs: 'git', check: [`node -e "process.exit(0)"`], landing: { target: 'main' } })
+    )
+    const firstProject = projects.reloadProject(firstSeed.project.id) ?? firstSeed.project
+    const secondProject = projects.reloadProject(secondSeed.project.id) ?? secondSeed.project
+
+    const seen: Array<{ taskId: string; phase?: string; queuedBehind?: number; activeProject?: string; activeCommand?: string }> = []
+    let releaseSent = false
+    events.setEventSink((ev) => {
+      if (ev.type === 'task.changed' && ev.task.landing && ev.task.landingProgress) {
+        const entry = {
+          taskId: ev.task.id,
+          phase: ev.task.landingProgress.phase,
+          queuedBehind: ev.task.landingProgress.queuedBehind,
+          activeProject: ev.task.landingProgress.activeProject,
+          activeCommand: ev.task.landingProgress.activeCommand
+        }
+        seen.push(entry)
+        if (!releaseSent && entry.taskId === secondSeed.taskId && entry.phase === 'queued_checks' && entry.activeCommand) {
+          releaseSent = true
+          writeFileSync(releaseFile, 'go\n')
+        }
+      }
+    })
+    try {
+      const results = await Promise.all([
+        land(firstProject, firstSeed.taskId, firstSeed.ws, 'warmstart/t188-holder', 'commit-and-verify'),
+        land(secondProject, secondSeed.taskId, secondSeed.ws, 'warmstart/t189-waiter', 'commit-and-verify')
+      ])
+      expect(results.map((r) => r.ok)).toEqual([true, true])
+      const queued = seen.find(
+        (s) => s.taskId === secondSeed.taskId && s.phase === 'queued_checks' && Boolean(s.activeCommand)
+      )
+      expect(queued, `seen=${JSON.stringify(seen)}`).toBeDefined()
+      expect(queued?.queuedBehind).toBe(1)
+      expect(queued?.activeProject).toBe(firstProject.name)
+      expect(queued?.activeCommand).toContain('queued-holder.cjs')
+      expect(seen.some((s) => s.taskId === secondSeed.taskId && s.phase === 'running_checks')).toBe(true)
+    } finally {
+      if (!releaseSent) writeFileSync(releaseFile, 'go\n')
+      events.setEventSink(() => {})
+    }
+  })
+
+  it('times out a hanging check, kills its descendant tree, and unblocks the queued landing', async () => {
+    const pidFile = join(dir, 'stuck-check-grandchild.pid')
+    const scriptFile = join(dir, 'stuck-check.cjs')
+    writeFileSync(
+      scriptFile,
+      `const { spawn } = require('node:child_process');\n` +
+        `const fs = require('node:fs');\n` +
+        `const c = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'inherit' });\n` +
+        `fs.writeFileSync(process.argv[2], String(c.pid));\n` +
+        `setTimeout(()=>{}, 30000);\n`
+    )
+    const stuckSeed = seedLocal('warmstart/t190-stuck')
+    const nextSeed = seedLocal('warmstart/t191-next')
+    writeFileSync(
+      join(stuckSeed.root, '.warmstart', 'project.json'),
+      JSON.stringify({
+        schema_version: 1,
+        name: 'stuck-proj',
+        vcs: 'git',
+        check: [`"${process.execPath}" "${scriptFile}" "${pidFile}"`],
+        landing: { target: 'main' }
+      })
+    )
+    writeFileSync(
+      join(nextSeed.root, '.warmstart', 'project.json'),
+      JSON.stringify({ schema_version: 1, name: 'next-proj', vcs: 'git', check: [`node -e "process.exit(0)"`], landing: { target: 'main' } })
+    )
+    const stuckProject = projects.reloadProject(stuckSeed.project.id) ?? stuckSeed.project
+    const nextProject = projects.reloadProject(nextSeed.project.id) ?? nextSeed.project
+
+    landing.setCheckTimeoutForTests(800)
+    try {
+      const [stuckRes, nextRes] = await Promise.all([
+        land(stuckProject, stuckSeed.taskId, stuckSeed.ws, 'warmstart/t190-stuck', 'commit-and-verify'),
+        land(nextProject, nextSeed.taskId, nextSeed.ws, 'warmstart/t191-next', 'commit-and-verify')
+      ])
+      expect(stuckRes.ok).toBe(false)
+      expect(stuckRes.checkOutput).toMatch(/timed out/i)
+      expect(nextRes.ok).toBe(true)
+
+      const grandchildPid = Number(readFileSync(pidFile, 'utf8').trim())
+      const alive = (): boolean => {
+        try {
+          process.kill(grandchildPid, 0)
+          return true
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === 'EPERM'
+        }
+      }
+      const deadline = Date.now() + 2000
+      while (Date.now() < deadline && alive()) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      expect(alive()).toBe(false)
+    } finally {
+      landing.setCheckTimeoutForTests(null)
+    }
+  })
+
   it('lets the policy choose the strategy, not the project’s legacy field', () => {
     // ⛔ `makeRepo` writes `landing.strategy: 'auto-land'`. Before 2026-08-30 that field decided
     // what ran, so a project resolved to `pull-request` would still have had its trunk pushed.

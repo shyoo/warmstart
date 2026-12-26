@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ModelOptions, RpcResult } from '@shared/protocol'
 type FleetList = RpcResult<'fleet.list'>
-import type { FinishPolicy, PendingWork, Question, Run, Task, TaskMessage, WorkspaceMode } from '@shared/tasks'
+import { formatLandingProgress, type FinishPolicy, type PendingWork, type Question, type Run, type Task, type TaskMessage, type WorkspaceMode } from '@shared/tasks'
 import type { Session } from '@shared/protocol'
 import { sessionEnded } from '@shared/protocol'
 import { tokens } from '@renderer/lib/format.js'
@@ -126,6 +126,9 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
           </span>
           {task.branch && <span className="m-branch">{task.branch}</span>}
         </p>
+        {task.landing && task.landingProgress && (
+          <p className="m-detail">{formatLandingProgress(task.landingProgress, now)}</p>
+        )}
         {task.holdReason && <p className="m-warn">{task.holdReason}</p>}
       </section>
 

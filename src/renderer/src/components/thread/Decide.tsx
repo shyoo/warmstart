@@ -12,6 +12,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   finishLabel,
   FINISH_SHORT,
+  formatLandingProgress,
   type FinishPolicy,
   resolveModelChoice,
   type PendingWork,
@@ -725,7 +726,11 @@ export function Decide({
       ? null
       : `${blocking === 1 ? '1 task waits' : `${blocking} tasks wait`} on this one — Complete releases ${blocking === 1 ? 'it' : 'them'}; Stop keeps ${blocking === 1 ? 'it' : 'them'} blocked.`
 
-  const withLandingNote = (text: string): string => (landing ? `Landing is already in progress. ${text}` : text)
+  const withLandingNote = (text: string): string => {
+    if (!landing) return text
+    const detail = task.landingProgress ? ` ${formatLandingProgress(task.landingProgress)}.` : ''
+    return `Landing is already in progress.${detail} ${text}`
+  }
   const anyAction = controls.commit || unlandedNow || resolveCauses.length > 0 || (canReland && !unlandedNow)
   if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine) return null
 

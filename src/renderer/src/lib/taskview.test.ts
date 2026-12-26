@@ -9,6 +9,7 @@ import type { FleetEntry } from './daemon'
 import {
   FINISH_LABELS,
   SHARING_LABELS,
+  formatLandingProgress,
 } from '@shared/tasks'
 import { resolveFinishPolicy, resolveSessionSharing } from '@shared/policy'
 import { readFileSync } from 'node:fs'
@@ -1780,5 +1781,57 @@ describe('a running task whose turn has ended', () => {
     expect(statusLabel({ ...idle, landing: true })).toBe('landing')
     expect(isWorking({ ...idle, gradingWorkerId: 'w' })).toBe(true)
     expect(statusLabel({ ...idle, gradingWorkerId: 'w' })).toBe('grading')
+  })
+
+  it('formats live landingProgress phases and surfaces them in statusHintFor', () => {
+    const now = 200_000
+    expect(formatLandingProgress(undefined, now)).toBe('Landing — rebasing, verifying and merging…')
+    expect(
+      formatLandingProgress(
+        {
+          phase: 'queued_checks',
+          startedAt: now - 125_000,
+          queuedBehind: 2,
+          activeProject: 'koland',
+          activeTaskSeq: 1597,
+          activeCommand: 'cargo test --locked --workspace'
+        },
+        now
+      )
+    ).toBe('Queued for checks behind 2 other landings (koland t1597: cargo test --locked --workspace) · 2m')
+    expect(
+      formatLandingProgress(
+        {
+          phase: 'running_checks',
+          startedAt: now - 45_000,
+          step: 2,
+          totalSteps: 4,
+          command: 'npm test'
+        },
+        now
+      )
+    ).toBe('Running check 2/4: npm test · 45s')
+    expect(
+      formatLandingProgress({ phase: 'rebasing', startedAt: now - 5_000 }, now)
+    ).toBe('Rebasing branch… · 5s')
+    expect(
+      formatLandingProgress({ phase: 'merging', startedAt: now - 3_000 }, now)
+    ).toBe('Merging into target… · 3s')
+    expect(
+      formatLandingProgress({ phase: 'pushing', startedAt: now - 2_000 }, now)
+    ).toBe('Pushing… · 2s')
+    expect(
+      formatLandingProgress({ phase: 'post_landing', startedAt: now - 12_000, step: 1, totalSteps: 2, command: 'deploy' }, now)
+    ).toBe('Running post-landing 1/2: deploy · 12s')
+    expect(
+      statusHintFor(
+        {
+          ...idle,
+          landing: true,
+          landingProgress: { phase: 'queued_checks', startedAt: now - 60_000, queuedBehind: 1, activeProject: 'koland' }
+        },
+        now
+      )
+    ).toBe('Queued for checks behind 1 other landing (koland) · 1m')
   })
 })

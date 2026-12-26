@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { DaemonEvent } from '@shared/protocol.js'
 import type { Task } from '@shared/tasks.js'
 import { emit, setEventSink } from './events.js'
-import { beginLanding, endLanding, isTaskLanding } from './landingstate.js'
+import { beginLanding, endLanding, isTaskLanding, landingProgressOf, updateLandingProgress } from './landingstate.js'
 
 /**
  * ⛔ t353: Flow said a task was landing while the Tasks table and the thread said `running`. Only
@@ -51,5 +51,42 @@ describe('a task that is landing says so in every event', () => {
     const event = { type: 'task.activity', taskId: 't-land', text: 'x' } as DaemonEvent
     emit(event)
     expect(heard[0]).toBe(event)
+  })
+
+  it('attaches live landingProgress while active and strips stale progress after endLanding', () => {
+    setEventSink((e) => heard.push(e))
+    beginLanding('t-land', 1000)
+    expect(landingProgressOf('t-land')).toEqual({ phase: 'preparing', startedAt: 1000 })
+    updateLandingProgress('t-land', {
+      phase: 'queued_checks',
+      startedAt: 2000,
+      queuedBehind: 1,
+      activeProject: 'koland',
+      activeTaskSeq: 1597,
+      activeCommand: 'cargo test --locked --workspace'
+    })
+    emit({ type: 'task.changed', task: task('t-land') })
+    const activeEvent = heard[0]
+    expect(activeEvent?.type).toBe('task.changed')
+    if (activeEvent?.type === 'task.changed') {
+      expect(activeEvent.task.landing).toBe(true)
+      expect(activeEvent.task.landingProgress?.phase).toBe('queued_checks')
+      expect(activeEvent.task.landingProgress?.activeCommand).toBe('cargo test --locked --workspace')
+    }
+    endLanding('t-land')
+    expect(landingProgressOf('t-land')).toBeUndefined()
+    emit({
+      type: 'task.changed',
+      task: {
+        ...task('t-land'),
+        landing: true,
+        landingProgress: { phase: 'running_checks', startedAt: 3000, command: 'stale' }
+      }
+    })
+    const afterEvent = heard[1]
+    if (afterEvent?.type === 'task.changed') {
+      expect(afterEvent.task.landing).toBe(false)
+      expect(afterEvent.task.landingProgress).toBeUndefined()
+    }
   })
 })

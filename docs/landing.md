@@ -1227,7 +1227,15 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   target) — a verified-only finish or a pull request runs nothing. ⛔ A red step is reported on
   the thread with the output and the landing stands: un-landing a merged, retired branch is not
   a thing the tool can do. Same runner shape as the checks (`spawnEnv` plus the project's
-  `env`, thirty minutes per command). Edit them in Project → Settings, beside the checks.
+  `env`, thirty minutes per command). Check and post-landing commands run through
+  `runShellCommand` (`src/daemon/spawn.ts`), which terminates the entire descendant process tree via
+  `killProcessTree` on timeout or output overflow (with a 2s post-kill close guard so orphaned pipe
+  holders cannot wedge the global `checksInFlight` queue). While a task is inside `landTask`,
+  `landingstate.ts` publishes live in-memory `LandingProgress` (rebasing, queued behind another
+  landing's checks with its active project/task/command, running check `k/n`, merging, pushing,
+  post-landing), and the stall watchdog stands down so an agent waiting on `checksInFlight` inside
+  `warmstart-agent task_complete` is not falsely flagged as stuck. Edit them in Project → Settings,
+  beside the checks.
 - `quota.autoResume` — default `true`, written as *no key*; only `false` is stored. Whether a task
   that ran out of quota waits at `paused_quota` and restarts when the window reopens, or rests at
   `awaiting_human` for a person. Project → Settings → Policy, *Auto-resume after quota comes back*.

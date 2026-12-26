@@ -2,6 +2,7 @@ import { ModelEffortPicker } from './ModelEffortPicker'
 import { sessionEnded } from '@shared/protocol'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
+  formatLandingProgress,
   resolveModelChoice,
   SHARING_LABELS,
   type AutoCompactChoice,
@@ -11,6 +12,7 @@ import {
   type WorkspaceModeChoice,
   type FinishPolicyChoice,
   type Attachment,
+  type LandingProgress,
   type Objective,
   type ObjectiveChoice,
   type ResolvedAutoCompact,
@@ -622,6 +624,8 @@ function TaskDetail({
             activity={activity}
             live={live}
             landing={Boolean(task.landing)}
+            landingProgress={task.landingProgress}
+            now={now}
             working={!turnEnded(task)}
             onOpenFile={onOpenFile}
           />
@@ -690,7 +694,7 @@ function TaskDetail({
         <aside className="detail-side" hidden={side !== 'status'}>
           <div className="detail-side-box" ref={setLedgerBox}>
             <Fact label="status" className="fact--status">
-              <span className={`status ${statusToneFor(task)}`} title={statusHintFor(task)}>
+              <span className={`status ${statusToneFor(task)}`} title={statusHintFor(task, now)}>
                 {statusLabel(task)}
                 {isWorking(task) && <Working />}
               </span>
@@ -716,6 +720,11 @@ function TaskDetail({
                 )
               )}
             </Fact>
+            {task.landing && task.landingProgress && (
+              <Fact label="landing" className="fact--waiting">
+                <span>{formatLandingProgress(task.landingProgress, now)}</span>
+              </Fact>
+            )}
             {hold && (
               <Fact label={task.status === 'awaiting_human' ? 'wants' : 'waiting on'} className="fact--waiting">
                 {/* ⚠️ Clamped, and scrollable past that (`.fact--waiting`): the full reason is a thread
@@ -1541,6 +1550,8 @@ export const Thread = memo(function Thread({
   activity,
   live,
   landing,
+  landingProgress,
+  now,
   working,
   onOpenFile
 }: {
@@ -1549,6 +1560,8 @@ export const Thread = memo(function Thread({
   activity: ActivityLine[]
   live: boolean
   landing: boolean
+  landingProgress?: LandingProgress
+  now?: number
   /** False once the turn has ended with the run still open: the tail is kept, its animation is not (t950). */
   working: boolean
   onOpenFile?: (path: string) => void
@@ -1671,6 +1684,7 @@ export const Thread = memo(function Thread({
         }
 
         const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
+        if (landing && item.lines.length === 0) return null
         return (
           <div key={item.id} className="msg msg--agent msg--left msg--live">
             <div className="msg-body">
@@ -1710,6 +1724,21 @@ export const Thread = memo(function Thread({
           </div>
         )
       })}
+      {landing && (
+        <div className="msg msg--system msg--left msg--live msg--landing">
+          <div className="msg-body">
+            <div className="msg-bubble">
+              <span className="msg-text">
+                <span className="msg-live-status dim">
+                  <SparkleIcon size={12} className="msg-live-sparkle" />
+                  <span>{formatLandingProgress(landingProgress, now)}</span>
+                  <Working />
+                </span>
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 })

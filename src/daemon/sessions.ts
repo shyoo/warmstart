@@ -5,6 +5,8 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import * as pty from '@lydell/node-pty'
 import { execFileSync, spawn as spawnChild } from 'node:child_process'
+import { killProcessTree } from './spawn.js'
+export { killProcessTree }
 import type {
   AdapterInfo,
   Session,
@@ -1909,33 +1911,6 @@ export function shutdownAll(): void {
     setState(id, 'closed')
   }
   live.clear()
-}
-
-/**
- * Terminate a process and all of its descendants.
- *
- * On Windows, child processes spawned by CLI wrappers (e.g. node-pty conpty or cmd.exe wrappers around
- * claude.exe) do not receive SIGTERM/SIGKILL when the parent is killed with plain process.kill().
- * `taskkill /PID <pid> /T /F` forces termination of the entire process tree.
- */
-export function killProcessTree(pid: number): void {
-  if (!pid) return
-  try {
-    if (process.platform === 'win32') {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true
-      })
-    } else {
-      try {
-        process.kill(-pid, 'SIGKILL')
-      } catch {
-        process.kill(pid, 'SIGKILL')
-      }
-    }
-  } catch {
-    // Process or process tree already exited.
-  }
 }
 
 // ---------------------------------------------------------------------------- channels

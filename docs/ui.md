@@ -891,10 +891,14 @@ picker: the worker and model its plan filed it with (`plannedAssignment`), kept 
 child rewrites the picker and would otherwise erase what the plan chose (t353).
 
 ⭐ **`landing` is a status word, not a status** (t353). While `landTask` is rebasing, verifying and
-merging, the daemon sets `landing` on every task it sends (`landingstate.ts`, applied once in
-`events.ts` `emit` and on `task.list`/`task.page`/`task.get`), and `statusLabel`/`statusToneFor` show
-it in the table, the thread and the phone. ⛔ It is never written to the row: a landing belongs to one
-process, and a stored `landing` would outlive a daemon that died mid-merge.
+merging, the daemon sets `landing` and live `landingProgress` on every task it sends
+(`landingstate.ts`, applied once in `events.ts` `emit` and on `task.list`/`task.page`/`task.get`),
+and `statusLabel`/`statusToneFor` show it in the table, the thread and the phone. The thread's live
+landing bubble, sidebar `landing` fact, status tooltip, disabled `Decide` tooltips, and phone task
+header format `landingProgress` (`formatLandingProgress` in `src/shared/tasks.ts`) so queued check
+slots name the project, task, and command holding the queue plus elapsed time. ⛔ It is never written
+to the row: a landing belongs to one process, and a stored `landing` would outlive a daemon that died
+mid-merge.
 
 ⭐ **`idleSince` is the same kind of fact for a turn that ended** (t950 ← t946). A running task whose
 turn ended without `task_complete`/`await_human`/`ask_human` stays `running` for the idle-turn grace

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type {
   FinishPolicy,
+  LandingProgress,
   LandingResult,
   LandingStrategyId,
   MessageEvent,
@@ -48,7 +49,7 @@ import { NO_COMMITS_HOLD, noCommitsReason } from './finish.js'
 import * as spawn from './spawn.js'
 import { stripAnsi } from './stream.js'
 import { emit } from './events.js'
-import { beginLanding, endLanding, isTaskLanding } from './landingstate.js'
+import { beginLanding, endLanding, isTaskLanding, updateLandingProgress } from './landingstate.js'
 import { pullRequestUrlIn, recordPullRequestDelivery } from './deliveries.js'
 import { requestPullRequestSummary } from './controller.js'
 import * as repotrust from './repotrust.js'
@@ -712,7 +713,8 @@ function setCachedCheckResult(
  */
 async function runChecks(
   project: Project,
-  cwd: string
+  cwd: string,
+  task?: Pick<Task, 'id' | 'seq'>
 ): Promise<{ ok: boolean; output: string; passed: number }> {
   const policy = policyFor(project)
   if (policy.checkStages.length === 0) return { ok: true, output: '', passed: 0 }
@@ -727,15 +729,55 @@ async function runChecks(
   const waitingOn = checksInFlight
   let done!: () => void
   checksInFlight = new Promise<void>((resolve) => (done = resolve))
-  if (checksAhead > 0) log.info(`${project.name}: checks queued behind ${checksAhead} other landing(s)' checks`)
-  checksAhead += 1
+  const ahead = checkQueue.length + (activeCheckHolder ? 1 : 0)
+  if (ahead > 0) log.info(`${project.name}: checks queued behind ${ahead} other landing(s)' checks`)
+  const waiter: CheckWaiter = {
+    taskId: task?.id,
+    projectName: project.name,
+    taskSeq: task?.seq,
+    queuedAt: Date.now()
+  }
+  checkQueue.push(waiter)
+  if (ahead > 0) broadcastCheckQueue()
   try {
     await waitingOn
-    return await runChecksNow(project, cwd)
+    removeCheckWaiter(waiter)
+    activeCheckHolder = { projectName: project.name, taskSeq: task?.seq }
+    broadcastCheckQueue()
+    return await runChecksNow(project, cwd, task)
   } finally {
-    checksAhead -= 1
+    removeCheckWaiter(waiter)
+    activeCheckHolder = null
+    broadcastCheckQueue()
     done()
   }
+}
+
+export const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60 * 1000
+let checkTimeoutMs = DEFAULT_CHECK_TIMEOUT_MS
+
+export function setCheckTimeoutForTests(ms: number | null): void {
+  checkTimeoutMs = ms ?? DEFAULT_CHECK_TIMEOUT_MS
+}
+
+interface CheckWaiter {
+  taskId?: string
+  projectName: string
+  taskSeq?: number
+  queuedAt: number
+}
+
+interface CheckHolder {
+  projectName: string
+  taskSeq?: number
+  command?: string
+}
+
+function setLandingProgress(taskId: string | undefined, progress: LandingProgress): void {
+  if (!taskId || !isTaskLanding(taskId)) return
+  updateLandingProgress(taskId, progress)
+  const task = getTask(taskId)
+  if (task) emit({ type: 'task.changed', task })
 }
 
 /**
@@ -748,11 +790,33 @@ async function runChecks(
  * the machine. A red check costs an agent run to "fix"; a queued one costs minutes.
  */
 let checksInFlight: Promise<void> = Promise.resolve()
-let checksAhead = 0
+let activeCheckHolder: CheckHolder | null = null
+const checkQueue: CheckWaiter[] = []
+
+function removeCheckWaiter(waiter: CheckWaiter): void {
+  const idx = checkQueue.indexOf(waiter)
+  if (idx >= 0) checkQueue.splice(idx, 1)
+}
+
+function broadcastCheckQueue(): void {
+  for (let i = 0; i < checkQueue.length; i += 1) {
+    const waiter = checkQueue[i]
+    if (!waiter) continue
+    setLandingProgress(waiter.taskId, {
+      phase: 'queued_checks',
+      startedAt: waiter.queuedAt,
+      queuedBehind: i + 1,
+      activeProject: activeCheckHolder?.projectName,
+      activeTaskSeq: activeCheckHolder?.taskSeq,
+      activeCommand: activeCheckHolder?.command
+    })
+  }
+}
 
 async function runChecksNow(
   project: Project,
-  cwd: string
+  cwd: string,
+  task?: Pick<Task, 'id' | 'seq'>
 ): Promise<{ ok: boolean; output: string; passed: number }> {
   const policy = policyFor(project)
   const stages = policy.checkStages
@@ -770,6 +834,8 @@ async function runChecksNow(
 
   let output = ''
   let passed = 0
+  const totalSteps = stages.reduce((sum, stage) => sum + stage.length, 0)
+  let stepOffset = 0
   // ⛔ **No colour, asked for twice.** A check's output is read by a person in the thread and by an
   // agent in the retry instruction, and both got vitest's escape codes verbatim — `←[31m←[1m FAIL`
   // in the chat, and on the way to the agent a sixth of the 2,000 characters it was allowed were
@@ -783,17 +849,28 @@ async function runChecksNow(
     env[k] = String(v)
   }
   for (const stage of stages) {
+    const step = stepOffset + 1
+    stepOffset += stage.length
+    const stageLabel = stage.join(' && ')
+    if (activeCheckHolder) activeCheckHolder.command = stageLabel
+    setLandingProgress(task?.id, {
+      phase: 'running_checks',
+      startedAt: Date.now(),
+      command: stageLabel,
+      step,
+      totalSteps
+    })
+    broadcastCheckQueue()
     const outcomes = await Promise.all(
       stage.map(async (command) => {
         const startedAt = Date.now()
         try {
-          const result = await spawn.run(command, {
+          const result = await spawn.runShellCommand(command, {
             cwd,
             env,
-            shell: true,
             maxBuffer: 8 * 1024 * 1024,
-            timeout: 30 * 60 * 1000
-          } as never)
+            timeout: checkTimeoutMs
+          })
           const elapsedMs = Date.now() - startedAt
           log.info(`${project.name}: check "${command}" passed in ${elapsedMs}ms`)
           return {
@@ -850,7 +927,8 @@ function committedStateLabel(branch: string, checksPassed: number): string {
  */
 export async function runPostLanding(
   project: Project,
-  cwd: string
+  cwd: string,
+  task?: Pick<Task, 'id' | 'seq'>
 ): Promise<{ ok: boolean; output: string; passed: number; failedCommand?: string }> {
   const policy = policyFor(project)
   const commands = policy.postLanding
@@ -860,15 +938,23 @@ export async function runPostLanding(
   }
   let output = ''
   let passed = 0
-  for (const command of commands) {
+  for (let i = 0; i < commands.length; i += 1) {
+    const command = commands[i]
+    if (!command) continue
+    setLandingProgress(task?.id, {
+      phase: 'post_landing',
+      startedAt: Date.now(),
+      command,
+      step: i + 1,
+      totalSteps: commands.length
+    })
     try {
-      const result = await spawn.run(command, {
+      const result = await spawn.runShellCommand(command, {
         cwd,
         env,
-        shell: true,
         maxBuffer: 8 * 1024 * 1024,
-        timeout: 30 * 60 * 1000
-      } as never)
+        timeout: checkTimeoutMs
+      })
       output += `$ ${command}\n${stripAnsi(result.stdout)}${stripAnsi(result.stderr)}\n`
       passed += 1
     } catch (err) {
@@ -915,7 +1001,7 @@ export const verifyOnly: LandingStrategy = {
           'check commands. Add them in Project settings.'
       }
     }
-    const checks = await runChecks(ctx.project, ctx.workspacePath)
+    const checks = await runChecks(ctx.project, ctx.workspacePath, ctx.task)
     return checks.ok
       ? {
           strategy: 'verify-only',
@@ -1044,6 +1130,7 @@ export const mergeLocal: LandingStrategy = {
       // separate copies of this rule, disagreed on the default policy, and t59 was told its branch
       // was clean against `origin/main` and then failed rebasing onto `main`.
       const base = landingBaseFor(ctx.project, ctx.policy, false, ctx.task)
+      setLandingProgress(ctx.task.id, { phase: 'rebasing', startedAt: Date.now() })
       const rebased = await driver.rebaseBranch(ctx.workspacePath, ctx.branch, base)
       if (!rebased.ok) {
         return {
@@ -1054,7 +1141,7 @@ export const mergeLocal: LandingStrategy = {
         }
       }
 
-      const checks = await runChecks(ctx.project, ctx.workspacePath)
+      const checks = await runChecks(ctx.project, ctx.workspacePath, ctx.task)
       if (!checks.ok) {
         return {
           strategy: 'merge-local',
@@ -1094,6 +1181,7 @@ export const mergeLocal: LandingStrategy = {
           }
         }
 
+        setLandingProgress(ctx.task.id, { phase: 'merging', startedAt: Date.now() })
         try {
           await driver.fastForwardTrunk(ctx.project, target, ctx.branch, commit)
         } catch (err) {
@@ -1109,6 +1197,7 @@ export const mergeLocal: LandingStrategy = {
         }
       } else {
         // Landing into a non-trunk branch (such as the planner's branch)
+        setLandingProgress(ctx.task.id, { phase: 'merging', startedAt: Date.now() })
         try {
           await parkOtherHolders(ctx.project, target, ctx.workspacePath)
           await driver.fastForwardBranch(ctx.project, ctx.workspacePath, target, commit, null)
@@ -1240,6 +1329,7 @@ export const mergeBranch: LandingStrategy = {
 
       // ⚠️ The local ref always. A plan branch is never pushed — see `docs/landing.md` — so there is
       // no `origin/<target>` to prefer and asking for one would resolve to nothing.
+      setLandingProgress(ctx.task.id, { phase: 'rebasing', startedAt: Date.now() })
       const rebased = await driver.rebaseBranch(ctx.workspacePath, ctx.branch, target)
       if (!rebased.ok) {
         return {
@@ -1250,7 +1340,7 @@ export const mergeBranch: LandingStrategy = {
         }
       }
 
-      const checks = await runChecks(ctx.project, ctx.workspacePath)
+      const checks = await runChecks(ctx.project, ctx.workspacePath, ctx.task)
       if (!checks.ok) {
         return {
           strategy: 'merge-branch',
@@ -1295,6 +1385,7 @@ export const mergeBranch: LandingStrategy = {
         }
       }
 
+      setLandingProgress(ctx.task.id, { phase: 'merging', startedAt: Date.now() })
       try {
         // ⛔ Compare-and-swap: the third argument is the value read above, so a sibling that landed
         // in between makes this fail rather than lose its commits.
@@ -1632,6 +1723,7 @@ export const autoLand: LandingStrategy = {
       // remembers which commits the branch was already carrying. See `attributionBase`.
       const localTargetBefore = await revParse(ctx.workspacePath, `refs/heads/${target}`)
 
+      setLandingProgress(ctx.task.id, { phase: 'rebasing', startedAt: Date.now() })
       const rebased = await driver.rebaseBranch(ctx.workspacePath, ctx.branch, base)
       if (!rebased.ok) {
         return {
@@ -1642,7 +1734,7 @@ export const autoLand: LandingStrategy = {
         }
       }
 
-      const checks = await runChecks(ctx.project, ctx.workspacePath)
+      const checks = await runChecks(ctx.project, ctx.workspacePath, ctx.task)
       if (!checks.ok) {
         return {
           strategy: 'auto-land',
@@ -1664,10 +1756,13 @@ export const autoLand: LandingStrategy = {
       )
 
       if (remote) {
+        setLandingProgress(ctx.task.id, { phase: 'pushing', startedAt: Date.now() })
         await driver.pushToTarget(ctx.workspacePath, 'origin', ctx.branch, target)
       } else if (driver.capabilities.storedConflicts) {
+        setLandingProgress(ctx.task.id, { phase: 'merging', startedAt: Date.now() })
         await driver.fastForwardTrunk(ctx.project, target, ctx.branch, commit)
       } else {
+        setLandingProgress(ctx.task.id, { phase: 'merging', startedAt: Date.now() })
         // No remote: fast-forward the local target in the trunk instead. Same outcome, no invention.
         await git(ctx.project.root, ['fetch', ctx.workspacePath, `${ctx.branch}:${target}`])
       }
@@ -1911,6 +2006,7 @@ export const pullRequest: LandingStrategy = {
       if (refused) return { strategy: 'pull-request', ok: false, branch: ctx.branch, reason: refused }
       const fork = await forkHead(ctx)
       const remote = fork?.remote ?? 'origin'
+      setLandingProgress(ctx.task.id, { phase: 'pushing', startedAt: Date.now() })
       if (!driver.capabilities.autoSnapshot) {
         try {
           await git(ctx.workspacePath, ['push', '--set-upstream', remote, ctx.branch])
@@ -2120,7 +2216,7 @@ export const trunkLanding: LandingStrategy = {
       const commit = await resolveBranchTip(ctx.project.root, target)
       const checks =
         policyFor(ctx.project).checkStages.length > 0
-          ? await runChecks(ctx.project, ctx.project.root)
+          ? await runChecks(ctx.project, ctx.project.root, ctx.task)
           : { ok: true, output: '', passed: 0 }
       if (!checks.ok) {
         return {
@@ -2133,6 +2229,7 @@ export const trunkLanding: LandingStrategy = {
         }
       }
       if (pushes) {
+        setLandingProgress(ctx.task.id, { phase: 'pushing', startedAt: Date.now() })
         try {
           if (driver.capabilities.autoSnapshot) {
             await driver.pushToTarget(ctx.project.root, 'origin', target, target)
@@ -2216,7 +2313,7 @@ async function runPostLandingIfMerged(
   if (landingTargetFor(ctx.task, ctx.project) !== policyFor(ctx.project).landingTarget) return null
   const commands = policyFor(ctx.project).postLanding
   if (commands.length === 0) return null
-  const run = await runPostLanding(ctx.project, ctx.project.root)
+  const run = await runPostLanding(ctx.project, ctx.project.root, ctx.task)
   if (run.ok) {
     log.info(`${ctx.project.name}: ${run.passed} post-landing command(s) passed`)
     return {

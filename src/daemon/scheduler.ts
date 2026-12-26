@@ -3334,7 +3334,9 @@ async function runWatchdogs(): Promise<void> {
       compactionLandedAt: lastCompactionLandedAt(session.id),
       lastActivityAt: lastRequestEvidenceAt(session.id)
     })
-    if (!compacting && Date.now() - lastTurn > STALL_AFTER_MS) {
+    // Also stand down while completing/landing: an agent waiting inside `warmstart-agent task_complete`
+    // for `checksInFlight` (t1662) has no active turn and burns no CPU until its turn in the check queue.
+    if (!compacting && !completing.has(session.id) && !isTaskLanding(task.id) && Date.now() - lastTurn > STALL_AFTER_MS) {
       await judgeStall(task, session, lastTurn)
     }
   }

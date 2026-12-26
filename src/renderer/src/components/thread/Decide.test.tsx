@@ -205,4 +205,29 @@ describe('settle strip disables actions while task.landing is true (t1453)', () 
     )
     expect(buttonTag(resolveMarkup, 'Resolve &amp; retry')).toContain('disabled=""')
   })
+
+  it('includes live landingProgress detail in the disabled Land tooltip', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={settleTask({
+          landing: true,
+          landingProgress: {
+            phase: 'queued_checks',
+            startedAt: Date.now() - 120_000,
+            queuedBehind: 2,
+            activeProject: 'koland',
+            activeTaskSeq: 1597,
+            activeCommand: 'cargo test --locked --workspace'
+          }
+        })}
+        blocking={0}
+        work={workState(true, true)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    const landMain = buttonTag(markup, 'aria-label="Land this conversation"')
+    expect(landMain).toContain('Landing is already in progress.')
+    expect(landMain).toContain('Queued for checks behind 2 other landings (koland t1597: cargo test --locked --workspace)')
+  })
 })

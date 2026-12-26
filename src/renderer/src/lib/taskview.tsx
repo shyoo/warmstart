@@ -1,6 +1,7 @@
 import {
   HOLD_GLANCE_CHARS,
   clipAtWord,
+  formatLandingProgress,
   taskTypeLabel,
   isTrunkBlockedReason,
   resolveModelChoice,
@@ -138,8 +139,10 @@ export function statusToneFor(task: Pick<Task, 'status' | 'gradingWorkerId' | 'l
 
 /** The hover text beside `statusLabel`. */
 export function statusHintFor(
-  task: Pick<Task, 'status' | 'gradingWorkerId' | 'landing' | 'idleSince'>
+  task: Pick<Task, 'status' | 'gradingWorkerId' | 'landing' | 'landingProgress' | 'idleSince'>,
+  now?: number
 ): string | undefined {
+  if (task.landing && task.landingProgress) return formatLandingProgress(task.landingProgress, now)
   if (turnEnded(task)) return TURN_ENDED_HINT
   const attention = statusAttention(task)
   return attention ? ATTENTION_HINT[attention] : undefined

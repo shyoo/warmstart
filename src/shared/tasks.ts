@@ -1238,6 +1238,85 @@ export interface CancelRecord {
   restingState: RestingState
 }
 
+export type LandingPhase =
+  | 'preparing'
+  | 'rebasing'
+  | 'queued_checks'
+  | 'running_checks'
+  | 'merging'
+  | 'pushing'
+  | 'post_landing'
+
+export interface LandingProgress {
+  phase: LandingPhase
+  startedAt: number
+  command?: string
+  step?: number
+  totalSteps?: number
+  queuedBehind?: number
+  activeProject?: string
+  activeTaskSeq?: number
+  activeCommand?: string
+}
+
+function clipLandingCommand(command: string, max = 64): string {
+  const flat = command.replace(/\s+/g, ' ').trim()
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`
+}
+
+function formatLandingElapsed(startedAt: number, now?: number): string {
+  if (now === undefined || !Number.isFinite(startedAt)) return ''
+  const secs = Math.floor((now - startedAt) / 1000)
+  if (secs < 1) return ''
+  if (secs < 60) return ` · ${secs}s`
+  const mins = Math.floor(secs / 60)
+  if (mins < 60) return ` · ${mins}m`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0 ? ` · ${hours}h ${remMins}m` : ` · ${hours}h`
+}
+
+export function formatLandingProgress(progress: LandingProgress | undefined, now?: number): string {
+  if (!progress || progress.phase === 'preparing') {
+    return 'Landing — rebasing, verifying and merging…'
+  }
+  const elapsed = formatLandingElapsed(progress.startedAt, now)
+  const stepLabel =
+    progress.step !== undefined && progress.totalSteps !== undefined
+      ? ` ${progress.step}/${progress.totalSteps}`
+      : ''
+  switch (progress.phase) {
+    case 'queued_checks': {
+      const n = progress.queuedBehind ?? 1
+      let holder = ''
+      if (progress.activeProject) {
+        const who =
+          progress.activeTaskSeq !== undefined
+            ? `${progress.activeProject} t${progress.activeTaskSeq}`
+            : progress.activeProject
+        holder = progress.activeCommand
+          ? ` (${who}: ${clipLandingCommand(progress.activeCommand)})`
+          : ` (${who})`
+      }
+      return `Queued for checks behind ${n} other landing${n === 1 ? '' : 's'}${holder}${elapsed}`
+    }
+    case 'running_checks': {
+      const what = progress.command ? `: ${clipLandingCommand(progress.command)}` : '…'
+      return `Running check${stepLabel}${what}${elapsed}`
+    }
+    case 'post_landing': {
+      const what = progress.command ? `: ${clipLandingCommand(progress.command)}` : '…'
+      return `Running post-landing${stepLabel}${what}${elapsed}`
+    }
+    case 'rebasing':
+      return `Rebasing branch…${elapsed}`
+    case 'merging':
+      return `Merging into target…${elapsed}`
+    case 'pushing':
+      return `Pushing…${elapsed}`
+  }
+}
+
 export interface Task {
   id: string
   /** Short human-facing number, stable and far easier to say out loud than a uuid. */
@@ -1263,6 +1342,8 @@ export interface Task {
   status: TaskStatus
   /** True only while this task is rebasing, verifying or merging its branch. */
   landing?: boolean
+  /** Live in-memory landing phase and queue/check detail while `landing` is true. */
+  landingProgress?: LandingProgress
   /**
    * When this running task's turn ended with nothing terminal said, while the daemon waits to see
    * whether anything resumes before handing it to a person. In memory (`daemon/idlestate.ts`): the
