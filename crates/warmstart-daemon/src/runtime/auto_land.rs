@@ -1,1 +1,1618 @@
 //! Automatic post-turn landing pipeline, check-stage runner, tree-SHA cache, and queued retries.
+//!
+//! Mirrors `src/daemon/landing.ts` and `src/daemon/finish.ts`.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use uuid::Uuid;
+use warmstart_db::Project;
+use warmstart_os::{hide_window, path_key, same_path, spawn_env};
+use warmstart_protocol::TaskStatus;
+use warmstart_vcs::{
+    commits_only_on, git, landed_ref, origin_refusal, push_to_target, GitBackend, RepoTrust,
+    VcsBackend,
+};
+use warmstart_workflow::landing::LandingStrategy;
+use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
+
+use crate::rpc::tasks::task_to_json;
+use crate::rpc::RpcState;
+use crate::runtime::RuntimeTracker;
+
+/// Maximum number of clean-tree passing entries retained in [`CheckPassCache`].
+pub const MAX_CHECK_CACHE_ENTRIES: usize = 64;
+
+/// Time-to-live for [`CheckPassCache`] entries (30 minutes).
+pub const CHECK_CACHE_TTL_MS: i64 = 1_800_000;
+
+/// Tail buffer retained per stdout/stderr pipe when executing check commands.
+const MAX_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+
+/// Poll interval while waiting for a check command child process to finish or time out.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CheckCacheKey {
+    project_id: String,
+    tree_sha: String,
+    stages: Vec<Vec<String>>,
+    sorted_env_pairs: Vec<(String, String)>,
+}
+
+struct CacheEntry {
+    passed: usize,
+    cached_at: i64,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: VecDeque<(CheckCacheKey, CacheEntry)>,
+}
+
+/// Bounded LRU+TTL cache of passing check-stage results keyed on clean git trees.
+#[derive(Clone, Default)]
+pub struct CheckPassCache {
+    inner: Arc<Mutex<CacheInner>>,
+}
+
+impl CheckPassCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, key: &CheckCacheKey, now: i64) -> Option<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pos = inner.entries.iter().position(|(k, _)| k == key)?;
+        let (k, entry) = inner.entries.remove(pos)?;
+        if now.saturating_sub(entry.cached_at) > CHECK_CACHE_TTL_MS {
+            return None;
+        }
+        let passed = entry.passed;
+        inner.entries.push_back((k, entry));
+        Some(passed)
+    }
+
+    fn put(&self, key: CheckCacheKey, passed: usize, now: i64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = inner.entries.iter().position(|(k, _)| k == &key) {
+            inner.entries.remove(pos);
+        }
+        while inner.entries.len() >= MAX_CHECK_CACHE_ENTRIES {
+            inner.entries.pop_front();
+        }
+        inner
+            .entries
+            .push_back((key, CacheEntry { passed, cached_at: now }));
+    }
+}
+
+/// Outcome of running a project's configured check stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckStageResult {
+    pub passed: usize,
+    pub failed: Option<String>,
+    pub cache_hit: bool,
+    pub elapsed_ms: i64,
+}
+
+/// Outcome of attempting to automatically land a completed task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoLandResult {
+    Landed {
+        task_id: String,
+        target: String,
+        base_sha: String,
+        head_sha: String,
+        commits_recorded: usize,
+        verified: bool,
+        cache_hit: bool,
+    },
+    Queued {
+        task_id: String,
+        reason: String,
+    },
+    Held {
+        task_id: String,
+        reason: String,
+    },
+    LeftOnBranch {
+        task_id: String,
+        branch: String,
+    },
+}
+
+/// RAII guard clearing the landing mark and releasing an acquired trunk lease on every exit path.
+struct LandingGuard<'a> {
+    tracker: &'a RuntimeTracker,
+    project_id: &'a str,
+    task_id: &'a str,
+    holds_trunk: bool,
+}
+
+impl<'a> LandingGuard<'a> {
+    fn enter(
+        tracker: &'a RuntimeTracker,
+        project_id: &'a str,
+        task_id: &'a str,
+        holds_trunk: bool,
+    ) -> Self {
+        tracker.mark_landing(task_id);
+        Self {
+            tracker,
+            project_id,
+            task_id,
+            holds_trunk,
+        }
+    }
+}
+
+impl Drop for LandingGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker.clear_landing(self.task_id);
+        if self.holds_trunk {
+            self.tracker.release_trunk(self.project_id, self.task_id);
+        }
+    }
+}
+
+/// RAII guard removing a temporary landing worktree created inside `std::env::temp_dir()`.
+struct TempWorktreeGuard {
+    root: PathBuf,
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempWorktreeGuard {
+    fn create(root: &Path, branch: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("warmstart-land-{}", Uuid::new_v4().simple()));
+        let path_str = path.to_string_lossy().into_owned();
+        git(root, &["worktree", "add", "--", &path_str, branch])
+            .map_err(|e| format!("could not create landing worktree for '{branch}': {e}"))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            path,
+            active: true,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let path_str = self.path.to_string_lossy().into_owned();
+        let _ = git(&self.root, &["worktree", "remove", "--force", &path_str]);
+        if self.path.exists() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+        let _ = git(&self.root, &["worktree", "prune"]);
+    }
+}
+
+impl Drop for TempWorktreeGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn normalize_stages(stages: &[Vec<String>]) -> Vec<Vec<String>> {
+    stages
+        .iter()
+        .map(|stage| {
+            stage
+                .iter()
+                .map(|cmd| cmd.trim())
+                .filter(|cmd| !cmd.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|stage| !stage.is_empty())
+        .collect()
+}
+
+fn clean_tree_cache_key(
+    project_id: &str,
+    cwd: &Path,
+    stages: &[Vec<String>],
+    sorted_env_pairs: &[(String, String)],
+) -> Option<CheckCacheKey> {
+    // Do NOT trim stdout: leading whitespace in `git status --porcelain` is data.
+    let status = git(cwd, &["status", "--porcelain"]).ok()?;
+    if !status.is_empty() {
+        return None;
+    }
+    let tree_bytes = git(cwd, &["rev-parse", "HEAD^{tree}"]).ok()?;
+    let tree_sha = String::from_utf8(tree_bytes).ok()?.trim().to_string();
+    if tree_sha.is_empty() {
+        return None;
+    }
+    Some(CheckCacheKey {
+        project_id: project_id.to_string(),
+        tree_sha,
+        stages: stages.to_vec(),
+        sorted_env_pairs: sorted_env_pairs.to_vec(),
+    })
+}
+
+fn build_check_env(sorted_env_pairs: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut env = spawn_env();
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+    env.insert("FORCE_COLOR".to_string(), "0".to_string());
+    for (k, v) in sorted_env_pairs {
+        if cfg!(windows) && k.eq_ignore_ascii_case("PATH") {
+            let key = path_key(&env);
+            env.insert(key, v.clone());
+        } else {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env
+}
+
+fn drain_pipe_tail<R: Read>(mut reader: R) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_OUTPUT_TAIL_BYTES {
+                    let drop_bytes = buf.len() - MAX_OUTPUT_TAIL_BYTES;
+                    buf.drain(..drop_bytes);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Kill only the spawned child process tree by PID (never by image name).
+#[cfg(windows)]
+fn kill_child_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let _ = cmd.status();
+}
+
+/// Kill only the spawned child process group by PID (never by image name).
+#[cfg(not(windows))]
+fn kill_child_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn build_shell_command(command: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.arg("/d")
+            .arg("/s")
+            .arg("/c")
+            .raw_arg(format!("\"{command}\""));
+        hide_window(&mut c);
+        c
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.args(["-c", command]).process_group(0);
+        c
+    };
+
+    cmd.current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn run_shell_command_with_timeout(
+    command: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let mut cmd = build_shell_command(command, cwd, env);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn check command '{command}': {e}"))?;
+    let pid = child.id();
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| thread::spawn(move || drain_pipe_tail(s)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| thread::spawn(move || drain_pipe_tail(s)));
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if timeout_ms > 0 && start.elapsed() >= Duration::from_millis(timeout_ms) {
+                    kill_child_tree(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("command timed out after {timeout_ms}ms: {command}"));
+                }
+                thread::sleep(CHILD_POLL_INTERVAL);
+            }
+            Err(e) => {
+                break Err(format!("failed waiting on check command '{command}': {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let exit = status?;
+    if exit.success() {
+        return Ok(());
+    }
+
+    let combined = format!("{}{}", stdout, stderr);
+    let tail = combined.trim();
+    let code_label = exit
+        .code()
+        .map(|c| format!("exit {c}"))
+        .unwrap_or_else(|| "terminated by signal".to_string());
+    if tail.is_empty() {
+        Err(format!("check failed ({code_label}): {command}"))
+    } else {
+        let truncated = truncate_tail(tail, 2000);
+        Err(format!(
+            "check failed ({code_label}): {command}\n{truncated}"
+        ))
+    }
+}
+
+fn truncate_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) && start < text.len() {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Run check stages sequentially with concurrent commands inside each stage, backed by
+/// [`CheckPassCache`] on clean git trees.
+pub fn run_check_stages(
+    project_id: &str,
+    cwd: &Path,
+    stages: &[Vec<String>],
+    timeout_ms: u64,
+    cache: &CheckPassCache,
+    now: i64,
+) -> CheckStageResult {
+    run_check_stages_with_env(project_id, cwd, stages, &[], timeout_ms, cache, now)
+}
+
+fn run_check_stages_with_env(
+    project_id: &str,
+    cwd: &Path,
+    stages: &[Vec<String>],
+    sorted_env_pairs: &[(String, String)],
+    timeout_ms: u64,
+    cache: &CheckPassCache,
+    now: i64,
+) -> CheckStageResult {
+    let normalized = normalize_stages(stages);
+    if normalized.is_empty() {
+        return CheckStageResult {
+            passed: 0,
+            failed: None,
+            cache_hit: false,
+            elapsed_ms: 0,
+        };
+    }
+
+    let initial_key = clean_tree_cache_key(project_id, cwd, &normalized, sorted_env_pairs);
+    if let Some(ref key) = initial_key {
+        if let Some(passed) = cache.get(key, now) {
+            return CheckStageResult {
+                passed,
+                failed: None,
+                cache_hit: true,
+                elapsed_ms: 0,
+            };
+        }
+    }
+
+    let started = Instant::now();
+    let env = build_check_env(sorted_env_pairs);
+    let mut passed = 0usize;
+
+    for stage in &normalized {
+        let outcomes: Vec<Result<(), String>> = thread::scope(|scope| {
+            let handles: Vec<_> = stage
+                .iter()
+                .map(|command| {
+                    let env_ref = &env;
+                    let cmd_ref = command.as_str();
+                    scope.spawn(move || {
+                        run_shell_command_with_timeout(cmd_ref, cwd, env_ref, timeout_ms)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("check command thread panicked".to_string()))
+                })
+                .collect()
+        });
+
+        let mut first_failure: Option<String> = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(()) => passed += 1,
+                Err(msg) => {
+                    if first_failure.is_none() {
+                        first_failure = Some(msg);
+                    }
+                }
+            }
+        }
+        if let Some(reason) = first_failure {
+            return CheckStageResult {
+                passed,
+                failed: Some(reason),
+                cache_hit: false,
+                elapsed_ms: started.elapsed().as_millis() as i64,
+            };
+        }
+    }
+
+    // Re-verify the tree remained clean before caching so dirty side effects are never cached.
+    if let Some(key) = initial_key {
+        if clean_tree_cache_key(project_id, cwd, &normalized, sorted_env_pairs).as_ref()
+            == Some(&key)
+        {
+            cache.put(key, passed, now);
+        }
+    }
+
+    CheckStageResult {
+        passed,
+        failed: None,
+        cache_hit: false,
+        elapsed_ms: started.elapsed().as_millis() as i64,
+    }
+}
+
+fn read_project_check_stages(project_cfg: &Value) -> Vec<Vec<String>> {
+    if let Some(groups) = project_cfg.get("checkGroups").and_then(Value::as_array) {
+        let stages: Vec<Vec<String>> = groups
+            .iter()
+            .filter_map(Value::as_array)
+            .map(|group| {
+                group
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|stage| !stage.is_empty())
+            .collect();
+        if !stages.is_empty() {
+            return stages;
+        }
+    }
+
+    match project_cfg.get("check") {
+        Some(Value::Array(arr)) => {
+            let cmds: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if cmds.is_empty() {
+                Vec::new()
+            } else {
+                vec![cmds]
+            }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![vec![trimmed.to_string()]]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn read_sorted_env_pairs(project_cfg: &Value) -> Vec<(String, String)> {
+    let Some(obj) = project_cfg.get("env").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, String)> = obj
+        .iter()
+        .filter_map(|(k, v)| match v {
+            Value::String(s) => Some((k.clone(), s.clone())),
+            Value::Number(n) => Some((k.clone(), n.to_string())),
+            _ => None,
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs
+}
+
+fn configured_trust(project_cfg: &Value) -> RepoTrust {
+    let perm = project_cfg
+        .get("landing")
+        .and_then(|l| l.get("upstreamPermission").or_else(|| l.get("originPermission")))
+        .and_then(Value::as_str);
+    if perm.is_some() {
+        return RepoTrust::from_viewer_permission(perm);
+    }
+    match project_cfg
+        .get("landing")
+        .and_then(|l| l.get("repoTrust"))
+        .and_then(Value::as_str)
+    {
+        Some("own") => RepoTrust::Own,
+        Some("external") => RepoTrust::External,
+        _ => RepoTrust::Unknown,
+    }
+}
+
+fn resolve_strategy(state: &RpcState, task_policy: &str, project_cfg: &Value) -> LandingStrategy {
+    let fleet_policy = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare("select value from settings where key = 'finishPolicy'")?;
+            let mut rows = stmt.query(())?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()
+        .and_then(|raw| {
+            serde_json::from_str::<String>(&raw)
+                .ok()
+                .or(Some(raw.trim().to_string()))
+        });
+
+    let project_policy = project_cfg
+        .get("landing")
+        .and_then(|l| l.get("finish").or_else(|| l.get("strategy")))
+        .and_then(Value::as_str)
+        .or_else(|| project_cfg.get("finish").and_then(Value::as_str));
+
+    let chosen = Some(task_policy)
+        .filter(|p| !p.trim().is_empty() && *p != "inherit")
+        .or_else(|| project_policy.filter(|p| !p.trim().is_empty() && *p != "inherit"))
+        .or_else(|| {
+            fleet_policy
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && *p != "inherit")
+        })
+        .unwrap_or("commit-and-merge");
+
+    match chosen {
+        "leave-branch" | "await-human" | "commit-only" | "report-only" | "custom" => {
+            LandingStrategy::LeaveBranch
+        }
+        "commit-and-verify" | "verify-only" => LandingStrategy::CommitAndVerify,
+        "commit-and-merge" | "merge-local" | "merge-branch" => LandingStrategy::MergeLocal,
+        "commit-and-push" | "auto-land" => LandingStrategy::CommitAndPush,
+        "pull-request" => LandingStrategy::PullRequest,
+        _ => LandingStrategy::MergeLocal,
+    }
+}
+
+fn resolve_target(task_target: Option<&str>, project_cfg: &Value) -> String {
+    task_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            project_cfg
+                .get("landing")
+                .and_then(|l| l.get("target"))
+                .and_then(Value::as_str)
+                .or_else(|| project_cfg.get("landingTarget").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("main")
+        .to_string()
+}
+
+fn broadcast_task(state: &RpcState, task_id: &str) {
+    if let Ok(Some(updated)) = state.db.get_task(task_id) {
+        let out = task_to_json(state, &updated);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    }
+}
+
+fn hold_task(
+    state: &RpcState,
+    task_id: &str,
+    reason: &str,
+    event: &str,
+    now: i64,
+) -> Result<AutoLandResult, String> {
+    set_status(
+        &state.db,
+        task_id,
+        TaskStatus::AwaitingHuman,
+        StatusExtra {
+            assignee: Some(Some("human".to_string())),
+            hold_reason: Some(Some(reason.to_string())),
+            ..Default::default()
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    append_task_message(
+        &state.db,
+        task_id,
+        "system",
+        reason,
+        None,
+        Some(event),
+        None,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    broadcast_task(state, task_id);
+    Ok(AutoLandResult::Held {
+        task_id: task_id.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+fn queue_task(
+    state: &RpcState,
+    task_id: &str,
+    previous_status: &str,
+    reason: &str,
+    now: i64,
+) -> Result<AutoLandResult, String> {
+    set_status(
+        &state.db,
+        task_id,
+        TaskStatus::LandingQueued,
+        StatusExtra {
+            assignee: Some(None),
+            hold_reason: Some(Some(reason.to_string())),
+            ..Default::default()
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    if previous_status != "landing_queued" {
+        append_task_message(
+            &state.db,
+            task_id,
+            "system",
+            reason,
+            None,
+            Some("landing_queued"),
+            None,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    broadcast_task(state, task_id);
+    Ok(AutoLandResult::Queued {
+        task_id: task_id.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+fn try_git_trimmed(cwd: &Path, args: &[&str]) -> Option<String> {
+    git(cwd, args)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_sha40(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+enum WorktreeLocation {
+    /// Non-root worktree (e.g. a pool slot) already has `branch` checked out.
+    PoolWorktree(PathBuf),
+    /// The project trunk root itself has `branch` checked out.
+    Root,
+    /// Temporary worktree created solely for rebase + checks.
+    Temp(TempWorktreeGuard),
+}
+
+impl WorktreeLocation {
+    fn path<'a>(&'a self, root: &'a Path) -> &'a Path {
+        match self {
+            Self::PoolWorktree(p) => p.as_path(),
+            Self::Root => root,
+            Self::Temp(g) => g.path(),
+        }
+    }
+
+    fn release_for_trunk_merge(self, root: &Path, target: &str) -> Result<(), String> {
+        match self {
+            Self::PoolWorktree(p) => {
+                git(&p, &["switch", "--detach", "HEAD"])
+                    .map_err(|e| format!("could not detach pool worktree before merge: {e}"))?;
+                Ok(())
+            }
+            Self::Root => {
+                git(root, &["switch", target])
+                    .map_err(|e| format!("could not switch trunk checkout to '{target}': {e}"))?;
+                Ok(())
+            }
+            Self::Temp(mut guard) => {
+                guard.cleanup();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn prepare_worktree(
+    root: &Path,
+    branch: &str,
+    target: &str,
+    requires_trunk: bool,
+) -> Result<WorktreeLocation, String> {
+    let backend = GitBackend;
+    let workspaces = backend.list_workspaces(root).unwrap_or_default();
+
+    for ws in &workspaces {
+        if ws.branch.as_deref() == Some(branch) {
+            let is_root = same_path(&ws.path, root);
+            let status = git(&ws.path, &["status", "--porcelain"])
+                .map_err(|e| format!("could not inspect workspace for '{branch}': {e}"))?;
+            if !status.is_empty() {
+                return Err(format!(
+                    "the workspace holding '{branch}' has uncommitted changes"
+                ));
+            }
+            if is_root {
+                return Ok(WorktreeLocation::Root);
+            }
+            if requires_trunk {
+                let root_branch = backend.current_branch(root).ok().flatten();
+                if root_branch.as_deref() != Some(target) {
+                    return Err(format!(
+                        "trunk checkout is on '{}' instead of '{target}'",
+                        root_branch.as_deref().unwrap_or("detached HEAD")
+                    ));
+                }
+                let root_status = git(root, &["status", "--porcelain"])
+                    .map_err(|e| format!("could not inspect trunk checkout: {e}"))?;
+                if !root_status.is_empty() {
+                    return Err(format!(
+                        "trunk checkout has uncommitted changes; clean '{target}' before landing"
+                    ));
+                }
+            }
+            return Ok(WorktreeLocation::PoolWorktree(ws.path.clone()));
+        }
+    }
+
+    if requires_trunk {
+        let root_branch = backend.current_branch(root).ok().flatten();
+        if root_branch.as_deref() != Some(target) {
+            return Err(format!(
+                "trunk checkout is on '{}' instead of '{target}'",
+                root_branch.as_deref().unwrap_or("detached HEAD")
+            ));
+        }
+        let root_status = git(root, &["status", "--porcelain"])
+            .map_err(|e| format!("could not inspect trunk checkout: {e}"))?;
+        if !root_status.is_empty() {
+            return Err(format!(
+                "trunk checkout has uncommitted changes; clean '{target}' before landing"
+            ));
+        }
+    }
+
+    Ok(WorktreeLocation::Temp(TempWorktreeGuard::create(
+        root, branch,
+    )?))
+}
+
+fn collect_branch_commits(
+    root: &Path,
+    base_sha: &str,
+    branch: &str,
+) -> Vec<(String, Option<String>, Option<i64>)> {
+    let range = format!("{base_sha}..{branch}");
+    let Some(list) = try_git_trimmed(root, &["rev-list", "--reverse", &range]) else {
+        return Vec::new();
+    };
+    list.lines()
+        .map(str::trim)
+        .filter(|sha| is_sha40(sha))
+        .map(|sha| {
+            let subject = try_git_trimmed(root, &["log", "-1", "--format=%s", sha]);
+            let authored_at = try_git_trimmed(root, &["log", "-1", "--format=%at", sha])
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|sec| sec * 1000);
+            (sha.to_ascii_lowercase(), subject, authored_at)
+        })
+        .collect()
+}
+
+fn record_landed_commits_and_range(
+    state: &RpcState,
+    task_id: &str,
+    target: &str,
+    base_sha: &str,
+    head_sha: &str,
+    commits: &[(String, Option<String>, Option<i64>)],
+    now: i64,
+) -> Result<usize, String> {
+    state
+        .db
+        .write(|tx| {
+            let mut disowned = HashSet::new();
+            {
+                let mut stmt =
+                    tx.prepare("select lower(sha) from disowned_commits where task_id = ?")?;
+                let mut rows = stmt.query((task_id,))?;
+                while let Some(row) = rows.next()? {
+                    disowned.insert(row.get::<_, String>(0)?);
+                }
+            }
+
+            let mut recorded = 0usize;
+            for (idx, (sha, subject, authored_at)) in commits.iter().enumerate() {
+                if disowned.contains(&sha.to_ascii_lowercase()) {
+                    continue;
+                }
+                let inserted = tx.execute(
+                    "insert or ignore into task_commits
+                        (task_id, sha, subject, authored_at, target, recorded_at, source, position)
+                     values (?, ?, ?, ?, ?, ?, 'landing', ?)",
+                    (
+                        task_id,
+                        sha,
+                        subject,
+                        authored_at,
+                        target,
+                        now,
+                        idx as i64,
+                    ),
+                )?;
+                if inserted > 0 {
+                    recorded += 1;
+                }
+            }
+
+            tx.execute(
+                "update tasks
+                    set landed_base_sha = ?, landed_head_sha = ?, updated_at = ?
+                  where id = ?",
+                (base_sha, head_sha, now, task_id),
+            )?;
+            Ok(recorded)
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn load_project_for_task(state: &RpcState, project_id: Option<&str>) -> Result<Project, String> {
+    let pid = project_id.ok_or_else(|| "task belongs to no project".to_string())?;
+    state
+        .db
+        .get_project(pid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("project '{pid}' not found"))
+}
+
+/// Automatically land a completed task onto its configured target branch.
+pub fn land_completed_task(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task_id: &str,
+    check_timeout_ms: u64,
+    now: i64,
+) -> Result<AutoLandResult, String> {
+    let task = state
+        .db
+        .get_task(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task '{task_id}' not found"))?;
+    let project = load_project_for_task(state, task.project_id.as_deref())?;
+    let project_cfg: Value =
+        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+    let target = resolve_target(task.landing_target.as_deref(), &project_cfg);
+    let strategy = resolve_strategy(state, &task.finish_policy, &project_cfg);
+
+    let Some(branch) = task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return hold_task(
+            state,
+            task_id,
+            "this task has no branch to land",
+            "landing.failed",
+            now,
+        );
+    };
+
+    if strategy == LandingStrategy::LeaveBranch {
+        return Ok(AutoLandResult::LeftOnBranch {
+            task_id: task_id.to_string(),
+            branch,
+        });
+    }
+
+    let requires_trunk = strategy.requires_trunk_lease();
+    if requires_trunk {
+        if let Err(holder) = tracker.try_acquire_trunk(&project.id, task_id) {
+            let reason = format!("waiting for trunk held by {holder}");
+            return queue_task(state, task_id, &task.status, &reason, now);
+        }
+    }
+
+    let _guard = LandingGuard::enter(tracker, &project.id, task_id, requires_trunk);
+    let root = PathBuf::from(&project.root);
+
+    if let Some(action) = strategy.origin_action() {
+        let trust = configured_trust(&project_cfg);
+        if let Some(refusal) =
+            origin_refusal(&root, action, |_| trust, None).map_err(|e| e.to_string())?
+        {
+            return hold_task(state, task_id, &refusal, "origin_refusal", now);
+        }
+    }
+
+    let backend = GitBackend;
+    if !backend
+        .branch_exists(&root, &branch)
+        .map_err(|e| e.to_string())?
+    {
+        return hold_task(
+            state,
+            task_id,
+            &format!("branch '{branch}' does not exist in '{}'", project.name),
+            "landing.failed",
+            now,
+        );
+    }
+
+    let baseline = landed_ref(&backend, &root, &target).map_err(|e| e.to_string())?;
+    let unique =
+        commits_only_on(&backend, &root, &branch, &target, &[]).map_err(|e| e.to_string())?;
+    if unique == 0 {
+        let reason = format!(
+            "empty_commit_guard: branch '{branch}' has no commits ahead of '{baseline}'"
+        );
+        return hold_task(state, task_id, &reason, "empty_commit_guard", now);
+    }
+
+    let worktree = match prepare_worktree(&root, &branch, &target, requires_trunk) {
+        Ok(wt) => wt,
+        Err(reason) => return hold_task(state, task_id, &reason, "landing.failed", now),
+    };
+    let work_dir = worktree.path(&root).to_path_buf();
+
+    if matches!(
+        strategy,
+        LandingStrategy::MergeLocal | LandingStrategy::CommitAndPush | LandingStrategy::PullRequest
+    ) {
+        let already_based = git(&work_dir, &["merge-base", "--is-ancestor", &target, &branch])
+            .is_ok();
+        if !already_based {
+            if let Err(err) = git(&work_dir, &["rebase", &target]) {
+                let _ = git(&work_dir, &["rebase", "--abort"]);
+                let reason = format!(
+                    "rebase conflict landing '{branch}' onto '{target}': {err}"
+                );
+                return hold_task(state, task_id, &reason, "landing.failed", now);
+            }
+        }
+    }
+
+    let stages = read_project_check_stages(&project_cfg);
+    let env_pairs = read_sorted_env_pairs(&project_cfg);
+    let verified = !normalize_stages(&stages).is_empty();
+    let check_res = run_check_stages_with_env(
+        &project.id,
+        &work_dir,
+        &stages,
+        &env_pairs,
+        check_timeout_ms,
+        cache,
+        now,
+    );
+    if let Some(reason) = check_res.failed {
+        return hold_task(state, task_id, &reason, "landing.failed", now);
+    }
+
+    if strategy == LandingStrategy::CommitAndVerify {
+        set_status(
+            &state.db,
+            task_id,
+            TaskStatus::Completed,
+            StatusExtra {
+                hold_reason: Some(None),
+                hold_until: Some(None),
+                ..Default::default()
+            },
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        let headline = if verified {
+            format!("Verified on `{branch}`; nothing landed")
+        } else {
+            format!("Committed on `{branch}`; nothing verified and nothing landed")
+        };
+        let detail = if verified {
+            format!(
+                "{} project check(s) passed on `{branch}`.",
+                check_res.passed
+            )
+        } else {
+            "Nothing was verified — this project declares no check commands.".to_string()
+        };
+        append_task_message(
+            &state.db,
+            task_id,
+            "system",
+            &headline,
+            None,
+            Some("landing.kept"),
+            Some(&detail),
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        broadcast_task(state, task_id);
+        return Ok(AutoLandResult::LeftOnBranch {
+            task_id: task_id.to_string(),
+            branch,
+        });
+    }
+
+    if strategy == LandingStrategy::PullRequest {
+        return hold_task(
+            state,
+            task_id,
+            &format!(
+                "pull-request landing for '{branch}' onto '{target}' requires operator confirmation or gh CLI"
+            ),
+            "landing.failed",
+            now,
+        );
+    }
+
+    let base_ref = format!("{target}^{{commit}}");
+    let branch_ref = format!("refs/heads/{branch}^{{commit}}");
+    let base_sha = try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &base_ref])
+        .ok_or_else(|| format!("target branch '{target}' does not resolve"))?;
+    let branch_tip = try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &branch_ref])
+        .ok_or_else(|| format!("branch '{branch}' does not resolve"))?;
+    let branch_commits = collect_branch_commits(&root, &base_sha, &branch);
+
+    if base_sha == branch_tip || branch_commits.is_empty() {
+        let reason = format!(
+            "empty_commit_guard: branch '{branch}' has no commits ahead of '{target}'"
+        );
+        return hold_task(state, task_id, &reason, "empty_commit_guard", now);
+    }
+
+    worktree.release_for_trunk_merge(&root, &target)?;
+
+    if git(&root, &["merge", "--ff-only", &branch]).is_err() {
+        if let Err(err) = git(&root, &["merge", "--no-edit", &branch]) {
+            let _ = git(&root, &["merge", "--abort"]);
+            let reason = format!("merge conflict landing '{branch}' onto '{target}': {err}");
+            return hold_task(state, task_id, &reason, "landing.failed", now);
+        }
+    }
+
+    let head_sha = try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &base_ref])
+        .ok_or_else(|| format!("target branch '{target}' missing after merge"))?;
+
+    let pushed = if strategy == LandingStrategy::CommitAndPush {
+        let trust = configured_trust(&project_cfg);
+        if let Err(err) = push_to_target(&root, &target, &target, |_| trust, None) {
+            let reason = format!(
+                "merged locally onto '{target}' as {}, but push failed: {err}",
+                &head_sha[..head_sha.len().min(8)]
+            );
+            return hold_task(state, task_id, &reason, "landing.failed", now);
+        }
+        true
+    } else {
+        false
+    };
+
+    let branch_deleted = git(&root, &["branch", "-d", &branch]).is_ok();
+    let commits_recorded = record_landed_commits_and_range(
+        state,
+        task_id,
+        &target,
+        &base_sha,
+        &head_sha,
+        &branch_commits,
+        now,
+    )?;
+
+    set_status(
+        &state.db,
+        task_id,
+        TaskStatus::Completed,
+        StatusExtra {
+            hold_reason: Some(None),
+            hold_until: Some(None),
+            ..Default::default()
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let short = &head_sha[..head_sha.len().min(8)];
+    let headline = if pushed {
+        format!("Landed as `{short}` onto `{target}` and pushed to `origin/{target}`")
+    } else {
+        format!("Landed as `{short}` onto `{target}` — local only, not pushed")
+    };
+    let mut parts = Vec::new();
+    if verified {
+        parts.push(format!(
+            "Verified first: {} project check(s) passed{}.",
+            check_res.passed,
+            if check_res.cache_hit {
+                " (cache hit)"
+            } else {
+                ""
+            }
+        ));
+    } else {
+        parts.push(
+            "Nothing was verified — this project declares no check commands. Add them in Project settings."
+                .to_string(),
+        );
+    }
+    if branch_deleted {
+        parts.push(format!(
+            "`{branch}` held nothing `{target}` does not now have, so it was deleted."
+        ));
+    } else {
+        parts.push(format!("`{branch}` was kept."));
+    }
+    let detail = parts.join(" ");
+
+    append_task_message(
+        &state.db,
+        task_id,
+        "system",
+        &headline,
+        None,
+        Some("landing.landed"),
+        Some(&detail),
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    broadcast_task(state, task_id);
+
+    Ok(AutoLandResult::Landed {
+        task_id: task_id.to_string(),
+        target,
+        base_sha,
+        head_sha,
+        commits_recorded,
+        verified,
+        cache_hit: check_res.cache_hit,
+    })
+}
+
+/// Retry all `landing_queued` tasks whose project trunk lease is currently free.
+///
+/// Returns the number of tasks that transitioned to [`AutoLandResult::Landed`].
+pub fn retry_queued_landings(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    check_timeout_ms: u64,
+    now: i64,
+) -> usize {
+    let queued: Vec<(String, Option<String>)> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, project_id
+                   from tasks
+                  where deleted_at is null and status = 'landing_queued'
+                  order by seq asc",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    let mut landed_count = 0usize;
+    for (task_id, project_id) in queued {
+        if let Some(ref pid) = project_id {
+            if let Some(holder) = tracker.trunk_holder(pid) {
+                if holder != task_id {
+                    continue;
+                }
+            }
+        }
+        if let Ok(AutoLandResult::Landed { .. }) =
+            land_completed_task(state, tracker, cache, &task_id, check_timeout_ms, now)
+        {
+            landed_count += 1;
+        }
+    }
+    landed_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, watch};
+    use warmstart_adapters::AdapterRegistry;
+    use warmstart_cost::CostModelCatalog;
+    use warmstart_db::{Db, NewProject};
+    use warmstart_runner::{AgentTokenStore, SessionRegistry};
+    use warmstart_workflow::lifecycle::{create_task, TaskCreateInput};
+
+    use crate::performance::TimingMetrics;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "warmstart-autoland-unit-{tag}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_state(tmp: &TempDir) -> RpcState {
+        let db = Arc::new(Db::open(tmp.0.join("warmstart.db")).expect("open db"));
+        let cost_models = Arc::new(CostModelCatalog::default());
+        let adapters = Arc::new(AdapterRegistry::builtin());
+        let tokens = Arc::new(AgentTokenStore::new());
+        let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+        let timings = Arc::new(TimingMetrics::default());
+        let (events_tx, _) = broadcast::channel(32);
+        let (shutdown_tx, _) = watch::channel(false);
+        RpcState::new(
+            db,
+            cost_models,
+            adapters,
+            sessions,
+            timings,
+            events_tx,
+            "test".to_string(),
+            1_000,
+            shutdown_tx,
+            tmp.0.clone(),
+        )
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("mkdir repo");
+        git(dir, &["init", "-b", "main"]).expect("git init");
+        git(dir, &["config", "user.name", "Test"]).expect("git user.name");
+        git(dir, &["config", "user.email", "test@example.com"]).expect("git user.email");
+        std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+        git(dir, &["add", "README.md"]).expect("git add");
+        git(dir, &["commit", "-m", "init"]).expect("git commit");
+    }
+
+    #[test]
+    fn check_pass_cache_enforces_lru_and_ttl() {
+        let cache = CheckPassCache::new();
+        let make_key = |n: usize| CheckCacheKey {
+            project_id: "proj".to_string(),
+            tree_sha: format!("tree-{n:03}"),
+            stages: vec![vec!["echo ok".to_string()]],
+            sorted_env_pairs: Vec::new(),
+        };
+
+        for i in 0..MAX_CHECK_CACHE_ENTRIES {
+            cache.put(make_key(i), 1, 1_000);
+        }
+        assert_eq!(cache.len(), MAX_CHECK_CACHE_ENTRIES);
+
+        // Touch entry 0 so entry 1 becomes the least recently used.
+        assert_eq!(cache.get(&make_key(0), 2_000), Some(1));
+
+        // Adding one more entry evicts entry 1 while keeping entry 0.
+        cache.put(make_key(MAX_CHECK_CACHE_ENTRIES), 2, 3_000);
+        assert_eq!(cache.len(), MAX_CHECK_CACHE_ENTRIES);
+        assert_eq!(cache.get(&make_key(1), 3_000), None);
+        assert_eq!(cache.get(&make_key(0), 3_000), Some(1));
+        assert_eq!(cache.get(&make_key(MAX_CHECK_CACHE_ENTRIES), 3_000), Some(2));
+
+        // TTL expires strictly after CHECK_CACHE_TTL_MS.
+        assert_eq!(
+            cache.get(&make_key(0), 1_000 + CHECK_CACHE_TTL_MS),
+            Some(1)
+        );
+        assert_eq!(
+            cache.get(&make_key(0), 1_000 + CHECK_CACHE_TTL_MS + 1),
+            None
+        );
+    }
+
+    #[test]
+    fn run_check_stages_enforces_timeout_and_kills_child() {
+        let tmp = TempDir::new("timeout");
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+        let cache = CheckPassCache::new();
+
+        #[cfg(windows)]
+        let slow_cmd = "ping -n 10 127.0.0.1 >nul".to_string();
+        #[cfg(not(windows))]
+        let slow_cmd = "sleep 10".to_string();
+
+        let started = Instant::now();
+        let res = run_check_stages("p1", &repo, &[vec![slow_cmd]], 250, &cache, 10_000);
+        assert!(res.failed.is_some(), "expected timeout failure, got {res:?}");
+        assert!(
+            res.failed.as_deref().unwrap_or("").contains("timed out"),
+            "unexpected failure message: {:?}",
+            res.failed
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(cache.is_empty(), "timed-out run must not populate cache");
+    }
+
+    #[test]
+    fn leave_branch_strategy_keeps_branch_untouched() {
+        let tmp = TempDir::new("leave");
+        let state = test_state(&tmp);
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+
+        let mut project = state
+            .db
+            .insert_project(&NewProject {
+                id: "p-leave".to_string(),
+                name: "leave-proj".to_string(),
+                root: repo.to_string_lossy().into_owned(),
+                vcs: "git".to_string(),
+                created_at: 1_000,
+            })
+            .expect("insert project");
+        project.config_json = json!({
+            "landing": { "strategy": "leave-branch", "target": "main" }
+        })
+        .to_string();
+        state.db.update_project(&project).expect("update project");
+
+        git(&repo, &["checkout", "-b", "warmstart/t1-leave"]).expect("checkout branch");
+        std::fs::write(repo.join("note.txt"), "keep me\n").expect("write note");
+        git(&repo, &["add", "note.txt"]).expect("add note");
+        git(&repo, &["commit", "-m", "work on branch"]).expect("commit note");
+        git(&repo, &["checkout", "main"]).expect("back to main");
+
+        let main_before = try_git_trimmed(&repo, &["rev-parse", "main"]).expect("main sha");
+
+        let task = create_task(
+            &state.db,
+            TaskCreateInput {
+                title: "leave branch task".to_string(),
+                project_id: Some(project.id.clone()),
+                branch: Some("warmstart/t1-leave".to_string()),
+                finish_policy: "inherit".to_string(),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .expect("create task");
+
+        let tracker = RuntimeTracker::new();
+        let cache = CheckPassCache::new();
+        let res = land_completed_task(&state, &tracker, &cache, &task.id, 5_000, 2_000)
+            .expect("land_completed_task");
+        assert_eq!(
+            res,
+            AutoLandResult::LeftOnBranch {
+                task_id: task.id.clone(),
+                branch: "warmstart/t1-leave".to_string(),
+            }
+        );
+
+        let main_after = try_git_trimmed(&repo, &["rev-parse", "main"]).expect("main sha after");
+        assert_eq!(main_before, main_after);
+        assert!(GitBackend
+            .branch_exists(&repo, "warmstart/t1-leave")
+            .expect("branch exists"));
+        assert!(!tracker.is_task_landing(&task.id));
+        assert_eq!(tracker.trunk_holder(&project.id), None);
+    }
+
+    #[test]
+    fn disowned_commits_are_skipped_when_recording_task_commits() {
+        let tmp = TempDir::new("disowned");
+        let state = test_state(&tmp);
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+
+        let project = state
+            .db
+            .insert_project(&NewProject {
+                id: "p-dis".to_string(),
+                name: "dis-proj".to_string(),
+                root: repo.to_string_lossy().into_owned(),
+                vcs: "git".to_string(),
+                created_at: 1_000,
+            })
+            .expect("insert project");
+
+        git(&repo, &["checkout", "-b", "warmstart/t1-dis"]).expect("checkout branch");
+        std::fs::write(repo.join("a.txt"), "a\n").expect("write a");
+        git(&repo, &["add", "a.txt"]).expect("add a");
+        git(&repo, &["commit", "-m", "commit a"]).expect("commit a");
+        let sha_a = try_git_trimmed(&repo, &["rev-parse", "HEAD"])
+            .expect("sha a")
+            .to_ascii_lowercase();
+
+        std::fs::write(repo.join("b.txt"), "b\n").expect("write b");
+        git(&repo, &["add", "b.txt"]).expect("add b");
+        git(&repo, &["commit", "-m", "commit b"]).expect("commit b");
+        let sha_b = try_git_trimmed(&repo, &["rev-parse", "HEAD"])
+            .expect("sha b")
+            .to_ascii_lowercase();
+        git(&repo, &["checkout", "main"]).expect("back to main");
+
+        let task = create_task(
+            &state.db,
+            TaskCreateInput {
+                title: "disowned task".to_string(),
+                project_id: Some(project.id.clone()),
+                branch: Some("warmstart/t1-dis".to_string()),
+                finish_policy: "commit-and-merge".to_string(),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .expect("create task");
+
+        state
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "insert into disowned_commits (task_id, sha, reason, disowned_at)
+                     values (?, ?, 'unrelated', ?)",
+                    (&task.id, &sha_a, 1_500i64),
+                )?;
+                Ok(())
+            })
+            .expect("insert disowned commit");
+
+        let tracker = RuntimeTracker::new();
+        let cache = CheckPassCache::new();
+        let res = land_completed_task(&state, &tracker, &cache, &task.id, 5_000, 2_000)
+            .expect("land task");
+        match res {
+            AutoLandResult::Landed {
+                commits_recorded, ..
+            } => assert_eq!(commits_recorded, 1),
+            other => panic!("expected Landed, got {other:?}"),
+        }
+
+        let recorded: Vec<String> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select lower(sha) from task_commits where task_id = ? order by position asc",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(r.get::<_, String>(0)?);
+                }
+                Ok(out)
+            })
+            .expect("read task_commits");
+        assert_eq!(recorded, vec![sha_b]);
+        assert!(!recorded.contains(&sha_a));
+    }
+}

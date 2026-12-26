@@ -1,0 +1,651 @@
+//! Wave 8 integration tests for `warmstart_daemon::runtime::auto_land`.
+//!
+//! Uses real temporary git repositories and zero vendor CLIs.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
+use warmstart_adapters::AdapterRegistry;
+use warmstart_cost::CostModelCatalog;
+use warmstart_daemon::performance::TimingMetrics;
+use warmstart_daemon::runtime::auto_land::{
+    land_completed_task, retry_queued_landings, run_check_stages, AutoLandResult, CheckPassCache,
+};
+use warmstart_daemon::runtime::RuntimeTracker;
+use warmstart_daemon::RpcState;
+use warmstart_db::{Db, NewProject};
+use warmstart_protocol::TaskStatus;
+use warmstart_runner::{AgentTokenStore, SessionRegistry};
+use warmstart_vcs::{git, GitBackend, VcsBackend};
+use warmstart_workflow::lifecycle::{
+    add_dependency, create_task, DependencyRequirement, TaskCreateInput,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-w8-autoland-{tag}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestEnv {
+    tmp: TempDir,
+    state: RpcState,
+    events_rx: broadcast::Receiver<String>,
+}
+
+impl TestEnv {
+    fn new(tag: &str) -> Self {
+        let tmp = TempDir::new(tag);
+        let db = Arc::new(Db::open(tmp.0.join("warmstart.db")).expect("open db"));
+        let cost_models = Arc::new(CostModelCatalog::default());
+        let adapters = Arc::new(AdapterRegistry::builtin());
+        let tokens = Arc::new(AgentTokenStore::new());
+        let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+        let timings = Arc::new(TimingMetrics::default());
+        let (events_tx, events_rx) = broadcast::channel(64);
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = RpcState::new(
+            db,
+            cost_models,
+            adapters,
+            sessions,
+            timings,
+            events_tx,
+            "0.3.18-w8".to_string(),
+            1_000,
+            shutdown_tx,
+            tmp.0.clone(),
+        );
+        Self {
+            tmp,
+            state,
+            events_rx,
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(raw) = self.events_rx.try_recv() {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn insert_git_project(&self, id: &str, name: &str, repo: &Path, config: Value) -> String {
+        let mut project = self
+            .state
+            .db
+            .insert_project(&NewProject {
+                id: id.to_string(),
+                name: name.to_string(),
+                root: repo.to_string_lossy().into_owned(),
+                vcs: "git".to_string(),
+                created_at: 1_000,
+            })
+            .expect("insert project");
+        project.config_json = config.to_string();
+        self.state.db.update_project(&project).expect("update project");
+        project.id
+    }
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> String {
+    let bytes = git(dir, args).unwrap_or_else(|e| panic!("git {:?} failed: {e}", args));
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir repo");
+    git_text(dir, &["init", "-b", "main"]);
+    git_text(dir, &["config", "user.name", "Test"]);
+    git_text(dir, &["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("README.md"), "base\n").expect("write readme");
+    git_text(dir, &["add", "README.md"]);
+    git_text(dir, &["commit", "-m", "initial commit"]);
+}
+
+fn commit_file(dir: &Path, name: &str, content: &str, msg: &str) -> String {
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    std::fs::write(&path, content).expect("write file");
+    git_text(dir, &["add", name]);
+    git_text(dir, &["commit", "-m", msg]);
+    git_text(dir, &["rev-parse", "HEAD"]).to_ascii_lowercase()
+}
+
+fn task_messages(env: &TestEnv, task_id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    env.state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select text, event, detail from task_messages where task_id = ? order by id asc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ));
+            }
+            Ok(out)
+        })
+        .expect("read task_messages")
+}
+
+fn recorded_commit_shas(env: &TestEnv, task_id: &str) -> Vec<String> {
+    env.state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select lower(sha) from task_commits where task_id = ? order by position asc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .expect("read task_commits")
+}
+
+#[cfg(windows)]
+fn ok_command(marker: &Path) -> String {
+    format!("echo ok>>\"{}\"", marker.display())
+}
+
+#[cfg(not(windows))]
+fn ok_command(marker: &Path) -> String {
+    format!("echo ok >> '{}'", marker.display())
+}
+
+#[cfg(windows)]
+fn fail_command() -> String {
+    "echo boom 1>&2 && exit /b 1".to_string()
+}
+
+#[cfg(not(windows))]
+fn fail_command() -> String {
+    "echo boom >&2 && exit 1".to_string()
+}
+
+#[test]
+fn rebase_checks_merge_records_commits_deletes_branch_and_admits_dependent() {
+    let mut env = TestEnv::new("full-land");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    // Cut feature branch, then advance main so landing must rebase.
+    git_text(&repo, &["checkout", "-b", "warmstart/t1-feature"]);
+    commit_file(&repo, "feature_a.txt", "alpha\n", "add feature a");
+    commit_file(&repo, "feature_b.txt", "beta\n", "add feature b");
+    git_text(&repo, &["checkout", "main"]);
+    let advanced_main = commit_file(&repo, "main_advance.txt", "moved\n", "advance main");
+
+    let marker1a = env.tmp.0.join("stage1a.log");
+    let marker1b = env.tmp.0.join("stage1b.log");
+    let marker2 = env.tmp.0.join("stage2.log");
+    let project_id = env.insert_git_project(
+        "proj-1",
+        "demo",
+        &repo,
+        json!({
+            "landing": { "strategy": "merge-local", "target": "main" },
+            "checkGroups": [
+                [ok_command(&marker1a), ok_command(&marker1b)],
+                [ok_command(&marker2)]
+            ]
+        }),
+    );
+
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "land feature branch".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t1-feature".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let dep = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "dependent task".to_string(),
+            project_id: Some(project_id.clone()),
+            status: Some(TaskStatus::Blocked),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create dependent");
+    add_dependency(
+        &env.state.db,
+        &dep.id,
+        &task.id,
+        DependencyRequirement::Completed,
+    )
+    .expect("add dependency");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+
+    let (base_sha, head_sha) = match outcome {
+        AutoLandResult::Landed {
+            task_id,
+            target,
+            base_sha,
+            head_sha,
+            commits_recorded,
+            verified,
+            cache_hit,
+        } => {
+            assert_eq!(task_id, task.id);
+            assert_eq!(target, "main");
+            assert_eq!(base_sha, advanced_main);
+            assert_ne!(base_sha, head_sha);
+            assert_eq!(commits_recorded, 2);
+            assert!(verified);
+            assert!(!cache_hit);
+            (base_sha, head_sha)
+        }
+        other => panic!("expected Landed, got {other:?}"),
+    };
+
+    // Main now contains both the advanced main file and the rebased feature files.
+    assert!(repo.join("main_advance.txt").is_file());
+    assert!(repo.join("feature_a.txt").is_file());
+    assert!(repo.join("feature_b.txt").is_file());
+    assert_eq!(git_text(&repo, &["rev-parse", "main"]).to_ascii_lowercase(), head_sha);
+
+    // Merged branch was deleted.
+    assert!(!GitBackend
+        .branch_exists(&repo, "warmstart/t1-feature")
+        .expect("branch_exists"));
+
+    // All three check commands ran (2 in stage 1, 1 in stage 2).
+    assert_eq!(
+        std::fs::read_to_string(&marker1a).expect("read marker1a").lines().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker1b).expect("read marker1b").lines().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker2).expect("read marker2").lines().count(),
+        1
+    );
+
+    // Task row updated, commits recorded, dependent admitted from inside set_status.
+    let updated = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(updated.status, "completed");
+    assert_eq!(updated.landed_base_sha.as_deref(), Some(base_sha.as_str()));
+    assert_eq!(updated.landed_head_sha.as_deref(), Some(head_sha.as_str()));
+    assert_eq!(recorded_commit_shas(&env, &task.id).len(), 2);
+
+    let updated_dep = env.state.db.get_task(&dep.id).expect("get dep").unwrap();
+    assert_eq!(updated_dep.status, "ready");
+
+    // Events broadcast and tracker flags cleared.
+    let events = env.drain_events();
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "task.changed" && e["task"]["id"] == task.id));
+    assert!(!tracker.is_task_landing(&task.id));
+    assert_eq!(tracker.trunk_holder(&project_id), None);
+}
+
+#[test]
+fn clean_tree_hits_check_pass_cache_and_dirty_tree_bypasses_it() {
+    let env = TestEnv::new("cache-hit");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    let counter = env.tmp.0.join("runs.log");
+    let stages = vec![vec![ok_command(&counter)]];
+    let cache = CheckPassCache::new();
+
+    let first = run_check_stages("proj-c", &repo, &stages, 10_000, &cache, 1_000);
+    assert_eq!(first.failed, None);
+    assert_eq!(first.passed, 1);
+    assert!(!first.cache_hit);
+    assert_eq!(
+        std::fs::read_to_string(&counter).expect("read counter").lines().count(),
+        1
+    );
+
+    // Second run on identical clean tree hits cache without re-running command.
+    let second = run_check_stages("proj-c", &repo, &stages, 10_000, &cache, 2_000);
+    assert_eq!(second.failed, None);
+    assert_eq!(second.passed, 1);
+    assert!(second.cache_hit);
+    assert_eq!(
+        std::fs::read_to_string(&counter).expect("read counter").lines().count(),
+        1
+    );
+
+    // Dirty tree must bypass the cache.
+    std::fs::write(repo.join("dirty.txt"), "untracked\n").expect("write dirty");
+    let dirty = run_check_stages("proj-c", &repo, &stages, 10_000, &cache, 3_000);
+    assert_eq!(dirty.failed, None);
+    assert_eq!(dirty.passed, 1);
+    assert!(!dirty.cache_hit);
+    assert_eq!(
+        std::fs::read_to_string(&counter).expect("read counter").lines().count(),
+        2
+    );
+    std::fs::remove_file(repo.join("dirty.txt")).expect("remove dirty");
+
+    // Verify land_completed_task reports cache_hit == true when cache is already warm for the branch tree.
+    git_text(&repo, &["checkout", "-b", "warmstart/t2-cached"]);
+    commit_file(&repo, "cached.txt", "ok\n", "cached change");
+    let warm = run_check_stages("proj-c", &repo, &stages, 10_000, &cache, 4_000);
+    assert!(!warm.cache_hit);
+    assert_eq!(warm.failed, None);
+    git_text(&repo, &["checkout", "main"]);
+
+    let project_id = env.insert_git_project(
+        "proj-c",
+        "cached-proj",
+        &repo,
+        json!({
+            "checkGroups": stages
+        }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "cached landing".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t2-cached".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        4_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let landed = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 5_000)
+        .expect("land_completed_task");
+    match landed {
+        AutoLandResult::Landed {
+            verified,
+            cache_hit,
+            ..
+        } => {
+            assert!(verified);
+            assert!(cache_hit);
+        }
+        other => panic!("expected Landed with cache_hit, got {other:?}"),
+    }
+}
+
+#[test]
+fn failing_check_holds_task_without_merging_or_caching() {
+    let env = TestEnv::new("fail-check");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+    let main_before = git_text(&repo, &["rev-parse", "main"]).to_ascii_lowercase();
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t3-bad"]);
+    commit_file(&repo, "bad.txt", "nope\n", "bad change");
+    git_text(&repo, &["checkout", "main"]);
+
+    let stage2_marker = env.tmp.0.join("stage2-never.log");
+    let project_id = env.insert_git_project(
+        "proj-f",
+        "fail-proj",
+        &repo,
+        json!({
+            "checkGroups": [
+                [fail_command()],
+                [ok_command(&stage2_marker)]
+            ]
+        }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "failing check task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t3-bad".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+
+    match outcome {
+        AutoLandResult::Held { task_id, reason } => {
+            assert_eq!(task_id, task.id);
+            assert!(reason.contains("failed"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected Held, got {other:?}"),
+    }
+
+    // Main did not move, stage 2 did not run, branch preserved, failure not cached.
+    assert_eq!(git_text(&repo, &["rev-parse", "main"]).to_ascii_lowercase(), main_before);
+    assert!(!repo.join("bad.txt").exists());
+    assert!(!stage2_marker.exists());
+    assert!(GitBackend
+        .branch_exists(&repo, "warmstart/t3-bad")
+        .expect("branch preserved"));
+    assert!(cache.is_empty());
+
+    let updated = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(updated.status, "awaiting_human");
+    assert_eq!(updated.landed_head_sha, None);
+    assert!(!tracker.is_task_landing(&task.id));
+    assert_eq!(tracker.trunk_holder(&project_id), None);
+}
+
+#[test]
+fn empty_commit_guard_holds_without_claiming_landed() {
+    let env = TestEnv::new("empty-guard");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    // Branch points at the exact same commit as main.
+    git_text(&repo, &["branch", "warmstart/t4-empty", "main"]);
+
+    let project_id = env.insert_git_project("proj-e", "empty-proj", &repo, json!({}));
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "empty branch task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t4-empty".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+
+    match outcome {
+        AutoLandResult::Held { task_id, reason } => {
+            assert_eq!(task_id, task.id);
+            assert!(reason.contains("empty_commit_guard"), "reason: {reason}");
+        }
+        other => panic!("expected Held (empty_commit_guard), got {other:?}"),
+    }
+
+    let updated = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(updated.status, "awaiting_human");
+    assert_eq!(updated.landed_head_sha, None);
+    assert!(recorded_commit_shas(&env, &task.id).is_empty());
+    let msgs = task_messages(&env, &task.id);
+    assert!(msgs
+        .iter()
+        .any(|(_, ev, _)| ev.as_deref() == Some("empty_commit_guard")));
+    assert!(!tracker.is_task_landing(&task.id));
+    assert_eq!(tracker.trunk_holder(&project_id), None);
+}
+
+#[test]
+fn contended_trunk_queues_task_and_retry_lands_after_release() {
+    let env = TestEnv::new("trunk-queue");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t5-queued"]);
+    commit_file(&repo, "queued.txt", "ready\n", "queued work");
+    git_text(&repo, &["checkout", "main"]);
+
+    let project_id = env.insert_git_project("proj-q", "queue-proj", &repo, json!({}));
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "queued task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t5-queued".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    tracker
+        .try_acquire_trunk(&project_id, "other-task")
+        .expect("acquire trunk for other-task");
+
+    let first = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task queued");
+    match first {
+        AutoLandResult::Queued { task_id, reason } => {
+            assert_eq!(task_id, task.id);
+            assert!(reason.contains("other-task"), "reason: {reason}");
+        }
+        other => panic!("expected Queued, got {other:?}"),
+    }
+
+    let queued_row = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(queued_row.status, "landing_queued");
+
+    // While still held, retry does nothing.
+    assert_eq!(
+        retry_queued_landings(&env.state, &tracker, &cache, 10_000, 2_500),
+        0
+    );
+    assert_eq!(
+        env.state.db.get_task(&task.id).expect("get task").unwrap().status,
+        "landing_queued"
+    );
+
+    // Releasing the trunk allows retry_queued_landings to complete the landing.
+    tracker.release_trunk(&project_id, "other-task");
+    assert_eq!(
+        retry_queued_landings(&env.state, &tracker, &cache, 10_000, 3_000),
+        1
+    );
+
+    let landed_row = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(landed_row.status, "completed");
+    assert!(repo.join("queued.txt").is_file());
+    assert!(!GitBackend
+        .branch_exists(&repo, "warmstart/t5-queued")
+        .expect("branch deleted"));
+    assert_eq!(tracker.trunk_holder(&project_id), None);
+    assert!(!tracker.is_task_landing(&task.id));
+}
+
+#[test]
+fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
+    let env = TestEnv::new("no-checks");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t6-nocheck"]);
+    commit_file(&repo, "docs.md", "notes\n", "add docs");
+    git_text(&repo, &["checkout", "main"]);
+
+    let project_id = env.insert_git_project("proj-n", "nocheck-proj", &repo, json!({}));
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "docs task without checks".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t6-nocheck".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+
+    match outcome {
+        AutoLandResult::Landed {
+            verified,
+            cache_hit,
+            commits_recorded,
+            ..
+        } => {
+            assert!(!verified);
+            assert!(!cache_hit);
+            assert_eq!(commits_recorded, 1);
+        }
+        other => panic!("expected Landed (unverified), got {other:?}"),
+    }
+
+    assert!(repo.join("docs.md").is_file());
+    let msgs = task_messages(&env, &task.id);
+    assert!(
+        msgs.iter().any(|(_, ev, detail)| {
+            ev.as_deref() == Some("landing.landed")
+                && detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("Nothing was verified — this project declares no check commands"))
+        }),
+        "expected explicit unverified message, got: {msgs:?}"
+    );
+}
