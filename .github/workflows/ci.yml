@@ -270,3 +270,4 @@ jobs:
             tauri-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: node test/tauri-pack.test.mjs
