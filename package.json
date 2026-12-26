@@ -41,6 +41,8 @@
     "dist:linux": "npm run build && node scripts/pack.mjs --linux",
     "test:pack": "node test/pack.test.mjs",
     "build:rust": "node scripts/build-rust.mjs",
+    "pack:tauri": "node scripts/pack-tauri.mjs --no-bundle --debug",
+    "dist:tauri": "node scripts/pack-tauri.mjs",
     "test:rust": "cargo test --workspace && cargo test --manifest-path src-tauri/Cargo.toml",
     "test:rust:phase1": "node test/rust-phase1.test.mjs",
     "test:rust:daemon": "node test/rust-daemon-l2.test.mjs"

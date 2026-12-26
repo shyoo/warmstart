@@ -23,13 +23,13 @@ const REPO = resolve(import.meta.dirname, '..', '..')
 
 const read = (relative: string): string => readFileSync(join(REPO, relative), 'utf8')
 
-/** Every script that builds a package, by name. ⛔ A new `dist:*` is covered without editing this. */
+/** Discover packaging scripts by name so new pack and dist variants are covered. */
 function packagingScripts(): [string, string][] {
   const manifest = JSON.parse(read('package.json')) as { scripts: Record<string, string> }
-  return Object.entries(manifest.scripts).filter(([name]) => name === 'pack' || name.startsWith('dist'))
+  return Object.entries(manifest.scripts).filter(([name]) => /^(pack|dist)(:|$)/.test(name))
 }
 
-describe('the packaging entry point', () => {
+describe('the packaging entry points', () => {
   it('is the only electron-builder config, and it is the yml', () => {
     // ⛔ Anything electron-builder would *discover* beside the yml, in its own discovery order. The
     // yml must be alone: a second config is a second answer to "what is being built".
@@ -47,16 +47,17 @@ describe('the packaging entry point', () => {
     expect(yml).not.toMatch(/^extraMetadata:/m)
   })
 
-  it('runs electron-builder through scripts/pack.mjs and nothing else', () => {
+  it('routes Electron and Tauri packaging scripts through their wrappers', () => {
     const scripts = packagingScripts()
-    expect(scripts.length, 'package.json still has pack/dist scripts').toBeGreaterThan(0)
+    expect(scripts.map(([name]) => name)).toEqual(
+      expect.arrayContaining(['pack', 'dist', 'pack:tauri', 'dist:tauri'])
+    )
     for (const [name, body] of scripts) {
-      expect(body, `${name} goes through scripts/pack.mjs`).toContain('node scripts/pack.mjs')
+      const wrapper = name.endsWith(':tauri') ? 'scripts/pack-tauri.mjs' : 'scripts/pack.mjs'
+      expect(body, `${name} goes through ${wrapper}`).toContain(`node ${wrapper}`)
       // ⛔ Not `electron-builder` by name: on Windows that is a batch shim, and one fewer shim
       // between an npm script and the packager is the point of the wrapper.
-      expect(body.replace('node scripts/pack.mjs', ''), `${name} does not also call electron-builder`).not.toMatch(
-        /electron-builder/
-      )
+      expect(body, `${name} does not call a packager directly`).not.toMatch(/electron-builder|cargo tauri build/)
     }
   })
 
