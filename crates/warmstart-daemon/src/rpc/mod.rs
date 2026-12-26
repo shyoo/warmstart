@@ -89,6 +89,9 @@ pub struct RpcState {
     pub remote_state: Arc<remote_rpc::RemoteRpcState>,
     pub agent_url: Arc<Mutex<Option<String>>>,
     pub data_dir: PathBuf,
+    pub runtime_tracker: crate::runtime::RuntimeTracker,
+    pub check_cache: crate::runtime::auto_land::CheckPassCache,
+    pub dispatch_override: Arc<Mutex<Option<crate::runtime::prompt_dispatch::DispatchOptions>>>,
 }
 
 impl RpcState {
@@ -120,6 +123,9 @@ impl RpcState {
             question_waiters: Arc::new(Mutex::new(HashMap::new())),
             agent_url: Arc::new(Mutex::new(None)),
             data_dir,
+            runtime_tracker: crate::runtime::RuntimeTracker::new(),
+            check_cache: crate::runtime::auto_land::CheckPassCache::default(),
+            dispatch_override: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -409,6 +415,7 @@ pub async fn dispatch_rpc_async(state: &RpcState, request: &RpcRequest) -> (u16,
     let method = request.method.as_str();
     let result = match method {
         "agent.split" => agent::rpc_agent_split_async(state, params).await,
+        "session.close" => sessions::rpc_session_close_async(state, params).await,
         "remote.status"
         | "remote.setEnabled"
         | "remote.setBind"

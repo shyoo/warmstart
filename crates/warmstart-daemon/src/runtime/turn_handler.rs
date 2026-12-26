@@ -134,11 +134,23 @@ fn handle_session_stream(
         acc.model = Some(model);
     }
 
+    let cumulative_usage = kind == "usage"
+        && event
+            .get("usage")
+            .and_then(|u| u.get("input"))
+            .is_some();
     if let Some(usage) = extract_usage_delta(event) {
-        acc.input_tokens = acc.input_tokens.saturating_add(usage.0);
-        acc.output_tokens = acc.output_tokens.saturating_add(usage.1);
-        acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(usage.2);
-        acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(usage.3);
+        if cumulative_usage {
+            acc.input_tokens = usage.0;
+            acc.output_tokens = usage.1;
+            acc.cache_read_tokens = usage.2;
+            acc.cache_write_tokens = usage.3;
+        } else {
+            acc.input_tokens = acc.input_tokens.saturating_add(usage.0);
+            acc.output_tokens = acc.output_tokens.saturating_add(usage.1);
+            acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(usage.2);
+            acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(usage.3);
+        }
     }
 
     let is_err = event
@@ -150,7 +162,11 @@ fn handle_session_stream(
         acc.is_error = true;
     }
 
-    if matches!(kind, "text" | "assistant" | "message" | "delta") || (kind == "result" && !is_err) {
+    if matches!(
+        kind,
+        "text" | "assistant" | "assistant_text" | "message" | "delta" | "assistant_delta"
+    ) || (kind == "result" && !is_err)
+    {
         if let Some(text) = extract_reply_text(event) {
             update_closing_reply(&mut acc.closing_reply, kind, &text);
         }
@@ -597,11 +613,13 @@ fn extract_usage_delta(event: &Value) -> Option<(i64, i64, i64, i64)> {
         Some(event),
     ];
     for src in sources.into_iter().flatten() {
-        let input = read_non_neg_i64(src, &["input_tokens", "inputTokens", "prompt_tokens"]);
-        let output = read_non_neg_i64(src, &["output_tokens", "outputTokens", "completion_tokens"]);
+        let input = read_non_neg_i64(src, &["input", "input_tokens", "inputTokens", "prompt_tokens"]);
+        let output = read_non_neg_i64(src, &["output", "output_tokens", "outputTokens", "completion_tokens"]);
         let cache_read = read_non_neg_i64(
             src,
             &[
+                "cacheRead",
+                "cache_read",
                 "cache_read_tokens",
                 "cacheReadTokens",
                 "cache_read_input_tokens",
@@ -610,6 +628,8 @@ fn extract_usage_delta(event: &Value) -> Option<(i64, i64, i64, i64)> {
         let cache_write = read_non_neg_i64(
             src,
             &[
+                "cacheWrite",
+                "cache_write",
                 "cache_write_tokens",
                 "cacheWriteTokens",
                 "cache_creation_input_tokens",
@@ -668,7 +688,7 @@ fn extract_reply_text(event: &Value) -> Option<String> {
 }
 
 fn update_closing_reply(target: &mut String, kind: &str, text: &str) {
-    if kind == "delta" {
+    if matches!(kind, "delta" | "assistant_delta") {
         target.push_str(text);
         truncate_utf8_front(target, MAX_CLOSING_REPLY_BYTES);
     } else {

@@ -307,6 +307,7 @@ async fn start_daemon_inner(
     let mut bridge_shutdown = shutdown_tx.subscribe();
     let bridge_state = rpc_state.clone();
     let event_bridge = tokio::spawn(async move {
+        let mut turns = crate::runtime::turn_handler::TurnTracker::default();
         loop {
             tokio::select! {
                 ev = runner_rx.recv() => {
@@ -314,6 +315,28 @@ async fn start_daemon_inner(
                         Ok(event) => {
                             if let Ok(value) = serde_json::to_value(&event) {
                                 bridge_state.broadcast(&value);
+                            }
+                            let outcome = crate::runtime::turn_handler::handle_runner_event(
+                                &bridge_state,
+                                &bridge_state.runtime_tracker,
+                                &mut turns,
+                                &event,
+                                crate::performance::now_ms(),
+                            );
+                            if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
+                                let land_state = bridge_state.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if let Err(err) = crate::runtime::auto_land::land_completed_task(
+                                        &land_state,
+                                        &land_state.runtime_tracker,
+                                        &land_state.check_cache,
+                                        &task_id,
+                                        crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+                                        crate::performance::now_ms(),
+                                    ) {
+                                        tracing::warn!("auto-land failed for {task_id}: {err}");
+                                    }
+                                });
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,

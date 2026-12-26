@@ -327,6 +327,32 @@ fn rpc_session_close(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     Ok(json!({ "ok": true, "id": id, "closed": closed }))
 }
 
+pub(crate) async fn rpc_session_close_async(
+    state: &RpcState,
+    params: Option<&Value>,
+) -> Result<Value, String> {
+    let id = req_str(params, "id")?.to_string();
+    let closed = state
+        .sessions
+        .close_and_wait(&id, std::time::Duration::from_secs(5))
+        .await;
+    if let Ok(Some(mut row)) = state.db.get_session(&id) {
+        let was_login = row.purpose == "login";
+        let worker_id = row.worker_id.clone();
+        row.state = "closed".to_string();
+        row.closed_at = Some(now_ms());
+        let _ = state.db.update_session(&row);
+        if was_login && !closed {
+            let refresh_state = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = super::workers::refresh_worker_identity(&refresh_state, &worker_id);
+            })
+            .await;
+        }
+    }
+    Ok(json!({ "ok": true, "id": id, "closed": closed }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

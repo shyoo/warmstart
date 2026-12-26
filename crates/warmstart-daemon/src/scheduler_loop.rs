@@ -38,6 +38,9 @@ use crate::rpc::RpcState;
 /// Default interval between background zero-token scheduler ticks.
 pub const DEFAULT_SCHEDULER_INTERVAL_MS: u64 = 10_000;
 
+/// Default timeout per check command when executing post-turn auto-land verification.
+pub const DEFAULT_CHECK_TIMEOUT_MS: u64 = 300_000;
+
 /// Result of a single scheduler tick.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,6 +233,14 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
     let admitted_blocked = admit_blocked(&state.db, now).map_err(|e| e.to_string())?;
     let admitted = admitted_sched + admitted_blocked;
 
+    let _ = crate::runtime::auto_land::retry_queued_landings(
+        state,
+        &state.runtime_tracker,
+        &state.check_cache,
+        DEFAULT_CHECK_TIMEOUT_MS,
+        now,
+    );
+
     let ready_ids: Vec<String> = state
         .db
         .read(|conn| {
@@ -248,6 +259,7 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
     let mut decomposed = 0usize;
     let mut task_candidates = Vec::new();
     let mut notes = Vec::new();
+    let mut dispatched = 0usize;
 
     for tid in ready_ids {
         let Some(task) = state.db.get_task(&tid).map_err(|e| e.to_string())? else {
@@ -536,11 +548,55 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                     )?;
                     Ok(())
                 });
-                notes.push(format!(
-                    "t{task_seq} planned for {} ({})",
-                    choice.worker_label.as_deref().unwrap_or("worker"),
-                    choice.reason
-                ));
+                let opts = state
+                    .dispatch_override
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_default();
+                let Some(worker_id) = choice.worker_id.as_deref() else {
+                    notes.push(format!("t{task_seq} held: scheduler chose no worker id"));
+                    continue;
+                };
+                match crate::runtime::prompt_dispatch::dispatch_planned_task(
+                    state,
+                    &state.runtime_tracker,
+                    task_id,
+                    worker_id,
+                    choice.model.as_deref(),
+                    choice.effort.as_deref(),
+                    opts,
+                ) {
+                    Ok(outcome) => {
+                        dispatched += 1;
+                        notes.push(format!(
+                            "t{task_seq} dispatched to {} (run {})",
+                            choice.worker_label.as_deref().unwrap_or("worker"),
+                            outcome.run_id
+                        ));
+                    }
+                    Err(reason) => {
+                        let hold_until = now + 30_000;
+                        let changed = state
+                            .db
+                            .write(|tx| {
+                                let rows = tx.execute(
+                                    "update tasks set hold_reason = ?, hold_until = ?, updated_at = ?
+                                      where id = ? and (hold_reason is not ? or hold_until is not ?)",
+                                    (&reason, hold_until, now, task_id, &reason, hold_until),
+                                )?;
+                                Ok(rows > 0)
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            if let Ok(Some(updated)) = state.db.get_task(task_id) {
+                                let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                                state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+                            }
+                        }
+                        notes.push(format!("t{task_seq} held: {reason}"));
+                    }
+                }
             }
         }
     }
@@ -557,7 +613,7 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
 
     timer.finish(false, None);
     Ok(TickOutcome {
-        dispatched: 0,
+        dispatched,
         held: plan.held_count,
         admitted,
         decomposed,
@@ -601,6 +657,7 @@ impl SchedulerLoop {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at startup so booting does not race tests.
             ticker.tick().await;
+            let mut watchdog_state = crate::runtime::watchdogs::WatchdogState::default();
 
             loop {
                 tokio::select! {
@@ -616,6 +673,12 @@ impl SchedulerLoop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                let _ = crate::runtime::watchdogs::run_watchdogs_once(
+                    &state,
+                    &state.runtime_tracker,
+                    &mut watchdog_state,
+                    now_ms(),
+                );
                 if let Err(err) = run_tick_once(&state) {
                     tracing::warn!("scheduler tick failed: {err}");
                 }

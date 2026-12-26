@@ -767,6 +767,9 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   **224/224 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
   2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows), and **604/604 passed, 4 skipped**
   on `WARMSTART_RUST_DAEMON=1 npm run test:ui` (the 4 skips are viewport-width checks < 1050px).
+  Wave 8 (`crates/warmstart-daemon/src/runtime/`) wires live `prompt_dispatch`, `turn_handler`,
+  zero-token `watchdogs`, and `auto_land` (with `CheckPassCache` and trunk leases) into
+  `scheduler_loop.rs` and `lifecycle.rs`, verified end-to-end by `tests/wave8_e2e.rs`.
 
 ### The daemon's modules
 
