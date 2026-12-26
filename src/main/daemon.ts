@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
-import { existsSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import WebSocket, { type RawData } from 'ws'
 import type {
@@ -11,6 +12,7 @@ import type {
   RpcResponse,
   RpcResult
 } from '@shared/protocol.js'
+import { appEnvName } from '@shared/env.js'
 import { readEndpoint } from '../daemon/lock.js'
 import { withAugmentedPath } from '../daemon/which.js'
 import { readStartupFailure } from './daemonexit.js'
@@ -51,6 +53,99 @@ const STARTUP_TIMEOUT_MS = 20_000
  * repeats, so it settles into a slow poll instead of giving up.
  */
 const ENSURE_RETRY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const
+
+export interface ResolveRustDaemonOptions {
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  daemonScript?: string
+  appRoot?: string
+  resourcesPath?: string
+}
+
+const HOST_SESSION_ENV = /^(CLAUDE|ANTHROPIC_)/i
+const mainDir = dirname(fileURLToPath(import.meta.url))
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function electronResourcesPath(): string | undefined {
+  const value = (process as NodeJS.Process & { resourcesPath?: unknown }).resourcesPath
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/**
+ * Resolve an opt-in native Rust `warmstart-daemon` binary path, or `null` to keep the Node daemon.
+ *
+ * Returns `null` unless `WARMSTART_DAEMON_BIN` points to an existing regular file, or
+ * `WARMSTART_RUST_DAEMON=1` is set and `warmstart-daemon(.exe)` exists under Electron
+ * `resourcesPath`, `<appRoot>/resources/bin/`, `<appRoot>/bin/`, or `<appRoot>/target/{release,debug}/`.
+ */
+export function resolveRustDaemonBinary(options: ResolveRustDaemonOptions = {}): string | null {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+
+  const override = env[appEnvName('DAEMON_BIN')]?.trim()
+  if (override) {
+    const abs = resolve(override)
+    return isRegularFile(abs) ? abs : null
+  }
+
+  if (env[appEnvName('RUST_DAEMON')] !== '1') {
+    return null
+  }
+
+  const filename = platform === 'win32' ? 'warmstart-daemon.exe' : 'warmstart-daemon'
+  const appRoot = options.appRoot
+    ? resolve(options.appRoot)
+    : options.daemonScript
+      ? resolve(dirname(resolve(options.daemonScript)), '..', '..')
+      : resolve(mainDir, '..', '..')
+  const resourcesPath =
+    options.resourcesPath ?? (options.appRoot ? undefined : electronResourcesPath())
+
+  const candidates = [
+    ...(resourcesPath
+      ? [join(resourcesPath, 'bin', filename), join(resourcesPath, filename)]
+      : []),
+    join(appRoot, 'resources', 'bin', filename),
+    join(appRoot, 'bin', filename),
+    join(appRoot, 'target', 'release', filename),
+    join(appRoot, 'target', 'debug', filename)
+  ]
+
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const normalized = resolve(candidate)
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    if (isRegularFile(normalized)) return normalized
+  }
+  return null
+}
+
+/**
+ * Scrubbed environment for launching the native Rust `warmstart-daemon` binary.
+ *
+ * Prefix-denies `CLAUDE*` / `ANTHROPIC_*` (case-insensitive), omits `ELECTRON_RUN_AS_NODE`,
+ * preserves Windows `Path` key casing, and augments PATH.
+ */
+export function buildRustDaemonEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const scrubbed: Record<string, string> = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue
+    if (HOST_SESSION_ENV.test(key)) continue
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') continue
+    scrubbed[key] = value
+  }
+  return withAugmentedPath(scrubbed)
+}
 
 /**
  * The text of one WebSocket frame.
@@ -103,24 +198,33 @@ export class DaemonClient extends EventEmitter {
       return this.status
     }
 
-    if (!existsSync(daemonScript)) {
+    const rustDaemonBin = resolveRustDaemonBinary({ daemonScript })
+    if (!rustDaemonBin && !existsSync(daemonScript)) {
       const message = `orchestratord build missing at ${daemonScript} - run npm run build`
       this.setStatus({ state: 'error', message })
       return this.status
     }
 
-    // ELECTRON_RUN_AS_NODE turns this same binary into a plain Node process, so a packaged app needs
-    // no system Node and native modules match the ABI already shipped. detached + unref is what lets
-    // the fleet outlive the window that started it.
+    // Opt-in native Rust daemon binary when `WARMSTART_DAEMON_BIN` or `WARMSTART_RUST_DAEMON=1`
+    // resolves one; otherwise ELECTRON_RUN_AS_NODE turns this same binary into a plain Node
+    // process so a packaged app needs no system Node and native modules match the shipped ABI.
+    // detached + unref lets the fleet outlive the window that started it.
     const spawnedAt = Date.now()
-    const child = spawn(process.execPath, [daemonScript], {
-      // ⚠️ Under the key the block already has — `Path` on Windows — so the child gets one PATH and
-      // not two spellings of it; see `pathKey`.
-      env: withAugmentedPath({ ...process.env, ELECTRON_RUN_AS_NODE: '1' }),
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true
-    })
+    const child = rustDaemonBin
+      ? spawn(rustDaemonBin, [], {
+          env: buildRustDaemonEnv(),
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        })
+      : spawn(process.execPath, [daemonScript], {
+          // ⚠️ Under the key the block already has — `Path` on Windows — so the child gets one PATH and
+          // not two spellings of it; see `pathKey`.
+          env: withAugmentedPath({ ...process.env, ELECTRON_RUN_AS_NODE: '1' }),
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        })
     child.unref()
     // `unref` only stops the child holding this process open; `exit` still arrives while both are
     // alive. A daemon that refuses to start says so and exits in well under a second, and waiting
