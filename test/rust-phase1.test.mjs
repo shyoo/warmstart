@@ -374,9 +374,12 @@ async function main() {
       wInit.result.serverInfo.name === 'warmstart' &&
         workerToolNames.has('approve') &&
         workerToolNames.has('task_read') &&
+        workerToolNames.has('task_list') &&
+        workerToolNames.has('task_resume') &&
+        workerToolNames.has('task_modify') &&
         workerToolNames.has('task_complete') &&
         !workerToolNames.has('fleet_status') &&
-        !workerToolNames.has('task_list') &&
+        !workerToolNames.has('task_cancel') &&
         !workerToolNames.has('task_delete')
     )
     check(

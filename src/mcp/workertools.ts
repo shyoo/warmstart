@@ -56,6 +56,18 @@ export interface WorkerTool {
  * and any way to assign work directly to another worker.
  */
 export function workerTools(io: WorkerToolIo): WorkerTool[] {
+  const FINISH_POLICY_CHOICES = [
+    'await-human',
+    'commit-only',
+    'commit-and-verify',
+    'commit-and-merge',
+    'commit-and-push',
+    'pull-request',
+    'custom',
+    'report-only',
+    'inherit'
+  ] as const
+
   const tools: WorkerTool[] = []
   function def<S extends ZodRawShape>(
     name: string,
@@ -78,14 +90,14 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
       description:
         'Read the task you are currently working on, including its whole thread and every prior run. ' +
         'Use this when an earlier reference or result matters. Pass `task` (a t-number like `t12`, ' +
-        'or an id) to read another task in the same project instead — a task on another project, ' +
-        'or a reference that names nothing, is refused.',
+        'or an id) to read another accessible task within this project or across projects ' +
+        '(subject to mandate.projectIds) — deleted or inaccessible tasks are refused.',
       inputSchema: {
         task: z
           .string()
           .optional()
           .describe(
-            'Another task in the same project to read, as a t-number (t12) or an id. Omit to read this task.'
+            'Another accessible task to read (within this project or across projects), as a t-number (t12) or an id. Omit to read this task.'
           )
       }
     },
@@ -103,6 +115,197 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
           }
         }
         return text(result)
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  def(
+    'task_list',
+    {
+      title: 'List tasks in this project or across projects',
+      description:
+        'List non-deleted Warmstart tasks (read-only). Omit `project` for this task’s project, pass ' +
+        'a project name/id/root for another accessible project, or pass `"all"` for every accessible ' +
+        'project (respects `mandate.projectIds`). Filter with optional `status` (e.g. `awaiting_human`, ' +
+        '`paused_user`, `ready`, `blocked`, `failed`, or comma-separated) and `limit` (1–200, default 50).',
+      inputSchema: {
+        project: z
+          .string()
+          .optional()
+          .describe('Target project name, UUID, root path, or "all". Omit for this task’s project.'),
+        status: z
+          .string()
+          .optional()
+          .describe('Optional status filter (e.g. awaiting_human, paused_user, or comma-separated list).'),
+        limit: z
+          .number()
+          .int()
+          .optional()
+          .describe('Maximum number of tasks to return (1–200, default 50).')
+      }
+    },
+    async (args) => {
+      try {
+        const result = await io.rpc('agent.taskList', {
+          sessionId: io.sessionId,
+          ...(args.project ? { project: args.project } : {}),
+          ...(args.status ? { status: args.status } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  def(
+    'task_resume',
+    {
+      title: 'Resume, retry, land, pause, or cancel another task',
+      description:
+        'Act on another accessible task within this project or across projects (respects ' +
+        '`mandate.projectIds`; refuses self-targeting). `action`: `resume` (default — resumes paused, ' +
+        'awaiting_human, failed, cancelled, scheduled, or completed-with-message tasks; respects ' +
+        'dependencies so serial chains wait in `blocked`), `resolve_retry` (retries a failed landing ' +
+        'using the failure classifier), `land` (re-attempts landing an awaiting_human task), `pause`, ' +
+        'or `cancel` (never deletes). Optional `worker`/`model`/`effort`/`tags` reassign before acting.',
+      inputSchema: {
+        task: z.string().describe('Target task reference (e.g. t1685, 1685, or UUID).'),
+        action: z
+          .enum(['resume', 'resolve_retry', 'land', 'pause', 'cancel'])
+          .optional()
+          .describe('Action to perform (default: resume).'),
+        message: z
+          .string()
+          .optional()
+          .describe('Optional follow-up instruction or reason (required when resuming a completed task).'),
+        worker: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('Optional worker label, UUID, or "auto"/null to reassign before acting.'),
+        model: z.string().nullable().optional().describe('Optional model id to pin before acting.'),
+        effort: z.string().nullable().optional().describe('Optional reasoning effort level.'),
+        tags: z.array(z.string()).nullable().optional().describe('Optional model tags filter.')
+      }
+    },
+    async (args, extra) => {
+      try {
+        const result = await io.held(extra, 'agent.taskResume', {
+          sessionId: io.sessionId,
+          task: args.task,
+          ...(args.action !== undefined ? { action: args.action } : {}),
+          ...(args.message !== undefined ? { message: args.message } : {}),
+          ...(args.worker !== undefined ? { worker: args.worker } : {}),
+          ...(args.model !== undefined ? { model: args.model } : {}),
+          ...(args.effort !== undefined ? { effort: args.effort } : {}),
+          ...(args.tags !== undefined ? { tags: args.tags } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
+      } catch (err) {
+        return failed(err)
+      }
+    }
+  )
+
+  def(
+    'task_modify',
+    {
+      title: 'Modify another task’s settings, routing, dependencies, or notes',
+      description:
+        'Modify safe fields on another accessible task within this project or across projects ' +
+        '(respects `mandate.projectIds`). Supports title, priority, schedule (`not_before`; pass ' +
+        'null/""/"none"/"clear" to clear), finish/workspace/completion/session/compaction/objective ' +
+        'settings, handoff note, attributed `message` (without changing status), worker/model/effort/' +
+        'tags routing, and adding/removing dependency edges (`add_depends_on`, `remove_depends_on`, ' +
+        'including cross-project edges). Never deletes tasks or edits mandate/budget/projectId.',
+      inputSchema: {
+        task: z.string().describe('Target task reference (e.g. t1685, 1685, or UUID).'),
+        title: z.string().optional().describe('New task title (non-empty).'),
+        priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional().describe('New priority (P0..P3).'),
+        not_before: z
+          .union([z.string(), z.number()])
+          .nullable()
+          .optional()
+          .describe('Schedule time (ISO-8601, +2h/30m, epoch ms), or null/""/"none"/"clear" to clear.'),
+        finish_policy: z.enum(FINISH_POLICY_CHOICES).optional().describe('Finish policy choice.'),
+        workspace_mode: z.enum(['inherit', 'worktree', 'trunk']).optional().describe('Workspace mode choice.'),
+        completion_mode: z.enum(['inherit', 'autonomous', 'checkpointed']).optional().describe('Completion mode choice.'),
+        session_sharing: z.enum(['inherit', 'on', 'off']).optional().describe('Session sharing choice.'),
+        auto_compact: z.enum(['inherit', 'on', 'off']).optional().describe('Auto-compact choice.'),
+        objective: z
+          .enum(['economy', 'balanced', 'velocity', 'quality', 'inherit'])
+          .nullable()
+          .optional()
+          .describe('Objective preset (economy, balanced, velocity, quality), or inherit/null.'),
+        handoff: z.string().nullable().optional().describe('Set or clear (null/"") handoff note.'),
+        message: z.string().optional().describe('Append an attributed note to the task thread without changing status.'),
+        worker: z.string().nullable().optional().describe('Worker label, UUID, or "auto"/null.'),
+        model: z.string().nullable().optional().describe('Model id pin or null.'),
+        effort: z.string().nullable().optional().describe('Reasoning effort level or null.'),
+        tags: z.array(z.string()).nullable().optional().describe('Model tags filter or null.'),
+        add_depends_on: z
+          .array(z.string())
+          .optional()
+          .describe('Prerequisite task references (e.g. t1684) to wait on.'),
+        remove_depends_on: z
+          .array(z.string())
+          .optional()
+          .describe('Prerequisite task references (e.g. t1684) to stop waiting on.')
+      }
+    },
+    async (args) => {
+      let notBefore: number | null | undefined
+      if (args.not_before !== undefined) {
+        if (
+          args.not_before === null ||
+          (typeof args.not_before === 'string' &&
+            ['', 'none', 'clear'].includes(args.not_before.trim().toLowerCase()))
+        ) {
+          notBefore = null
+        } else {
+          const parsed = parseScheduleTime(args.not_before)
+          if (!parsed.ok) {
+            return { content: [{ type: 'text' as const, text: `Cannot modify: ${parsed.reason}` }], isError: true }
+          }
+          notBefore = parsed.ms
+        }
+      }
+      try {
+        const result = await io.rpc('agent.taskModify', {
+          sessionId: io.sessionId,
+          task: args.task,
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.priority !== undefined ? { priority: args.priority } : {}),
+          ...(notBefore !== undefined ? { notBefore } : {}),
+          ...(args.finish_policy !== undefined ? { finishPolicy: args.finish_policy } : {}),
+          ...(args.workspace_mode !== undefined ? { workspaceMode: args.workspace_mode } : {}),
+          ...(args.completion_mode !== undefined ? { completionMode: args.completion_mode } : {}),
+          ...(args.session_sharing !== undefined ? { sessionSharing: args.session_sharing } : {}),
+          ...(args.auto_compact !== undefined ? { autoCompact: args.auto_compact } : {}),
+          ...(args.objective !== undefined ? { objective: args.objective } : {}),
+          ...(args.handoff !== undefined ? { handoff: args.handoff } : {}),
+          ...(args.message !== undefined ? { message: args.message } : {}),
+          ...(args.worker !== undefined ? { worker: args.worker } : {}),
+          ...(args.model !== undefined ? { model: args.model } : {}),
+          ...(args.effort !== undefined ? { effort: args.effort } : {}),
+          ...(args.tags !== undefined ? { tags: args.tags } : {}),
+          ...(args.add_depends_on !== undefined ? { addDependsOn: args.add_depends_on } : {}),
+          ...(args.remove_depends_on !== undefined ? { removeDependsOn: args.remove_depends_on } : {})
+        })
+        return {
+          content: [{ type: 'text' as const, text: result.reply }],
+          ...(result.ok ? {} : { isError: true })
+        }
       } catch (err) {
         return failed(err)
       }
@@ -148,18 +351,6 @@ export function workerTools(io: WorkerToolIo): WorkerTool[] {
       }
     }
   )
-
-  const FINISH_POLICY_CHOICES = [
-    'await-human',
-    'commit-only',
-    'commit-and-verify',
-    'commit-and-merge',
-    'commit-and-push',
-    'pull-request',
-    'custom',
-    'report-only',
-    'inherit'
-  ] as const
 
   def(
     'project_add',

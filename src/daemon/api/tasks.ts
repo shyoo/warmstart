@@ -74,7 +74,7 @@ function askedTags(p: { modelTags?: string[] | null; modelClass?: string | null 
 }
 
 /** Apply a next-run worker/model choice without sending a generic “Continue” turn first. */
-function reassignForResolveRetry(
+export function reassignForResolveRetry(
   id: string,
   choice: {
     workerId: string | null
@@ -148,7 +148,7 @@ function reassignForResolveRetry(
   updateTask(id, { constraints, assigneeHint: worker.id })
 }
 
-function setWorkspaceModeChecked(id: string, mode: WorkspaceModeChoice): Task {
+export function setWorkspaceModeChecked(id: string, mode: WorkspaceModeChoice): Task {
   const task = requireTask(id)
   const project = task.projectId ? getProject(task.projectId) : null
   if (project && resolveWorkspaceMode({ workspaceMode: mode }, project).mode === 'trunk' && task.kind !== 'conversation') {
@@ -156,6 +156,223 @@ function setWorkspaceModeChecked(id: string, mode: WorkspaceModeChoice): Task {
     if (conflict) throw new Error(`t${task.seq} cannot work in the trunk: ${conflict}`)
   }
   return setWorkspaceMode(id, mode)
+}
+
+export function applyTaskModel(
+  id: string,
+  p: {
+    model?: string | null
+    modelPolicy?: 'auto' | 'inherit' | null
+    modelTags?: string[] | null
+    modelClass?: string | null
+    effort?: string | null
+  }
+): Task {
+  const task = requireTask(id)
+  let model: string | undefined
+  let modelPolicy: 'auto' | 'inherit' | undefined
+  let modelTags: string[] | undefined = task.constraints.modelTags
+
+  if (p.modelPolicy !== undefined) {
+    modelPolicy = p.modelPolicy ?? undefined
+  }
+  const askedNow = askedTags(p)
+  if (askedNow !== undefined) {
+    modelTags = askedNow.length > 0 ? askedNow : undefined
+  }
+
+  if (p.model !== undefined) {
+    if (p.model === '__inherit__' || p.model === 'policy:inherit') {
+      model = undefined
+      modelPolicy = 'inherit'
+      modelTags = undefined
+    } else if (p.model === '__auto__' || p.model === 'policy:auto') {
+      model = undefined
+      modelPolicy = 'auto'
+      if (askedNow === undefined) modelTags = undefined
+    } else if (p.model && /^(__auto__|policy:auto):(high|med|low)$/.test(p.model)) {
+      // The old one-class spelling of Auto Model, still read; it is one tag now.
+      model = undefined
+      modelPolicy = 'auto'
+      modelTags = tagsFromLegacyClass(p.model.split(':').pop())
+    } else if (p.model) {
+      model = p.model
+      if (p.modelPolicy === undefined) {
+        modelPolicy = undefined
+      }
+      modelTags = undefined
+    } else {
+      model = undefined
+      if (p.modelPolicy === undefined) {
+        modelPolicy = 'inherit'
+      }
+      // ⛔ `model: null` with `modelPolicy: 'auto'` is how a client says Auto Model, and the tags it
+      // sends are that choice's: only a call that is not Auto discards them.
+      if (!(p.modelPolicy === 'auto' && askedNow !== undefined)) modelTags = undefined
+    }
+  } else {
+    model = task.constraints.model
+    if (p.modelPolicy === undefined) {
+      modelPolicy = task.constraints.modelPolicy
+    }
+  }
+
+  let effort = p.effort !== undefined ? (p.effort ? p.effort : undefined) : task.constraints.effort
+  if (model && effort && isOrchestratorModelId(model)) {
+    effort = undefined
+  } else if (task.constraints.adapterId && model) {
+    try {
+      const info = adapter(task.constraints.adapterId).info
+      const cm = costModel(info.policy.costModelId)
+      const spec = cm.modelSpec(model)
+      if (effort && spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+        effort = undefined
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // ⛔ Through the same door a filing goes through. The adapter has to be known before a model
+  // can be checked, and `checkConstraints` is where that argument already lives.
+  const constraints = checkConstraints({
+    ...task.constraints,
+    model,
+    modelPolicy,
+    modelTags,
+    effort
+  })
+  if (!model) delete constraints.model
+  if (!modelPolicy) delete constraints.modelPolicy
+  if (!modelTags) delete constraints.modelTags
+  if (!effort) delete constraints.effort
+  const isResting = !['running', 'assigned'].includes(task.status)
+  if (isResting) setHoldReason(task.id, null)
+  return updateTask(id, { constraints })
+}
+
+export function applyTaskWorker(
+  id: string,
+  p: {
+    workerId: string | null
+    model?: string | null
+    modelPolicy?: 'auto' | 'inherit' | null
+    modelTags?: string[] | null
+    modelClass?: string | null
+    effort?: string | null
+  }
+): Task {
+  const task = requireTask(id)
+  if (!p.workerId) {
+    // Reassigned to auto / scheduler choice: clear workerId, adapterId, model, effort, modelPolicy, workerIds
+    const { workerId, adapterId, model, effort, modelPolicy, workerIds, ...rest } = task.constraints
+    const askedHere = askedTags(p)
+    if (askedHere !== undefined) {
+      if (askedHere.length > 0) rest.modelTags = askedHere
+      else delete rest.modelTags
+    }
+    const isResting = !['running', 'assigned'].includes(task.status)
+    voidQuestionsForTask(task.id, 'task reassigned')
+    if (isResting) {
+      setHoldReason(task.id, null)
+      for (const s of liveSessionsOfTask(task.id)) {
+        if (!hasOpenRun(s.id)) {
+          void (async () => {
+            await releaseWorkspaceOf(s.id, task.id)
+            await closeAndWait(s.id)
+          })()
+        }
+      }
+      setStatus(task.id, task.status, { assignee: null })
+    }
+    return updateTask(id, {
+      constraints: rest,
+      ...(isResting ? { assigneeHint: null } : {})
+    })
+  }
+  const worker = requireWorker(p.workerId)
+  if (task.constraints.workerId !== worker.id) {
+    voidQuestionsForTask(task.id, 'task reassigned')
+  }
+  // If the adapter changed, clear an *old* model and effort because they belong to the previous
+  // adapter. A reassign control supplies its new choice in this very RPC: a scheduler tick can
+  // land after either RPC, so setting the worker and then the model used to let the new account's
+  // default model start a run before the explicit choice arrived.
+  const adapterChanged = task.constraints.adapterId && task.constraints.adapterId !== worker.adapterId
+  const hasModelChoice =
+    p.model !== undefined ||
+    p.modelPolicy !== undefined ||
+    p.effort !== undefined ||
+    p.modelClass !== undefined ||
+    p.modelTags !== undefined
+  const targetCm = costModel(adapter(worker.adapterId).info.policy.costModelId)
+  const existingModel =
+    !adapterChanged &&
+    task.constraints.model &&
+    targetCm.modelSpec(task.constraints.model) &&
+    modelOffered(worker, task.constraints.model)
+      ? task.constraints.model
+      : undefined
+  const model = hasModelChoice ? (p.model ?? undefined) : existingModel
+  let effort = hasModelChoice
+    ? (p.effort ?? undefined)
+    : model
+      ? adapterChanged
+        ? undefined
+        : task.constraints.effort
+      : undefined
+  if (model && effort) {
+    if (isOrchestratorModelId(model)) {
+      effort = undefined
+    } else {
+      const spec = targetCm.modelSpec(model)
+      if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+        effort = undefined
+      }
+    }
+  }
+  const modelPolicy = hasModelChoice
+    ? (p.modelPolicy ?? (p.model ? undefined : 'inherit'))
+    : adapterChanged || !model
+      ? 'inherit'
+      : (task.constraints.modelPolicy ?? (task.constraints.model ? undefined : 'inherit'))
+  const askedWorker = askedTags(p)
+  const modelTags = askedWorker !== undefined ? askedWorker : p.model ? undefined : task.constraints.modelTags
+  const { workerIds: _workerIds, ...baseConstraints } = task.constraints
+  const constraints = checkConstraints({
+    ...baseConstraints,
+    workerId: worker.id,
+    adapterId: worker.adapterId,
+    model,
+    effort,
+    modelPolicy,
+    modelTags
+  })
+  if (!model) {
+    delete constraints.model
+  }
+  if (!effort) {
+    delete constraints.effort
+  }
+  if (!constraints.modelPolicy) delete constraints.modelPolicy
+  if (!constraints.modelTags) delete constraints.modelTags
+  delete constraints.workerIds
+  const isResting = !['running', 'assigned'].includes(task.status)
+  if (isResting) {
+    setHoldReason(task.id, null)
+    for (const s of liveSessionsOfTask(task.id)) {
+      if (!hasOpenRun(s.id) && s.workerId !== worker.id) {
+        void (async () => {
+          await releaseWorkspaceOf(s.id, task.id)
+          await closeAndWait(s.id)
+        })()
+      }
+    }
+  }
+  return updateTask(id, {
+    constraints,
+    ...(isResting ? { assigneeHint: worker.id } : {})
+  })
 }
 
 export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
@@ -361,188 +578,8 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
      * ⚠️ Next run only. Nothing is sent into a session that is already talking — see the note on the
      * protocol type for what a mid-conversation switch costs.
      */
-    'task.setModel': (p) => {
-      const task = requireTask(p.id)
-      let model: string | undefined
-      let modelPolicy: 'auto' | 'inherit' | undefined
-      let modelTags: string[] | undefined = task.constraints.modelTags
-
-      if (p.modelPolicy !== undefined) {
-        modelPolicy = p.modelPolicy ?? undefined
-      }
-      const askedNow = askedTags(p)
-      if (askedNow !== undefined) {
-        modelTags = askedNow.length > 0 ? askedNow : undefined
-      }
-
-      if (p.model !== undefined) {
-        if (p.model === '__inherit__' || p.model === 'policy:inherit') {
-          model = undefined
-          modelPolicy = 'inherit'
-          modelTags = undefined
-        } else if (p.model === '__auto__' || p.model === 'policy:auto') {
-          model = undefined
-          modelPolicy = 'auto'
-          if (askedNow === undefined) modelTags = undefined
-        } else if (p.model && /^(__auto__|policy:auto):(high|med|low)$/.test(p.model)) {
-          // The old one-class spelling of Auto Model, still read; it is one tag now.
-          model = undefined
-          modelPolicy = 'auto'
-          modelTags = tagsFromLegacyClass(p.model.split(':').pop())
-        } else if (p.model) {
-          model = p.model
-          if (p.modelPolicy === undefined) {
-            modelPolicy = undefined
-          }
-          modelTags = undefined
-        } else {
-          model = undefined
-          if (p.modelPolicy === undefined) {
-            modelPolicy = 'inherit'
-          }
-          // ⛔ `model: null` with `modelPolicy: 'auto'` is how a client says Auto Model, and the tags it
-          // sends are that choice's: only a call that is not Auto discards them.
-          if (!(p.modelPolicy === 'auto' && askedNow !== undefined)) modelTags = undefined
-        }
-      } else {
-        model = task.constraints.model
-        if (p.modelPolicy === undefined) {
-          modelPolicy = task.constraints.modelPolicy
-        }
-      }
-
-      let effort = p.effort !== undefined ? (p.effort ? p.effort : undefined) : task.constraints.effort
-      if (model && effort && isOrchestratorModelId(model)) {
-        effort = undefined
-      } else if (task.constraints.adapterId && model) {
-        try {
-          const info = adapter(task.constraints.adapterId).info
-          const cm = costModel(info.policy.costModelId)
-          const spec = cm.modelSpec(model)
-          if (effort && spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
-            effort = undefined
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      // ⛔ Through the same door a filing goes through. The adapter has to be known before a model
-      // can be checked, and `checkConstraints` is where that argument already lives.
-      const constraints = checkConstraints({
-        ...task.constraints,
-        model,
-        modelPolicy,
-        modelTags,
-        effort
-      })
-      if (!model) delete constraints.model
-      if (!modelPolicy) delete constraints.modelPolicy
-      if (!modelTags) delete constraints.modelTags
-      if (!effort) delete constraints.effort
-      const isResting = !['running', 'assigned'].includes(task.status)
-      if (isResting) setHoldReason(task.id, null)
-      return updateTask(p.id, { constraints })
-    },
-    'task.setWorker': (p) => {
-      const task = requireTask(p.id)
-      if (!p.workerId) {
-        // Reassigned to auto / scheduler choice: clear workerId, adapterId, model, effort, modelPolicy, workerIds
-        const { workerId, adapterId, model, effort, modelPolicy, workerIds, ...rest } = task.constraints
-        const askedHere = askedTags(p)
-        if (askedHere !== undefined) {
-          if (askedHere.length > 0) rest.modelTags = askedHere
-          else delete rest.modelTags
-        }
-        const isResting = !['running', 'assigned'].includes(task.status)
-        voidQuestionsForTask(task.id, 'task reassigned')
-        if (isResting) {
-          setHoldReason(task.id, null)
-          for (const s of liveSessionsOfTask(task.id)) {
-            if (!hasOpenRun(s.id)) {
-              void (async () => {
-                await releaseWorkspaceOf(s.id, task.id)
-                await closeAndWait(s.id)
-              })()
-            }
-          }
-          setStatus(task.id, task.status, { assignee: null })
-        }
-        return updateTask(p.id, {
-          constraints: rest,
-          ...(isResting ? { assigneeHint: null } : {})
-        })
-      }
-      const worker = requireWorker(p.workerId)
-      if (task.constraints.workerId !== worker.id) {
-        voidQuestionsForTask(task.id, 'task reassigned')
-      }
-      // If the adapter changed, clear an *old* model and effort because they belong to the previous
-      // adapter. A reassign control supplies its new choice in this very RPC: a scheduler tick can
-      // land after either RPC, so setting the worker and then the model used to let the new account's
-      // default model start a run before the explicit choice arrived.
-      const adapterChanged = task.constraints.adapterId && task.constraints.adapterId !== worker.adapterId
-      const hasModelChoice = p.model !== undefined || p.modelPolicy !== undefined || p.effort !== undefined || p.modelClass !== undefined || p.modelTags !== undefined
-      const targetCm = costModel(adapter(worker.adapterId).info.policy.costModelId)
-      const existingModel = !adapterChanged && task.constraints.model && targetCm.modelSpec(task.constraints.model) &&
-        modelOffered(worker, task.constraints.model)
-        ? task.constraints.model
-        : undefined
-      const model = hasModelChoice ? (p.model ?? undefined) : existingModel
-      let effort = hasModelChoice
-        ? (p.effort ?? undefined)
-        : (model ? (adapterChanged ? undefined : task.constraints.effort) : undefined)
-      if (model && effort) {
-        if (isOrchestratorModelId(model)) {
-          effort = undefined
-        } else {
-          const spec = targetCm.modelSpec(model)
-          if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
-            effort = undefined
-          }
-        }
-      }
-      const modelPolicy = hasModelChoice
-        ? (p.modelPolicy ?? (p.model ? undefined : 'inherit'))
-        : (adapterChanged || !model ? 'inherit' : (task.constraints.modelPolicy ?? (task.constraints.model ? undefined : 'inherit')))
-      const askedWorker = askedTags(p)
-      const modelTags = askedWorker !== undefined ? askedWorker : (p.model ? undefined : task.constraints.modelTags)
-      const { workerIds: _workerIds, ...baseConstraints } = task.constraints
-      const constraints = checkConstraints({
-        ...baseConstraints,
-        workerId: worker.id,
-        adapterId: worker.adapterId,
-        model,
-        effort,
-        modelPolicy,
-        modelTags
-      })
-      if (!model) {
-        delete constraints.model
-      }
-      if (!effort) {
-        delete constraints.effort
-      }
-      if (!constraints.modelPolicy) delete constraints.modelPolicy
-      if (!constraints.modelTags) delete constraints.modelTags
-      delete constraints.workerIds
-      const isResting = !['running', 'assigned'].includes(task.status)
-      if (isResting) {
-        setHoldReason(task.id, null)
-        for (const s of liveSessionsOfTask(task.id)) {
-          if (!hasOpenRun(s.id) && s.workerId !== worker.id) {
-            void (async () => {
-              await releaseWorkspaceOf(s.id, task.id)
-              await closeAndWait(s.id)
-            })()
-          }
-        }
-      }
-      return updateTask(p.id, {
-        constraints,
-        ...(isResting ? { assigneeHint: worker.id } : {})
-      })
-    },
+    'task.setModel': (p) => applyTaskModel(p.id, p),
+    'task.setWorker': (p) => applyTaskWorker(p.id, p),
     'task.setPriority': (p) => updateTask(p.id, { priority: p.priority }),
     'task.upstreamPreview': (p) => previewUpstreamProposal(p.id),
     'task.proposeUpstream': (p) => proposeUpstream(p),

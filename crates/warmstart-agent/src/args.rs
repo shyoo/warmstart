@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_all_twenty_worker_tools_without_approve() {
+    fn exposes_all_twenty_three_worker_tools_without_approve() {
         let mut names: Vec<&str> = WORKER_TOOLS.iter().map(|t| t.name).collect();
         names.sort();
         let mut expected = vec![
@@ -772,7 +772,10 @@ mod tests {
             "task_complete",
             "task_create",
             "task_depend",
+            "task_list",
+            "task_modify",
             "task_read",
+            "task_resume",
             "task_split",
         ];
         expected.sort();
@@ -937,5 +940,13 @@ mod tests {
         assert!(create_help.contains("--args-file"));
         assert!(create_help.contains("--not-before <text>"));
         assert!(tool_help(tool("project_list")).contains("Takes no arguments."));
+        assert!(matches!(
+            parse_args(tool("task_resume"), &s(&["t1685", "--action", "resolve_retry", "--worker", "CodexFirst"])),
+            ParseResult::Ok { .. }
+        ));
+        assert!(matches!(
+            parse_args(tool("task_modify"), &s(&["t1686", "--priority", "P0", "--not-before", "clear", "--add-depends-on", "t1684"])),
+            ParseResult::Ok { .. }
+        ));
     }
 }

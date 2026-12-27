@@ -261,6 +261,9 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         | "agent.handoff"
         | "agent.projectList"
         | "agent.taskRead"
+        | "agent.taskList"
+        | "agent.taskResume"
+        | "agent.taskModify"
         | "agent.projectSettings"
         | "agent.delegationStatus" => agent::dispatch,
 

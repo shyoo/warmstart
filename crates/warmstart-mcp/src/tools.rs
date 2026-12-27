@@ -614,15 +614,73 @@ fn worker_tool_defs() -> Vec<ToolDef> {
         def(
             "task_read",
             "Read a task and its recorded history",
-            "Read the task you are currently working on, including its whole thread and every prior run. Use this when an earlier reference or result matters. Pass `task` (a t-number like `t12`, or an id) to read another task in the same project instead \u{2014} a task on another project, or a reference that names nothing, is refused.",
+            "Read the task you are currently working on, including its whole thread and every prior run. Use this when an earlier reference or result matters. Pass `task` (a t-number like `t12`, or an id) to read another accessible task within this project or across projects (subject to mandate.projectIds) \u{2014} deleted or inaccessible tasks are refused.",
             obj_schema(
                 json!({
                     "task": {
                         "type": "string",
-                        "description": "Another task in the same project to read, as a t-number (t12) or an id. Omit to read this task."
+                        "description": "Another accessible task to read (within this project or across projects), as a t-number (t12) or an id. Omit to read this task."
                     }
                 }),
                 &[],
+            ),
+        ),
+        def(
+            "task_list",
+            "List tasks in this project or across projects",
+            "List non-deleted Warmstart tasks (read-only). Omit `project` for this task\u{2019}s project, pass a project name/id/root for another accessible project, or pass \"all\" for every accessible project (respects `mandate.projectIds`). Filter with optional `status` and `limit` (1\u{2013}200, default 50).",
+            obj_schema(
+                json!({
+                    "project": { "type": "string", "description": "Target project name, UUID, root path, or \"all\". Omit for this task\u{2019}s project." },
+                    "status": { "type": "string", "description": "Optional status filter (e.g. awaiting_human, paused_user, or comma-separated list)." },
+                    "limit": { "type": "integer", "description": "Maximum number of tasks to return (1\u{2013}200, default 50)." }
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "task_resume",
+            "Resume, retry, land, pause, or cancel another task",
+            "Act on another accessible task within this project or across projects (respects `mandate.projectIds`; refuses self-targeting). `action`: `resume` (default), `resolve_retry`, `land`, `pause`, or `cancel` (never deletes). Optional `worker`/`model`/`effort`/`tags` reassign before acting.",
+            obj_schema(
+                json!({
+                    "task": { "type": "string", "description": "Target task reference (e.g. t1685, 1685, or UUID)." },
+                    "action": { "type": "string", "enum": ["resume", "resolve_retry", "land", "pause", "cancel"], "description": "Action to perform (default: resume)." },
+                    "message": { "type": "string", "description": "Optional follow-up instruction or reason (required when resuming a completed task)." },
+                    "worker": { "type": ["string", "null"], "description": "Optional worker label, UUID, or \"auto\"/null to reassign before acting." },
+                    "model": { "type": ["string", "null"], "description": "Optional model id to pin before acting." },
+                    "effort": { "type": ["string", "null"], "description": "Optional reasoning effort level." },
+                    "tags": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional model tags filter." }
+                }),
+                &["task"],
+            ),
+        ),
+        def(
+            "task_modify",
+            "Modify another task\u{2019}s settings, routing, dependencies, or notes",
+            "Modify safe fields on another accessible task within this project or across projects (respects `mandate.projectIds`). Supports title, priority, schedule (`not_before`; null/\"\"/\"none\"/\"clear\" clears), finish/workspace/completion/session/compaction/objective settings, handoff note, attributed `message`, worker/model/effort/tags routing, and adding/removing dependencies (`add_depends_on`, `remove_depends_on`). Never deletes tasks or edits mandate/budget/projectId.",
+            obj_schema(
+                json!({
+                    "task": { "type": "string", "description": "Target task reference (e.g. t1685, 1685, or UUID)." },
+                    "title": { "type": "string", "description": "New task title (non-empty)." },
+                    "priority": { "type": "string", "enum": PRIORITY_CHOICES, "description": "New priority (P0..P3)." },
+                    "not_before": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "null" }], "description": "Schedule time (ISO-8601, +2h/30m, epoch ms), or null/\"\"/\"none\"/\"clear\" to clear." },
+                    "finish_policy": { "type": "string", "enum": FINISH_POLICY_CHOICES, "description": "Finish policy choice." },
+                    "workspace_mode": { "type": "string", "enum": ["inherit", "worktree", "trunk"], "description": "Workspace mode choice." },
+                    "completion_mode": { "type": "string", "enum": COMPLETION_CHOICES, "description": "Completion mode choice." },
+                    "session_sharing": { "type": "string", "enum": SESSION_SHARE_CHOICES, "description": "Session sharing choice." },
+                    "auto_compact": { "type": "string", "enum": ["inherit", "on", "off"], "description": "Auto-compact choice." },
+                    "objective": { "anyOf": [{ "type": "string", "enum": ["economy", "balanced", "velocity", "quality", "inherit"] }, { "type": "null" }], "description": "Objective preset (economy, balanced, velocity, quality), or inherit/null." },
+                    "handoff": { "type": ["string", "null"], "description": "Set or clear (null/\"\") handoff note." },
+                    "message": { "type": "string", "description": "Append an attributed note to the task thread without changing status." },
+                    "worker": { "type": ["string", "null"], "description": "Worker label, UUID, or \"auto\"/null." },
+                    "model": { "type": ["string", "null"], "description": "Model id pin or null." },
+                    "effort": { "type": ["string", "null"], "description": "Reasoning effort level or null." },
+                    "tags": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Model tags filter or null." },
+                    "add_depends_on": { "type": "array", "items": { "type": "string" }, "description": "Prerequisite task references (e.g. t1684) to wait on." },
+                    "remove_depends_on": { "type": "array", "items": { "type": "string" }, "description": "Prerequisite task references (e.g. t1684) to stop waiting on." }
+                }),
+                &["task"],
             ),
         ),
         def(
@@ -982,6 +1040,171 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
                     ToolResult::failed("No active task is associated with this session.")
                 }
                 Ok(res) => ToolResult::from_value(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "task_list" => {
+            let project = match opt_str(name, args, "project") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let status = match opt_str(name, args, "status") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let limit = match opt_i64(name, args, "limit") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            insert_if_non_empty(&mut params, "project", project);
+            insert_if_non_empty(&mut params, "status", status);
+            if let Some(l) = limit {
+                params.insert("limit".into(), json!(l));
+            }
+            match ctx.rpc_call("agent.taskList", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "task_resume" => {
+            let task = match req_str(name, args, "task") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let action = match opt_enum(name, args, "action", &["resume", "resolve_retry", "land", "pause", "cancel"]) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let message = match opt_str(name, args, "message") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let worker = match opt_nullable_str(name, args, "worker") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let model = match opt_nullable_str(name, args, "model") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let effort = match opt_nullable_str(name, args, "effort") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let tags = match opt_nullable_str_vec(name, args, "tags") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            params.insert("task".into(), json!(task));
+            if let Some(a) = action {
+                params.insert("action".into(), json!(a));
+            }
+            if let Some(m) = message {
+                params.insert("message".into(), json!(m));
+            }
+            insert_nullable_str(&mut params, "worker", worker);
+            insert_nullable_str(&mut params, "model", model);
+            insert_nullable_str(&mut params, "effort", effort);
+            match tags {
+                None => {}
+                Some(None) => {
+                    params.insert("tags".into(), Value::Null);
+                }
+                Some(Some(v)) => {
+                    params.insert("tags".into(), json!(v));
+                }
+            }
+            match ctx.held_call("agent.taskResume", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "task_modify" => {
+            let task = match req_str(name, args, "task") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            params.insert("task".into(), json!(task));
+            if let Some(v) = match opt_str(name, args, "title") { Ok(v) => v, Err(e) => return e } {
+                params.insert("title".into(), json!(v));
+            }
+            if let Some(v) = match opt_enum(name, args, "priority", PRIORITY_CHOICES) { Ok(v) => v, Err(e) => return e } {
+                params.insert("priority".into(), json!(v));
+            }
+            if let Some(raw_nb) = args.get("not_before") {
+                match raw_nb {
+                    Value::Null => {
+                        params.insert("notBefore".into(), Value::Null);
+                    }
+                    Value::String(s)
+                        if matches!(s.trim().to_ascii_lowercase().as_str(), "" | "none" | "clear") =>
+                    {
+                        params.insert("notBefore".into(), Value::Null);
+                    }
+                    _ => match parse_schedule_value(raw_nb, now_epoch_ms()) {
+                        Ok(ms) => {
+                            params.insert("notBefore".into(), json!(ms));
+                        }
+                        Err(reason) => return ToolResult::failed(format!("Cannot modify: {reason}")),
+                    },
+                }
+            }
+            if let Some(v) = match opt_enum(name, args, "finish_policy", FINISH_POLICY_CHOICES) { Ok(v) => v, Err(e) => return e } {
+                params.insert("finishPolicy".into(), json!(v));
+            }
+            if let Some(v) = match opt_enum(name, args, "workspace_mode", &["inherit", "worktree", "trunk"]) { Ok(v) => v, Err(e) => return e } {
+                params.insert("workspaceMode".into(), json!(v));
+            }
+            if let Some(v) = match opt_enum(name, args, "completion_mode", COMPLETION_CHOICES) { Ok(v) => v, Err(e) => return e } {
+                params.insert("completionMode".into(), json!(v));
+            }
+            if let Some(v) = match opt_enum(name, args, "session_sharing", SESSION_SHARE_CHOICES) { Ok(v) => v, Err(e) => return e } {
+                params.insert("sessionSharing".into(), json!(v));
+            }
+            if let Some(v) = match opt_enum(name, args, "auto_compact", &["inherit", "on", "off"]) { Ok(v) => v, Err(e) => return e } {
+                params.insert("autoCompact".into(), json!(v));
+            }
+            if let Some(raw_obj) = args.get("objective") {
+                match raw_obj {
+                    Value::Null => {
+                        params.insert("objective".into(), Value::Null);
+                    }
+                    Value::String(s) if ["economy", "balanced", "velocity", "quality", "inherit"].contains(&s.as_str()) => {
+                        params.insert("objective".into(), json!(s));
+                    }
+                    _ => return invalid_args(name, "invalid value for `objective`"),
+                }
+            }
+            insert_nullable_str(&mut params, "handoff", match opt_nullable_str(name, args, "handoff") { Ok(v) => v, Err(e) => return e });
+            if let Some(v) = match opt_str(name, args, "message") { Ok(v) => v, Err(e) => return e } {
+                params.insert("message".into(), json!(v));
+            }
+            insert_nullable_str(&mut params, "worker", match opt_nullable_str(name, args, "worker") { Ok(v) => v, Err(e) => return e });
+            insert_nullable_str(&mut params, "model", match opt_nullable_str(name, args, "model") { Ok(v) => v, Err(e) => return e });
+            insert_nullable_str(&mut params, "effort", match opt_nullable_str(name, args, "effort") { Ok(v) => v, Err(e) => return e });
+            match match opt_nullable_str_vec(name, args, "tags") { Ok(v) => v, Err(e) => return e } {
+                None => {}
+                Some(None) => {
+                    params.insert("tags".into(), Value::Null);
+                }
+                Some(Some(v)) => {
+                    params.insert("tags".into(), json!(v));
+                }
+            }
+            if let Some(v) = match opt_str_vec(name, args, "add_depends_on") { Ok(v) => v, Err(e) => return e } {
+                params.insert("addDependsOn".into(), json!(v));
+            }
+            if let Some(v) = match opt_str_vec(name, args, "remove_depends_on") { Ok(v) => v, Err(e) => return e } {
+                params.insert("removeDependsOn".into(), json!(v));
+            }
+            match ctx.rpc_call("agent.taskModify", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
                 Err(err) => ToolResult::failed(err),
             }
         }
@@ -2267,7 +2490,7 @@ mod tests {
         let worker_names: Vec<String> = list_tools(Tier::Worker).into_iter().map(|t| t.name).collect();
         let controller_names: Vec<String> = list_tools(Tier::Controller).into_iter().map(|t| t.name).collect();
 
-        assert_eq!(worker_names.len(), 21);
+        assert_eq!(worker_names.len(), 24);
         assert_eq!(controller_names.len(), 14);
         assert_eq!(worker_names[0], "approve");
         assert_eq!(controller_names[0], "approve");
@@ -2277,6 +2500,9 @@ mod tests {
 
         for name in [
             "task_read",
+            "task_list",
+            "task_resume",
+            "task_modify",
             "project_settings",
             "project_add",
             "project_settings_update",

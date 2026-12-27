@@ -52,7 +52,10 @@ describe('the tools', () => {
         'task_complete',
         'task_create',
         'task_depend',
+        'task_list',
+        'task_modify',
         'task_read',
+        'task_resume',
         'task_split'
       ].sort()
     )
@@ -367,5 +370,105 @@ describe('scheduled task_create (t1615)', () => {
     const rel = await createTool.handler({ title: 'Soon', not_before: '+2h' })
     expect(rel.content[0]?.text).toContain('scheduled for')
     expect((calls.at(-1)?.params as { notBefore: number }).notBefore).toBeGreaterThan(Date.now() + 3_600_000)
+  })
+})
+
+describe('task_list, task_resume, and task_modify (t1694)', () => {
+  it('parses CLI flags and forwards RPC payloads cleanly', async () => {
+    const parsedList = parseArgs(tool('task_list'), ['--project', 'all', '--status', 'awaiting_human', '--limit', '10'])
+    expect(parsedList).toEqual({
+      ok: true,
+      args: { project: 'all', status: 'awaiting_human', limit: 10 }
+    })
+
+    const parsedResume = parseArgs(tool('task_resume'), [
+      't1685',
+      '--action',
+      'resolve_retry',
+      '--worker',
+      'CodexFirst',
+      '--message',
+      'Retry after rebase'
+    ])
+    expect(parsedResume).toEqual({
+      ok: true,
+      args: {
+        task: 't1685',
+        action: 'resolve_retry',
+        worker: 'CodexFirst',
+        message: 'Retry after rebase'
+      }
+    })
+
+    const parsedModify = parseArgs(tool('task_modify'), [
+      't1686',
+      '--priority',
+      'P0',
+      '--not-before',
+      'clear',
+      '--add-depends-on',
+      't1684',
+      '--add-depends-on',
+      't1685',
+      '--remove-depends-on',
+      't1680',
+      '--tag',
+      'tier:high'
+    ])
+    expect(parsedModify).toEqual({
+      ok: true,
+      args: {
+        task: 't1686',
+        priority: 'P0',
+        not_before: 'clear',
+        add_depends_on: ['t1684', 't1685'],
+        remove_depends_on: ['t1680'],
+        tags: ['tier:high']
+      }
+    })
+
+    const calls: Array<{ method: string; params: unknown; held?: boolean }> = []
+    const localTools = workerTools({
+      sessionId: 's-1694',
+      rpc: async (method, params) => {
+        calls.push({ method, params })
+        return { ok: true, reply: 'ok', tasks: [], total: 0 } as never
+      },
+      held: async (_extra, method, params) => {
+        calls.push({ method, params, held: true })
+        return { ok: true, reply: 'ok' } as never
+      }
+    })
+
+    await toolNamed(localTools, 'task_list')!.handler({ project: 'all', status: 'paused_user', limit: 25 })
+    await toolNamed(localTools, 'task_resume')!.handler({ task: 't1685', action: 'land', message: 'go' })
+    await toolNamed(localTools, 'task_modify')!.handler({
+      task: 't1686',
+      priority: 'P1',
+      not_before: 'clear',
+      objective: 'economy',
+      add_depends_on: ['t1684']
+    })
+
+    expect(calls[0]).toEqual({
+      method: 'agent.taskList',
+      params: { sessionId: 's-1694', project: 'all', status: 'paused_user', limit: 25 }
+    })
+    expect(calls[1]).toEqual({
+      method: 'agent.taskResume',
+      held: true,
+      params: { sessionId: 's-1694', task: 't1685', action: 'land', message: 'go' }
+    })
+    expect(calls[2]).toEqual({
+      method: 'agent.taskModify',
+      params: {
+        sessionId: 's-1694',
+        task: 't1686',
+        priority: 'P1',
+        notBefore: null,
+        objective: 'economy',
+        addDependsOn: ['t1684']
+      }
+    })
   })
 })

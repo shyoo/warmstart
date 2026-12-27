@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(frames[1]["id"], 2);
         assert_eq!(frames[1]["result"], json!({}));
         assert_eq!(frames[2]["id"], 3);
-        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 24);
         assert_eq!(frames[3]["error"]["code"], ERR_METHOD_NOT_FOUND);
         assert_eq!(frames[4]["error"]["code"], ERR_PARSE_ERROR);
         assert_eq!(frames[5]["error"]["code"], ERR_INVALID_PARAMS);

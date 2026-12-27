@@ -114,11 +114,8 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
     Ok(Value::Array(out))
 }
 
-fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let id = req_str(params, "id")?;
-    let task = resolve_task_id(state, id)?;
-
-    let messages = state
+pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
+    state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
@@ -127,7 +124,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                   where task_id = ?
                   order by ts asc, id asc",
             )?;
-            let mut rows = stmt.query((&task.id,))?;
+            let mut rows = stmt.query((task_id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let msg_id = r.get::<_, i64>(0)?;
@@ -169,9 +166,11 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             }
             Ok(out)
         })
-        .map_err(err_str)?;
+        .map_err(err_str)
+}
 
-    let runs = state
+pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
+    state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
@@ -184,7 +183,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                   where task_id = ?
                   order by started_at desc",
             )?;
-            let mut rows = stmt.query((&task.id,))?;
+            let mut rows = stmt.query((task_id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let run_id = r.get::<_, String>(0)?;
@@ -235,7 +234,15 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             }
             Ok(out)
         })
-        .map_err(err_str)?;
+        .map_err(err_str)
+}
+
+fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let task = resolve_task_id(state, id)?;
+
+    let messages = load_task_messages_json(state, &task.id)?;
+    let runs = load_task_runs_json(state, &task.id)?;
 
     let deps = state
         .db
@@ -1180,7 +1187,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
 }
 
 /// Cancel winds down to a resting state and destroys nothing (AGENTS.md invariant).
-fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
     let reason = opt_str(params, "reason").map(ToOwned::to_owned);

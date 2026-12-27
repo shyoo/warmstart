@@ -185,6 +185,9 @@ export const REMOTE_METHODS = {
   // Worker MCP identity comes from the daemon-written session config. A paired phone must never
   // impersonate that identity, even to read a task.
   'agent.taskRead': 'deny',
+  'agent.taskList': 'deny',
+  'agent.taskResume': 'deny',
+  'agent.taskModify': 'deny',
   'agent.projectSettings': 'deny',
   'agent.projectList': 'deny',
   'agent.delegationStatus': 'deny',

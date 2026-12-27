@@ -130,7 +130,7 @@ fn task_json(state: &RpcState, t: &Task) -> Value {
     task_to_json(state, t)
 }
 
-fn broadcast_task(state: &RpcState, t: &Task) -> Value {
+pub(crate) fn broadcast_task(state: &RpcState, t: &Task) -> Value {
     let out = task_json(state, t);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
     out
@@ -204,14 +204,14 @@ fn normalize_finish_policy(raw: &str) -> Result<String, String> {
     }
 }
 
-fn normalize_finish_policy_choice(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_finish_policy_choice(raw: &str) -> Result<String, String> {
     if raw == "inherit" {
         return Ok("inherit".to_string());
     }
     normalize_finish_policy(raw)
 }
 
-fn effective_finish_policy(
+pub(crate) fn effective_finish_policy(
     override_choice: Option<&str>,
     task: Option<&Task>,
     project: Option<&Project>,
@@ -248,7 +248,7 @@ fn effective_finish_policy(
     "await-human".to_string()
 }
 
-fn effective_workspace_mode(
+pub(crate) fn effective_workspace_mode(
     override_mode: Option<&str>,
     task: Option<&Task>,
     project: Option<&Project>,
@@ -275,7 +275,7 @@ fn effective_workspace_mode(
     "worktree"
 }
 
-fn trunk_policy_conflict(policy: &str) -> Option<&'static str> {
+pub(crate) fn trunk_policy_conflict(policy: &str) -> Option<&'static str> {
     if policy == "pull-request" {
         Some(
             "a pull request needs a branch, and a trunk task commits straight onto the landing target. Run it in a worktree, or pick a finish policy that does not open a pull request.",
@@ -671,18 +671,26 @@ fn requeue_task(state: &RpcState, task: &Task, now: i64) -> Result<Task, String>
         | TaskStatus::PausedQuota
         | TaskStatus::Failed
         | TaskStatus::AwaitingHuman => resume_task(&state.db, &task.id, now).map_err(err_str)?,
-        TaskStatus::Completed => set_status(
-            &state.db,
-            &task.id,
-            TaskStatus::Ready,
-            StatusExtra {
-                hold_reason: Some(None),
-                hold_until: Some(None),
-                ..Default::default()
-            },
-            now,
-        )
-        .map_err(err_str)?,
+        TaskStatus::Completed => {
+            set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::Ready,
+                StatusExtra {
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(err_str)?;
+            admit(&state.db, &task.id, now).map_err(err_str)?;
+            state
+                .db
+                .get_task(&task.id)
+                .map_err(err_str)?
+                .unwrap_or_else(|| task.clone())
+        }
         _ => task.clone(),
     };
     state.nudge_scheduler();
@@ -1522,7 +1530,7 @@ fn rpc_task_set_finish_policy(state: &RpcState, params: Option<&Value>) -> Resul
 
 // --------------------------------------------------------------------------- 12. task.setModel
 
-fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mut task = resolve_task(state, id)?;
     let mut map = parse_constraints_map(&task);
@@ -1702,7 +1710,7 @@ fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value,
 
 // --------------------------------------------------------------------------- 13. task.setWorker
 
-fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mut task = resolve_task(state, id)?;
     let now = now_ms();
@@ -1919,7 +1927,7 @@ fn rpc_task_set_priority(state: &RpcState, params: Option<&Value>) -> Result<Val
     Ok(out)
 }
 
-fn rpc_task_set_session_sharing(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_session_sharing(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let sharing = req_str(params, "sessionSharing")?;
     if !matches!(sharing, "inherit" | "on" | "off") {
@@ -1934,7 +1942,7 @@ fn rpc_task_set_session_sharing(state: &RpcState, params: Option<&Value>) -> Res
     Ok(broadcast_task(state, &task))
 }
 
-fn rpc_task_set_auto_compact(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_auto_compact(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mode = req_str(params, "autoCompact")?;
     if !matches!(mode, "inherit" | "on" | "off") {
@@ -1960,7 +1968,7 @@ fn rpc_task_set_stats_excluded(state: &RpcState, params: Option<&Value>) -> Resu
     Ok(broadcast_task(state, &task))
 }
 
-fn rpc_task_set_workspace_mode(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_workspace_mode(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mode = req_str(params, "workspaceMode")?;
     if !matches!(mode, "inherit" | "worktree" | "trunk") {
@@ -2005,7 +2013,7 @@ fn rpc_task_set_workspace_mode(state: &RpcState, params: Option<&Value>) -> Resu
     Ok(broadcast_task(state, &task))
 }
 
-fn rpc_task_set_completion_mode(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_completion_mode(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mode = req_str(params, "completionMode")?;
     if !matches!(mode, "inherit" | "autonomous" | "checkpointed") {
@@ -2020,7 +2028,7 @@ fn rpc_task_set_completion_mode(state: &RpcState, params: Option<&Value>) -> Res
     Ok(broadcast_task(state, &task))
 }
 
-fn rpc_task_set_objective(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_set_objective(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let raw_obj = params
         .and_then(|p| p.get("objective"))
@@ -2079,7 +2087,7 @@ fn rpc_task_set_objective(state: &RpcState, params: Option<&Value>) -> Result<Va
 
 // --------------------------------------------------------------------------- 21. task.land
 
-fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, String> {
+pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, String> {
     let now = now_ms();
     let fail = |reason: String, t: &Task| -> Result<Value, String> {
         let mut updated = t.clone();
@@ -2716,7 +2724,7 @@ fn rpc_task_resolve_commit(state: &RpcState, params: Option<&Value>) -> Result<V
     resolve_commit_inner(state, &task)
 }
 
-fn rpc_task_resolve_retry(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+pub(crate) fn rpc_task_resolve_retry(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mut task = resolve_task(state, id)?;
     let preserved_hold_reason = task.hold_reason.clone();

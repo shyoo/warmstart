@@ -152,7 +152,7 @@ export function agentCliClause(hasProject: boolean): string {
   const cmd = AGENT_CLI_COMMAND
   return (
     `Warmstart shell CLI \`${cmd}\` mirrors MCP (\`${cmd} help\`, \`${cmd} help <tool>\`): ` +
-    'tasks (task_read, task_create, delegation_status, subtask_brief), ' +
+    'tasks (task_read, task_list, task_create, task_resume, task_modify, delegation_status, subtask_brief), ' +
     'projects (project_list, project_add), ' +
     (hasProject ? 'settings (project_settings, project_settings_update), ' : 'settings (project_settings_update), ') +
     'and folders (request_directory, directory_add). ' +
@@ -1135,7 +1135,8 @@ export function promptFor(
     // not an instruction to spend tokens re-reading a thread the live session already holds.
     if (!holdsPrompt) {
       parts.push(
-        'Warmstart gives you the MCP tool `task_read` (pass `task` to read another task in the same project), ' +
+        'Warmstart gives you the MCP tool `task_read` (pass `task` to read another task within or across projects), ' +
+          '`task_list`, `task_resume`, `task_modify`, ' +
           '`project_list`/`project_add`, `project_settings`/`project_settings_update`, `request_directory`/`directory_add`, ' +
           '`task_create`, `delegation_status`, and `subtask_brief`. Use them directly instead of asking the operator.'
       )

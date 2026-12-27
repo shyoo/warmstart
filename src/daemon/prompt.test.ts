@@ -175,7 +175,7 @@ describe('promptFor prompt construction', () => {
     expect(prompt).toContain('call the MCP tool `task_complete` with a one-line summary')
     expect(prompt).toContain('call `ask_human` rather than guessing')
     expect(prompt).toContain('MCP tool `task_read`')
-    expect(prompt).toContain('to read another task in the same project')
+    expect(prompt).toContain('to read another task within or across projects')
     // ⛔ And where the choices go. On t235 an agent lettered them into the question as well, so when
     // the tool call lost its `options` argument the operator got prose and a text box.
     expect(prompt).toContain('as an entry in its `options` argument')
@@ -244,10 +244,9 @@ describe('promptFor prompt construction', () => {
     }
     // The default is still the task on the live session.
     expect((await handlers['agent.taskRead']({ sessionId }))?.task.id).toBe(own.id)
-    // Outside the project, and nowhere at all, are both refused rather than read.
-    await expect(handlers['agent.taskRead']({ sessionId, task: `t${elsewhere.seq}` })).rejects.toThrow(
-      /another project/
-    )
+    // Cross-project reads succeed when unrestricted; missing tasks are refused.
+    const crossRead = await handlers['agent.taskRead']({ sessionId, task: `t${elsewhere.seq}` })
+    expect(crossRead?.task.id).toBe(elsewhere.id)
     await expect(handlers['agent.taskRead']({ sessionId, task: 't999999' })).rejects.toThrow(
       /no task is recorded/
     )
@@ -477,7 +476,10 @@ describe('promptFor prompt construction', () => {
     expect(deletedErr.ok).toBe(false)
     expect(deletedErr.reason).toMatch(/no active project/)
 
-    await expect(handlers['agent.taskRead']({ sessionId, task: `t${created1.seq}` })).rejects.toThrow(/another project/)
+    // Unrestricted caller can read cross-project tasks; restricted caller cannot.
+    expect((await handlers['agent.taskRead']({ sessionId, task: `t${created1.seq}` }))?.task.id).toBe(
+      tasks.getTaskBySeq(created1.seq)!.id
+    )
     expect(await handlers['agent.projectList']({ sessionId: '00000000-0000-0000-0000-000000009999' })).toEqual([])
 
     // Explicit mandate.projectIds allowlist restricts both project_list and createTask.
@@ -512,6 +514,9 @@ describe('promptFor prompt construction', () => {
     })
     expect(deniedCross.ok).toBe(false)
     expect(deniedCross.reason).toMatch(/no authority/)
+    await expect(handlers['agent.taskRead']({ sessionId: scopedSession, task: `t${created1.seq}` })).rejects.toThrow(
+      /mandate\.projectIds/
+    )
   })
 
   /**
@@ -2588,17 +2593,17 @@ describe('Jujutsu (jj) prompt contract', () => {
     expect(gitReport.body).not.toContain('jj new @ <branch>')
   })
 
-  it('advertises request_directory, directory_add, project_add, and project_settings_update concisely (t1601, t1606)', () => {
+  it('advertises task_list, task_resume, task_modify, request_directory, directory_add, project_add, and project_settings_update concisely (t1601, t1606, t1694)', () => {
     const projectId = seedProject('git', 'caps')
     const task = tasks.createTask({ title: 'Check tools', status: 'ready', projectId })
 
     const mcpText = promptText(task, 'claude-code', false, { markDelivered: false })
-    for (const tool of ['request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
+    for (const tool of ['task_list', 'task_resume', 'task_modify', 'request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
       expect(mcpText).toContain(tool)
     }
 
     const cliText = promptText(task, 'antigravity-cli', false, { markDelivered: false })
-    for (const tool of ['request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
+    for (const tool of ['task_list', 'task_resume', 'task_modify', 'request_directory', 'directory_add', 'project_add', 'project_settings', 'project_settings_update']) {
       expect(cliText).toContain(tool)
     }
     expect(cliText.split('warmstart-agent task_complete').join('')).not.toContain('task_complete')

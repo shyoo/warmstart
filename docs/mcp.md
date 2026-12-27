@@ -59,9 +59,9 @@ workers on one project get identical configs. Adding a third tier adds a third p
 
 ## 3. Worker tier
 
-Scoped to its own run, its own mandate and its own budget; read/branch tools (`task_read`, `project_settings`, `task_depend`, `land_work`) stay scoped to its own project, while `project_list` and `task_create` (`project`) let a worker file follow-up tasks into another registered project through the gate. ⛔ Deliberately absent:
+Scoped to its own run, its own mandate and its own budget; `task_read`, `task_list`, `task_resume`, `task_modify`, `project_list`, and `task_create` (`project`) operate within this project and across accessible projects (respecting `mandate.projectIds`, never deleting or widening mandates), while `project_settings`, `task_depend`, and `land_work` handle project configuration, split edges, and conversation landing. ⛔ Deliberately absent:
 raw process spawn, raw SQL, the filesystem outside its project, any way to widen its own mandate, and
-any way to assign work directly to another worker.
+any way to delete tasks.
 
 ⛔ **There is still no `commit` tool, and there will not be one.** The agent commits with `git`, in
 its own workspace, the way it would in any repo, and the tool decides what happens to the branch
@@ -84,7 +84,10 @@ any of them — it runs the identical bar and hands the same reason back, verbat
 
 | Tool | Does |
 |---|---|
-| `task_read` | read this task — its task record, whole thread, and prior runs — or, with `task` (a `t<seq>`, a bare seq, or an id), one sibling in the **same project**. Without the argument the daemon derives the task from the caller's live session, so it stays a route to recover a past reference, not a way to inspect the board: a task on another project, or a reference that names nothing, is refused |
+| `task_read` | read this task — its task record, whole thread, and prior runs — or, with `task` (a `t<seq>`, a bare seq, or an id), another accessible task within this project or across projects (respecting `mandate.projectIds`). Deleted or inaccessible tasks, and references that name nothing, are refused |
+| `task_list` | read-only list of non-deleted tasks within this project, a named `project`, or `"all"` accessible projects (respecting `mandate.projectIds`), filtered by optional `status` and `limit` (1–200, default 50) |
+| `task_resume` | resume, retry, land, pause, or cancel another accessible task within this project or across projects (`action`: `resume` [default], `resolve_retry`, `land`, `pause`, or `cancel`; respects `mandate.projectIds`; refuses self-targeting). Re-admits after requeueing so serial dependency chains wait in `blocked` until prerequisites complete; optional `worker`/`model`/`effort`/`tags` reassign before acting |
+| `task_modify` | modify safe fields on another accessible task within this project or across projects (respecting `mandate.projectIds`): `title`, `priority`, `not_before` (set or clear), `finish_policy`, `workspace_mode`, `completion_mode`, `session_sharing`, `auto_compact`, `objective`, `handoff`, attributed `message`, `worker`/`model`/`effort`/`tags` routing, and `add_depends_on`/`remove_depends_on` (including cross-project edges). Never deletes tasks or edits `mandate`/`budget`/`projectId` |
 | `project_settings` | read how a project lands work (finish policy, landing target, remotes, checks, post-landing, workspace/completion modes, mandate). Optional `project` (name, UUID, or root path) targets another accessible project; omit for this task's project |
 | `project_settings_update` | update a project's name, checks, post-landing commands, or `.warmstart/project.json` policy directly (no human gate). Optional `project` targets another accessible project (respecting `mandate.projectIds`); validates `landing_target` before writing and resizes pools on `pool_size` changes |
 | `project_add` | create or register a project directory in Warmstart directly (no human gate), optionally creating missing directories, initializing `git`/`jj`, writing checks/post-landing/policy/starter config, restoring archived or deleted projects at the same root, and attaching the root to this task (`grant_directory: true`) |
@@ -106,10 +109,9 @@ any of them — it runs the identical bar and hands the same reason back, verbat
 | `debate_round` | ⛔ **a debate organizer's only move, called once per round.** Either `continue` with one brief per seat — the seats are re-queued and the organizer is stopped until they answer — or `converged` with the agreement, the dissent, the confidence and what is unresolved, which raises the five-verdict card and **blocks until a person answers**. ⛔ An empty dissent is refused |
 | `land_work` | ⛔ **conversations only.** Rebase, check and land what this conversation has committed, because the person asked. Refuses anything else, and refuses while a delegated piece is unsettled or a completed one's branch is not in HEAD — `set_aside` names the pieces reviewed and deliberately not merged. Optional `pr_title` and `pr_body` specify public-safe PR details when landing under `pull-request` (t847). Ends nothing — the reply names the branch to keep working on |
 
-⚠️ `task_read`, `project_settings`, and later `project_list` / updated `task_create` (`project`, `priority`) each changed every worker session's tool-definition prefix.
+⚠️ Adding `task_list`, `task_resume`, and `task_modify` (and widening `task_read` cross-project) changes every worker session's tool-definition prefix.
 Existing sessions retain their frozen MCP config until they end; fresh ones pay the new prefix so a
-worker can recover its own recorded context, inspect its project's landing setup, and file cross-project
-follow-ups without database access.
+worker can inspect, coordinate, resume, and modify tasks across accessible projects without database access.
 
 ⛔ **`task_complete` and `await_human` are the only two ways a run can end, and an agent that calls
 neither leaves the task reading `running` for ever.** An ordinary run stays open until completion is

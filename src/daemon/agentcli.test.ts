@@ -881,3 +881,190 @@ describe('scheduled single tasks over HTTP /agent (t1615)', () => {
     expect((badRes.body.result as { reason?: string }).reason).toMatch(/invalid not_before/)
   })
 })
+
+describe('within-project and cross-project task_read, task_list, task_resume, and task_modify (t1694)', () => {
+  it('reads, lists, modifies, and serially resumes tasks across projects while enforcing mandate.projectIds', async () => {
+    const projects = await import('./projects.js')
+    const rootA = join(dir, 't1694-proj-a')
+    const rootB = join(dir, 't1694-proj-b')
+    mkdirSync(rootA, { recursive: true })
+    mkdirSync(rootB, { recursive: true })
+    const projA = projects.addProject({ root: rootA, name: 'proj_a_1694', vcs: 'none' })
+    const projB = projects.addProject({ root: rootB, name: 'proj_b_1694', vcs: 'none' })
+
+    const makeCaller = (projectId: string | null, mandate?: { projectIds?: string[] | 'creator' }) => {
+      const sessionId = `88888888-7777-8888-9999-${String(++seq).padStart(12, '0')}`
+      const task = tasks.createTask({
+        title: `caller ${seq}`,
+        status: 'ready',
+        projectId,
+        ...(mandate ? { mandate } : {})
+      })
+      const cwd = join(dir, `ws${seq}`)
+      mkdirSync(cwd, { recursive: true })
+      db.db()
+        .prepare(
+          `insert into sessions (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+           values (?, ?, 'antigravity-cli', 'stream', ?, ?, 'live', 'work', ?)`
+        )
+        .run(sessionId, agy.id, projectId, cwd, Date.now())
+      tasks.startRun({
+        taskId: task.id,
+        workerId: agy.id,
+        sessionId,
+        projectId,
+        quotaUnverified: true,
+        costModelId: null
+      })
+      tasks.setStatus(task.id, 'running', { assignee: agy.id })
+      return { task, token: agentcli.mintAgentToken(sessionId) }
+    }
+
+    const caller = makeCaller(projA.id)
+    const tA1 = tasks.createTask({ title: 'A1 waiting', status: 'paused_user', projectId: projA.id })
+    tasks.setStatus(tA1.id, 'awaiting_human')
+    const tB1 = tasks.createTask({ title: 'B1 paused', status: 'paused_user', projectId: projB.id })
+    const tB2 = tasks.createTask({ title: 'B2 failed', status: 'paused_user', projectId: projB.id })
+    tasks.setStatus(tB2.id, 'failed')
+    const tDone = tasks.createTask({ title: 'B3 done', status: 'paused_user', projectId: projB.id })
+    tasks.setStatus(tDone.id, 'completed')
+    tasks.addMessage(tB1.id, 'human', 'Cross-project context')
+
+    // task_read works cross-project when unrestricted.
+    const readCross = await call(caller.token, 'agent.taskRead', { task: `t${tB1.seq}` })
+    expect(readCross.status).toBe(200)
+    expect(readCross.body.ok).toBe(true)
+    expect((readCross.body.result as { task: Task }).task.id).toBe(tB1.id)
+
+    // task_list scoped to projB and across all projects with status filter.
+    const listB = await call(caller.token, 'agent.taskList', { project: projB.name })
+    const listBRes = listB.body.result as { ok: boolean; tasks: Array<{ seq: number }>; total: number }
+    expect(listBRes.ok).toBe(true)
+    expect(listBRes.tasks.map((t) => t.seq)).toEqual(expect.arrayContaining([tB1.seq, tB2.seq, tDone.seq]))
+    expect(listBRes.tasks.map((t) => t.seq)).not.toContain(tA1.seq)
+
+    const listPaused = await call(caller.token, 'agent.taskList', { project: 'all', status: 'paused_user,awaiting_human' })
+    const pausedSeqs = (listPaused.body.result as { tasks: Array<{ seq: number }> }).tasks.map((t) => t.seq)
+    expect(pausedSeqs).toEqual(expect.arrayContaining([tA1.seq, tB1.seq]))
+    expect(pausedSeqs).not.toContain(tB2.seq)
+
+    // task_resume refuses self-targeting and completed-without-message.
+    const selfRes = await call(caller.token, 'agent.taskResume', { task: `t${caller.task.seq}` })
+    expect((selfRes.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((selfRes.body.result as { reason?: string }).reason).toMatch(/own task/)
+
+    const doneNoMsg = await call(caller.token, 'agent.taskResume', { task: `t${tDone.seq}` })
+    expect((doneNoMsg.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((doneNoMsg.body.result as { reason?: string }).reason).toMatch(/completed/)
+
+    // task_modify sets fields, schedule, objective, handoff, message, worker, and cross-project dependency.
+    const futureIso = new Date(Date.now() + 2 * 3_600_000).toISOString()
+    const modRes = await call(caller.token, 'agent.taskModify', {
+      task: `t${tB1.seq}`,
+      title: 'B1 paused updated',
+      priority: 'P0',
+      notBefore: futureIso,
+      objective: 'economy',
+      handoff: 'Pick up from step 2',
+      message: 'Watch the timeout',
+      worker: agy.label,
+      addDependsOn: [`t${tA1.seq}`]
+    })
+    const mod = modRes.body.result as { ok: boolean; task?: { title: string; priority: string; dependsOn: string[] }; updated?: string[] }
+    expect(mod.ok).toBe(true)
+    expect(mod.task?.title).toBe('B1 paused updated')
+    expect(mod.task?.priority).toBe('P0')
+    expect(mod.task?.dependsOn).toContain(tA1.id)
+    const freshB1 = tasks.getTask(tB1.id)!
+    expect(freshB1.handoffNote).toBe('Pick up from step 2')
+    expect(freshB1.constraints.workerId).toBe(agy.id)
+    expect(tasks.messagesFor(tB1.id).some((m) => m.text === `[From t${caller.task.seq}]: Watch the timeout`)).toBe(true)
+
+    // Reassign back to auto and clear notBefore + cycle detection.
+    const clearMod = await call(caller.token, 'agent.taskModify', {
+      task: `t${tB1.seq}`,
+      notBefore: null,
+      worker: 'auto'
+    })
+    expect((clearMod.body.result as { ok: boolean }).ok).toBe(true)
+    expect(tasks.getTask(tB1.id)?.notBefore).toBeNull()
+    expect(tasks.getTask(tB1.id)?.constraints.workerId).toBeUndefined()
+
+    const cycleRes = await call(caller.token, 'agent.taskModify', {
+      task: `t${tA1.seq}`,
+      addDependsOn: [`t${tB1.seq}`]
+    })
+    expect((cycleRes.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((cycleRes.body.result as { reason?: string }).reason).toMatch(/cycle/)
+
+    // Serial resume: tB1 depends on tA1 (awaiting_human), so resuming both leaves tB1 blocked and tA1 ready.
+    const resA1 = await call(caller.token, 'agent.taskResume', { task: `t${tA1.seq}`, action: 'resume' })
+    expect((resA1.body.result as { ok: boolean; outcome?: string }).ok).toBe(true)
+    expect((resA1.body.result as { outcome?: string }).outcome).toBe('ready')
+
+    const resB1 = await call(caller.token, 'agent.taskResume', { task: `t${tB1.seq}`, action: 'resume' })
+    expect((resB1.body.result as { ok: boolean; outcome?: string; reply: string }).ok).toBe(true)
+    expect((resB1.body.result as { outcome?: string }).outcome).toBe('blocked')
+    expect((resB1.body.result as { reply: string }).reply).toContain(`t${tA1.seq}`)
+
+    // Completing tA1 automatically admits tB1 to ready.
+    tasks.setStatus(tA1.id, 'completed')
+    expect(tasks.getTask(tB1.id)?.status).toBe('ready')
+
+    // Resume completed task with follow-up message reopens it.
+    const reopenDone = await call(caller.token, 'agent.taskResume', {
+      task: `t${tDone.seq}`,
+      message: 'Please add one more test'
+    })
+    expect((reopenDone.body.result as { ok: boolean; outcome?: string }).ok).toBe(true)
+    expect((reopenDone.body.result as { outcome?: string }).outcome).toBe('ready')
+
+    // Pause and cancel work via task_resume without deleting.
+    const pauseB2 = await call(caller.token, 'agent.taskResume', { task: `t${tB2.seq}`, action: 'resume' })
+    expect((pauseB2.body.result as { ok: boolean; outcome?: string }).outcome).toBe('ready')
+    const paused = await call(caller.token, 'agent.taskResume', { task: `t${tB2.seq}`, action: 'pause', message: 'hold' })
+    expect((paused.body.result as { ok: boolean; outcome?: string }).outcome).toBe('paused_user')
+    await call(caller.token, 'agent.taskResume', { task: `t${tB2.seq}`, action: 'resume' })
+    const cancelled = await call(caller.token, 'agent.taskResume', { task: `t${tB2.seq}`, action: 'cancel', message: 'stop' })
+    expect((cancelled.body.result as { ok: boolean; outcome?: string }).outcome).toBe('cancelled')
+
+    // Restricted mandate.projectIds blocks cross-project read, list, resume, and modify.
+    const restricted = makeCaller(projA.id, { projectIds: [projA.id] })
+    const rRead = await call(restricted.token, 'agent.taskRead', { task: `t${tB1.seq}` })
+    expect(rRead.body.ok).toBe(false)
+    expect(rRead.body.error?.message).toMatch(/mandate\.projectIds/)
+
+    const rList = await call(restricted.token, 'agent.taskList', { project: projB.name })
+    expect((rList.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((rList.body.result as { reason?: string }).reason).toMatch(/mandate\.projectIds/)
+
+    const rListAll = await call(restricted.token, 'agent.taskList', { project: 'all' })
+    const allSeqs = (rListAll.body.result as { tasks: Array<{ seq: number }> }).tasks.map((t) => t.seq)
+    expect(allSeqs).toContain(tA1.seq)
+    expect(allSeqs).not.toContain(tB1.seq)
+
+    const rResume = await call(restricted.token, 'agent.taskResume', { task: `t${tB1.seq}` })
+    expect((rResume.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((rResume.body.result as { reason?: string }).reason).toMatch(/mandate\.projectIds/)
+
+    const rModify = await call(restricted.token, 'agent.taskModify', { task: `t${tB1.seq}`, priority: 'P3' })
+    expect((rModify.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((rModify.body.result as { reason?: string }).reason).toMatch(/mandate\.projectIds/)
+
+    // Restricted caller also cannot add a cross-project dependency onto an out-of-scope task.
+    const rDep = await call(restricted.token, 'agent.taskModify', {
+      task: `t${tA1.seq}`,
+      addDependsOn: [`t${tB1.seq}`]
+    })
+    expect((rDep.body.result as { ok: boolean; reason?: string }).ok).toBe(false)
+    expect((rDep.body.result as { reason?: string }).reason).toMatch(/mandate\.projectIds/)
+
+    // Removing the cross-project edge from the unrestricted caller succeeds.
+    const rmDep = await call(caller.token, 'agent.taskModify', {
+      task: `t${tB1.seq}`,
+      removeDependsOn: [`t${tA1.seq}`]
+    })
+    expect((rmDep.body.result as { ok: boolean; task?: { dependsOn: string[] } }).ok).toBe(true)
+    expect((rmDep.body.result as { task?: { dependsOn: string[] } }).task?.dependsOn).not.toContain(tA1.id)
+  })
+})

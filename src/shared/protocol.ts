@@ -88,6 +88,7 @@ import type {
   FlowWorkspace,
   ChildDefaults,
   FinishPolicyChoice,
+  ObjectivePreset,
   ResolvedFinishPolicy,
   SessionSharing,
   AutoCompactChoice,
@@ -3161,6 +3162,105 @@ export interface RpcMap {
   'agent.taskRead': {
     params: { sessionId: string; task?: string }
     result: { task: Task; messages: TaskMessage[]; runs: Run[] } | null
+  }
+  /** List non-deleted tasks within this project, a named project, or across accessible projects. */
+  'agent.taskList': {
+    params: { sessionId: string; project?: string; status?: string | string[]; limit?: number }
+    result: {
+      ok: boolean
+      tasks: Array<{
+        id: string
+        seq: number
+        title: string
+        status: TaskStatus
+        priority: Priority
+        kind: TaskKind
+        projectId: string | null
+        projectName: string | null
+        branch: string | null
+        holdReason: string | null
+        notBefore: number | null
+        updatedAt: number
+        dependsOn: string[]
+      }>
+      total: number
+      reply: string
+      reason?: string
+    }
+  }
+  /** Resume, resolve-and-retry, land, pause, or cancel another task within or across accessible projects. */
+  'agent.taskResume': {
+    params: {
+      sessionId: string
+      task: string
+      action?: 'resume' | 'resolve_retry' | 'land' | 'pause' | 'cancel'
+      message?: string
+      worker?: string | null
+      model?: string | null
+      effort?: string | null
+      tags?: string[] | null
+    }
+    result: {
+      ok: boolean
+      task?: {
+        id: string
+        seq: number
+        title: string
+        status: TaskStatus
+        projectId: string | null
+        projectName: string | null
+        branch: string | null
+        holdReason: string | null
+      }
+      action?: string
+      outcome?: string
+      landed?: boolean
+      reply: string
+      reason?: string
+    }
+  }
+  /** Modify safe fields, routing, dependencies, or handoff/notes on another task within or across accessible projects. */
+  'agent.taskModify': {
+    params: {
+      sessionId: string
+      task: string
+      title?: string
+      priority?: Priority
+      notBefore?: number | string | null
+      finishPolicy?: FinishPolicyChoice
+      workspaceMode?: WorkspaceModeChoice
+      completionMode?: CompletionModeChoice
+      sessionSharing?: SessionSharingChoice
+      autoCompact?: AutoCompactChoice
+      objective?: ObjectivePreset | 'inherit' | null
+      handoff?: string | null
+      message?: string
+      worker?: string | null
+      model?: string | null
+      effort?: string | null
+      tags?: string[] | null
+      addDependsOn?: string[]
+      removeDependsOn?: string[]
+    }
+    result: {
+      ok: boolean
+      task?: {
+        id: string
+        seq: number
+        title: string
+        status: TaskStatus
+        priority: Priority
+        projectId: string | null
+        projectName: string | null
+        finishPolicy: FinishPolicyChoice
+        workspaceMode: WorkspaceModeChoice
+        notBefore: number | null
+        dependsOn: string[]
+      }
+      updated?: string[]
+      reply: string
+      reason?: string
+    }
   }
   /**
    * How this task's project lands work, and what that means for the agent (t906).

@@ -212,6 +212,90 @@ pub fn execute_tool(
                 Err(msg) => ToolResult::err(msg),
             })
         }
+        "task_list" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_nonempty_str(&mut params, args, "project", "project");
+            insert_if_nonempty_str(&mut params, args, "status", "status");
+            insert_if_defined(&mut params, args, "limit", "limit");
+            Ok(match call_rpc(client, "agent.taskList", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
+        "task_resume" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            params.insert("task".into(), json!(str_field(args, "task").unwrap_or("")));
+            insert_if_defined(&mut params, args, "action", "action");
+            insert_if_defined(&mut params, args, "message", "message");
+            insert_if_defined(&mut params, args, "worker", "worker");
+            insert_if_defined(&mut params, args, "model", "model");
+            insert_if_defined(&mut params, args, "effort", "effort");
+            insert_if_defined(&mut params, args, "tags", "tags");
+            Ok(match call_rpc(client, "agent.taskResume", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
+        "task_modify" => {
+            let mut not_before_val: Option<Value> = None;
+            if let Some(raw_nb) = args.get("not_before") {
+                match raw_nb {
+                    Value::Null => not_before_val = Some(Value::Null),
+                    Value::String(s)
+                        if matches!(s.trim().to_ascii_lowercase().as_str(), "" | "none" | "clear") =>
+                    {
+                        not_before_val = Some(Value::Null);
+                    }
+                    Value::String(s) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        match parse_schedule_time_str(s, now_ms) {
+                            Ok(ps) => not_before_val = Some(ps.to_json_value()),
+                            Err(reason) => return Ok(ToolResult::err(format!("Cannot modify: {reason}"))),
+                        }
+                    }
+                    Value::Number(n) => match n.as_f64() {
+                        Some(f) => match parse_schedule_time_number(f) {
+                            Ok(ps) => not_before_val = Some(ps.to_json_value()),
+                            Err(reason) => return Ok(ToolResult::err(format!("Cannot modify: {reason}"))),
+                        },
+                        None => return Ok(ToolResult::err("Cannot modify: invalid not_before")),
+                    },
+                    _ => return Ok(ToolResult::err("Cannot modify: invalid not_before")),
+                }
+            }
+
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            params.insert("task".into(), json!(str_field(args, "task").unwrap_or("")));
+            insert_if_defined(&mut params, args, "title", "title");
+            insert_if_defined(&mut params, args, "priority", "priority");
+            if let Some(nb) = not_before_val {
+                params.insert("notBefore".into(), nb);
+            }
+            insert_if_defined(&mut params, args, "finish_policy", "finishPolicy");
+            insert_if_defined(&mut params, args, "workspace_mode", "workspaceMode");
+            insert_if_defined(&mut params, args, "completion_mode", "completionMode");
+            insert_if_defined(&mut params, args, "session_sharing", "sessionSharing");
+            insert_if_defined(&mut params, args, "auto_compact", "autoCompact");
+            insert_if_defined(&mut params, args, "objective", "objective");
+            insert_if_defined(&mut params, args, "handoff", "handoff");
+            insert_if_defined(&mut params, args, "message", "message");
+            insert_if_defined(&mut params, args, "worker", "worker");
+            insert_if_defined(&mut params, args, "model", "model");
+            insert_if_defined(&mut params, args, "effort", "effort");
+            insert_if_defined(&mut params, args, "tags", "tags");
+            insert_if_defined(&mut params, args, "add_depends_on", "addDependsOn");
+            insert_if_defined(&mut params, args, "remove_depends_on", "removeDependsOn");
+            Ok(match call_rpc(client, "agent.taskModify", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
         "project_settings" => {
             let mut params = Map::new();
             params.insert("sessionId".into(), json!(""));
@@ -748,14 +832,63 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_read",
         title: "Read a task and its recorded history",
-        description: "Read the task you are currently working on, including its whole thread and every prior run. Use this when an earlier reference or result matters. Pass `task` (a t-number like `t12`, or an id) to read another task in the same project instead — a task on another project, or a reference that names nothing, is refused.",
+        description: "Read the task you are currently working on, including its whole thread and every prior run. Use this when an earlier reference or result matters. Pass `task` (a t-number like `t12`, or an id) to read another accessible task within this project or across projects (subject to mandate.projectIds) — deleted or inaccessible tasks are refused.",
         fields: &[FieldSpec {
             key: "task",
             field_type: FieldType::String,
             required: false,
             nullable: false,
-            description: "Another task in the same project to read, as a t-number (t12) or an id. Omit to read this task.",
+            description: "Another accessible task to read (within this project or across projects), as a t-number (t12) or an id. Omit to read this task.",
         }],
+    },
+    ToolSpec {
+        name: "task_list",
+        title: "List tasks in this project or across projects",
+        description: "List non-deleted Warmstart tasks (read-only). Omit `project` for this task’s project, pass a project name/id/root for another accessible project, or pass \"all\" for every accessible project (respects `mandate.projectIds`). Filter with optional `status` and `limit` (1–200, default 50).",
+        fields: &[
+            FieldSpec { key: "project", field_type: FieldType::String, required: false, nullable: false, description: "Target project name, UUID, root path, or \"all\". Omit for this task’s project." },
+            FieldSpec { key: "status", field_type: FieldType::String, required: false, nullable: false, description: "Optional status filter (e.g. awaiting_human, paused_user, or comma-separated list)." },
+            FieldSpec { key: "limit", field_type: FieldType::Int, required: false, nullable: false, description: "Maximum number of tasks to return (1–200, default 50)." },
+        ],
+    },
+    ToolSpec {
+        name: "task_resume",
+        title: "Resume, retry, land, pause, or cancel another task",
+        description: "Act on another accessible task within this project or across projects (respects `mandate.projectIds`; refuses self-targeting). `action`: `resume` (default), `resolve_retry`, `land`, `pause`, or `cancel` (never deletes). Optional `worker`/`model`/`effort`/`tags` reassign before acting.",
+        fields: &[
+            FieldSpec { key: "task", field_type: FieldType::String, required: true, nullable: false, description: "Target task reference (e.g. t1685, 1685, or UUID)." },
+            FieldSpec { key: "action", field_type: FieldType::Enum(&["resume", "resolve_retry", "land", "pause", "cancel"]), required: false, nullable: false, description: "Action to perform (default: resume)." },
+            FieldSpec { key: "message", field_type: FieldType::String, required: false, nullable: false, description: "Optional follow-up instruction or reason (required when resuming a completed task)." },
+            FieldSpec { key: "worker", field_type: FieldType::String, required: false, nullable: true, description: "Optional worker label, UUID, or \"auto\"/null to reassign before acting." },
+            FieldSpec { key: "model", field_type: FieldType::String, required: false, nullable: true, description: "Optional model id to pin before acting." },
+            FieldSpec { key: "effort", field_type: FieldType::String, required: false, nullable: true, description: "Optional reasoning effort level." },
+            FieldSpec { key: "tags", field_type: FieldType::StringList, required: false, nullable: true, description: "Optional model tags filter." },
+        ],
+    },
+    ToolSpec {
+        name: "task_modify",
+        title: "Modify another task’s settings, routing, dependencies, or notes",
+        description: "Modify safe fields on another accessible task within this project or across projects (respects `mandate.projectIds`). Supports title, priority, schedule (`not_before`; null/\"\"/\"none\"/\"clear\" clears), finish/workspace/completion/session/compaction/objective settings, handoff note, attributed `message`, worker/model/effort/tags routing, and adding/removing dependencies (`add_depends_on`, `remove_depends_on`). Never deletes tasks or edits mandate/budget/projectId.",
+        fields: &[
+            FieldSpec { key: "task", field_type: FieldType::String, required: true, nullable: false, description: "Target task reference (e.g. t1685, 1685, or UUID)." },
+            FieldSpec { key: "title", field_type: FieldType::String, required: false, nullable: false, description: "New task title (non-empty)." },
+            FieldSpec { key: "priority", field_type: FieldType::Enum(&["P0", "P1", "P2", "P3"]), required: false, nullable: false, description: "New priority (P0..P3)." },
+            FieldSpec { key: "not_before", field_type: FieldType::StringOrNumber, required: false, nullable: true, description: "Schedule time (ISO-8601, +2h/30m, epoch ms), or null/\"\"/\"none\"/\"clear\" to clear." },
+            FieldSpec { key: "finish_policy", field_type: FieldType::Enum(FINISH_POLICY_CHOICES), required: false, nullable: false, description: "Finish policy choice." },
+            FieldSpec { key: "workspace_mode", field_type: FieldType::Enum(&["inherit", "worktree", "trunk"]), required: false, nullable: false, description: "Workspace mode choice." },
+            FieldSpec { key: "completion_mode", field_type: FieldType::Enum(&["inherit", "autonomous", "checkpointed"]), required: false, nullable: false, description: "Completion mode choice." },
+            FieldSpec { key: "session_sharing", field_type: FieldType::Enum(&["inherit", "on", "off"]), required: false, nullable: false, description: "Session sharing choice." },
+            FieldSpec { key: "auto_compact", field_type: FieldType::Enum(&["inherit", "on", "off"]), required: false, nullable: false, description: "Auto-compact choice." },
+            FieldSpec { key: "objective", field_type: FieldType::Enum(&["economy", "balanced", "velocity", "quality", "inherit"]), required: false, nullable: true, description: "Objective preset (economy, balanced, velocity, quality), or inherit/null." },
+            FieldSpec { key: "handoff", field_type: FieldType::String, required: false, nullable: true, description: "Set or clear (null/\"\") handoff note." },
+            FieldSpec { key: "message", field_type: FieldType::String, required: false, nullable: false, description: "Append an attributed note to the task thread without changing status." },
+            FieldSpec { key: "worker", field_type: FieldType::String, required: false, nullable: true, description: "Worker label, UUID, or \"auto\"/null." },
+            FieldSpec { key: "model", field_type: FieldType::String, required: false, nullable: true, description: "Model id pin or null." },
+            FieldSpec { key: "effort", field_type: FieldType::String, required: false, nullable: true, description: "Reasoning effort level or null." },
+            FieldSpec { key: "tags", field_type: FieldType::StringList, required: false, nullable: true, description: "Model tags filter or null." },
+            FieldSpec { key: "add_depends_on", field_type: FieldType::StringList, required: false, nullable: false, description: "Prerequisite task references (e.g. t1684) to wait on." },
+            FieldSpec { key: "remove_depends_on", field_type: FieldType::StringList, required: false, nullable: false, description: "Prerequisite task references (e.g. t1684) to stop waiting on." },
+        ],
     },
     ToolSpec {
         name: "project_settings",

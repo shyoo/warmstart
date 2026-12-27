@@ -361,8 +361,12 @@ fn worker_tier_end_to_end_against_mock_rpc() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 24);
+    assert!(tools.contains(&"task_list"));
+    assert!(tools.contains(&"task_resume"));
+    assert!(tools.contains(&"task_modify"));
     assert!(!tools.contains(&"task_delete"));
+    assert!(!tools.contains(&"task_cancel"));
     assert!(!tools.contains(&"fleet_status"));
 
     let approve_allow: Value =

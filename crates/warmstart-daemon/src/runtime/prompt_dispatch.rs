@@ -365,6 +365,10 @@ pub fn build_task_prompt(
         "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
             .to_string(),
     );
+    ws_lines.push(
+        "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
+            .to_string(),
+    );
     sections.push(ws_lines.join("\n"));
 
     // Cold successor recap.

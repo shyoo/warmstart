@@ -45,6 +45,9 @@ export const AGENT_CLI_COMMAND = 'warmstart-agent'
  */
 export const AGENT_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   'agent.taskRead',
+  'agent.taskList',
+  'agent.taskResume',
+  'agent.taskModify',
   'agent.projectSettings',
   'agent.projectList',
   'agent.projectAdd',

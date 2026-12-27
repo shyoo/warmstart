@@ -24,6 +24,9 @@ pub const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 /// Worker-tier RPC allowlist reachable with a per-session `/agent` token.
 pub const AGENT_METHODS: &[&str] = &[
     "agent.taskRead",
+    "agent.taskList",
+    "agent.taskResume",
+    "agent.taskModify",
     "agent.projectSettings",
     "agent.projectList",
     "agent.projectAdd",
