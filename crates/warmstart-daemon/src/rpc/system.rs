@@ -343,35 +343,389 @@ fn rpc_fleet_list(state: &RpcState) -> Result<Value, String> {
 }
 
 fn rpc_model_options(state: &RpcState) -> Result<Value, String> {
+    let catalog = effective_cost_models(state);
     let mut out = Vec::new();
     for ad in state.adapters.iter() {
         let info = ad.info();
         let cm_id = &info.policy.cost_model_id;
-        let models: Vec<Value> = match state.cost_models.get(cm_id) {
-            Some(cm) => cm
-                .offered_model_ids()
+        let Some(cm) = catalog.get(cm_id) else {
+            out.push(json!({
+                "adapterId": info.id,
+                "label": info.label,
+                "costModelId": cm_id,
+                "selectableEffort": info.capabilities.selectable_effort.value,
+                "models": [],
+            }));
+            continue;
+        };
+
+        let live_workers = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from workers where adapter_id = ? and retired_at is null order by sort_order asc, created_at asc",
+                )?;
+                let mut rows = stmt.query((&info.id,))?;
+                let mut ids = Vec::new();
+                while let Some(r) = rows.next()? {
+                    ids.push(r.get::<_, String>(0)?);
+                }
+                Ok(ids)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| state.db.get_worker(&id).ok().flatten())
+            .collect::<Vec<_>>();
+
+        // 1. Merge discovered models across live workers for this adapter.
+        let mut discovered_order: Vec<String> = Vec::new();
+        let mut discovered_map: BTreeMap<String, (Option<String>, Vec<String>, i64)> = BTreeMap::new();
+        for w in &live_workers {
+            let Some(raw_ident) = w.identity_json.as_deref() else {
+                continue;
+            };
+            let Ok(ident) = serde_json::from_str::<Value>(raw_ident) else {
+                continue;
+            };
+            let seen_at = ident
+                .get("discoveredAt")
+                .and_then(Value::as_i64)
+                .or_else(|| ident.get("checkedAt").and_then(Value::as_i64))
+                .unwrap_or_else(now_ms);
+            let Some(arr) = ident.get("discoveredModels").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in arr {
+                let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let efforts: Vec<String> = item
+                    .get("effortLevels")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let entry = discovered_map.entry(id.to_string()).or_insert_with(|| {
+                    discovered_order.push(id.to_string());
+                    (label.clone(), Vec::new(), seen_at)
+                });
+                if entry.0.is_none() && label.is_some() {
+                    entry.0 = label;
+                }
+                for e in efforts {
+                    if !entry.1.iter().any(|x| x == &e) {
+                        entry.1.push(e);
+                    }
+                }
+                if seen_at > entry.2 {
+                    entry.2 = seen_at;
+                }
+            }
+        }
+
+        let mut discovered_specs: BTreeMap<String, (warmstart_cost::ModelSpec, Option<String>, i64)> =
+            BTreeMap::new();
+        for id in &discovered_order {
+            if let Some((label, efforts, seen_at)) = discovered_map.get(id) {
+                if let Some(spec) = cm.discovered_model_spec(id, efforts.clone()) {
+                    discovered_specs.insert(id.clone(), (spec, label.clone(), *seen_at));
+                }
+            }
+        }
+
+        // 2. Collect custom orchestrator presets across live workers for this adapter.
+        let supports_custom = info.capabilities.custom_orchestrator.value;
+        let presets_for = |w: &warmstart_db::Worker| -> Vec<warmstart_core::orchestrator::OrchestratorPreset> {
+            if !supports_custom {
+                return Vec::new();
+            }
+            w.orchestrator_presets_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|v| warmstart_core::orchestrator::read_orchestrator_presets(&v))
+                .unwrap_or_default()
+        };
+
+        let spec_for_model = |mid: &str| -> Option<warmstart_cost::ModelSpec> {
+            cm.model_spec(mid)
+                .or_else(|| discovered_specs.get(mid).map(|(s, _, _)| s.clone()))
+        };
+
+        let mut extra_pools: Vec<(String, Option<String>)> = Vec::new();
+        for (id, (spec, _, _)) in &discovered_specs {
+            extra_pools.push((id.clone(), spec.pool.clone()));
+        }
+
+        let mut all_presets: Vec<warmstart_core::orchestrator::OrchestratorPreset> = Vec::new();
+        for w in &live_workers {
+            for p in presets_for(w) {
+                if !all_presets.iter().any(|existing| existing.id == p.id) {
+                    let planner_spec = spec_for_model(&p.planner_model);
+                    let exec_spec = spec_for_model(&p.executor_model);
+                    let pool = planner_spec
+                        .as_ref()
+                        .and_then(|s| s.pool.clone())
+                        .or_else(|| exec_spec.as_ref().and_then(|s| s.pool.clone()));
+                    extra_pools.push((p.id.clone(), pool));
+                    all_presets.push(p);
+                }
+            }
+        }
+
+        let extra_pool_refs: Vec<(&str, Option<&str>)> = extra_pools
+            .iter()
+            .map(|(id, p)| (id.as_str(), p.as_deref()))
+            .collect();
+        let pools = cm.pools_with_extras(&extra_pool_refs);
+
+        let static_offered = cm.offered_model_ids();
+        let preferred_families: Vec<String> = static_offered
+            .iter()
+            .map(|id| warmstart_core::modelsort::model_family(id))
+            .collect();
+
+        let format_preset_detail = |p: &warmstart_core::orchestrator::OrchestratorPreset| -> String {
+            let fmt_role = |m: &str, e: Option<&str>| match e {
+                Some(eff) if !eff.is_empty() => format!("{m} ({eff})"),
+                _ => m.to_string(),
+            };
+            format!(
+                "Planner: {} · Executor: {}",
+                fmt_role(&p.planner_model, p.planner_effort.as_deref()),
+                fmt_role(&p.executor_model, p.executor_effort.as_deref())
+            )
+        };
+
+        let build_options = |worker_filter: Option<&warmstart_db::Worker>| -> Value {
+            let mut ids: Vec<String> = static_offered.iter().map(|s| (*s).to_string()).collect();
+            for id in &discovered_order {
+                if discovered_specs.contains_key(id) && !ids.iter().any(|x| x == id) {
+                    ids.push(id.clone());
+                }
+            }
+
+            let worker_presets = match worker_filter {
+                Some(w) => presets_for(w),
+                None => all_presets.clone(),
+            };
+            let mut preset_meta: BTreeMap<String, (String, String, Option<u64>, Option<String>)> =
+                BTreeMap::new();
+            for p in &worker_presets {
+                let planner_spec = spec_for_model(&p.planner_model);
+                let exec_spec = spec_for_model(&p.executor_model);
+                let pool = planner_spec
+                    .as_ref()
+                    .and_then(|s| s.pool.clone())
+                    .or_else(|| exec_spec.as_ref().and_then(|s| s.pool.clone()));
+                let windows: Vec<u64> = [
+                    planner_spec.as_ref().and_then(|s| s.context_window),
+                    exec_spec.as_ref().and_then(|s| s.context_window),
+                ]
                 .into_iter()
-                .filter_map(|mid| cm.model_spec(mid))
-                .map(|spec| {
+                .flatten()
+                .filter(|&w| w > 0)
+                .collect();
+                let ctx_win = windows.into_iter().min();
+                preset_meta.insert(
+                    p.id.clone(),
+                    (p.label.clone(), format_preset_detail(p), ctx_win, pool),
+                );
+                if !ids.iter().any(|x| x == &p.id) {
+                    ids.push(p.id.clone());
+                }
+            }
+
+            if let Some(w) = worker_filter {
+                let avail: Option<Vec<String>> = w
+                    .identity_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.get("availableModels").cloned())
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                    .filter(|v| !v.is_empty());
+                if let Some(ref avail_list) = avail {
+                    ids.retain(|id| {
+                        if warmstart_core::orchestrator::is_orchestrator_preset_id(Some(id)) {
+                            worker_presets.iter().any(|p| {
+                                p.id == *id
+                                    && avail_list.iter().any(|a| a == &p.planner_model)
+                                    && avail_list.iter().any(|a| a == &p.executor_model)
+                            })
+                        } else {
+                            avail_list.iter().any(|a| a == id)
+                        }
+                    });
+                }
+            }
+
+            if cm.dynamic_model_prefix().is_some() {
+                for w in &live_workers {
+                    if let Some(wf) = worker_filter {
+                        if wf.id != w.id {
+                            continue;
+                        }
+                    }
+                    if let Some(served) = w
+                        .identity_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|v| v.get("servedModels").cloned())
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                    {
+                        for sid in served {
+                            if !ids.iter().any(|x| x == &sid) {
+                                ids.push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let sorted_ids = warmstart_core::modelsort::sort_model_ids(
+                &ids,
+                Some(preferred_families.as_slice()),
+            );
+
+            let models: Vec<Value> = sorted_ids
+                .into_iter()
+                .map(|mid| {
+                    if let Some((label, detail, ctx_win, pool)) = preset_meta.get(&mid) {
+                        let mut obj = json!({
+                            "id": mid,
+                            "label": label,
+                            "detail": detail,
+                            "contextWindow": ctx_win,
+                            "effortLevels": [],
+                        });
+                        if let Some(p) = pool {
+                            obj["pool"] = json!(p);
+                        }
+                        return obj;
+                    }
+                    if let Some((spec, label, seen_at)) = discovered_specs.get(&mid) {
+                        let mut obj = json!({
+                            "id": spec.id,
+                            "effortLevels": spec.effort_levels,
+                            "contextWindow": spec.context_window,
+                            "discovered": format!("listed by the CLI, last seen {}", chrono_iso(*seen_at)),
+                        });
+                        if let Some(l) = label {
+                            obj["label"] = json!(l);
+                        }
+                        if let Some(p) = &spec.pool {
+                            obj["pool"] = json!(p);
+                        }
+                        return obj;
+                    }
+                    if let Some(spec) = cm.model_spec(&mid) {
+                        let mut obj = json!({
+                            "id": spec.id,
+                            "effortLevels": spec.effort_levels,
+                            "contextWindow": spec.context_window,
+                        });
+                        if let Some(p) = spec.pool {
+                            obj["pool"] = json!(p);
+                        }
+                        return obj;
+                    }
                     json!({
-                        "id": spec.id,
-                        "effortLevels": spec.effort_levels,
-                        "contextWindow": spec.context_window,
-                        "pool": spec.pool,
+                        "id": mid,
+                        "effortLevels": [],
+                        "contextWindow": Value::Null,
                     })
                 })
-                .collect(),
-            None => Vec::new(),
+                .collect();
+
+            let mut entry = json!({
+                "adapterId": info.id,
+                "label": info.label,
+                "costModelId": cm_id,
+                "selectableEffort": info.capabilities.selectable_effort.value,
+                "models": models,
+            });
+            if let Some(w) = worker_filter {
+                entry["workerId"] = json!(w.id);
+            }
+            if supports_custom {
+                entry["customOrchestrator"] = json!(true);
+            }
+            if !pools.is_empty() {
+                let filtered_pools: Vec<Value> = pools
+                    .iter()
+                    .map(|p| {
+                        let pool_models: Vec<&String> = p
+                            .models
+                            .iter()
+                            .filter(|m| {
+                                !warmstart_core::orchestrator::is_orchestrator_preset_id(Some(m))
+                                    || preset_meta.contains_key(*m)
+                            })
+                            .collect();
+                        json!({
+                            "id": p.id,
+                            "label": p.label,
+                            "models": pool_models,
+                        })
+                    })
+                    .collect();
+                entry["pools"] = json!(filtered_pools);
+            }
+            entry
         };
-        out.push(json!({
-            "adapterId": info.id,
-            "label": info.label,
-            "costModelId": cm_id,
-            "selectableEffort": info.capabilities.selectable_effort.value,
-            "models": models,
-        }));
+
+        out.push(build_options(None));
+        for w in &live_workers {
+            let has_avail = w
+                .identity_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| v.get("availableModels").and_then(Value::as_array).map(|a| !a.is_empty()))
+                .unwrap_or(false);
+            let has_presets = !presets_for(w).is_empty();
+            if cm.dynamic_model_prefix().is_some() || has_avail || has_presets {
+                out.push(build_options(Some(w)));
+            }
+        }
     }
     Ok(Value::Array(out))
+}
+
+fn chrono_iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let nanos = (ms.rem_euclid(1000) * 1_000_000) as u32;
+    let dt = std::time::UNIX_EPOCH + std::time::Duration::new(secs.max(0) as u64, nanos);
+    let _ = dt;
+    // Simple UTC ISO-8601 formatter without external chrono dependency.
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
 
 // --------------------------------------------------------------------------- cost

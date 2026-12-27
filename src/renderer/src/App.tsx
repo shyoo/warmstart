@@ -43,6 +43,7 @@ import type { ProjectTab } from './components/ProjectTabs'
 import { SidebarResizer } from './components/SidebarResizer'
 import { DiffPane, DiffPaneResizer } from './components/DiffPane'
 import { DiffPaneContext, paneFollows, type DiffPaneApi, type DiffPaneRequest } from './lib/diffpane'
+import { hasTauriWindowControls, tauriWindowControls } from './lib/tauri-bridge'
 import { AppSettings } from './components/AppSettings'
 import { RemoteAccess } from './components/RemoteAccess'
 import { RemoteMachines } from './components/RemoteMachines'
@@ -207,6 +208,19 @@ export function App({
   }, [route])
   const [openSession, setOpenSession] = useState<string | null>(null)
   const [keyboard, setKeyboard] = useState(false)
+  const showTauriControls = useMemo(() => hasTauriWindowControls(), [])
+  const [windowMaximized, setWindowMaximized] = useState(false)
+  useEffect(() => {
+    if (!showTauriControls) return
+    const controls = tauriWindowControls()
+    if (!controls) return
+    const syncMax = () => {
+      void controls.isMaximized().then(setWindowMaximized).catch(() => {})
+    }
+    syncMax()
+    window.addEventListener('resize', syncMax)
+    return () => window.removeEventListener('resize', syncMax)
+  }, [showTauriControls])
   const [projects, setProjects] = useState<Project[]>([])
   /**
    * ⚠️ Only the sidebar and the project route read these (t901). Every picker reads `projects`, the
@@ -509,7 +523,10 @@ export function App({
         so everything here has to stay inside `env(titlebar-area-*)`, and every control needs
         `-webkit-app-region: no-drag` or the strip's drag region swallows its clicks.
       */}
-      <header className="titlebar">
+      <header
+        className={`titlebar${showTauriControls ? ' titlebar--tauri' : ''}`}
+        data-tauri-drag-region={showTauriControls ? '' : undefined}
+      >
         <div className="titlebar-nav">
           <IconButton
             label={sidebarHidden ? 'Show panel' : 'Hide panel'}
@@ -565,6 +582,49 @@ export function App({
         >
           New task
         </button>
+        {showTauriControls && (
+          <div className="titlebar-window-controls" aria-label="Window controls">
+            <button
+              type="button"
+              className="titlebar-window-btn"
+              title="Minimize"
+              aria-label="Minimize"
+              onClick={() => void tauriWindowControls()?.minimize()}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1 5 H9" stroke="currentColor" strokeWidth="1" fill="none" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="titlebar-window-btn"
+              title={windowMaximized ? 'Restore' : 'Maximize'}
+              aria-label={windowMaximized ? 'Restore' : 'Maximize'}
+              onClick={() => void tauriWindowControls()?.toggleMaximize().then(setWindowMaximized)}
+            >
+              {windowMaximized ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path d="M2.5 3.5 H7.5 V8.5 H2.5 Z M3.5 3.5 V1.5 H8.5 V6.5 H7.5" stroke="currentColor" strokeWidth="1" fill="none" />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" strokeWidth="1" fill="none" />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              className="titlebar-window-btn titlebar-window-btn--close"
+              title="Close"
+              aria-label="Close"
+              onClick={() => void tauriWindowControls()?.close()}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1.5 1.5 L8.5 8.5 M8.5 1.5 L1.5 8.5" stroke="currentColor" strokeWidth="1" fill="none" />
+              </svg>
+            </button>
+          </div>
+        )}
       </header>
       <aside className="sidebar">
         {/* ⛔ Above Overview, because it decides what every entry below it is *about*. */}

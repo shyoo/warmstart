@@ -842,6 +842,23 @@ pub fn dispatch_planned_task(
     );
     req.model = effective_model.clone();
     req.effort = effective_effort.clone();
+    if warmstart_core::orchestrator::is_orchestrator_preset_id(effective_model.as_deref()) {
+        if let Some(raw_presets) = worker.orchestrator_presets_json.as_deref() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_presets) {
+                if let Some(found) = warmstart_core::orchestrator::read_orchestrator_presets(&v)
+                    .into_iter()
+                    .find(|p| Some(p.id.as_str()) == effective_model.as_deref())
+                {
+                    req.orchestrator_preset = Some(warmstart_adapters::OrchestratorPreset {
+                        planner_model: found.planner_model,
+                        planner_effort: found.planner_effort,
+                        executor_model: found.executor_model,
+                        executor_effort: found.executor_effort,
+                    });
+                }
+            }
+        }
+    }
     req.grant_dirs = grant_dirs;
     req.attachments = adapter_attachments;
 

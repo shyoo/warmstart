@@ -341,6 +341,15 @@ pub struct SpendMeterSpec {
     pub usd_per_unit: Option<f64>,
 }
 
+/// Separately metered quota pool declared by a cost model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostModelPool {
+    pub id: String,
+    pub label: String,
+    pub models: Vec<String>,
+}
+
 /// Summary metadata for a loaded cost model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -714,6 +723,120 @@ impl CostModel {
 
     pub fn accepts_discovered(&self) -> bool {
         self.data.discovered_models.is_some()
+    }
+
+    /// Separately metered quota pools declared by this cost model (plus any extra `(model_id, pool)` pairs
+    /// from discovered models or custom orchestrator presets), or empty if single-pool.
+    pub fn pools_with_extras(&self, extras: &[(&str, Option<&str>)]) -> Vec<CostModelPool> {
+        let mut pool_order: Vec<String> = Vec::new();
+        let mut pool_map: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+
+        if let Some(windows) = self
+            .data
+            .quota
+            .as_ref()
+            .and_then(|q| q.get("windows"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for w in windows {
+                let Some(pool) = w.get("pool").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if pool.is_empty() || pool_map.contains_key(pool) {
+                    continue;
+                }
+                let raw_label = w
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(pool);
+                let clean = raw_label
+                    .trim()
+                    .strip_suffix(" 5h")
+                    .or_else(|| raw_label.trim().strip_suffix(" 7d"))
+                    .or_else(|| raw_label.trim().strip_suffix(" session"))
+                    .or_else(|| raw_label.trim().strip_suffix(" 5H"))
+                    .or_else(|| raw_label.trim().strip_suffix(" 7D"))
+                    .unwrap_or(raw_label.trim())
+                    .to_string();
+                pool_order.push(pool.to_string());
+                pool_map.insert(pool.to_string(), (clean, Vec::new()));
+            }
+        }
+
+        let mut push_model = |id: &str, pool: Option<&str>| {
+            let Some(p) = pool.filter(|s| !s.is_empty()) else {
+                return;
+            };
+            let target = if p == "gpt" && pool_map.contains_key("claude") {
+                "claude"
+            } else {
+                p
+            };
+            if !pool_map.contains_key(target) {
+                let mut chars = target.chars();
+                let label = match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => target.to_string(),
+                };
+                pool_order.push(target.to_string());
+                pool_map.insert(target.to_string(), (label, Vec::new()));
+            }
+            if let Some((_, models)) = pool_map.get_mut(target) {
+                if !models.iter().any(|existing| existing == id) {
+                    models.push(id.to_string());
+                }
+            }
+        };
+
+        for m in &self.data.models {
+            push_model(&m.id, m.pool.as_deref());
+        }
+        for &(id, pool) in extras {
+            push_model(id, pool);
+        }
+
+        if pool_map.len() <= 1 {
+            return Vec::new();
+        }
+        pool_order
+            .into_iter()
+            .filter_map(|id| {
+                pool_map
+                    .remove(&id)
+                    .map(|(label, models)| CostModelPool { id, label, models })
+            })
+            .collect()
+    }
+
+    /// Build a [`ModelSpec`] for a CLI-discovered model ID if this cost model accepts discovered models
+    /// and (when multi-pool) `pool_by_prefix` places it in a quota pool.
+    pub fn discovered_model_spec(&self, id: &str, effort_levels: Vec<String>) -> Option<ModelSpec> {
+        let template = self.data.discovered_models.as_ref()?;
+        if id.is_empty() || self.data.models.iter().any(|m| m.id == id) {
+            return None;
+        }
+        let mut prefixes: Vec<(&String, &String)> = template.pool_by_prefix.iter().collect();
+        prefixes.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let pool = prefixes
+            .into_iter()
+            .find(|(prefix, _)| id.starts_with(prefix.as_str()))
+            .map(|(_, p)| p.clone());
+        let has_pools = !self.pools_with_extras(&[]).is_empty();
+        if has_pools && pool.is_none() {
+            return None;
+        }
+        Some(ModelSpec {
+            id: id.to_string(),
+            context_window: template.context_window,
+            input_per_mtok: template.input_per_mtok,
+            output_per_mtok: template.output_per_mtok,
+            tokenizer: template.tokenizer.clone(),
+            context_awareness: template.context_awareness,
+            retired: None,
+            discovered: None,
+            pool,
+            effort_levels,
+        })
     }
 
     pub fn plan_by_id(&self, id: &str) -> Option<PlanRef> {

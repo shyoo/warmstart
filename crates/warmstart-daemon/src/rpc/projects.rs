@@ -853,5 +853,42 @@ pub(crate) fn project_to_json(p: &Project) -> Value {
         "archivedAt": p.archived_at,
         "sortOrder": p.sort_order,
         "deletedAt": p.deleted_at,
+        "rootExists": std::path::Path::new(&p.root).exists(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_project(root: String) -> Project {
+        Project {
+            id: "proj-1".to_string(),
+            name: "sample".to_string(),
+            root,
+            vcs: "git".to_string(),
+            config_json: "{}".to_string(),
+            config_path: None,
+            created_at: 1,
+            archived_at: None,
+            sort_order: 0,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn project_to_json_reports_root_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-proj-root-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = project_to_json(&sample_project(dir.to_string_lossy().into_owned()));
+        assert_eq!(present.get("rootExists"), Some(&json!(true)));
+
+        let missing_path = dir.join("does-not-exist");
+        let missing = project_to_json(&sample_project(missing_path.to_string_lossy().into_owned()));
+        assert_eq!(missing.get("rootExists"), Some(&json!(false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

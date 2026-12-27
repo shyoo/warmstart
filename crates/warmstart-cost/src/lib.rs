@@ -16,10 +16,11 @@ pub mod quota;
 
 pub use catalog::{
     BillingWindowRef, BillingWindowSpec, CacheConfig, CacheTtl, CompactionConfig, CostModel,
-    CostModelCatalog, CostModelFile, CostModelSource, CostModelSummary, DiscoveredModelsTemplate,
-    DynamicModelsTemplate, ModelSpec, PlanDetect, PlanEntry, PlanOverride, PlanRef, PlanSource,
-    PlansBlock, PriceVerdict, RunUsage, SpendMeterDirection, SpendMeterSpec, SpendMeterUnit,
-    TokenRunCost, TtlMeasuredFrom, UnpricedReason, ASSUMED_CACHE_READ, ASSUMED_CACHE_WRITE,
+    CostModelCatalog, CostModelFile, CostModelPool, CostModelSource, CostModelSummary,
+    DiscoveredModelsTemplate, DynamicModelsTemplate, ModelSpec, PlanDetect, PlanEntry,
+    PlanOverride, PlanRef, PlanSource, PlansBlock, PriceVerdict, RunUsage, SpendMeterDirection,
+    SpendMeterSpec, SpendMeterUnit, TokenRunCost, TtlMeasuredFrom, UnpricedReason,
+    ASSUMED_CACHE_READ, ASSUMED_CACHE_WRITE,
     DAYS_PER_MONTH, OUTPUT_MULTIPLE,
 };
 pub use pricing::{

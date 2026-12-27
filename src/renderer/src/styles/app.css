@@ -137,8 +137,44 @@ body {
 
 .titlebar-nav,
 .titlebar-new-task,
+.titlebar-window-controls,
 .titlebar button {
   -webkit-app-region: no-drag;
+}
+
+.titlebar--tauri {
+  padding-right: 0;
+}
+
+.titlebar-window-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  margin-left: var(--sp-1);
+}
+
+.titlebar-window-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-text-dim);
+  cursor: default;
+}
+
+.titlebar-window-btn:hover {
+  background: var(--color-border);
+  color: var(--color-text);
+}
+
+.titlebar-window-btn--close:hover {
+  background: #c42b1c;
+  color: #ffffff;
 }
 
 .titlebar-nav {

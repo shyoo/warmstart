@@ -309,6 +309,8 @@ pub struct ModelChoiceWorker {
     pub model_routes: Option<Vec<ModelRoute>>,
     #[serde(default)]
     pub identity: Option<crate::modelroutes::WorkerRouteIdentity>,
+    #[serde(default)]
+    pub orchestrator_presets: Option<Vec<crate::orchestrator::OrchestratorPreset>>,
 }
 
 /// Task, then worker (with budget-aware balance across pools when configured), then whatever the CLI does on its own.
@@ -336,7 +338,7 @@ pub fn resolve_model_choice(
         default_effort: w.default_effort.clone(),
         default_models: w.default_models.clone(),
         identity: w.identity.clone(),
-        orchestrator_presets: None,
+        orchestrator_presets: w.orchestrator_presets.clone(),
     });
 
     let mut worker_model: Option<String> = None;

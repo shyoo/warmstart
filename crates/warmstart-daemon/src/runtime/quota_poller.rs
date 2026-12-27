@@ -1481,6 +1481,12 @@ pub fn probe_worker_live(
         .get_worker(worker_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("worker '{worker_id}' not found"))?;
+    if force {
+        let _ = crate::rpc::workers::refresh_worker_identity_opts(state, worker_id, true);
+        if let Ok(Some(refreshed)) = state.db.get_worker(worker_id) {
+            worker = refreshed;
+        }
+    }
 
     let adapter = state
         .adapters

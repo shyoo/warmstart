@@ -1,7 +1,10 @@
 //! Worker and quota RPC handlers (`worker.*`, `quota.*`).
 
+use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +19,19 @@ use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
 
 const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const AGY_DISCOVERY_TTL_MS: i64 = 60 * 60 * 1000;
+const AGY_EFFORT_SUFFIXES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredAgyModel {
+    id: String,
+    label: Option<String>,
+    effort_levels: Vec<String>,
+}
+
+static AGY_DISCOVERY_CACHE: Mutex<Option<(i64, Vec<DiscoveredAgyModel>)>> = Mutex::new(None);
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -198,6 +214,40 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     if let Some(grading) = opt_bool(params, "gradingEnabled") {
         worker.grading_enabled = grading;
     }
+    if let Some(v) = params.and_then(|p| p.get("orchestratorPresets")) {
+        match v {
+            Value::Null => {
+                worker.orchestrator_presets_json = None;
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    worker.orchestrator_presets_json = None;
+                } else {
+                    let supports_custom = state
+                        .adapters
+                        .get(&worker.adapter_id)
+                        .map(|a| a.info().capabilities.custom_orchestrator.value)
+                        .unwrap_or(false);
+                    if !supports_custom {
+                        return Err(format!(
+                            "adapter '{}' does not support custom orchestrator presets",
+                            worker.adapter_id
+                        ));
+                    }
+                    let presets = warmstart_core::orchestrator::read_orchestrator_presets(v);
+                    if presets.len() != arr.len() {
+                        return Err(
+                            "orchestratorPresets contains an invalid or duplicate preset entry"
+                                .to_string(),
+                        );
+                    }
+                    worker.orchestrator_presets_json =
+                        Some(serde_json::to_string(&presets).map_err(err_str)?);
+                }
+            }
+            _ => return Err("orchestratorPresets must be an array or null".to_string()),
+        }
+    }
     state.db.update_worker(&worker).map_err(err_str)?;
     let out = worker_to_json(&worker);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
@@ -360,10 +410,329 @@ fn parse_claude_auth_status_json(stdout: &str, stderr: &str, checked_at: i64) ->
     })
 }
 
+fn decode_base64_url_str(input: &str) -> Option<String> {
+    let mut val = 0u32;
+    let mut bits = -8i32;
+    let mut out = Vec::new();
+    for b in input.bytes() {
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ if b.is_ascii_whitespace() => continue,
+            _ => return None,
+        };
+        val = (val << 6) | u32::from(d);
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xff) as u8);
+            bits -= 8;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn email_from_jwt(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let decoded = decode_base64_url_str(payload_b64)?;
+    let v: Value = serde_json::from_str(&decoded).ok()?;
+    v.get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .map(ToOwned::to_owned)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+fn resolve_agy_bin() -> Option<PathBuf> {
+    if let Some(bin) = which("agy") {
+        return Some(bin);
+    }
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local).join("agy").join("bin");
+        candidates.push(base.join("agy.exe"));
+        candidates.push(base.join("agy"));
+    }
+    if let Some(home) = user_home_dir() {
+        candidates.push(home.join("AppData").join("Local").join("agy").join("bin").join("agy.exe"));
+        candidates.push(home.join(".agy").join("bin").join("agy"));
+        candidates.push(home.join(".local").join("bin").join("agy"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+    candidates.push(PathBuf::from("/usr/local/bin/agy"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn read_antigravity_identity(gemini_dir: &std::path::Path) -> (Option<bool>, Option<String>, Option<String>) {
+    let mut account: Option<String> = None;
+    let mut logged_in: Option<bool> = None;
+
+    if let Ok(raw) = std::fs::read_to_string(gemini_dir.join("google_accounts.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(active) = v.get("active").and_then(Value::as_str).map(str::trim) {
+                if active.contains('@') {
+                    account = Some(active.to_string());
+                    logged_in = Some(true);
+                }
+            }
+        }
+    }
+
+    if account.is_none() {
+        if let Ok(raw) = std::fs::read_to_string(gemini_dir.join("oauth_creds.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(id_token) = v.get("id_token").and_then(Value::as_str) {
+                    if let Some(email) = email_from_jwt(id_token) {
+                        account = Some(email);
+                        logged_in = Some(true);
+                    }
+                }
+            }
+        }
+    }
+
+    for jetski_path in [
+        gemini_dir.join("jetski-standalone-oauth-token"),
+        gemini_dir.join("antigravity-cli").join("jetski-standalone-oauth-token"),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(&jetski_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = v.get("token") {
+                    let has_tok = tok.get("access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                        || tok.get("refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                        || tok.get("id_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+                    if has_tok {
+                        logged_in = Some(true);
+                        if account.is_none() {
+                            if let Some(id_token) = tok.get("id_token").and_then(Value::as_str) {
+                                account = email_from_jwt(id_token);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let subscription_type = if account.is_some() || logged_in == Some(true) {
+        Some("Google AI Pro".to_string())
+    } else {
+        if gemini_dir.join("antigravity-cli").join("settings.json").is_file()
+            || gemini_dir.join("settings.json").is_file()
+        {
+            logged_in = Some(false);
+        }
+        None
+    };
+
+    (logged_in, account, subscription_type)
+}
+
+fn strip_effort_suffix<'a>(id: &'a str, label: Option<&'a str>) -> (&'a str, Option<&'static str>, Option<String>) {
+    for &eff in AGY_EFFORT_SUFFIXES {
+        let suffix_id = format!("-{eff}");
+        if !id.ends_with(&suffix_id) {
+            continue;
+        }
+        let Some(lbl) = label else {
+            continue;
+        };
+        let lower = lbl.to_ascii_lowercase();
+        let paren = format!("({eff})");
+        if lower.ends_with(&paren) {
+            let cut = lbl.len() - paren.len();
+            let base_lbl = lbl[..cut].trim();
+            let base_id = &id[..id.len() - suffix_id.len()];
+            return (
+                base_id,
+                Some(eff),
+                (!base_lbl.is_empty()).then(|| base_lbl.to_string()),
+            );
+        }
+    }
+    (id, None, label.map(ToOwned::to_owned))
+}
+
+fn parse_agy_models(stdout: &str) -> Vec<DiscoveredAgyModel> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+
+    for raw in stdout.lines() {
+        let Some((left, right)) = raw.split_once('\t') else {
+            continue;
+        };
+        let id = left.trim();
+        if id.is_empty()
+            || !id.as_bytes()[0].is_ascii_alphanumeric()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        let lbl = right.trim();
+        let label_opt = (!lbl.is_empty()).then_some(lbl);
+        let (base_id, effort, base_label) = strip_effort_suffix(id, label_opt);
+
+        let entry = by_id.entry(base_id.to_string()).or_insert_with(|| {
+            order.push(base_id.to_string());
+            (base_label.clone(), Vec::new())
+        });
+        if entry.0.is_none() && base_label.is_some() {
+            entry.0 = base_label;
+        }
+        if let Some(e) = effort {
+            if !entry.1.iter().any(|existing| existing == e) {
+                entry.1.push(e.to_string());
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let (label, efforts) = by_id.remove(&id)?;
+            let ordered_efforts: Vec<String> = AGY_EFFORT_SUFFIXES
+                .iter()
+                .filter(|&&e| efforts.iter().any(|x| x == e))
+                .map(|&e| e.to_string())
+                .collect();
+            Some(DiscoveredAgyModel {
+                id,
+                label,
+                effort_levels: ordered_efforts,
+            })
+        })
+        .collect()
+}
+
+fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredAgyModel>)> {
+    if !force {
+        if let Ok(guard) = AGY_DISCOVERY_CACHE.lock() {
+            if let Some((at, ref models)) = *guard {
+                if now.saturating_sub(at) < AGY_DISCOVERY_TTL_MS {
+                    return Some((at, models.clone()));
+                }
+            }
+        }
+    }
+    let bin = resolve_agy_bin()?;
+    let result = run_command_bounded(
+        &bin,
+        &["models"],
+        &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        AGY_DISCOVERY_TIMEOUT,
+    );
+    match result {
+        Ok((stdout, _)) => {
+            let models = parse_agy_models(&stdout);
+            if models.is_empty() {
+                AGY_DISCOVERY_CACHE.lock().ok().and_then(|g| g.clone())
+            } else {
+                let entry = (now_ms(), models);
+                if let Ok(mut guard) = AGY_DISCOVERY_CACHE.lock() {
+                    *guard = Some(entry.clone());
+                }
+                Some(entry)
+            }
+        }
+        Err(_) => AGY_DISCOVERY_CACHE.lock().ok().and_then(|g| g.clone()),
+    }
+}
+
+fn prior_discovery_from_worker(worker: &Worker) -> Option<(i64, Vec<DiscoveredAgyModel>)> {
+    let raw = worker.identity_json.as_deref()?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let models: Vec<DiscoveredAgyModel> =
+        serde_json::from_value(v.get("discoveredModels")?.clone()).ok()?;
+    if models.is_empty() {
+        return None;
+    }
+    let at = v
+        .get("discoveredAt")
+        .and_then(Value::as_i64)
+        .or_else(|| v.get("checkedAt").and_then(Value::as_i64))
+        .unwrap_or(0);
+    Some((at, models))
+}
+
+fn probe_antigravity_identity(worker: &Worker, checked_at: i64, force_discovery: bool) -> Value {
+    let Some(home) = user_home_dir() else {
+        return json!({
+            "loggedIn": Value::Null,
+            "signedIn": Value::Null,
+            "checkedAt": checked_at,
+            "raw": "home directory unavailable for Antigravity CLI probe",
+        });
+    };
+    let gemini_dir = home.join(".gemini");
+    let cli_home = gemini_dir.join("antigravity-cli");
+    let (logged_in, account, subscription_type) = read_antigravity_identity(&gemini_dir);
+    let discovery = discover_agy_models(force_discovery, checked_at)
+        .or_else(|| prior_discovery_from_worker(worker));
+
+    let setup_complete = std::fs::read_to_string(cli_home.join("cache").join("onboarding.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("onboardingComplete").and_then(Value::as_bool));
+
+    let mut out = json!({
+        "loggedIn": logged_in,
+        "signedIn": logged_in,
+        "checkedAt": checked_at,
+        "setupComplete": setup_complete,
+    });
+    if let Some(acc) = &account {
+        out["account"] = Value::String(acc.clone());
+    }
+    if let Some(sub) = &subscription_type {
+        out["subscriptionType"] = Value::String(sub.clone());
+    }
+    let mut raw = format!(
+        "Antigravity CLI is configured at {}. Active account: {}, tier: {}.",
+        cli_home.display(),
+        account.as_deref().unwrap_or("none"),
+        subscription_type.as_deref().unwrap_or("unknown"),
+    );
+    if let Some((at, models)) = discovery {
+        let available: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        raw.push_str(&format!(" `agy models` listed {} model(s).", models.len()));
+        out["discoveredModels"] = serde_json::to_value(&models).unwrap_or(Value::Null);
+        out["discoveredAt"] = json!(at);
+        out["availableModels"] = serde_json::to_value(&available).unwrap_or(Value::Null);
+    }
+    out["raw"] = Value::String(raw);
+    out
+}
+
 pub(crate) fn probe_identity_for_worker(
     state: &RpcState,
     worker: &Worker,
     prev_checked_at: Option<i64>,
+) -> Value {
+    probe_identity_for_worker_opts(state, worker, prev_checked_at, false)
+}
+
+fn probe_identity_for_worker_opts(
+    state: &RpcState,
+    worker: &Worker,
+    prev_checked_at: Option<i64>,
+    force_discovery: bool,
 ) -> Value {
     let checked_at = prev_checked_at.map_or_else(now_ms, |prev| now_ms().max(prev + 1));
     let Ok(adapter) = state.adapters.get(&worker.adapter_id) else {
@@ -375,6 +744,9 @@ pub(crate) fn probe_identity_for_worker(
         });
     };
     let info = adapter.info();
+    if info.command == "agy" {
+        return probe_antigravity_identity(worker, checked_at, force_discovery);
+    }
     let Some(bin) = which(&info.command) else {
         return json!({
             "loggedIn": Value::Null,
@@ -417,6 +789,14 @@ pub(crate) fn refresh_worker_identity(
     state: &RpcState,
     worker_id: &str,
 ) -> Result<Option<Value>, String> {
+    refresh_worker_identity_opts(state, worker_id, false)
+}
+
+pub(crate) fn refresh_worker_identity_opts(
+    state: &RpcState,
+    worker_id: &str,
+    force_discovery: bool,
+) -> Result<Option<Value>, String> {
     let Some(mut worker) = state.db.get_worker(worker_id).map_err(err_str)? else {
         return Ok(None);
     };
@@ -428,7 +808,7 @@ pub(crate) fn refresh_worker_identity(
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("checkedAt").and_then(Value::as_i64));
-    let identity = probe_identity_for_worker(state, &worker, prev_checked_at);
+    let identity = probe_identity_for_worker_opts(state, &worker, prev_checked_at, force_discovery);
     worker.identity_json = Some(identity.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
     let out = worker_to_json(&worker);
@@ -502,6 +882,7 @@ pub(crate) fn worker_to_json(w: &Worker) -> Value {
     map.insert("modelClasses".to_string(), parse_opt(&w.model_classes_json));
     map.insert("modelEfforts".to_string(), parse_opt(&w.model_efforts_json));
     map.insert("modelRoutes".to_string(), parse_opt(&w.model_routes_json));
+    map.insert("orchestratorPresets".to_string(), parse_opt(&w.orchestrator_presets_json));
     map.insert("gradingModel".to_string(), json!(w.grading_model));
     map.insert("gradingEffort".to_string(), json!(w.grading_effort));
     map.insert("gradingEnabled".to_string(), json!(w.grading_enabled));
@@ -549,5 +930,29 @@ mod tests {
     fn warm_usage_refusal_mentions_no_usage_warm_up() {
         let msg = warm_usage_refusal("Claude Code");
         assert!(msg.contains("no usage warm-up"), "msg: {msg}");
+    }
+
+    #[test]
+    fn parse_agy_models_folds_efforts_and_keeps_orchestrator_whole() {
+        let stdout = "\
+Fetching available models...
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-neon-xhigh\tGemini Neon (XHigh)
+gemini-4-neon-low\tGemini Neon (Low)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+";
+        let parsed = parse_agy_models(stdout);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].id, "gemini-4-neon");
+        assert_eq!(parsed[0].label.as_deref(), Some("Gemini Neon"));
+        assert_eq!(parsed[0].effort_levels, vec!["low", "high", "xhigh"]);
+        assert_eq!(parsed[1].id, "gemini-pro-orchestrator");
+        assert!(parsed[1].effort_levels.is_empty());
+        assert_eq!(parsed[2].id, "gemini-pro-orchestrator-neon");
+        assert!(parsed[2].effort_levels.is_empty());
+        assert_eq!(parsed[3].id, "claude-opus-5-5");
+        assert_eq!(parsed[3].effort_levels, vec!["medium"]);
     }
 }

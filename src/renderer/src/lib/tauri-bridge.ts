@@ -147,3 +147,25 @@ export function installTauriAgentyardBridge(win = currentWindow(), transport?: T
     win.agentyard = createTauriAgentyardApi(transport ?? nativeTransport(win))
   }
 }
+
+export function hasTauriWindowControls(win = currentWindow()): boolean {
+  if (!isTauriRuntime(win)) return false
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+  return !/\bLinux\b/i.test(ua)
+}
+
+export function tauriWindowControls(win = currentWindow()): {
+  minimize: () => Promise<void>
+  toggleMaximize: () => Promise<boolean>
+  close: () => Promise<void>
+  isMaximized: () => Promise<boolean>
+} | null {
+  if (!isTauriRuntime(win)) return null
+  const invoke = win.__TAURI_INTERNALS__.invoke
+  return {
+    minimize: () => invoke<void>('window_minimize'),
+    toggleMaximize: () => invoke<boolean>('window_toggle_maximize'),
+    close: () => invoke<void>('window_close'),
+    isMaximized: () => invoke<boolean>('window_is_maximized')
+  }
+}

@@ -382,6 +382,31 @@ async fn start_daemon_inner(
         shutdown_tx.subscribe(),
     );
 
+    // Non-blocking startup identity/model-discovery refresh for live `agy` workers so the
+    // picker reflects `agy models` immediately on boot without delaying daemon readiness.
+    {
+        let boot_state = rpc_state.as_ref().clone();
+        std::thread::spawn(move || {
+            let worker_ids: Vec<String> = boot_state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select id from workers where retired_at is null and adapter_id = 'antigravity-cli'",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    let mut out = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        out.push(r.get::<_, String>(0)?);
+                    }
+                    Ok(out)
+                })
+                .unwrap_or_default();
+            for wid in worker_ids {
+                let _ = crate::rpc::workers::refresh_worker_identity(&boot_state, &wid);
+            }
+        });
+    }
+
     let logs_dir = paths.logs();
     let ready_msg = format!(
         "orchestratord {} ready on 127.0.0.1:{} (pid {}, data {})",

@@ -411,25 +411,86 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
 
         let models = match state.adapters.get(&w.adapter_id) {
             Ok(ad) => {
-                let cm_id = &ad.info().policy.cost_model_id;
+                let info = ad.info();
+                let cm_id = &info.policy.cost_model_id;
                 match state.cost_models.get(cm_id) {
                     Some(cm) => {
-                        let offered = cm.offered_model_ids();
-                        if offered.is_empty() {
-                            vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())]
-                        } else {
-                            offered
-                                .into_iter()
-                                .map(|mid| {
-                                    let spec = cm.model_spec(mid);
-                                    CandidateModelSlot {
-                                        model: Some(mid.to_string()),
+                        let ident_json: Option<Value> = w
+                            .identity_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                        let available_models: Option<Vec<String>> = ident_json
+                            .as_ref()
+                            .and_then(|v| v.get("availableModels"))
+                            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                            .filter(|v| !v.is_empty());
+                        let is_offered_to_worker = |mid: &str| -> bool {
+                            available_models
+                                .as_ref()
+                                .is_none_or(|avail| avail.iter().any(|a| a == mid))
+                        };
+
+                        let mut slots: Vec<CandidateModelSlot> = cm
+                            .offered_model_ids()
+                            .into_iter()
+                            .filter_map(|mid| {
+                                let spec = cm.model_spec(mid)?;
+                                Some(CandidateModelSlot {
+                                    model: Some(mid.to_string()),
+                                    effort: w.default_effort.clone(),
+                                    pool: spec.pool.clone(),
+                                    offered: is_offered_to_worker(mid),
+                                    priceable: true,
+                                    supported_efforts: Some(spec.effort_levels)
+                                        .filter(|v| !v.is_empty()),
+                                    estimated_usd: None,
+                                    estimated_priced_tokens: None,
+                                    blended_fitness: None,
+                                    pace_factor: None,
+                                    pace_basis: "no live usage pace".to_string(),
+                                    prepaid: PrepaidTermInput::default(),
+                                })
+                            })
+                            .collect();
+
+                        // Include CLI-discovered models from `worker.identity_json`.
+                        if let Some(arr) = ident_json
+                            .as_ref()
+                            .and_then(|v| v.get("discoveredModels"))
+                            .and_then(Value::as_array)
+                        {
+                            for item in arr {
+                                let Some(mid) = item
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                if slots
+                                    .iter()
+                                    .any(|s| s.model.as_deref() == Some(mid))
+                                {
+                                    continue;
+                                }
+                                let efforts: Vec<String> = item
+                                    .get("effortLevels")
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if let Some(spec) = cm.discovered_model_spec(mid, efforts) {
+                                    slots.push(CandidateModelSlot {
+                                        model: Some(spec.id),
                                         effort: w.default_effort.clone(),
-                                        pool: spec.as_ref().and_then(|s| s.pool.clone()),
-                                        offered: true,
+                                        pool: spec.pool,
+                                        offered: is_offered_to_worker(mid),
                                         priceable: true,
-                                        supported_efforts: spec
-                                            .map(|s| s.effort_levels)
+                                        supported_efforts: Some(spec.effort_levels)
                                             .filter(|v| !v.is_empty()),
                                         estimated_usd: None,
                                         estimated_priced_tokens: None,
@@ -437,9 +498,56 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                                         pace_factor: None,
                                         pace_basis: "no live usage pace".to_string(),
                                         prepaid: PrepaidTermInput::default(),
+                                    });
+                                }
+                            }
+                        }
+
+                        // Include custom orchestrator presets from `worker.orchestrator_presets_json`.
+                        if info.capabilities.custom_orchestrator.value {
+                            if let Some(raw_presets) = w.orchestrator_presets_json.as_deref() {
+                                if let Ok(v) = serde_json::from_str::<Value>(raw_presets) {
+                                    for p in warmstart_core::orchestrator::read_orchestrator_presets(&v) {
+                                        if slots
+                                            .iter()
+                                            .any(|s| s.model.as_deref() == Some(p.id.as_str()))
+                                        {
+                                            continue;
+                                        }
+                                        let planner_slot = slots
+                                            .iter()
+                                            .find(|s| s.model.as_deref() == Some(p.planner_model.as_str()));
+                                        let exec_slot = slots
+                                            .iter()
+                                            .find(|s| s.model.as_deref() == Some(p.executor_model.as_str()));
+                                        let offered = planner_slot.is_some_and(|s| s.offered)
+                                            && exec_slot.is_some_and(|s| s.offered);
+                                        let pool = planner_slot
+                                            .and_then(|s| s.pool.clone())
+                                            .or_else(|| exec_slot.and_then(|s| s.pool.clone()));
+                                        slots.push(CandidateModelSlot {
+                                            model: Some(p.id),
+                                            effort: None,
+                                            pool,
+                                            offered,
+                                            priceable: true,
+                                            supported_efforts: None,
+                                            estimated_usd: None,
+                                            estimated_priced_tokens: None,
+                                            blended_fitness: None,
+                                            pace_factor: None,
+                                            pace_basis: "no live usage pace".to_string(),
+                                            prepaid: PrepaidTermInput::default(),
+                                        });
                                     }
-                                })
-                                .collect()
+                                }
+                            }
+                        }
+
+                        if slots.is_empty() {
+                            vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())]
+                        } else {
+                            slots
                         }
                     }
                     None => vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())],

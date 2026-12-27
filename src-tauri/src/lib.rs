@@ -1801,6 +1801,33 @@ async fn forget_remote(
 // ---------------------------------------------------------------------------- App Entrypoint
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn window_close(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_is_maximized(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_maximized().map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let headless = is_headless();
     let isolated_profile = has_data_dir_override();
@@ -1835,6 +1862,8 @@ pub fn run() {
             let initial_settings = state.get_ui_settings_copy();
             if !headless {
                 if let Some(win) = app.get_webview_window("main") {
+                    #[cfg(target_os = "linux")]
+                    let _ = win.set_decorations(true);
                     let _ = win.show();
                 }
                 sync_tray(&handle, initial_settings.tray);
@@ -1942,6 +1971,10 @@ pub fn run() {
             select_target,
             pair_remote,
             forget_remote,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_is_maximized,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Warmstart Tauri shell");
