@@ -197,6 +197,29 @@ impl TaskStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
     }
+
+    /// Semantic rank used when sorting the Tasks table by `status` (higher = shown first in
+    /// descending order: `running` -> active -> `awaiting_human` -> paused -> `blocked` ->
+    /// `scheduled` -> `failed` -> `cancelled` -> `completed`).
+    ///
+    /// Kept in lockstep with `TASK_STATUS_SORT_RANK` in `src/shared/tasks.ts`.
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::Running => 13,
+            Self::Assigned => 12,
+            Self::LandingQueued => 11,
+            Self::Cancelling => 10,
+            Self::Ready => 9,
+            Self::AwaitingHuman => 8,
+            Self::PausedUser => 7,
+            Self::PausedQuota => 6,
+            Self::Blocked => 5,
+            Self::Scheduled => 4,
+            Self::Failed => 3,
+            Self::Cancelled => 2,
+            Self::Completed => 1,
+        }
+    }
 }
 
 /// Origin of a quota snapshot matching `QuotaSnapshot['source']` in `src/shared/protocol.ts`.
@@ -367,5 +390,35 @@ mod tests {
 
         let balanced = ObjectivePreset::Balanced.weights();
         assert!((balanced.cost + balanced.velocity + balanced.quality - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn task_status_sort_rank_orders_semantically() {
+        let descending = [
+            TaskStatus::Running,
+            TaskStatus::Assigned,
+            TaskStatus::LandingQueued,
+            TaskStatus::Cancelling,
+            TaskStatus::Ready,
+            TaskStatus::AwaitingHuman,
+            TaskStatus::PausedUser,
+            TaskStatus::PausedQuota,
+            TaskStatus::Blocked,
+            TaskStatus::Scheduled,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+            TaskStatus::Completed,
+        ];
+        for (idx, status) in descending.iter().enumerate() {
+            let expected = (descending.len() - idx) as u8;
+            assert_eq!(status.sort_rank(), expected, "unexpected rank for {status:?}");
+            assert!(status.sort_rank() > 0);
+        }
+        let mut ranks: Vec<u8> = descending.iter().map(|s| s.sort_rank()).collect();
+        let raw_ranks = ranks.clone();
+        ranks.sort_unstable();
+        ranks.dedup();
+        assert_eq!(ranks.len(), descending.len());
+        assert!(raw_ranks.windows(2).all(|w| w[0] > w[1]));
     }
 }

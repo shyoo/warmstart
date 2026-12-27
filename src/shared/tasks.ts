@@ -906,6 +906,29 @@ export type TaskStatus =
 export const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['completed', 'cancelled', 'failed'])
 
 /**
+ * Semantic rank used when sorting the Tasks table by `status` (higher = shown first in descending
+ * order: `running` -> active -> `awaiting_human` -> paused -> `blocked` -> `scheduled` ->
+ * `failed` -> `cancelled` -> `completed`).
+ *
+ * Kept in lockstep with `TaskStatus::sort_rank` in `crates/warmstart-protocol/src/lib.rs`.
+ */
+export const TASK_STATUS_SORT_RANK: Record<TaskStatus, number> = {
+  running: 13,
+  assigned: 12,
+  landing_queued: 11,
+  cancelling: 10,
+  ready: 9,
+  awaiting_human: 8,
+  paused_user: 7,
+  paused_quota: 6,
+  blocked: 5,
+  scheduled: 4,
+  failed: 3,
+  cancelled: 2,
+  completed: 1
+}
+
+/**
  * The statuses in which a task can still dispatch, run or land on its own: everything but terminal.
  * While a project holds one, it may not be archived (t901, operator's decision), so no work spends
  * tokens in a project the sidebar has hidden. A failed task does not hold it, because nothing moves

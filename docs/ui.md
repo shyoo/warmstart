@@ -959,8 +959,8 @@ this task's share of an account's billing window, and type distinguishes two pla
 `order by` can name them, and `pageTasks`
 loads the whole filtered set, orders it and slices afterwards (`DERIVED_TASK_SORTS`). ⚠️ Ordering a
 page by a number the database could not see would drop and repeat rows between pages, which looks
-exactly like data loss. A name column opens A→Z and a measurement opens biggest-first; `null` sorts
-last in **both** directions, because unpriced is not free and ungraded is not zero.
+exactly like data loss. A name column opens A→Z and a measurement or status opens highest/most-active-first (`↓`); `null` sorts
+last in **both** directions, because unpriced is not free and ungraded is not zero. `status` orders by semantic activity/attention rank (`TASK_STATUS_SORT_RANK` / `TaskStatus::sort_rank`), not alphabetically: descending (`Status ↓`) shows `running` → `assigned` → `landing_queued` → `cancelling` → `ready` → `awaiting_human` → `paused_user` → `paused_quota` → `blocked` → `scheduled` → `failed` → `cancelled` → `completed`, with `Status ↑` reversing that order.
 
 ⭐ **The task table's ID is fixed; its other columns are an operator preference.** The **Columns**
 menu keeps the choice in guarded `localStorage`, scoped to the display like the task filters and page

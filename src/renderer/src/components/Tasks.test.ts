@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { prBannerHeading, prLabelFrom, qualityWho } from './Tasks.js'
+import { OPENS_ASCENDING, prBannerHeading, prLabelFrom, qualityWho } from './Tasks.js'
 
 /**
  * The Quality cell's tooltip names who produced the number. ⚠️ Before t359 a task rated only by
@@ -49,6 +49,16 @@ describe('prLabelFrom', () => {
 
   it('falls back to PR when URL does not contain pull number', () => {
     expect(prLabelFrom('https://github.com/owner/repo')).toBe('PR')
+  })
+})
+
+describe('OPENS_ASCENDING', () => {
+  it('opens status descending while name columns open ascending', () => {
+    expect(OPENS_ASCENDING.has('status')).toBe(false)
+    expect(OPENS_ASCENDING.has('title')).toBe(true)
+    expect(OPENS_ASCENDING.has('kind')).toBe(true)
+    expect(OPENS_ASCENDING.has('from')).toBe(true)
+    expect(OPENS_ASCENDING.has('worker')).toBe(true)
   })
 })
 

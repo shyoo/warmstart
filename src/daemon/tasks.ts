@@ -30,6 +30,7 @@ import {
   type TaskPage,
   type ProjectActivity,
   DERIVED_TASK_SORTS,
+  TASK_STATUS_SORT_RANK,
   hasPendingSchedule,
   projectTrunkOnly,
   projectUsesGitBranches,
@@ -433,6 +434,10 @@ function sortDerived(tasks: Task[], sort: TaskSort, asc: boolean): Task[] {
   })
 }
 
+const STATUS_SORT_SQL = `case t.status ${Object.entries(TASK_STATUS_SORT_RANK)
+  .map(([status, rank]) => `when '${status}' then ${rank}`)
+  .join(' ')} else 0 end`
+
 /**
  * One page of tasks, filtered by bucket.
  *
@@ -499,7 +504,7 @@ export function pageTasks(
     // ⚠️ `nocase`, because a table sorted by title otherwise puts every capitalised prompt above
     // every lower-case one, which reads as two lists rather than one.
     title: 't.title collate nocase',
-    status: 't.status',
+    status: STATUS_SORT_SQL,
     // ⛔ Nulls last in both directions. An ungraded task is not a task that scored zero, and letting
     // 200 of them head the descending sort would bury the column's whole purpose.
     quality: 't.quality_review_score',

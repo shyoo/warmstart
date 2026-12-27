@@ -343,6 +343,68 @@ describe('what order they come back in', () => {
       'graded'
     )
   })
+
+  it('orders by semantic status rank descending and reverses when ascending', () => {
+    const descending: TaskStatus[] = [
+      'running',
+      'assigned',
+      'landing_queued',
+      'cancelling',
+      'ready',
+      'awaiting_human',
+      'paused_user',
+      'paused_quota',
+      'blocked',
+      'scheduled',
+      'failed',
+      'cancelled',
+      'completed'
+    ]
+    // Create in scrambled order, including two `running` tasks to test seq tie-breaking.
+    const createOrder: TaskStatus[] = [
+      'completed',
+      'blocked',
+      'running',
+      'paused_quota',
+      'cancelled',
+      'awaiting_human',
+      'scheduled',
+      'failed',
+      'paused_user',
+      'ready',
+      'cancelling',
+      'landing_queued',
+      'assigned',
+      'running'
+    ]
+    const runningSeqs: number[] = []
+    for (let i = 0; i < createOrder.length; i++) {
+      const status = createOrder[i]!
+      const id = at(`status-${status}-${i}`, status)
+      if (status === 'running') {
+        const seq = tasks.getTask(id)!.seq
+        runningSeqs.push(seq)
+      }
+    }
+    const [firstRunningSeq, secondRunningSeq] = runningSeqs.sort((a, b) => a - b)
+
+    const descDefault = tasks.pageTasks({ sort: 'status' }).tasks
+    const descExplicit = tasks.pageTasks({ sort: 'status', asc: false }).tasks
+    expect(descDefault.map((t) => t.id)).toEqual(descExplicit.map((t) => t.id))
+    expect(descExplicit.map((t) => t.status)).toEqual(['running', ...descending])
+    expect(descExplicit.slice(0, 2).map((t) => t.seq)).toEqual([secondRunningSeq, firstRunningSeq])
+
+    const asc = tasks.pageTasks({ sort: 'status', asc: true }).tasks
+    expect(asc.map((t) => t.status)).toEqual([...descending].reverse().concat('running'))
+    expect(asc.slice(-2).map((t) => t.seq)).toEqual([firstRunningSeq, secondRunningSeq])
+
+    // Pagination slices the semantic order stably without drops or duplicates.
+    const paged: string[] = []
+    for (let offset = 0; offset < createOrder.length; offset += 4) {
+      paged.push(...tasks.pageTasks({ sort: 'status', asc: false, limit: 4, offset }).tasks.map((t) => t.id))
+    }
+    expect(paged).toEqual(descExplicit.map((t) => t.id))
+  })
 })
 
 /**

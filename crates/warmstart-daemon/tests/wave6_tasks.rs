@@ -258,6 +258,128 @@ async fn task_page_filtering_counts_sorting_and_search() {
 }
 
 #[tokio::test]
+async fn task_page_status_sort_order() {
+    let tmp = TempDir::new("status_sort");
+    let daemon = start_test_daemon(&tmp).await;
+    let client = reqwest::Client::new();
+    let (port, tok) = (daemon.port, daemon.token.clone());
+
+    let proj_dir = tmp.0.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "project.add",
+        Some(json!({ "root": proj_dir.to_string_lossy(), "name": "SortProj" })),
+    )
+    .await;
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    let descending = [
+        "running",
+        "assigned",
+        "landing_queued",
+        "cancelling",
+        "ready",
+        "awaiting_human",
+        "paused_user",
+        "paused_quota",
+        "blocked",
+        "scheduled",
+        "failed",
+        "cancelled",
+        "completed",
+    ];
+    let create_order = [
+        "completed",
+        "blocked",
+        "running",
+        "paused_quota",
+        "cancelled",
+        "awaiting_human",
+        "scheduled",
+        "failed",
+        "paused_user",
+        "ready",
+        "cancelling",
+        "landing_queued",
+        "assigned",
+        "running",
+    ];
+
+    let mut running_seqs = Vec::new();
+    for (idx, status) in create_order.iter().enumerate() {
+        let created = rpc_ok(
+            &client,
+            port,
+            &tok,
+            "task.create",
+            Some(json!({ "title": format!("status-{status}-{idx}"), "projectId": pid })),
+        )
+        .await;
+        let tid = created["id"].as_str().unwrap().to_string();
+        if *status == "running" {
+            running_seqs.push(created["seq"].as_i64().unwrap());
+        }
+        daemon
+            .db
+            .write(|tx| {
+                tx.execute("update tasks set status = ? where id = ?", (*status, &tid))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    running_seqs.sort_unstable();
+
+    let desc_page = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "status", "asc": false, "limit": 50 })),
+    )
+    .await;
+    let desc_items = desc_page["tasks"].as_array().unwrap();
+    let desc_statuses: Vec<&str> = desc_items
+        .iter()
+        .map(|t| t["status"].as_str().unwrap())
+        .collect();
+    let mut expected_desc = vec!["running"];
+    expected_desc.extend_from_slice(&descending);
+    assert_eq!(desc_statuses, expected_desc);
+    assert_eq!(desc_items[0]["seq"].as_i64().unwrap(), running_seqs[1]);
+    assert_eq!(desc_items[1]["seq"].as_i64().unwrap(), running_seqs[0]);
+
+    let asc_page = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "status", "asc": true, "limit": 50 })),
+    )
+    .await;
+    let asc_items = asc_page["tasks"].as_array().unwrap();
+    let asc_statuses: Vec<&str> = asc_items
+        .iter()
+        .map(|t| t["status"].as_str().unwrap())
+        .collect();
+    let mut expected_asc: Vec<&str> = descending.iter().rev().copied().collect();
+    expected_asc.push("running");
+    assert_eq!(asc_statuses, expected_asc);
+    assert_eq!(
+        asc_items[asc_items.len() - 2]["seq"].as_i64().unwrap(),
+        running_seqs[0]
+    );
+    assert_eq!(
+        asc_items[asc_items.len() - 1]["seq"].as_i64().unwrap(),
+        running_seqs[1]
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn task_lifecycle_controls_and_dependency_dag() {
     let tmp = TempDir::new("lifecycle");
     let daemon = start_test_daemon(&tmp).await;

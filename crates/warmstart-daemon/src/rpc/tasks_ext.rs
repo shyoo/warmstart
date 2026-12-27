@@ -737,6 +737,10 @@ fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static st
     }
 }
 
+fn status_sort_rank(status: &str) -> u8 {
+    parse_status(status).map(TaskStatus::sort_rank).unwrap_or(0)
+}
+
 // --------------------------------------------------------------------------- 1. task.page
 
 fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -876,7 +880,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
                 .total_cmp(&b.quality_review_score.unwrap_or(-1.0)),
             "created" => a.created_at.cmp(&b.created_at),
             "updated" => a.updated_at.cmp(&b.updated_at),
-            "status" => a.status.cmp(&b.status),
+            "status" => status_sort_rank(&a.status).cmp(&status_sort_rank(&b.status)),
             _ => a.seq.cmp(&b.seq),
         };
         if asc {

@@ -131,12 +131,12 @@ function Stamp({ ts }: { ts: number | null | undefined }): React.JSX.Element {
 /**
  * Which way a column opens when it is first clicked.
  *
- * ⛔ **A name opens A→Z and a measurement opens biggest-first**, because those are the ends people
- * are looking for. One rule for all of them would make either *Title* start at Z or *Took* start at
- * the fastest task in the fleet, and a second click is a poor answer to a default that is wrong for
- * half the table.
+ * ⛔ **A name opens A→Z; a measurement or status opens highest/most-active-first (`↓`)**, because
+ * those are the ends people are looking for. One rule for all of them would make either *Title*
+ * start at Z, *Took* start at the fastest task in the fleet, or *Status* start at completed, and a
+ * second click is a poor answer to a default that is wrong for half the table.
  */
-const OPENS_ASCENDING: ReadonlySet<TaskSort> = new Set<TaskSort>(['title', 'kind', 'from', 'worker', 'status'])
+export const OPENS_ASCENDING: ReadonlySet<TaskSort> = new Set<TaskSort>(['title', 'kind', 'from', 'worker'])
 
 /**
  * How much of a title reaches the DOM, in characters.
