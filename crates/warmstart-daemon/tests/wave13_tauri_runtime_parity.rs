@@ -1045,3 +1045,295 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flow_reconciles_claims_ignores_stale_claims_emits_events_and_binds_landing() {
+    let tmp = TempDir::new("flow-sync");
+    let daemon = start_test_daemon(&tmp).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut ev_rx = daemon.rpc_state.events_tx.subscribe();
+
+    let repo = tmp.0.join("repo");
+    let origin = tmp.0.join("origin.git");
+    init_git_repo_with_origin(&repo, &origin);
+    let iso = tmp.0.join("iso");
+    std::fs::create_dir_all(&iso).unwrap();
+
+    let proj = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "project.add",
+        Some(json!({ "root": repo.to_string_lossy(), "name": "FlowSync" })),
+    )
+    .await;
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    let worker = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "worker.create",
+        Some(json!({
+            "adapterId": "antigravity-cli",
+            "label": "Agy",
+            "enabled": true,
+            "isolationRoot": iso.to_string_lossy(),
+        })),
+    )
+    .await;
+    let wid = worker["id"].as_str().unwrap().to_string();
+
+    // 1. Seed a leftover open claim from a closed session (simulating stale pre-restart state).
+    let old_task = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Completed task holding stale claim".to_string(),
+            project_id: Some(pid.clone()),
+            kind: "work".to_string(),
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        },
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let old_sid = Uuid::new_v4().to_string();
+    let old_rid = Uuid::new_v4().to_string();
+    let live_task = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "task.create",
+        Some(json!({ "projectId": pid, "title": "Running task in ws1" })),
+    )
+    .await;
+    let live_tid = live_task["id"].as_str().unwrap().to_string();
+
+    let out = warmstart_daemon::runtime::prompt_dispatch::dispatch_planned_task(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &live_tid,
+        &wid,
+        None,
+        None,
+        DispatchOptions {
+            binary_override: Some(PathBuf::from("node")),
+            extra_args: vec![
+                "-e".to_string(),
+                "setTimeout(() => process.exit(0), 30000)".to_string(),
+                "--".to_string(),
+            ],
+            is_trunk_override: Some(false),
+        },
+    )
+    .expect("dispatch live task");
+
+    let ws_res = format!("workspace:{pid}");
+    let ws_path_str = out.workspace_path.to_string_lossy().into_owned();
+    let swapped_case_path = if cfg!(windows) && ws_path_str.len() > 1 && ws_path_str.as_bytes()[1] == b':' {
+        let ch = ws_path_str.chars().next().unwrap();
+        let toggled = if ch.is_ascii_lowercase() {
+            ch.to_ascii_uppercase()
+        } else {
+            ch.to_ascii_lowercase()
+        };
+        format!("{toggled}{}", &ws_path_str[1..])
+    } else {
+        ws_path_str.clone()
+    };
+
+    // Insert an OLDER stale claim (with toggled Windows drive case) whose closed session ran a completed task.
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into sessions (id, worker_id, adapter_id, transport, project_id, purpose, state, cwd, started_at, closed_at)
+                 values (?, ?, 'antigravity-cli', 'stream', ?, 'work', 'closed', ?, 1700000000000, 1700000000500)",
+                (&old_sid, &wid, &pid, &swapped_case_path),
+            )?;
+            tx.execute(
+                "insert into runs (id, task_id, worker_id, session_id, kind, started_at, ended_at, outcome)
+                 values (?, ?, ?, ?, 'work', 1700000000000, 1700000000500, 'completed')",
+                (&old_rid, &old_task.id, &wid, &old_sid),
+            )?;
+            tx.execute(
+                "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+                 values ('stale-claim', ?, ?, ?, 1, 1000, null)",
+                (&ws_res, &swapped_case_path, &old_sid),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // `dispatch_planned_task` must have emitted `resource.changed` when acquiring the workspace claim.
+    let mut saw_resource_acquire = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            Ok(Ok(raw)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v["type"] == "resource.changed"
+                        && v["availability"]["resource"]["id"] == ws_res
+                    {
+                        saw_resource_acquire = true;
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_resource_acquire,
+        "acquire_workspace_claim must broadcast resource.changed"
+    );
+
+    // 2. `project.flow` skips the older stale/terminal claim and binds the live running task to ws1.
+    let flow = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "project.flow",
+        Some(json!({ "projectId": pid })),
+    )
+    .await;
+    let bound = flow
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["taskId"] == live_tid)
+        .expect("project.flow must bind live task despite older stale claim");
+    assert_eq!(bound["holding"], "session");
+    assert_eq!(bound["sessionId"], out.session_id);
+    assert_eq!(bound["workerLabel"], "Agy");
+
+    // 3. Startup reconciliation releases all open claims.
+    let released = warmstart_daemon::lifecycle::reconcile_claims_on_startup(&daemon.db, 1_700_000_010_000);
+    assert!(released >= 2, "expected stale + live claims released, got {released}");
+    let open_after: i64 = daemon
+        .db
+        .read(|conn| {
+            let count = conn.query_row(
+                "select count(*) from resource_claims where released_at is null",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })
+        .unwrap();
+    assert_eq!(open_after, 0);
+
+    // 4. Even with no claims left, active trunk lease + mark_landing binds the task to trunk with holding='landing',
+    // and deduplicates if a worktree claim also references the same task.
+    let land_task = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Task landing on trunk".to_string(),
+            project_id: Some(pid.clone()),
+            kind: "work".to_string(),
+            status: Some(TaskStatus::AwaitingHuman),
+            ..Default::default()
+        },
+        1_700_000_011_000,
+    )
+    .unwrap();
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+                 values ('dup-wt-claim', ?, ?, ?, 1, 2000, null)",
+                (&ws_res, &ws_path_str, &land_task.id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    daemon
+        .rpc_state
+        .runtime_tracker
+        .try_acquire_trunk(&pid, &land_task.id)
+        .unwrap();
+    daemon
+        .rpc_state
+        .runtime_tracker
+        .mark_landing(&land_task.id);
+    let flow_land = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "project.flow",
+        Some(json!({ "projectId": pid })),
+    )
+    .await;
+    daemon
+        .rpc_state
+        .runtime_tracker
+        .clear_landing(&land_task.id);
+    daemon
+        .rpc_state
+        .runtime_tracker
+        .release_trunk(&pid, &land_task.id);
+
+    let land_rows: Vec<&Value> = flow_land
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["taskId"] == land_task.id)
+        .collect();
+    assert_eq!(
+        land_rows.len(),
+        1,
+        "project.flow must deduplicate a task across trunk and worktree rows"
+    );
+    assert_eq!(land_rows[0]["holding"], "landing");
+
+    // 5. SessionExit releases remaining session claims and broadcasts `resource.changed`.
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+                 values ('exit-claim', ?, ?, ?, 1, 3000, null)",
+                (&ws_res, &ws_path_str, &out.session_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut ev_rx2 = daemon.rpc_state.events_tx.subscribe();
+    let mut turns = TurnTracker::new();
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: out.session_id.clone(),
+            exit_code: Some(0),
+            deliberate_close: false,
+        },
+        1_700_000_020_000,
+    );
+    let mut saw_resource_release = false;
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline2 {
+        match tokio::time::timeout(Duration::from_millis(200), ev_rx2.recv()).await {
+            Ok(Ok(raw)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v["type"] == "resource.changed"
+                        && v["availability"]["resource"]["id"] == ws_res
+                    {
+                        saw_resource_release = true;
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_resource_release,
+        "release_session_claims must broadcast resource.changed"
+    );
+
+    daemon.rpc_state.sessions.close_session(&out.session_id);
+    daemon.shutdown().await;
+}

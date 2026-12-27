@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { DaemonEvent } from '@shared/protocol'
 import type { FlowWorkspace, Task, TaskStatus } from '@shared/tasks'
-import { rpc, useDaemonEvents, useNow, type FleetEntry } from '../lib/daemon'
+import { rpc, useDaemonEvents, useDaemonStatus, useNow, type FleetEntry } from '../lib/daemon'
 import { duration } from '../lib/format'
+import { patchTask, refreshGate } from '../lib/refresh'
 import { assigneeLabel } from '../lib/taskview'
 import { AgentIcon } from './AgentIcon'
 import { errorMessage } from '@shared/errors.js'
@@ -51,7 +53,7 @@ export function visibleTasksForLane(laneId: FlowLane, laneTasks: Task[]): Task[]
 }
 
 export function laneFor(task: Task): FlowLane {
-  if (task.gradingWorkerId) return 'running'
+  if (task.gradingWorkerId || task.landing) return 'running'
   // Ready with a daemon-supplied hold reason is eligible work that cannot currently move. It is
   // shown beside scheduled work in queued, not as a second invented domain status.
   if (task.status === 'ready' && task.holdReason) return 'queued'
@@ -66,7 +68,7 @@ export function laneFor(task: Task): FlowLane {
  * ticket must be in Finished, never green inside Running just because its workspace row is late.
  */
 export function runningWorkspaceRows<
-  T extends { activeTask: Pick<Task, 'status' | 'holdReason'> | null }
+  T extends { activeTask: (Pick<Task, 'status' | 'holdReason'> & Partial<Pick<Task, 'gradingWorkerId' | 'landing'>>) | null }
 >(rows: T[]): T[] {
   return rows.filter((row) => row.activeTask === null || laneFor(row.activeTask as Task) === 'running')
 }
@@ -76,6 +78,7 @@ function activeMs(task: Task, now: number): number {
 }
 
 function taskTime(task: Task, now: number): string {
+  if (task.landing) return 'landing'
   if (task.gradingWorkerId) return 'grading'
   const live = activeMs(task, now)
   if (live > 0) return task.activeSince ? `working ${duration(live)}` : `worked ${duration(live)}`
@@ -162,7 +165,7 @@ export function computeWorkspaceRows(
       const candidate = byId.get(ws.taskId) ?? null
       const isRunning = candidate
         ? laneFor(candidate) === 'running'
-        : ws.taskStatus === 'running' || ws.taskStatus === 'cancelling'
+        : ws.taskStatus === 'running' || ws.taskStatus === 'cancelling' || ws.holding === 'landing'
       if (isRunning && !boundTaskIds.has(ws.taskId)) {
         boundTaskIds.add(ws.taskId)
         return {
@@ -221,6 +224,44 @@ export function computeWorkspaceRows(
   })
 }
 
+/**
+ * Merge any `task.changed` patches that arrived while a `task.list` snapshot was in flight.
+ * Patches for other projects (or soft-deleted tasks) drop the task out of this project's board.
+ */
+export function mergeFlowTaskPatches(
+  list: Task[],
+  patches: ReadonlyMap<string, Task>,
+  projectId: string
+): Task[] {
+  let merged = list
+  for (const task of patches.values()) {
+    if (task.projectId === projectId) {
+      merged = patchTask(merged, task)
+    } else {
+      merged = merged.filter((t) => t.id !== task.id)
+    }
+  }
+  return merged
+}
+
+/** Whether a daemon event can change the Flow board for `projectId`. */
+export function shouldRefreshFlowForEvent(
+  event: DaemonEvent,
+  projectId: string,
+  knownTaskIds: ReadonlySet<string>
+): boolean {
+  if (event.type === 'task.changed') {
+    return event.task.projectId === projectId || knownTaskIds.has(event.task.id)
+  }
+  return (
+    event.type === 'run.changed' ||
+    event.type === 'resource.changed' ||
+    event.type === 'session.changed' ||
+    event.type === 'session.exit' ||
+    event.type === 'project.changed'
+  )
+}
+
 /** A compact, live map of how this project's work is moving through the scheduler. */
 export function Flow({ projectId, fleet, onOpenTask }: {
   projectId: string
@@ -233,35 +274,64 @@ export function Flow({ projectId, fleet, onOpenTask }: {
   /** The ticket under the pointer or keyboard focus, whose detail the strip below the board shows. */
   const [peek, setPeek] = useState<string | null>(null)
   const now = useNow(1000)
-  const refresh = useCallback(async () => {
-    try {
-      // ⛔ Both together. A board drawn from tasks alone is the version that could not say which
-      // workspace a running ticket was in — the whole point of this view.
-      const [list, bound] = await Promise.all([
-        rpc('task.list', { projectId }),
-        rpc('project.flow', { projectId })
-      ])
-      setTasks(list)
-      setWorkspaces(bound)
-      setError(null)
-    } catch (err) {
-      setError(errorMessage(err))
+  const daemonStatus = useDaemonStatus()
+  const gateRef = useRef(refreshGate())
+  const snapshotRunningRef = useRef(false)
+  const taskPatchesRef = useRef(new Map<string, Task>())
+  const knownTaskIdsRef = useRef(new Set<string>())
+  const projectIdRef = useRef(projectId)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    projectIdRef.current = projectId
+  }, [projectId])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
+  }, [])
+  const refresh = useCallback(async () => {
+    const requestedProjectId = projectId
+    await gateRef.current.run(async () => {
+      snapshotRunningRef.current = true
+      taskPatchesRef.current.clear()
+      try {
+        // ⛔ Both together. A board drawn from tasks alone is the version that could not say which
+        // workspace a running ticket was in — the whole point of this view.
+        const [list, bound] = await Promise.all([
+          rpc('task.list', { projectId: requestedProjectId }),
+          rpc('project.flow', { projectId: requestedProjectId })
+        ])
+        if (!mountedRef.current || projectIdRef.current !== requestedProjectId) return
+        const merged = mergeFlowTaskPatches(list, taskPatchesRef.current, requestedProjectId)
+        knownTaskIdsRef.current = new Set(merged.map((t) => t.id))
+        setTasks(merged)
+        setWorkspaces(bound)
+        setError(null)
+      } catch (err) {
+        if (!mountedRef.current || projectIdRef.current !== requestedProjectId) return
+        setError(errorMessage(err))
+      } finally {
+        snapshotRunningRef.current = false
+        taskPatchesRef.current.clear()
+      }
+    })
   }, [projectId])
 
   useEffect(() => { void refresh() }, [refresh])
+  const connectedKey = daemonStatus.state === 'connected' ? `${daemonStatus.pid}:${daemonStatus.connectedAt}` : null
+  useEffect(() => {
+    if (connectedKey) void refresh()
+  }, [connectedKey, refresh])
   useDaemonEvents((event) => {
-    // ⚠️ `resource.changed` and `session.changed` are in here because a claim moving between a task
-    // and its session changes the binding without changing any task row. `reassignClaim` is silent
-    // by design, so the board leans on the events that bracket a dispatch.
-    if (
-      (event.type === 'task.changed' && event.task.projectId === projectId) ||
-      event.type === 'run.changed' ||
-      event.type === 'resource.changed' ||
-      event.type === 'session.changed'
-    ) {
-      void refresh()
+    // ⚠️ `resource.changed`, `session.changed` and `session.exit` are in here because a claim
+    // moving between a task and its session changes the binding without changing any task row.
+    // `reassignClaim` is silent by design, so the board leans on the events that bracket a dispatch.
+    if (!shouldRefreshFlowForEvent(event, projectId, knownTaskIdsRef.current)) return
+    if (event.type === 'task.changed' && snapshotRunningRef.current) {
+      taskPatchesRef.current.set(event.task.id, event.task)
     }
+    void refresh()
   })
 
   const byId = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks])
@@ -289,8 +359,15 @@ export function Flow({ projectId, fleet, onOpenTask }: {
    * or the moment between a claim being released and a run being closed. Silently showing four of
    * five running tasks would be the same class of bug this view was rewritten to fix.
    */
+  const landingUnbound = useMemo(
+    () => tasks.filter((task) => Boolean(task.landing) && !task.gradingWorkerId && !homeOf.has(task.id)),
+    [tasks, homeOf]
+  )
   const unbound = useMemo(
-    () => tasks.filter((task) => laneFor(task) === 'running' && !task.gradingWorkerId && !homeOf.has(task.id)),
+    () =>
+      tasks.filter(
+        (task) => laneFor(task) === 'running' && !task.gradingWorkerId && !task.landing && !homeOf.has(task.id)
+      ),
     [tasks, homeOf]
   )
   const grading = useMemo(() => tasks.filter((task) => Boolean(task.gradingWorkerId)), [tasks])
@@ -392,7 +469,9 @@ export function Flow({ projectId, fleet, onOpenTask }: {
             ) : null}
           </span>
           <span className="flow-bind-meta">
-            {activeTask && ws.holding === 'session' ? (
+            {ws.holding === 'landing' || activeTask?.landing ? (
+              <span className="flow-tag flow-tag--landing">landing</span>
+            ) : activeTask && ws.holding === 'session' ? (
               <>
                 <span className="flow-tag flow-tag--locked">locked</span>
                 <span className="flow-bind-time" title="Working duration">
@@ -402,8 +481,6 @@ export function Flow({ projectId, fleet, onOpenTask }: {
               </>
             ) : ws.holding === 'task' ? (
               <span className="flow-tag flow-tag--held">held</span>
-            ) : ws.holding === 'landing' ? (
-              <span className="flow-tag flow-tag--landing">landing</span>
             ) : ws.holding === 'releasing' ? (
               <span className="flow-tag flow-tag--releasing">releasing</span>
             ) : null}
@@ -545,6 +622,14 @@ ${ws.branch}` : ''}`}
                       ) : (
                         <span className="dim flow-binds-empty">No active workspaces. Workspaces are allocated automatically on task dispatch.</span>
                       )}
+                      {landingUnbound.map((task) => (
+                        <div className="flow-bind flow-bind--active" key={`landing:${task.id}`} title={`t${task.seq} is landing`}>
+                          <span className="flow-bind-ticket">{ticket(task, 'landing')}</span>
+                          <span className="flow-bind-arrow flow-bind-arrow--active" aria-hidden="true">→</span>
+                          <span className="flow-bind-dest dim">landing</span>
+                          <span className="flow-bind-meta"><span className="flow-tag flow-tag--landing">landing</span></span>
+                        </div>
+                      ))}
                       {unbound.length > 0 ? (
                         <div className="flow-bind flow-bind--unbound" title="Running with no workspace claim the daemon can resolve.">
                           <span className="flow-bind-ticket">{unbound.map((task) => ticket(task, 'no workspace claim'))}</span>
@@ -597,7 +682,7 @@ ${ws.branch}` : ''}`}
                   )}
                   <div className="flow-lane-label">
                     <span>{lane.label}</span>
-                    <b>{isRunningLane ? grading.length + unbound.length + runningRows.filter((row) => row.activeTask !== null).length : laneTasks.length}</b>
+                    <b>{isRunningLane ? grading.length + landingUnbound.length + unbound.length + runningRows.filter((row) => row.activeTask !== null).length : laneTasks.length}</b>
                   </div>
                 </div>
               )

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use uuid::Uuid;
-use warmstart_db::{NewProject, Project};
+use warmstart_db::{NewProject, Project, Task};
 use warmstart_os::{canonical_path, probe_cow_support, same_path, which, within_path};
 use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend, VcsBackend};
 use warmstart_workflow::landing::{
@@ -1659,6 +1659,157 @@ fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "completed" | "cancelled" | "failed")
 }
 
+fn is_session_ended_state(state: &str) -> bool {
+    matches!(
+        state,
+        "closed" | "exited" | "failed" | "stopped" | "abandoned"
+    )
+}
+
+struct FlowSessionRow {
+    id: String,
+    worker_id: String,
+    adapter_id: String,
+    state: String,
+    closed_at: Option<i64>,
+}
+
+fn load_session_row(state: &RpcState, session_id: &str) -> Option<FlowSessionRow> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, worker_id, adapter_id, state, closed_at
+                   from sessions
+                  where id = ?
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((session_id,))?;
+            match rows.next()? {
+                Some(row) => Ok(Some(FlowSessionRow {
+                    id: row.get(0)?,
+                    worker_id: row.get(1)?,
+                    adapter_id: row.get(2)?,
+                    state: row.get(3)?,
+                    closed_at: row.get(4)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+fn latest_worker_for_task(state: &RpcState, task_id: &str) -> Option<String> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select worker_id from runs
+                  where task_id = ? and worker_id is not null
+                  order by (ended_at is null) desc, started_at desc, rowid desc
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+struct ResolvedFlowHolder {
+    holding: &'static str,
+    task: Task,
+    session_id: Option<String>,
+    worker_id: Option<String>,
+    adapter_id: Option<String>,
+}
+
+fn is_task_landing_for_flow(
+    state: &RpcState,
+    land_holders: &HashSet<String>,
+    task_id: &str,
+) -> bool {
+    state.runtime_tracker.is_task_landing(task_id) || land_holders.contains(task_id)
+}
+
+fn resolve_flow_holder(
+    state: &RpcState,
+    land_holders: &HashSet<String>,
+    holder: &str,
+) -> Option<ResolvedFlowHolder> {
+    if let Some(tid) = holder.strip_prefix("reland:") {
+        let task = state
+            .db
+            .get_task(tid)
+            .ok()
+            .flatten()
+            .filter(|t| !is_terminal_task_status(&t.status))?;
+        return Some(ResolvedFlowHolder {
+            holding: "landing",
+            task,
+            session_id: None,
+            worker_id: None,
+            adapter_id: None,
+        });
+    }
+
+    if let Some(task) = state.db.get_task(holder).ok().flatten() {
+        if is_terminal_task_status(&task.status) {
+            return None;
+        }
+        let holding = if is_task_landing_for_flow(state, land_holders, &task.id) {
+            "landing"
+        } else {
+            "task"
+        };
+        return Some(ResolvedFlowHolder {
+            holding,
+            task,
+            session_id: None,
+            worker_id: None,
+            adapter_id: None,
+        });
+    }
+
+    let sess = load_session_row(state, holder)?;
+    let tid = latest_task_for_session(state, &sess.id)?;
+    let task = state
+        .db
+        .get_task(&tid)
+        .ok()
+        .flatten()
+        .filter(|t| !is_terminal_task_status(&t.status))?;
+    let ended = sess.closed_at.is_some() || is_session_ended_state(&sess.state);
+    let holding = if is_task_landing_for_flow(state, land_holders, &task.id) {
+        "landing"
+    } else if ended {
+        "releasing"
+    } else {
+        "session"
+    };
+    Some(ResolvedFlowHolder {
+        holding,
+        task,
+        session_id: Some(sess.id),
+        worker_id: Some(sess.worker_id),
+        adapter_id: Some(sess.adapter_id),
+    })
+}
+
+fn holding_rank(holding: &str) -> i64 {
+    match holding {
+        "session" => 4,
+        "landing" => 3,
+        "releasing" => 2,
+        "task" => 1,
+        _ => 0,
+    }
+}
+
 fn flow_short_label(path: &Path, fallback: &str) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1673,8 +1824,9 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     let root_real = real_canonical_path(root);
     let resource_id = format!("workspace:{}", project.id);
     let trunk_resource_id = format!("trunk:{}", project.id);
+    let land_resource_id = format!("land:{}", project.id);
 
-    // Read-only lookup of configured pool members and active claims.
+    // Read-only lookup of configured pool members and active claims (newest first).
     let pool_members: Vec<String> = state
         .db
         .read(|conn| {
@@ -1695,7 +1847,8 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         .read(|conn| {
             let mut stmt = conn.prepare(
                 "select member, holder, acquired_at from resource_claims
-                 where resource_id = ? and released_at is null",
+                  where resource_id = ? and released_at is null
+                  order by acquired_at desc, rowid desc",
             )?;
             let mut rows = stmt.query((&resource_id,))?;
             let mut out = Vec::new();
@@ -1710,19 +1863,36 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         })
         .map_err(err_str)?;
 
-    let trunk_claim: Option<(String, i64)> = state
+    let trunk_claims: Vec<(String, i64)> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
                 "select holder, acquired_at from resource_claims
-                 where resource_id = ? and released_at is null
-                 order by acquired_at desc limit 1",
+                  where resource_id = ? and released_at is null
+                  order by acquired_at desc, rowid desc",
             )?;
             let mut rows = stmt.query((&trunk_resource_id,))?;
-            match rows.next()? {
-                Some(row) => Ok(Some((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))),
-                None => Ok(None),
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
             }
+            Ok(out)
+        })
+        .map_err(err_str)?;
+
+    let land_holders: HashSet<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select holder from resource_claims
+                  where resource_id = ? and released_at is null",
+            )?;
+            let mut rows = stmt.query((&land_resource_id,))?;
+            let mut set = HashSet::new();
+            while let Some(row) = rows.next()? {
+                set.insert(row.get::<_, String>(0)?);
+            }
+            Ok(set)
         })
         .map_err(err_str)?;
 
@@ -1731,7 +1901,9 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         .read(|conn| {
             let mut stmt = conn.prepare(
                 "select id, worker_id, adapter_id, cwd from sessions
-                 where project_id = ? and closed_at is null and purpose = 'work'",
+                  where project_id = ? and closed_at is null and purpose = 'work'
+                    and state not in ('closed', 'exited', 'failed', 'stopped', 'abandoned')
+                  order by started_at desc, rowid desc",
             )?;
             let mut rows = stmt.query((&project.id,))?;
             let mut out = Vec::new();
@@ -1748,7 +1920,7 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         .map_err(err_str)?;
 
     let ws_root = project_workspace_root(&project);
-    let mut rows = Vec::new();
+    let mut rows: Vec<Value> = Vec::new();
 
     // Always include trunk row for git and colocated jj projects.
     if project.vcs == "git" || project.vcs == "jj" {
@@ -1756,42 +1928,92 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         let trunk_sess = live_sessions
             .iter()
             .find(|(_, _, _, cwd)| same_path(real_canonical_path(cwd), &root_real));
-        let (raw_holding, raw_task_id, claimed_at) = if let Some((ref holder, at)) = trunk_claim {
-            if let Some(tid) = holder.strip_prefix("reland:") {
-                (Some("landing"), Some(tid.to_string()), Some(at))
-            } else if state.db.get_task(holder).ok().flatten().is_some() {
-                (Some("task"), Some(holder.clone()), Some(at))
-            } else {
-                let tid = latest_task_for_session(state, holder)
-                    .or_else(|| trunk_sess.and_then(|(sid, _, _, _)| latest_task_for_session(state, sid)));
-                (Some("session"), tid, Some(at))
+
+        let mut resolved: Option<ResolvedFlowHolder> = None;
+        let mut claimed_at: Option<i64> = None;
+
+        for (holder, at) in &trunk_claims {
+            if let Some(hit) = resolve_flow_holder(state, &land_holders, holder) {
+                resolved = Some(hit);
+                claimed_at = Some(*at);
+                break;
             }
-        } else if let Some((sid, _, _, _)) = trunk_sess {
-            (Some("session"), latest_task_for_session(state, sid), None)
-        } else {
-            (None, None, None)
-        };
-        let task = raw_task_id
-            .as_deref()
-            .and_then(|tid| state.db.get_task(tid).ok().flatten())
-            .filter(|t| !is_terminal_task_status(&t.status));
-        let (holding, task_id) = match (&task, raw_holding) {
-            (Some(t), Some(h)) => (Some(h), Some(t.id.clone())),
-            (None, Some("landing")) => (None, None),
-            (None, Some("task")) => (None, None),
-            (None, Some("session")) => (None, None),
-            _ => (None, None),
-        };
-        let worker_id = trunk_sess
-            .map(|(_, wid, _, _)| wid.clone())
-            .or_else(|| task.as_ref().and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
+        }
+
+        // Fallback 1: in-memory trunk lease held by an active task or landing.
+        if resolved.is_none() {
+            if let Some(tid) = state.runtime_tracker.trunk_holder(&project.id) {
+                if let Some(task) = state
+                    .db
+                    .get_task(&tid)
+                    .ok()
+                    .flatten()
+                    .filter(|t| !is_terminal_task_status(&t.status))
+                {
+                    let holding = if is_task_landing_for_flow(state, &land_holders, &task.id) {
+                        "landing"
+                    } else {
+                        "task"
+                    };
+                    resolved = Some(ResolvedFlowHolder {
+                        holding,
+                        task,
+                        session_id: None,
+                        worker_id: None,
+                        adapter_id: None,
+                    });
+                }
+            }
+        }
+
+        // Fallback 2: live session sitting directly on the trunk root.
+        if resolved.is_none() {
+            if let Some((sid, wid, aid, _)) = trunk_sess {
+                if let Some(tid) = latest_task_for_session(state, sid) {
+                    if let Some(task) = state
+                        .db
+                        .get_task(&tid)
+                        .ok()
+                        .flatten()
+                        .filter(|t| !is_terminal_task_status(&t.status))
+                    {
+                        let holding = if is_task_landing_for_flow(state, &land_holders, &task.id) {
+                            "landing"
+                        } else {
+                            "session"
+                        };
+                        resolved = Some(ResolvedFlowHolder {
+                            holding,
+                            task,
+                            session_id: Some(sid.clone()),
+                            worker_id: Some(wid.clone()),
+                            adapter_id: Some(aid.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let task = resolved.as_ref().map(|r| &r.task);
+        let worker_id = resolved
+            .as_ref()
+            .and_then(|r| r.worker_id.clone())
+            .or_else(|| trunk_sess.map(|(_, wid, _, _)| wid.clone()))
+            .or_else(|| task.and_then(|t| latest_worker_for_task(state, &t.id)))
+            .or_else(|| task.and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
         let worker_obj = worker_id
             .as_deref()
             .and_then(|wid| state.db.get_worker(wid).ok().flatten());
-        let adapter_id = trunk_sess
-            .map(|(_, _, aid, _)| aid.clone())
+        let adapter_id = resolved
+            .as_ref()
+            .and_then(|r| r.adapter_id.clone())
+            .or_else(|| trunk_sess.map(|(_, _, aid, _)| aid.clone()))
             .or_else(|| worker_obj.as_ref().map(|w| w.adapter_id.clone()));
         let worker_label = worker_obj.map(|w| w.label);
+        let session_id = resolved
+            .as_ref()
+            .and_then(|r| r.session_id.clone())
+            .or_else(|| trunk_sess.map(|(sid, _, _, _)| sid.clone()));
 
         rows.push(json!({
             "path": project.root,
@@ -1799,15 +2021,15 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             "kind": "trunk",
             "defaultMode": project_default_workspace_mode(&project),
             "inPool": true,
-            "holding": holding,
-            "taskId": task_id,
-            "taskSeq": task.as_ref().map(|t| t.seq),
-            "taskTitle": task.as_ref().map(|t| t.title.clone()),
-            "taskStatus": task.as_ref().map(|t| t.status.clone()),
+            "holding": resolved.as_ref().map(|r| r.holding),
+            "taskId": task.map(|t| t.id.clone()),
+            "taskSeq": task.map(|t| t.seq),
+            "taskTitle": task.map(|t| t.title_summary.as_deref().unwrap_or(&t.title).to_string()),
+            "taskStatus": task.map(|t| t.status.clone()),
             "workerId": worker_id,
             "workerLabel": worker_label,
             "adapterId": adapter_id,
-            "sessionId": trunk_sess.map(|(sid, _, _, _)| sid.clone()),
+            "sessionId": session_id,
             "branch": trunk_branch,
             "claimedAt": claimed_at,
         }));
@@ -1836,78 +2058,138 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     for (member, member_path, in_pool) in ordered_members {
         let member_path_str = member_path.to_string_lossy().into_owned();
         let member_real = real_canonical_path(&member_path);
-        let claim = claims.iter().find(|(m, _, _)| {
-            m.as_deref().is_some_and(|raw| {
-                let cp = ws_root.join(raw);
-                same_path(real_canonical_path(&cp), &member_real)
-            })
-        });
         let sess = live_sessions
             .iter()
             .find(|(_, _, _, cwd)| same_path(real_canonical_path(cwd), &member_real));
 
-        let (raw_holding, raw_task_id, claimed_at) = if let Some((_, holder, at)) = claim {
-            if let Some(tid) = holder.strip_prefix("reland:") {
-                (Some("landing"), Some(tid.to_string()), Some(*at))
-            } else if sess.is_some_and(|(sid, _, _, _)| sid == holder) {
-                let tid = latest_task_for_session(state, holder);
-                (Some("session"), tid, Some(*at))
-            } else if state.db.get_task(holder).ok().flatten().is_some() {
-                (Some("task"), Some(holder.clone()), Some(*at))
-            } else {
-                let tid = latest_task_for_session(state, holder)
-                    .or_else(|| sess.and_then(|(sid, _, _, _)| latest_task_for_session(state, sid)));
-                (Some("session"), tid, Some(*at))
+        // Walk all open claims on this member newest-first, skipping stale/terminal claims so a
+        // leftover claim from a previous closed session never hides a live claim or session.
+        let mut resolved: Option<ResolvedFlowHolder> = None;
+        let mut claimed_at: Option<i64> = None;
+        for (m_opt, holder, at) in &claims {
+            let matches = m_opt.as_deref().is_some_and(|raw| {
+                let cp = ws_root.join(raw);
+                same_path(real_canonical_path(&cp), &member_real)
+            });
+            if !matches {
+                continue;
             }
-        } else if let Some((sid, _, _, _)) = sess {
-            (Some("session"), latest_task_for_session(state, sid), None)
-        } else {
-            (None, None, None)
-        };
+            if let Some(hit) = resolve_flow_holder(state, &land_holders, holder) {
+                resolved = Some(hit);
+                claimed_at = Some(*at);
+                break;
+            }
+        }
 
-        let task = raw_task_id
-            .as_deref()
-            .and_then(|tid| state.db.get_task(tid).ok().flatten())
-            .filter(|t| !is_terminal_task_status(&t.status));
-        let (holding, task_id) = match (&task, raw_holding) {
-            (Some(t), Some(h)) => (Some(h), Some(t.id.clone())),
-            _ => (None, None),
-        };
+        // Fallback: live work session sitting in this worktree even if claims were missing or stale.
+        if resolved.is_none() {
+            if let Some((sid, wid, aid, _)) = sess {
+                if let Some(tid) = latest_task_for_session(state, sid) {
+                    if let Some(task) = state
+                        .db
+                        .get_task(&tid)
+                        .ok()
+                        .flatten()
+                        .filter(|t| !is_terminal_task_status(&t.status))
+                    {
+                        let holding = if is_task_landing_for_flow(state, &land_holders, &task.id) {
+                            "landing"
+                        } else {
+                            "session"
+                        };
+                        resolved = Some(ResolvedFlowHolder {
+                            holding,
+                            task,
+                            session_id: Some(sid.clone()),
+                            worker_id: Some(wid.clone()),
+                            adapter_id: Some(aid.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let task = resolved.as_ref().map(|r| &r.task);
         let branch = if member_path.exists() {
             run_git_text(&member_path, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .or_else(|| task.as_ref().and_then(|t| t.branch.clone()))
+                .or_else(|| task.and_then(|t| t.branch.clone()))
         } else {
-            task.as_ref().and_then(|t| t.branch.clone())
+            task.and_then(|t| t.branch.clone())
         };
 
-        let worker_id = sess
-            .map(|(_, wid, _, _)| wid.clone())
-            .or_else(|| task.as_ref().and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
+        let worker_id = resolved
+            .as_ref()
+            .and_then(|r| r.worker_id.clone())
+            .or_else(|| sess.map(|(_, wid, _, _)| wid.clone()))
+            .or_else(|| task.and_then(|t| latest_worker_for_task(state, &t.id)))
+            .or_else(|| task.and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
         let worker_obj = worker_id
             .as_deref()
             .and_then(|wid| state.db.get_worker(wid).ok().flatten());
-        let adapter_id = sess
-            .map(|(_, _, aid, _)| aid.clone())
+        let adapter_id = resolved
+            .as_ref()
+            .and_then(|r| r.adapter_id.clone())
+            .or_else(|| sess.map(|(_, _, aid, _)| aid.clone()))
             .or_else(|| worker_obj.as_ref().map(|w| w.adapter_id.clone()));
         let worker_label = worker_obj.map(|w| w.label);
+        let session_id = resolved
+            .as_ref()
+            .and_then(|r| r.session_id.clone())
+            .or_else(|| sess.map(|(sid, _, _, _)| sid.clone()));
 
         rows.push(json!({
             "path": member_path_str,
             "label": flow_short_label(&member_path, &member),
             "kind": "worktree",
             "inPool": in_pool,
-            "holding": holding,
-            "taskId": task_id,
-            "taskSeq": task.as_ref().map(|t| t.seq),
-            "taskTitle": task.as_ref().map(|t| t.title.clone()),
-            "taskStatus": task.as_ref().map(|t| t.status.clone()),
+            "holding": resolved.as_ref().map(|r| r.holding),
+            "taskId": task.map(|t| t.id.clone()),
+            "taskSeq": task.map(|t| t.seq),
+            "taskTitle": task.map(|t| t.title_summary.as_deref().unwrap_or(&t.title).to_string()),
+            "taskStatus": task.map(|t| t.status.clone()),
             "workerId": worker_id,
             "workerLabel": worker_label,
             "adapterId": adapter_id,
-            "sessionId": sess.map(|(sid, _, _, _)| sid.clone()),
+            "sessionId": session_id,
             "branch": branch,
             "claimedAt": claimed_at,
         }));
+    }
+
+    // Single-task deduplication across trunk and worktrees: keep the most authoritative binding
+    // (`session` > `landing` > `releasing` > `task`, then newer `claimedAt`) and clear losers.
+    let mut best_for_task: HashMap<String, (usize, i128)> = HashMap::new();
+    let mut losers: Vec<usize> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(tid) = row.get("taskId").and_then(Value::as_str) else {
+            continue;
+        };
+        let rank = row
+            .get("holding")
+            .and_then(Value::as_str)
+            .map(holding_rank)
+            .unwrap_or(0) as i128;
+        let at = row.get("claimedAt").and_then(Value::as_i64).unwrap_or(0) as i128;
+        let score = rank * 100_000_000_000_000i128 + at;
+        if let Some((prev_idx, prev_score)) = best_for_task.get(tid).copied() {
+            if score >= prev_score {
+                losers.push(prev_idx);
+                best_for_task.insert(tid.to_string(), (idx, score));
+            } else {
+                losers.push(idx);
+            }
+        } else {
+            best_for_task.insert(tid.to_string(), (idx, score));
+        }
+    }
+    for idx in losers {
+        if let Some(obj) = rows[idx].as_object_mut() {
+            obj.insert("holding".to_string(), Value::Null);
+            obj.insert("taskId".to_string(), Value::Null);
+            obj.insert("taskSeq".to_string(), Value::Null);
+            obj.insert("taskTitle".to_string(), Value::Null);
+            obj.insert("taskStatus".to_string(), Value::Null);
+        }
     }
 
     Ok(Value::Array(rows))

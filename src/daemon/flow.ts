@@ -133,7 +133,9 @@ export function flowWorkspaces(projectId: string): FlowWorkspace[] {
   const resource = getResource(workspacePoolId(projectId))
   if (!resource) return trunk
 
-  const claims = openClaims(resource.id).filter((c) => c.member)
+  const claims = openClaims(resource.id)
+    .filter((c) => c.member)
+    .sort((a, b) => b.acquiredAt - a.acquiredAt)
 
   // ⛔ Members first, then any claim on a path the pool no longer lists. Dropping the second group
   // would hide a task that is visibly running from the one board that claims to show all of them.
@@ -143,11 +145,35 @@ export function flowWorkspaces(projectId: string): FlowWorkspace[] {
   const paths = [...resource.members, ...extras]
 
   const bound = paths.map((path) => {
-    const claim = claims.find((c) => samePath(c.member!, path)) ?? null
-    const held = claim
-      ? resolveHolder(claim)
-      : { holding: null, task: null, sessionId: null, workerId: null }
+    const matchingClaims = claims.filter((c) => samePath(c.member!, path))
+    let claim: ResourceClaim | null = null
+    let held: ReturnType<typeof resolveHolder> = {
+      holding: null,
+      task: null,
+      sessionId: null,
+      workerId: null
+    }
+    for (const candidate of matchingClaims) {
+      const resolved = resolveHolder(candidate)
+      if (resolved.task) {
+        claim = candidate
+        held = resolved
+        break
+      }
+    }
     const resident = residentSession(sessions, path)
+    if (!held.task && resident) {
+      const run = runForSession(resident.id) ?? lastRunForSession(resident.id)
+      const task = run ? getTask(run.taskId) : null
+      if (!isTaskFinished(task)) {
+        held = {
+          holding: isLanding(task!.id, task!.projectId) ? 'landing' : 'session',
+          task,
+          sessionId: resident.id,
+          workerId: resident.workerId
+        }
+      }
+    }
     const lastResident = lastSessionInPath(allWorkSessions, path)
     // ⚠️ The claim's own session wins over whatever else is sitting in the tree; a resident session
     // answers for a claim the *task* holds, which is how an awaiting-human task still names the
@@ -223,9 +249,30 @@ function trunkRow(
   sessions: Session[],
   allWorkSessions: Session[]
 ): FlowWorkspace {
-  const claim = openClaims(trunkResourceId(projectId))[0] ?? null
-  const held = claim ? resolveHolder(claim) : { holding: null, task: null, sessionId: null, workerId: null }
-  const resident = held.holding ? residentSession(sessions, root) : null
+  const trunkClaims = openClaims(trunkResourceId(projectId)).sort((a, b) => b.acquiredAt - a.acquiredAt)
+  let claim: ResourceClaim | null = null
+  let held: ReturnType<typeof resolveHolder> = { holding: null, task: null, sessionId: null, workerId: null }
+  for (const candidate of trunkClaims) {
+    const resolved = resolveHolder(candidate)
+    if (resolved.task) {
+      claim = candidate
+      held = resolved
+      break
+    }
+  }
+  const resident = residentSession(sessions, root)
+  if (!held.task && resident) {
+    const run = runForSession(resident.id) ?? lastRunForSession(resident.id)
+    const task = run ? getTask(run.taskId) : null
+    if (!isTaskFinished(task)) {
+      held = {
+        holding: isLanding(task!.id, task!.projectId) ? 'landing' : 'session',
+        task,
+        sessionId: resident.id,
+        workerId: resident.workerId
+      }
+    }
+  }
   const lastResident = lastSessionInPath(allWorkSessions, root)
   const workerId =
     held.workerId ??

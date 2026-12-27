@@ -158,8 +158,9 @@ export function claim(
   // Named members give a pool identity: which workspace, which profile, which port block.
   let member: string | null = null
   if (state.resource.members.length > 0) {
-    const taken = new Set(state.claims.map((c) => c.member))
-    const free = state.resource.members.filter((m) => !taken.has(m))
+    const free = state.resource.members.filter(
+      (m) => !state.claims.some((c) => c.member !== null && samePath(c.member, m))
+    )
     // ⛔ Matched canonically, not by string identity. `preferMember` arrives as a session's recorded
     // `cwd` while the members are the pool's own spelling, and on Windows those are the same
     // directory under two names — this install held one worktree as both `c:\Dev\…` and

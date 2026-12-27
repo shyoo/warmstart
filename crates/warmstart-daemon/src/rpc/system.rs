@@ -1000,6 +1000,93 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
 
 // --------------------------------------------------------------------------- resources & doctor
 
+pub(crate) fn resource_availability_json(state: &RpcState, resource_id: &str) -> Option<Value> {
+    let result = state.db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select id, project_id, kind, label, capacity, members_json, meta_json
+               from resources
+              where id = ?",
+        )?;
+        let mut iter = stmt.query_map([resource_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let Some(row) = iter.next() else {
+            return Ok(None);
+        };
+        let (id, project_id, kind, label, capacity, members_raw, meta_raw) = row?;
+
+        let mut claim_stmt = conn.prepare(
+            "select id, resource_id, member, holder, amount, acquired_at, released_at
+               from resource_claims
+              where resource_id = ? and released_at is null
+              order by acquired_at asc, id asc",
+        )?;
+        let mut claims = Vec::new();
+        let mut in_use = 0i64;
+        let mut claim_iter = claim_stmt.query_map([&id], |r| {
+            let claim_id = r.get::<_, String>(0)?;
+            let resource_id = r.get::<_, String>(1)?;
+            let member = r.get::<_, Option<String>>(2)?;
+            let holder = r.get::<_, String>(3)?;
+            let amount = r.get::<_, i64>(4)?;
+            let acquired_at = r.get::<_, i64>(5)?;
+            let released_at = r.get::<_, Option<i64>>(6)?;
+            Ok((
+                json!({
+                    "id": claim_id,
+                    "resourceId": resource_id,
+                    "member": member,
+                    "holder": holder,
+                    "amount": amount,
+                    "acquiredAt": acquired_at,
+                    "releasedAt": released_at,
+                }),
+                amount,
+            ))
+        })?;
+        for item in &mut claim_iter {
+            let (claim_json, amount) = item?;
+            in_use += amount;
+            claims.push(claim_json);
+        }
+
+        let members: Value = serde_json::from_str(&members_raw).unwrap_or_else(|_| json!([]));
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({}));
+        Ok(Some(json!({
+            "resource": {
+                "id": id,
+                "projectId": project_id,
+                "kind": kind,
+                "label": label,
+                "capacity": capacity,
+                "members": members,
+                "meta": meta,
+            },
+            "inUse": in_use,
+            "free": (capacity - in_use).max(0),
+            "claims": claims,
+        })))
+    });
+    result.ok().flatten()
+}
+
+pub(crate) fn broadcast_resource_changed(state: &RpcState, resource_id: &str) {
+    if let Some(availability) = resource_availability_json(state, resource_id) {
+        state.broadcast(&json!({
+            "type": "resource.changed",
+            "availability": availability,
+        }));
+    }
+}
+
 fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
     let (rows, claims_by_resource) = state
         .db

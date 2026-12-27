@@ -1079,21 +1079,41 @@ fn release_session_claims(
     project_id: Option<&str>,
     now: i64,
 ) {
-    let _ = state.db.write(|tx| {
-        tx.execute(
-            "update resource_claims set released_at = ? where holder = ? and released_at is null",
-            (now, session_id),
-        )?;
-        if let (Some(tid), Some(pid)) = (task_id, project_id) {
-            let trunk_res = format!("trunk:{pid}");
+    let affected = state
+        .db
+        .write(|tx| {
+            let mut resources = Vec::<String>::new();
+            {
+                let mut stmt = tx.prepare(
+                    "select distinct resource_id from resource_claims
+                      where holder = ? and released_at is null",
+                )?;
+                let rows = stmt.query_map((session_id,), |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    resources.push(r?);
+                }
+            }
             tx.execute(
-                "update resource_claims set released_at = ?
-                  where resource_id = ? and holder = ? and released_at is null",
-                (now, &trunk_res, tid),
+                "update resource_claims set released_at = ? where holder = ? and released_at is null",
+                (now, session_id),
             )?;
-        }
-        Ok(())
-    });
+            if let (Some(tid), Some(pid)) = (task_id, project_id) {
+                let trunk_res = format!("trunk:{pid}");
+                let changed = tx.execute(
+                    "update resource_claims set released_at = ?
+                      where resource_id = ? and holder = ? and released_at is null",
+                    (now, &trunk_res, tid),
+                )?;
+                if changed > 0 && !resources.contains(&trunk_res) {
+                    resources.push(trunk_res);
+                }
+            }
+            Ok(resources)
+        })
+        .unwrap_or_default();
+    for rid in affected {
+        crate::rpc::system::broadcast_resource_changed(state, &rid);
+    }
 }
 
 fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, candidate: &str) -> bool {

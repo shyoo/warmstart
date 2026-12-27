@@ -712,22 +712,50 @@ fn acquire_workspace_claim(
     now: i64,
 ) {
     let claim_id = Uuid::new_v4().to_string();
-    let _ = state.db.write(|tx| {
-        // Release any stale open claim on the same member/resource before inserting the new one.
-        if let Some(m) = member {
+    let ok = state
+        .db
+        .write(|tx| {
+            // Release any stale open claim on the same member/resource before inserting the new one.
+            // Use canonical `same_path` instead of SQL `member = ?` so mismatched drive casing on
+            // Windows never leaves a stale claim open alongside the new one.
+            if let Some(m) = member {
+                let mut stmt = tx.prepare(
+                    "select id, member from resource_claims
+                      where resource_id = ? and released_at is null",
+                )?;
+                let open_rows: Vec<(String, Option<String>)> = stmt
+                    .query_map((resource_id,), |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for (id, existing_member) in open_rows {
+                    if existing_member
+                        .as_deref()
+                        .is_some_and(|em| same_path(em, m))
+                    {
+                        tx.execute(
+                            "update resource_claims set released_at = ? where id = ?",
+                            (now, &id),
+                        )?;
+                    }
+                }
+            } else {
+                tx.execute(
+                    "update resource_claims set released_at = ?
+                      where resource_id = ? and member is null and released_at is null",
+                    (now, resource_id),
+                )?;
+            }
             tx.execute(
-                "update resource_claims set released_at = ?
-                  where resource_id = ? and member = ? and released_at is null",
-                (now, resource_id, m),
+                "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+                 values (?, ?, ?, ?, 1, ?, null)",
+                (&claim_id, resource_id, member, holder, now),
             )?;
-        }
-        tx.execute(
-            "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
-             values (?, ?, ?, ?, 1, ?, null)",
-            (&claim_id, resource_id, member, holder, now),
-        )?;
-        Ok(())
-    });
+            Ok(())
+        })
+        .is_ok();
+    if ok {
+        crate::rpc::system::broadcast_resource_changed(state, resource_id);
+    }
 }
 
 fn close_failed_dispatch(
@@ -743,29 +771,49 @@ fn close_failed_dispatch(
         tracker.release_trunk(pid, task_id);
     }
     let now = now_ms();
-    let _ = state.db.write(|tx| {
-        tx.execute(
-            "update runs set ended_at = coalesce(ended_at, ?), outcome = 'failed', note = ? where id = ?",
-            (now, reason, run_id),
-        )?;
-        tx.execute(
-            "update sessions set state = 'failed', closed_at = coalesce(closed_at, ?) where id = ?",
-            (now, session_id),
-        )?;
-        tx.execute(
-            "update resource_claims set released_at = ? where holder = ? and released_at is null",
-            (now, session_id),
-        )?;
-        if let Some(pid) = acquired_trunk_project {
-            let trunk_res = format!("trunk:{pid}");
+    let affected = state
+        .db
+        .write(|tx| {
+            let mut resources = Vec::<String>::new();
+            {
+                let mut stmt = tx.prepare(
+                    "select distinct resource_id from resource_claims
+                      where holder = ? and released_at is null",
+                )?;
+                let rows = stmt.query_map((session_id,), |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    resources.push(r?);
+                }
+            }
             tx.execute(
-                "update resource_claims set released_at = ?
-                  where resource_id = ? and holder = ? and released_at is null",
-                (now, &trunk_res, task_id),
+                "update runs set ended_at = coalesce(ended_at, ?), outcome = 'failed', note = ? where id = ?",
+                (now, reason, run_id),
             )?;
-        }
-        Ok(())
-    });
+            tx.execute(
+                "update sessions set state = 'failed', closed_at = coalesce(closed_at, ?) where id = ?",
+                (now, session_id),
+            )?;
+            tx.execute(
+                "update resource_claims set released_at = ? where holder = ? and released_at is null",
+                (now, session_id),
+            )?;
+            if let Some(pid) = acquired_trunk_project {
+                let trunk_res = format!("trunk:{pid}");
+                let changed = tx.execute(
+                    "update resource_claims set released_at = ?
+                      where resource_id = ? and holder = ? and released_at is null",
+                    (now, &trunk_res, task_id),
+                )?;
+                if changed > 0 && !resources.contains(&trunk_res) {
+                    resources.push(trunk_res);
+                }
+            }
+            Ok(resources)
+        })
+        .unwrap_or_default();
+    for rid in affected {
+        crate::rpc::system::broadcast_resource_changed(state, &rid);
+    }
 }
 
 /// Resolve the permission mode to pass to an adapter spawn, mirroring `permissionModeFor` in

@@ -177,6 +177,18 @@ fn discover_bundled_cost_models_dirs() -> Vec<PathBuf> {
     found
 }
 
+/// Release any open `resource_claims` left behind by a previous daemon run.
+pub fn reconcile_claims_on_startup(db: &Db, now: i64) -> usize {
+    db.write(|tx| {
+        let count = tx.execute(
+            "update resource_claims set released_at = ? where released_at is null",
+            (now,),
+        )?;
+        Ok(count)
+    })
+    .unwrap_or(0)
+}
+
 /// Start a daemon instance on `127.0.0.1:<config.port>`.
 ///
 /// Creates `<dataDir>/logs/` without emitting a file log entry so embedded library callers
@@ -235,6 +247,12 @@ async fn start_daemon_inner(
         if repointed > 0 {
             tracing::info!("repointed {repointed} worker isolation root(s) after migration");
         }
+    }
+    let released_claims = reconcile_claims_on_startup(&db, started_at);
+    if released_claims > 0 {
+        tracing::warn!(
+            "released {released_claims} resource claim(s) left behind by a previous run"
+        );
     }
     if let Ok((relinked, voided)) =
         warmstart_workflow::questions::sweep_settled_task_questions(&db, started_at)

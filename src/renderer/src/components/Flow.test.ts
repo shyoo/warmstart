@@ -157,6 +157,12 @@ describe('Flow lane mapping', () => {
     expect(laneFor(mockTask({ status: 'completed', gradingWorkerId: 'reviewer-1' }))).toBe('running')
   })
 
+  it('shows an actively landing task in running regardless of persisted status (t1698)', () => {
+    expect(laneFor(mockTask({ status: 'awaiting_human', landing: true }))).toBe('running')
+    expect(laneFor(mockTask({ status: 'landing_queued', landing: true }))).toBe('running')
+    expect(laneFor(mockTask({ status: 'running', landing: true }))).toBe('running')
+  })
+
   it('maps human-waiting tasks to awaiting', () => {
     expect(laneFor(mockTask({ status: 'awaiting_human' }))).toBe('awaiting')
     expect(laneFor(mockTask({ status: 'paused_user' }))).toBe('awaiting')
@@ -187,6 +193,19 @@ describe('workspace bindings in the Running lane', () => {
 
     expect(runningWorkspaceRows(rows).map((row) => row.id)).toEqual(['running', 'free'])
     expect(laneFor(rows[1]!.activeTask!)).toBe('finished')
+  })
+
+  it('keeps an actively landing task in Running even if its persisted status is awaiting_human or landing_queued (t1698)', () => {
+    const rows = [
+      { id: 'landing-awaiting', activeTask: mockTask({ status: 'awaiting_human', landing: true }) },
+      { id: 'landing-queued', activeTask: mockTask({ status: 'landing_queued', landing: true }) },
+      { id: 'free', activeTask: null }
+    ]
+    expect(runningWorkspaceRows(rows).map((row) => row.id)).toEqual([
+      'landing-awaiting',
+      'landing-queued',
+      'free'
+    ])
   })
 
   it('keeps only actual running states in a binding lane and leaves non-running workspace rows alone', () => {
@@ -400,6 +419,23 @@ describe('computeWorkspaceRows', () => {
     expect(landingRows[0]!.activeTask?.id).toBe('t-204')
     expect(landingRows[0]!.ws.label).toBe('ws3')
     expect(landingRows[0]!.ws.holding).toBe('landing')
+  })
+
+  it('binds a landing task on trunk or worktree even when its persisted status is awaiting_human (t1698)', () => {
+    const t1691 = mockTask({ id: 't-1691', seq: 1691, status: 'awaiting_human', landing: true })
+    const byId = new Map([['t-1691', t1691]])
+    const trunk = mockWorkspace({
+      path: 'C:/repo',
+      label: 'main',
+      kind: 'trunk',
+      taskId: 't-1691',
+      taskSeq: 1691,
+      taskStatus: 'awaiting_human',
+      holding: 'landing'
+    })
+    const rows = computeWorkspaceRows([trunk], byId, [], [])
+    expect(rows[0]!.activeTask?.id).toBe('t-1691')
+    expect(rows[0]!.ws.holding).toBe('landing')
   })
 })
 

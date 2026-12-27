@@ -395,4 +395,55 @@ describe('the ticket ↔ workspace ↔ worker binding the Flow board draws', () 
     const other = projects.addProject({ root, name: 'fresh repo' })
     expect(flow.flowWorkspaces(other.id).map((r) => r.kind)).toEqual(['trunk'])
   })
+
+  it('skips an older stale/terminal claim and binds the live session or newer claim on the same workspace (t1698)', () => {
+    const oldTaskId = file('finished task with stale claim')
+    const oldSessionId = session('s-stale', WS1)
+    tasks.startRun({
+      taskId: oldTaskId,
+      workerId,
+      sessionId: oldSessionId,
+      projectId,
+      quotaUnverified: false,
+      costModelId: null
+    })
+    tasks.setStatus(oldTaskId, 'completed')
+    const staleClaim = resources.claim(poolId, oldSessionId, 1, WS1)
+    expect(staleClaim).not.toBeNull()
+    db.db().prepare("update sessions set state = 'closed' where id = ?").run(oldSessionId)
+    db.db().prepare('update resource_claims set acquired_at = ? where id = ?').run(1000, staleClaim!.id)
+
+    const liveTaskId = file('live running task in ws1')
+    const liveSessionId = session('s-live', WS1)
+    tasks.startRun({
+      taskId: liveTaskId,
+      workerId,
+      sessionId: liveSessionId,
+      projectId,
+      quotaUnverified: false,
+      costModelId: null
+    })
+    tasks.setStatus(liveTaskId, 'running')
+
+    // Case A: stale claim exists with no live claim — resident live session fallback binds ws1.
+    const rowFromResident = rowFor('ws1')
+    expect(rowFromResident.taskId).toBe(liveTaskId)
+    expect(rowFromResident.holding).toBe('session')
+    expect(rowFromResident.sessionId).toBe(liveSessionId)
+
+    // Case B: newer open claim coexists alongside the older stale claim (e.g. legacy mismatched case).
+    const claimId2 = 'claim-live-2'
+    db.db()
+      .prepare(
+        `insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+         values (?, ?, ?, ?, 1, ?, null)`
+      )
+      .run(claimId2, poolId, WS1, liveSessionId, 2000)
+
+    const rowFromNewest = rowFor('ws1')
+    expect(rowFromNewest.taskId).toBe(liveTaskId)
+    expect(rowFromNewest.holding).toBe('session')
+    expect(rowFromNewest.sessionId).toBe(liveSessionId)
+    expect(rowFromNewest.claimedAt).toBe(2000)
+  })
 })
