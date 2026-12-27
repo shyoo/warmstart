@@ -6644,12 +6644,25 @@ try {
   await waitFor(async () => {
     const got = await evaluate(`
       JSON.stringify((() => {
-        const cells = [...document.querySelectorAll('.tbl--tasks .tbl-title .tbl-strong')];
-        const hit = cells.map(c => c.innerText.trim()).find(t => t.startsWith('Please make the landing'));
-        if (!hit) return null;
+        const cells = [...document.querySelectorAll('.tbl--tasks .tbl-title')];
+        const row = cells.find(el => el.querySelector('.tbl-strong')?.innerText.trim().startsWith('Please make the landing'));
+        if (!row) return null;
+        const strong = row.querySelector('.tbl-strong');
+        const hit = strong?.innerText.trim() ?? '';
+        const icon = row.querySelector('svg.task-type-icon');
+        const iconRect = icon?.getBoundingClientRect();
+        const strongRect = strong?.getBoundingClientRect();
         const cell = document.querySelector('.tbl--tasks .tbl-title-cell');
         const num = document.querySelector('.tbl--tasks tbody tr td.tbl-num');
-        return { text: hit, cell: cell?.offsetWidth ?? 0, num: num?.offsetWidth ?? 0 };
+        return {
+          text: hit,
+          cell: cell?.offsetWidth ?? 0,
+          num: num?.offsetWidth ?? 0,
+          iconType: icon?.getAttribute('data-type') ?? null,
+          iconWidth: iconRect ? Math.round(iconRect.width) : 0,
+          iconRight: iconRect ? Math.round(iconRect.right) : null,
+          strongLeft: strongRect ? Math.round(strongRect.left) : null
+        };
       })())
     `)
     shown = got === 'null' || got == null ? null : JSON.parse(got)
@@ -6670,6 +6683,20 @@ try {
     '⛔ the title column is the one that takes the slack, not an equal share of it',
     shown.cell > shown.num * 4,
     JSON.stringify({ title: shown.cell, numeric: shown.num })
+  )
+  check(
+    'each Tasks table title leads with its task-type pictogram to the left of the title text',
+    shown.iconType === 'single' &&
+      shown.iconWidth > 0 &&
+      shown.iconRight !== null &&
+      shown.strongLeft !== null &&
+      shown.iconRight <= shown.strongLeft,
+    JSON.stringify({
+      iconType: shown.iconType,
+      iconWidth: shown.iconWidth,
+      iconRight: shown.iconRight,
+      strongLeft: shown.strongLeft
+    })
   )
   // ⚠️ Left in place rather than deleted: `task.delete` refuses a `ready` task by design — cancel
   // comes first — and cancelling one to tidy a fixture would be spending two RPCs to assert nothing.

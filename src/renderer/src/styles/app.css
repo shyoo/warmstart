@@ -3132,6 +3132,29 @@ body {
   max-width: none;
 }
 
+/* Type pictogram sits flush ahead of the title text; the title span flexes and ellipsises inside
+   the remaining width while `.tbl-title` keeps `white-space: nowrap` and `text-overflow: ellipsis`
+   (pinned by `test/ui.test.mjs`). */
+.tbl--tasks .tbl-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tbl--tasks .tbl-title .task-type-icon {
+  color: var(--color-text-dim);
+}
+
+.tbl--tasks .tbl-title .tbl-strong {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.tbl--tasks .tbl-title .task-pr-pill {
+  flex: none;
+  margin-left: 0;
+}
+
 /* The branch follows the title cell rather than setting a second minimum table width. */
 .tbl--tasks .tbl-path {
   max-width: 100%;

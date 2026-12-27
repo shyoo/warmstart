@@ -8,6 +8,7 @@ import { taskPageChanged, rememberTaskProjects } from '../lib/refresh'
 import { showsLiveOutput } from '../lib/live'
 import { tokens, whenParts } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
+import { TaskTypeIcon } from './TaskTypeIcon'
 import { mergedSweepNote } from '../lib/looseends'
 import {
   PAGE_SIZE_OPTIONS,
@@ -149,6 +150,63 @@ export const OPENS_ASCENDING: ReadonlySet<TaskSort> = new Set<TaskSort>(['title'
  * which is the bug this number replaced: it was **70**.
  */
 const TITLE_CHARS = 240
+
+/**
+ * The Tasks table's title row content: type pictogram flush ahead of the title text, with optional
+ * subtask marker and pending PR pill. Kept separate from `<td>` so fixed table layout stays intact,
+ * and `TaskTypeIcon` sits as a sibling *before* `.tbl-strong` so `.tbl-strong` holds only text.
+ */
+export function TaskTitleContent({
+  task,
+  taskPr
+}: {
+  task: Pick<Task, 'kind' | 'title' | 'titleSummary' | 'lineageDepth'>
+  taskPr?: PullRequestDelivery
+}): React.JSX.Element {
+  return (
+    <div className="tbl-title" title={task.title}>
+      <TaskTypeIcon task={task} />
+      <span className="tbl-strong">
+        {/* ⛔ A glyph that means *this belongs to something else*, not a box-drawing
+            corner. `└` claims to join the row above it, and this table is sorted
+            by whatever column the operator picked — one click on Updated and the
+            corner points at an unrelated task. A marker that says "child" says the
+            same thing in every sort order, which is the only thing the row
+            actually knows. */}
+        {task.lineageDepth > 0 && (
+          <span
+            className="tbl-subtask"
+            title="A piece of a larger task — open it to see its parent"
+            aria-label="subtask"
+          >
+            ➥{' '}
+          </span>
+        )}
+        {/* ⛔ **Two truncations were fighting, and the wrong one won.** The cell
+            already ellipsises at whatever width the column actually has; this call
+            cut the string at 70 characters *first*, so a wide window showed `…`
+            with empty space after it — a truncation mark that was not telling the
+            truth about the space available. The cap stays, because `title` is the
+            whole prompt and can be paragraphs, but it is now well past what the
+            widest column can draw, which leaves CSS to decide where the text ends
+            and the `…` to mean what it says. */}
+        {taskLabelShort(task, TITLE_CHARS)}
+      </span>
+      {taskPr && (
+        <a
+          href={taskPr.url}
+          target="_blank"
+          rel="noreferrer"
+          className="task-pr-pill"
+          title={`Pending pull request: ${taskPr.url}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {prLabelFrom(taskPr.url)} ↗
+        </a>
+      )}
+    </div>
+  )
+}
 
 /**
  * The task table.
@@ -879,46 +937,7 @@ export function Tasks({
                   >
                     <td className="num tbl-num">{task.seq}</td>
                     {shown.has('title') && <td className="tbl-title-cell">
-                      <div className="tbl-title" title={task.title}>
-                        <span className="tbl-strong">
-                          {/* ⛔ A glyph that means *this belongs to something else*, not a box-drawing
-                              corner. `└` claims to join the row above it, and this table is sorted
-                              by whatever column the operator picked — one click on Updated and the
-                              corner points at an unrelated task. A marker that says "child" says the
-                              same thing in every sort order, which is the only thing the row
-                              actually knows. */}
-                          {task.lineageDepth > 0 && (
-                            <span
-                              className="tbl-subtask"
-                              title="A piece of a larger task — open it to see its parent"
-                              aria-label="subtask"
-                            >
-                              ➥{' '}
-                            </span>
-                          )}
-                          {/* ⛔ **Two truncations were fighting, and the wrong one won.** The cell
-                              already ellipsises at whatever width the column actually has; this call
-                              cut the string at 70 characters *first*, so a wide window showed `…`
-                              with empty space after it — a truncation mark that was not telling the
-                              truth about the space available. The cap stays, because `title` is the
-                              whole prompt and can be paragraphs, but it is now well past what the
-                              widest column can draw, which leaves CSS to decide where the text ends
-                              and the `…` to mean what it says. */}
-                          {taskLabelShort(task, TITLE_CHARS)}
-                        </span>
-                        {taskPr && (
-                          <a
-                            href={taskPr.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="task-pr-pill"
-                            title={`Pending pull request: ${taskPr.url}`}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {prLabelFrom(taskPr.url)} ↗
-                          </a>
-                        )}
-                      </div>
+                      <TaskTitleContent task={task} taskPr={taskPr} />
                       {task.branch && <div className="tbl-path mono">{task.branch}</div>}
                     </td>}
                     {shown.has('kind') && <td className="tbl-type-cell">{taskTypeLabel(task)}</td>}

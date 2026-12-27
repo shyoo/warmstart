@@ -1,5 +1,10 @@
+import { createElement } from 'react'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { OPENS_ASCENDING, prBannerHeading, prLabelFrom, qualityWho } from './Tasks.js'
+import { TASK_TYPE_LABELS, type PullRequestDelivery, type Task, type TaskTypeKey } from '@shared/tasks'
+import { OPENS_ASCENDING, prBannerHeading, prLabelFrom, qualityWho, TaskTitleContent } from './Tasks.js'
 
 /**
  * The Quality cell's tooltip names who produced the number. ⚠️ Before t359 a task rated only by
@@ -59,6 +64,93 @@ describe('OPENS_ASCENDING', () => {
     expect(OPENS_ASCENDING.has('kind')).toBe(true)
     expect(OPENS_ASCENDING.has('from')).toBe(true)
     expect(OPENS_ASCENDING.has('worker')).toBe(true)
+  })
+})
+
+describe('TaskTitleContent', () => {
+  const kinds: Array<{ kind: Task['kind']; key: TaskTypeKey }> = [
+    { kind: 'work', key: 'single' },
+    { kind: 'plan', key: 'plan-split' },
+    { kind: 'conversation', key: 'conversation' },
+    { kind: 'debate', key: 'debate' }
+  ]
+
+  it('renders a distinct TaskTypeIcon before .tbl-strong for every task type', () => {
+    const svgs: string[] = []
+    for (const { kind, key } of kinds) {
+      const html = renderToStaticMarkup(
+        createElement(TaskTitleContent, {
+          task: { kind, title: 'Example task', titleSummary: null, lineageDepth: 0 }
+        })
+      )
+      const svgMatch = html.match(/<svg[^>]*class="task-type-icon"[^>]*>.*?<\/svg>/)
+      expect(svgMatch, html).not.toBeNull()
+      const svg = svgMatch![0]
+      const escapedLabel = TASK_TYPE_LABELS[key].replace(/&/g, '&amp;')
+      expect(svg).toContain(`data-type="${key}"`)
+      expect(svg).toContain(`aria-label="${escapedLabel}"`)
+      expect(svg).toContain(`<title>${escapedLabel}</title>`)
+      const svgIdx = html.indexOf(svg)
+      const strongIdx = html.indexOf('<span class="tbl-strong">')
+      expect(svgIdx).toBeGreaterThan(-1)
+      expect(strongIdx).toBeGreaterThan(svgIdx + svg.length - 1)
+      svgs.push(svg)
+    }
+    expect(new Set(svgs).size).toBe(4)
+  })
+
+  it('keeps subtask marker and title text inside .tbl-strong after the pictogram', () => {
+    const html = renderToStaticMarkup(
+      createElement(TaskTitleContent, {
+        task: { kind: 'work', title: 'Child task', titleSummary: null, lineageDepth: 1 }
+      })
+    )
+    const iconIdx = html.indexOf('class="task-type-icon"')
+    const strongIdx = html.indexOf('<span class="tbl-strong">')
+    const subtaskIdx = html.indexOf('class="tbl-subtask"')
+    expect(iconIdx).toBeGreaterThan(-1)
+    expect(strongIdx).toBeGreaterThan(iconIdx)
+    expect(subtaskIdx).toBeGreaterThan(strongIdx)
+    expect(html).toContain('➥')
+    expect(html).toContain('Child task')
+  })
+
+  it('renders the pending PR pill after .tbl-strong', () => {
+    const taskPr: PullRequestDelivery = {
+      id: 'pr-1',
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      url: 'https://github.com/owner/repo/pull/42',
+      branch: 'warmstart/t42-test',
+      target: 'main',
+      headSha: 'abc123',
+      state: 'open',
+      mergeSha: null,
+      observedAt: 1,
+      observationError: null,
+      reconciledAt: null,
+      retireBlocked: null
+    }
+    const html = renderToStaticMarkup(
+      createElement(TaskTitleContent, {
+        task: { kind: 'conversation', title: 'PR task', titleSummary: null, lineageDepth: 0 },
+        taskPr
+      })
+    )
+    const strongEnd = html.indexOf('</span>')
+    const pillIdx = html.indexOf('class="task-pr-pill"')
+    expect(strongEnd).toBeGreaterThan(-1)
+    expect(pillIdx).toBeGreaterThan(strongEnd)
+    expect(html).toContain('PR #42 ↗')
+  })
+
+  it('is rendered inside Tasks.tsx title cells', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('./Tasks.tsx', import.meta.url)),
+      'utf8'
+    )
+    expect(source).toContain("{shown.has('title') && <td className=\"tbl-title-cell\">")
+    expect(source).toContain('<TaskTitleContent task={task} taskPr={taskPr} />')
   })
 })
 
