@@ -109,6 +109,14 @@ describe('which task columns are visible', () => {
     stub({ 'warmstart.taskColumns': '["owner"]' })
     expect(readTaskColumns()).toContain('action')
   })
+
+  it('writes canonical deduplicated TASK_COLUMNS order when saving', () => {
+    const store: Record<string, string> = {}
+    stub(store)
+    writeTaskColumns(['action', 'updated', 'title', 'updated'])
+    expect(store['warmstart.taskColumnsV2']).toBe('["title","updated","action"]')
+    expect(readTaskColumns()).toEqual(['title', 'updated', 'action'])
+  })
 })
 
 /**

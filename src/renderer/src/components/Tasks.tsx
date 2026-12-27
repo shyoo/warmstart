@@ -27,6 +27,12 @@ import {
 } from '../lib/prefs'
 import type { TaskColumn } from '../lib/prefs'
 import {
+  isYieldableTaskColumn,
+  normalizeTaskColumns,
+  taskColumnContainerCss,
+  toggleTaskColumn
+} from '../lib/taskcolumns'
+import {
   activeTime,
   activeTimeTitle,
   workerCellLabel,
@@ -456,9 +462,12 @@ export function Tasks({
   }
 
   const pages = Math.max(1, Math.ceil(total / pageSize))
-  const shown = new Set(columns)
+  const orderedColumns = useMemo(() => normalizeTaskColumns(columns), [columns])
+  const shown = useMemo(() => new Set(orderedColumns), [orderedColumns])
+  const columnsKey = orderedColumns.join(',')
+  const columnCss = useMemo(() => taskColumnContainerCss(orderedColumns), [orderedColumns])
   const toggleColumn = (column: TaskColumn): void => {
-    const next = shown.has(column) ? columns.filter((item) => item !== column) : [...columns, column]
+    const next = toggleTaskColumn(orderedColumns, column)
     setColumns(next)
     writeTaskColumns(next)
   }
@@ -551,6 +560,7 @@ export function Tasks({
   // readable squeezes exactly those columns while the rest of the window goes unused.
   return (
     <div className="panel panel--wide panel--tasks">
+      {columnCss && <style>{columnCss}</style>}
       <header className="panel-head">
         <div>
           <h2>Tasks</h2>
@@ -711,16 +721,26 @@ export function Tasks({
         </div>
         <details className="tasks-columns">
           <summary>Columns</summary>
-          <div className="tasks-columns-menu">
+          <div className="tasks-columns-menu" data-task-columns={columnsKey}>
             <span className="tasks-columns-id">ID is always shown</span>
             {TASK_COLUMNS.map((column) => (
-              <label key={column}>
+              <label key={column} className={`tasks-columns-item tasks-columns-item--${column}`}>
                 <input
                   type="checkbox"
                   checked={shown.has(column)}
                   onChange={() => toggleColumn(column)}
                 />
-                {column === 'dep' ? 'Dependencies' : column === 'kind' ? 'Type' : column[0]!.toUpperCase() + column.slice(1)}
+                <span>
+                  {column === 'dep' ? 'Dependencies' : column === 'kind' ? 'Type' : column[0]!.toUpperCase() + column.slice(1)}
+                </span>
+                {shown.has(column) && isYieldableTaskColumn(column) && (
+                  <span
+                    className="tasks-columns-narrow"
+                    title="Hidden at this panel width. Widen the window or uncheck other columns to show it."
+                  >
+                    narrow
+                  </span>
+                )}
               </label>
             ))}
           </div>
@@ -778,12 +798,12 @@ export function Tasks({
           )}
         </div>
       ) : (
-        <table className="tbl tbl--tasks">
+        <table className="tbl tbl--tasks" data-task-columns={columnsKey}>
           {/* The title receives whatever remains after compact operational columns. This keeps a
               narrow table readable without scrolling horizontally to reach its right-hand facts. */}
           <colgroup>
             <col className="tbl-col-seq" />
-            {columns.map((column) => <col key={column} className={`tbl-col-${column}`} />)}
+            {orderedColumns.map((column) => <col key={column} className={`tbl-col-${column}`} />)}
           </colgroup>
           {/* ⛔ `tbl--tasks` exists for one rule: **the title column takes the slack.**
               `.tbl-title-cell` is shared with three narrower tables and caps the title at 48ch, and
@@ -1202,7 +1222,7 @@ export function Tasks({
                       className={`tbl-row--live${selected === task.id ? ' tbl-row--selected' : ''}`}
                       onClick={() => onOpenTask(task.id)}
                     >
-                      <td colSpan={columns.length + 1} className="tbl-live-cell">
+                      <td colSpan={orderedColumns.length + 1} className="tbl-live-cell">
                         <div className="tbl-live-line" title={belowLine}>
                           <span className="tbl-live-prefix" aria-hidden>&gt;</span>
                           <span className="tbl-live-text">

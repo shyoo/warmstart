@@ -105,7 +105,8 @@ export function readTaskColumns(): TaskColumn[] {
 export function writeTaskColumns(columns: TaskColumn[]): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return
-    window.localStorage.setItem(TASK_COLUMNS_V2_KEY, JSON.stringify(columns))
+    const normalized = TASK_COLUMNS.filter((column) => columns.includes(column))
+    window.localStorage.setItem(TASK_COLUMNS_V2_KEY, JSON.stringify(normalized))
   } catch {
     // A preference that cannot be saved is not an error worth showing anybody.
   }

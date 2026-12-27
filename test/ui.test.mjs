@@ -6738,8 +6738,8 @@ try {
     `)
   )
   check(
-    'the widest layout this screen allows draws the date columns, or its panel is under the 1050px they collapse at',
-    wideLayout.drawnDates > 0 || wideLayout.panel <= 1050,
+    'the widest layout this screen allows draws the date columns, or its panel is under the 1043px they collapse at',
+    wideLayout.drawnDates > 0 || wideLayout.panel <= 1043,
     JSON.stringify({ ...wideLayout, widened })
   )
 
@@ -6875,16 +6875,16 @@ try {
   // stage: Windows CI clamps the window to one (run 34795442043), and there a viewport query would
   // drop the dates too, so the check would be reading the wrong rule's answer. The display, not the
   // code. The second half — nothing squeezed, the title readable — holds at every width and runs.
-  if (narrowTable.viewport > 1050) {
+  if (narrowTable.viewport > 1043) {
     check(
       '⭐ a narrow task panel drops its date columns even while the viewport remains wide',
-      narrowTable.panel <= 1050 && narrowTable.dates > 0 && narrowTable.datesVisible === 0,
+      narrowTable.panel <= 1043 && narrowTable.dates > 0 && narrowTable.datesVisible === 0,
       JSON.stringify(narrowTable)
     )
   } else {
     skip(
       '⭐ a narrow task panel drops its date columns even while the viewport remains wide',
-      `a ${narrowTable.viewport}px window cannot hold a panel under 1050px beside a viewport over it`
+      `a ${narrowTable.viewport}px window cannot hold a panel under 1043px beside a viewport over it`
     )
   }
   check(
@@ -6962,7 +6962,7 @@ try {
     // ⚠️ The display, not the code: the panel is under 1050px with the sidebar at its minimum, so
     // the columns are collapsed by design and there is no drawn cell to measure. Windows CI's 1024px
     // screen is the known case; the fit is measured wherever the screen allows it.
-    const why = `a ${wideLayout.viewport}px window leaves the panel ${wideLayout.panel}px with the sidebar at ${wideLayout.sidebar}, under the 1050px the date columns collapse at`
+    const why = `a ${wideLayout.viewport}px window leaves the panel ${wideLayout.panel}px with the sidebar at ${wideLayout.sidebar}, under the 1043px the date columns collapse at`
     skip('⛔ no date cell overflows its column', why)
     skip('⛔ and nothing in one reaches the Status cell beside it', why)
     skip('⚠️ the column has room for `11:45 PM`, the widest single line a 12-hour locale draws', why)
@@ -6974,6 +6974,182 @@ try {
         : `document.documentElement.style.removeProperty('--sidebar-w')`
     )
   }
+
+  section('selected columns use the width freed by hidden columns (t1695)')
+  const t1695SidebarBefore = await evaluate(`document.documentElement.style.getPropertyValue('--sidebar-w')`)
+  const t1695Setup = JSON.parse(
+    await evaluate(`
+      JSON.stringify((() => {
+        const panel = document.querySelector('.tbl--tasks')?.closest('.panel');
+        let width = Math.round(panel?.getBoundingClientRect().width ?? 0);
+        if (width > 1050) {
+          const targetSidebar = Math.max(200, Math.round(window.innerWidth - 990));
+          document.documentElement.style.setProperty('--sidebar-w', targetSidebar + 'px');
+        }
+        return { initialPanel: width };
+      })())
+    `)
+  )
+  if (t1695Setup.initialPanel > 1050) await wait(200)
+  await evaluate(`(() => {
+    const details = document.querySelector('details.tasks-columns');
+    if (details) details.open = true;
+  })()`)
+  await wait(100)
+  const t1695Before = JSON.parse(
+    await evaluate(`
+      JSON.stringify((() => {
+        const panel = Math.round(document.querySelector('.tbl--tasks')?.closest('.panel')?.getBoundingClientRect().width ?? 0);
+        const hint = document.querySelector('.tasks-columns-item--updated .tasks-columns-narrow');
+        const hintDisplay = hint ? getComputedStyle(hint).display : null;
+        return { panel, hintDisplay };
+      })())
+    `)
+  )
+  if (t1695Before.panel <= 1043) {
+    check(
+      'Columns menu flags Updated as narrow when all 12 columns exceed the panel budget',
+      t1695Before.hintDisplay !== null && t1695Before.hintDisplay !== 'none',
+      JSON.stringify(t1695Before)
+    )
+  } else {
+    check(
+      'Columns menu hides the narrow hint when all 12 columns fit the panel budget',
+      t1695Before.hintDisplay === 'none',
+      JSON.stringify(t1695Before)
+    )
+  }
+  const toUncheck = t1695Before.panel < 876
+    ? ['from', 'quality', 'created', 'kind', 'dep', 'took']
+    : ['from', 'quality', 'created']
+  await evaluate(`(() => {
+    for (const col of ${JSON.stringify(toUncheck)}) {
+      const input = document.querySelector('.tasks-columns-item--' + col + ' input[type="checkbox"]');
+      if (input && input.checked) input.click();
+    }
+  })()`)
+  await wait(150)
+  const t1695AfterUncheck = JSON.parse(
+    await evaluate(`
+      JSON.stringify((() => {
+        const table = document.querySelector('.tbl--tasks');
+        const heads = [...(table?.querySelectorAll('thead th') ?? [])];
+        const updatedIdx = heads.findIndex((th) => /UPDATED/i.test(th.textContent ?? ''));
+        const updatedTh = updatedIdx >= 0 ? heads[updatedIdx] : null;
+        const updatedCells = updatedIdx >= 0
+          ? [...(table?.querySelectorAll('tbody tr:not(.tbl-row--live)') ?? [])]
+              .map((tr) => tr.children[updatedIdx])
+              .filter(Boolean)
+          : [];
+        const updatedVisibleCells = updatedCells.filter((td) => td.clientWidth > 0);
+        const overflowing = updatedVisibleCells.filter((td) => td.scrollWidth > td.clientWidth + 1).length;
+        let collisions = 0;
+        for (const row of table?.querySelectorAll('tbody tr:not(.tbl-row--live)') ?? []) {
+          const status = row.querySelector('td .status');
+          const cell = updatedIdx >= 0 ? row.children[updatedIdx] : null;
+          if (!status || !cell || cell.clientWidth === 0) continue;
+          const edge = status.getBoundingClientRect().left;
+          for (const span of cell.querySelectorAll('span')) {
+            if (span.getBoundingClientRect().right > edge + 1) collisions++;
+          }
+        }
+        const hint = document.querySelector('.tasks-columns-item--updated .tasks-columns-narrow');
+        const visibleHeads = heads.filter((th) => th.getBoundingClientRect().width > 0);
+        const headCollisions = visibleHeads.slice(0, -1).filter((th, i) => {
+          const text = th.querySelector('.sort-head') ?? th;
+          return text.getBoundingClientRect().right > visibleHeads[i + 1].getBoundingClientRect().left + 1;
+        }).length;
+        const titleWidth = Math.round(table?.querySelector('.tbl-title-cell')?.getBoundingClientRect().width ?? 0);
+        return {
+          panel: Math.round(table?.closest('.panel')?.getBoundingClientRect().width ?? 0),
+          updatedThWidth: Math.round(updatedTh?.clientWidth ?? 0),
+          updatedCells: updatedCells.length,
+          updatedVisibleCells: updatedVisibleCells.length,
+          overflowing,
+          collisions,
+          hintDisplay: hint ? getComputedStyle(hint).display : null,
+          headCollisions,
+          titleWidth
+        };
+      })())
+    `)
+  )
+  check(
+    'unchecking optional columns draws Updated inside the same narrow panel with no narrow hint or overflow',
+    t1695AfterUncheck.updatedThWidth > 0 &&
+      t1695AfterUncheck.updatedCells > 0 &&
+      t1695AfterUncheck.updatedVisibleCells === t1695AfterUncheck.updatedCells &&
+      t1695AfterUncheck.overflowing === 0 &&
+      t1695AfterUncheck.collisions === 0 &&
+      t1695AfterUncheck.hintDisplay === 'none' &&
+      t1695AfterUncheck.headCollisions === 0 &&
+      t1695AfterUncheck.titleWidth >= 160,
+    JSON.stringify({ toUncheck, ...t1695AfterUncheck })
+  )
+
+  // Toggle Updated OFF and back ON to guard against colgroup/thead desynchronization.
+  await evaluate(`document.querySelector('.tasks-columns-item--updated input[type="checkbox"]')?.click()`)
+  await wait(100)
+  const t1695Off = JSON.parse(
+    await evaluate(`
+      JSON.stringify({
+        hasTh: [...document.querySelectorAll('.tbl--tasks thead th')].some((th) => /UPDATED/i.test(th.textContent ?? '')),
+        hasCol: Boolean(document.querySelector('.tbl--tasks col.tbl-col-updated'))
+      })
+    `)
+  )
+  await evaluate(`document.querySelector('.tasks-columns-item--updated input[type="checkbox"]')?.click()`)
+  await wait(100)
+  const t1695Reenabled = JSON.parse(
+    await evaluate(`
+      JSON.stringify((() => {
+        const cols = [...document.querySelectorAll('.tbl--tasks colgroup col')].map((c) => c.className);
+        const heads = [...document.querySelectorAll('.tbl--tasks thead th')];
+        const updatedTh = heads.find((th) => /UPDATED/i.test(th.textContent ?? ''));
+        const actionTh = heads.find((th) => /ACTION/i.test(th.textContent ?? ''));
+        return {
+          cols,
+          updatedIdx: cols.indexOf('tbl-col-updated'),
+          statusIdx: cols.indexOf('tbl-col-status'),
+          actionIdx: cols.indexOf('tbl-col-action'),
+          updatedWidth: Math.round(updatedTh?.clientWidth ?? 0),
+          actionWidth: Math.round(actionTh?.clientWidth ?? 0)
+        };
+      })())
+    `)
+  )
+  check(
+    'toggling Updated off and back on removes it cleanly and restores colgroup order and column widths',
+    !t1695Off.hasTh &&
+      !t1695Off.hasCol &&
+      t1695Reenabled.updatedIdx > 0 &&
+      t1695Reenabled.updatedIdx < t1695Reenabled.statusIdx &&
+      t1695Reenabled.statusIdx < t1695Reenabled.actionIdx &&
+      t1695Reenabled.updatedWidth >= 90 &&
+      t1695Reenabled.actionWidth >= 68,
+    JSON.stringify({ off: t1695Off, reenabled: t1695Reenabled })
+  )
+
+  const t1695RestoredCount = await evaluate(`(() => {
+    const inputs = [...document.querySelectorAll('.tasks-columns-menu input[type="checkbox"]')];
+    for (const input of inputs) {
+      if (!input.checked) input.click();
+    }
+    const details = document.querySelector('details.tasks-columns');
+    if (details) details.open = false;
+    return inputs.filter((i) => i.checked).length;
+  })()`)
+  await evaluate(
+    t1695SidebarBefore
+      ? `document.documentElement.style.setProperty('--sidebar-w', ${JSON.stringify(t1695SidebarBefore)})`
+      : `document.documentElement.style.removeProperty('--sidebar-w')`
+  )
+  await wait(150)
+  check(
+    'all 12 optional task columns are restored after t1695 checks',
+    t1695RestoredCount === 12,
+    String(t1695RestoredCount)
+  )
 
   section('settling a conversation from its thread')
   // ⭐ Reported 2026-09-07 against t280. The thread's own hold reason read *"use Finish, Stop or

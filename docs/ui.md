@@ -921,12 +921,17 @@ thread's live tail drops its animation (`turnEnded`, `taskview.tsx`). Landing an
 
 ⛔ **The title column takes the slack at every width.** `.tbl--tasks` has a fixed column budget:
 ID, type, worker, active time, price, status and actions keep compact widths, and title receives what
-remains. Type uses the thread's label and sorts by it. At 1050px the history dates yield; at 850px
-author and quality yield; at 660px type, dependencies and active time yield. This is a deliberate
-change of viewpoint, not a change to the operator's Columns preference:
-the facts needed to act stay visible before horizontal scrolling becomes necessary. A long model id
-ellipsises inside Worker rather than widening the table. ⚠️ `taskLabelShort` bounds the payload (a
-title is the prompt and can be paragraphs), while CSS decides where its visible ellipsis belongs.
+remains. Type uses the thread's label and sorts by it. Responsive `@container task-table` rules are
+computed dynamically from the checked columns (`src/renderer/src/lib/taskcolumns.ts`), reserving
+`160px` for Title when enabled: unchecking columns immediately frees width for the remaining ones.
+Secondary columns yield in order (`created` → `updated` → `from` → `quality` → `kind` → `dep` →
+`took`); with all 12 enabled, `created` yields at `1139px`, `updated` at `1043px`, `from` at
+`947px`, `quality` at `873px`, `kind` at `779px`, `dep` at `663px`, and `took` at `601px`. This is
+a deliberate change of viewpoint, not a change to the operator's Columns preference — the **Columns**
+menu marks any checked column currently hidden by width with a CSS-driven `narrow` hint, and
+toggling/saving preserves canonical `<colgroup>` order. A long model id ellipsises inside Worker
+rather than widening the table. ⚠️ `taskLabelShort` bounds the payload (a title is the prompt and
+can be paragraphs), while CSS decides where its visible ellipsis belongs.
 
 ⛔ **A fixed column budget means no cell may size itself to its own content, and a date is wider on
 some machines than others.** `Created` and `Updated` were drawn over `Status` on a 12-hour locale
@@ -1172,14 +1177,17 @@ is too large and too varied.
   columns a reader is comparing while half the window stays empty is worse, not calmer. ⛔ Flow, Tasks
   and the thread are three views of one project, looked at one after another: they are all wide.
 - **The task table responds to its panel, not the window.** Its fixed operational columns yield via
-  the named `task-table` container as the resizable sidebar reduces the space actually available;
-  viewport breakpoints cannot know how wide that sidebar is. ⛔ A dropped column is `visibility:
-  collapse; width: 0` on its `<col>`, never `display: none` (which left every cell drawn, and hiding
-  the cells too laid the table out against stale slots on some runs). ⚠️ Not a `ResizeObserver`
-  either: it never delivers in the suite's hidden window, so L3 could not see it (2026-09-13).
-  ⛔ A narrow panel drops columns and never squeezes one: a column's width is its *sorted* heading's
-  need on Linux, the widest of the three fonts, plus padding and margin (measured in CI, 2026-09-13),
-  and a collapsed column still keeps its geometry — see [`testing.md`](testing.md) §3.
+  dynamic `@container task-table` rules generated from the checked columns
+  (`src/renderer/src/lib/taskcolumns.ts`), freeing width whenever optional columns are unchecked;
+  viewport breakpoints cannot know how wide the sidebar is or which columns are checked. ⛔ A
+  dropped column is `visibility: collapse; width: 0` on its `<col>`, never `display: none` (which
+  left every cell drawn, and hiding the cells too laid the table out against stale slots on some
+  runs). ⚠️ Not a `ResizeObserver` either: it never delivers in the suite's hidden window, so L3
+  could not see it (2026-09-13). The same rules show a `narrow` hint in the **Columns** menu on any
+  checked column hidden by width. ⛔ A narrow panel drops columns and never squeezes one: a column's
+  width is its *sorted* heading's need on Linux, the widest of the three fonts, plus padding and
+  margin (measured in CI, 2026-09-13), and a collapsed column still keeps its geometry — see
+  [`testing.md`](testing.md) §3.
 - **A paper table scrolls inside its own box.** `.tbl--paper` is a fit-content block with
   `overflow-x: auto`, because a table cannot shrink below its min-content and Table 12 ran past a
   narrowed column.

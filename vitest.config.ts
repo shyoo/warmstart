@@ -9,6 +9,7 @@ const ISOLATED_RENDERER_FILES = [
   'src/renderer/src/components/FleetStrip.test.tsx',
   'src/renderer/src/components/ProjectMenus.test.ts',
   'src/renderer/src/components/Questions.test.tsx',
+  'src/renderer/src/components/Tasks.columns.test.tsx',
   'src/renderer/src/components/thread/Reassign.test.tsx',
   'src/renderer/src/lib/taskview.test.ts',
   'src/renderer/src/lib/zoom.test.ts',

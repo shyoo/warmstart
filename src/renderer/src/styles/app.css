@@ -2848,7 +2848,7 @@ body {
   top: calc(100% + var(--sp-1));
   display: grid;
   gap: var(--sp-1);
-  min-width: 150px;
+  min-width: 168px;
   padding: var(--sp-2);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-sm);
@@ -2861,6 +2861,15 @@ body {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
+  white-space: nowrap;
+}
+
+.tasks-columns-narrow {
+  display: none;
+  margin-left: auto;
+  padding-left: var(--sp-2);
+  font-size: 10px;
+  color: var(--color-text-faint);
 }
 
 .tasks-columns-id {
@@ -3163,36 +3172,11 @@ body {
 /* A model id qualifies Worker; it must not widen the task table. */
 .tbl--tasks .tbl-model { overflow: hidden; text-overflow: ellipsis; }
 
-/* ⛔ Container widths, not viewport widths. The sidebar is resizable, so two windows with the same
-   outer width can leave the table hundreds of pixels apart. A viewport query kept both dates in a
-   960px table and their fixed columns consumed the title before the breakpoint noticed (t415).
-   ⚠️ A dropped column is `visibility: collapse` at `width: 0`, never `display: none`, measured
-   2026-09-13 in `test/ui.test.mjs`: a `display: none` `<col>` left all 14 date cells drawn, and
-   hiding the cells too changed the table's structure mid-layout, so on some runs 247px of a 988px
-   table belonged to no heading. Collapse keeps the grid's shape; the zero width stops Chromium
-   subtracting the column from the table and leaving the title a gap. */
-@container task-table (max-width: 1050px) {
-  .tbl--tasks .tbl-col-created,
-  .tbl--tasks .tbl-col-updated { visibility: collapse; width: 0; }
-}
-
-/* ⛔ A narrow panel drops columns; it never squeezes one. The overrides that used to sit here
-   (`worker` 78 then 68, `took` 62, `price` 62, `status` 68) left every one of those columns under
-   what its *sorted* heading needs on every platform — `WORKER ↑` is 67px on macOS and 73 on Linux,
-   and 78px of column is 62 of room — so sorting by it painted the arrow on the next heading, which
-   no check saw because the sorted column was Status when the narrow layout was measured. */
-@container task-table (max-width: 850px) {
-  .tbl--tasks .tbl-col-from,
-  .tbl--tasks .tbl-col-quality,
-  .tbl--tasks .tbl-col-kind { visibility: collapse; width: 0; }
-}
-
-/* Below 850px, Type also yields so a long title stays readable. Dep and Took go together at
-   660px; Took is the one duration among what remains. */
-@container task-table (max-width: 660px) {
-  .tbl--tasks .tbl-col-dep,
-  .tbl--tasks .tbl-col-took { visibility: collapse; width: 0; }
-}
+/* Responsive `@container task-table` yield rules are generated dynamically by
+   `src/renderer/src/lib/taskcolumns.ts` from the operator's checked columns, so unchecking a
+   column immediately frees its pixel budget for the remaining columns and Title.
+   Dropped columns use `visibility: collapse; width: 0` (never `display: none`) to keep Blink's
+   table grid shape intact. */
 
 .tbl-title .tbl-strong {
   overflow: hidden;
