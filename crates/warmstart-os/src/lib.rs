@@ -33,7 +33,10 @@ pub use stall::{
     descendants_of, looks_stuck, sample_process_tree, stall_confirmed, tree_cpu_gain,
     tree_process_turnover, ProcessSample, TreeSample,
 };
-pub use which::{augment_path, launchable, path_key, which, which_in, Launchable};
+pub use which::{
+    augment_path, format_cmd_invocation, launchable, path_key, quote_cmd_arg, std_command_for,
+    which, which_in, CmdInvocation, Launchable,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OsError {

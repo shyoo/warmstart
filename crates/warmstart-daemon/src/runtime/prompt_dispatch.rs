@@ -768,6 +768,148 @@ fn close_failed_dispatch(
     });
 }
 
+/// Resolve the permission mode to pass to an adapter spawn, mirroring `permissionModeFor` in
+/// `src/daemon/sessions.ts`.
+///
+/// Always driven by adapter capabilities and policy — never branches on adapter IDs.
+pub fn permission_mode_for(
+    info: &warmstart_adapters::AdapterInfo,
+    purpose: &str,
+    transport: Transport,
+    requested: Option<&str>,
+    unattended_authority: Option<&str>,
+) -> Option<String> {
+    if let Some(req_mode) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(req_mode.to_string());
+    }
+    if purpose == "consult" {
+        return info.capabilities.read_only_permission_mode.value.clone();
+    }
+    if purpose != "work" || transport != Transport::Stream {
+        return None;
+    }
+    if unattended_authority == Some("full-user") {
+        if let Some(ref bypass) = info.policy.bypass_permission_mode {
+            return Some(bypass.clone());
+        }
+    }
+    info.policy.headless_permission_mode.clone()
+}
+
+/// Every directory a `git commit` in `dir` writes to that a sandbox must be granted by name,
+/// mirroring `gitMetadataRoots` in `src/daemon/adapters/grants.ts`.
+///
+/// Never fatal: unreadable metadata yields an empty list rather than blocking dispatch.
+pub fn git_metadata_roots(dir: &Path) -> Vec<PathBuf> {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = std::fs::metadata(&dot_git) else {
+        return Vec::new();
+    };
+    if meta.is_dir() {
+        return vec![dot_git];
+    }
+    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(raw_gitdir) = pointer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:").map(str::trim))
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let git_dir_path = Path::new(raw_gitdir);
+    let git_dir = if git_dir_path.is_absolute() {
+        git_dir_path.to_path_buf()
+    } else {
+        dir.join(git_dir_path)
+    };
+    let git_dir = warmstart_os::canonical_path(&git_dir);
+    if !git_dir.exists() {
+        return Vec::new();
+    }
+
+    let mut roots = Vec::new();
+    push_unique_dir(&mut roots, git_dir.clone());
+
+    let common_file = git_dir.join("commondir");
+    if let Ok(raw_common) = std::fs::read_to_string(&common_file) {
+        let trimmed = raw_common.trim();
+        if !trimmed.is_empty() {
+            let common_path = Path::new(trimmed);
+            let common = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                git_dir.join(common_path)
+            };
+            let common = warmstart_os::canonical_path(&common);
+            if common.exists() {
+                push_unique_dir(&mut roots, common);
+            }
+        }
+    }
+
+    roots
+}
+
+/// Real directories targeted by depth-1 symlinks/junctions inside `cwd` that leave `cwd`,
+/// mirroring `linkedWritableRoots` in `src/daemon/adapters/grants.ts`.
+pub fn linked_writable_roots(cwd: &Path) -> Vec<PathBuf> {
+    if !cwd.exists() {
+        return Vec::new();
+    }
+    let inside = std::fs::canonicalize(cwd).unwrap_or_else(|_| warmstart_os::canonical_path(cwd));
+    let Ok(entries) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() && !file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(target) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        let target = warmstart_os::canonical_path(target);
+        if warmstart_os::within_path(&inside, &target) {
+            continue;
+        }
+        if !target.is_dir() {
+            continue;
+        }
+        push_unique_dir(&mut roots, target);
+    }
+    roots
+}
+
+/// Everything beyond `cwd` that a sandboxed session working in `cwd` must be allowed to write.
+pub fn workspace_grants(cwd: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in git_metadata_roots(cwd)
+        .into_iter()
+        .chain(linked_writable_roots(cwd))
+    {
+        push_unique_dir(&mut out, root);
+    }
+    out
+}
+
+/// Each operator-granted directory plus its own `.git` metadata roots (deduplicated via `same_path`).
+pub fn granted_writable_roots(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        push_unique_dir(&mut out, dir.clone());
+        for git_root in git_metadata_roots(dir) {
+            push_unique_dir(&mut out, git_root);
+        }
+    }
+    out
+}
+
 fn build_plan_context(opts: &DispatchOptions) -> PlanContext {
     let Some(binary_override) = opts.binary_override.clone() else {
         return PlanContext::host();
@@ -948,6 +1090,8 @@ pub fn dispatch_planned_task(
         })
         .collect();
 
+    let _ = std::fs::create_dir_all(&worker.isolation_root);
+
     let mut req = SpawnRequest::new(
         session_id.clone(),
         &worker.isolation_root,
@@ -956,6 +1100,13 @@ pub fn dispatch_planned_task(
     );
     req.model = effective_model.clone();
     req.effort = effective_effort.clone();
+    req.permission_mode = permission_mode_for(
+        info,
+        "work",
+        Transport::Stream,
+        None,
+        worker.unattended_authority.as_deref(),
+    );
     if warmstart_core::orchestrator::is_orchestrator_preset_id(effective_model.as_deref()) {
         if let Some(raw_presets) = worker.orchestrator_presets_json.as_deref() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_presets) {
@@ -973,7 +1124,8 @@ pub fn dispatch_planned_task(
             }
         }
     }
-    req.grant_dirs = grant_dirs;
+    req.workspace_grants = workspace_grants(&claimed.path);
+    req.grant_dirs = granted_writable_roots(&grant_dirs);
     req.attachments = adapter_attachments;
 
     let helper_opts = crate::runtime::helpers::HelperResolveOptions::from_process();
@@ -1180,6 +1332,12 @@ pub fn dispatch_planned_task(
         );
         return Err(reason);
     }
+    // `codex exec` reads stdin to EOF before starting work.
+    if info.capabilities.stream_prompts.value
+        == warmstart_adapters::capabilities::StreamPrompts::Once
+    {
+        let _ = state.sessions.end_input(&spawned_sid);
+    }
 
     if let Some(pid) = state.sessions.get(&spawned_sid).and_then(|s| s.pid) {
         let _ = state.db.write(|tx| {
@@ -1252,4 +1410,97 @@ pub fn dispatch_planned_task(
         is_trunk: claimed.is_trunk,
         warm_resume,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warmstart_adapters::AdapterRegistry;
+
+    #[test]
+    fn permission_mode_for_respects_capabilities_and_authority() {
+        let reg = AdapterRegistry::builtin();
+        let codex = reg.get("openai-compatible").unwrap();
+        let claude = reg.get("claude-code").unwrap();
+
+        assert_eq!(
+            permission_mode_for(codex.info(), "work", Transport::Stream, None, Some("full-user")),
+            Some("dangerously-bypass-approvals-and-sandbox".to_string())
+        );
+        assert_eq!(
+            permission_mode_for(
+                codex.info(),
+                "work",
+                Transport::Stream,
+                None,
+                Some("sandboxed-only")
+            ),
+            None
+        );
+        assert_eq!(
+            permission_mode_for(codex.info(), "consult", Transport::Stream, None, Some("full-user")),
+            Some("read-only".to_string())
+        );
+        assert_eq!(
+            permission_mode_for(codex.info(), "work", Transport::Pty, None, Some("full-user")),
+            None
+        );
+        assert_eq!(
+            permission_mode_for(
+                codex.info(),
+                "work",
+                Transport::Stream,
+                Some("workspace-write"),
+                Some("full-user")
+            ),
+            Some("workspace-write".to_string())
+        );
+        assert_eq!(
+            permission_mode_for(claude.info(), "work", Transport::Stream, None, Some("full-user")),
+            claude.info().policy.headless_permission_mode
+        );
+    }
+
+    #[test]
+    fn git_metadata_roots_and_workspace_grants_cover_clone_worktree_and_plain_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "warmstart-grants-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let plain = base.join("plain");
+        let clone = base.join("clone");
+        let worktree = base.join("ws1");
+        let common_git = clone.join(".git");
+        let wt_git = common_git.join("worktrees").join("ws1");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        assert!(git_metadata_roots(&plain).is_empty());
+        assert!(workspace_grants(&plain).is_empty());
+
+        let clone_roots = git_metadata_roots(&clone);
+        assert_eq!(clone_roots.len(), 1);
+        assert!(same_path(&clone_roots[0], &common_git));
+
+        let wt_roots = git_metadata_roots(&worktree);
+        assert_eq!(wt_roots.len(), 2);
+        assert!(wt_roots.iter().any(|p| same_path(p, &wt_git)));
+        assert!(wt_roots.iter().any(|p| same_path(p, &common_git)));
+
+        let granted = granted_writable_roots(&[clone.clone(), plain.clone(), clone.clone()]);
+        assert_eq!(granted.len(), 3);
+        assert!(granted.iter().any(|p| same_path(p, &clone)));
+        assert!(granted.iter().any(|p| same_path(p, &common_git)));
+        assert!(granted.iter().any(|p| same_path(p, &plain)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

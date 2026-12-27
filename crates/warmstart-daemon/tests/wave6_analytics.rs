@@ -382,6 +382,16 @@ async fn review_methods_enforce_cross_adapter_exclusion_and_manual_crud() {
     )
     .await;
     let codex_id = codex["id"].as_str().unwrap().to_string();
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update workers set identity_json = ? where id = ?",
+                (r#"{"loggedIn":true}"#, &codex_id),
+            )?;
+            Ok(())
+        })
+        .expect("mark Codex-A signed in");
 
     let elig_ok = rpc_ok(
         &client,

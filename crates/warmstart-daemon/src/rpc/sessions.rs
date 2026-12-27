@@ -184,7 +184,7 @@ fn resolve_argv_command(raw: &[String]) -> (String, Vec<String>) {
 
 fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let worker_id = req_str(params, "workerId")?;
-    let cwd = PathBuf::from(req_str(params, "cwd")?);
+    let raw_cwd = req_str(params, "cwd")?;
     let worker = state
         .db
         .get_worker(worker_id)
@@ -200,7 +200,17 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         return Err(format!("worker '{}' is disabled", worker.label));
     }
 
-    let transport_str = opt_str(params, "transport").unwrap_or("stream");
+    let projectless = matches!(purpose, "login" | "probe" | "consult");
+    let cwd = if raw_cwd == "." && projectless {
+        let scratch = state.data_dir.join("scratch");
+        let _ = std::fs::create_dir_all(&scratch);
+        scratch
+    } else {
+        PathBuf::from(raw_cwd)
+    };
+    let _ = std::fs::create_dir_all(&worker.isolation_root);
+
+    let transport_str = opt_str(params, "transport").unwrap_or("pty");
     let transport = match transport_str {
         "pty" => Transport::Pty,
         "stream" => Transport::Stream,
@@ -222,10 +232,14 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         .filter(|v| !v.is_empty());
 
     let minted_session_id = uuid::Uuid::new_v4().to_string();
-    let mints_session_id = state
+    let adapter_info = state
         .adapters
         .get(&worker.adapter_id)
-        .map(|a| a.info().capabilities.mints_session_id.value)
+        .ok()
+        .map(|a| a.info().clone());
+    let mints_session_id = adapter_info
+        .as_ref()
+        .map(|info| info.capabilities.mints_session_id.value)
         .unwrap_or(false);
     let transcript_path = if custom_argv.is_none() && mints_session_id {
         Some(compute_transcript_path(
@@ -237,9 +251,58 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         None
     };
 
+    let route_argv_through_adapter = custom_argv.as_ref().is_some_and(|argv| {
+        let matches_login = adapter_info.as_ref().is_some_and(|info| match &info.login {
+            warmstart_adapters::spec::AdapterLogin::Cli { argv: login_argv } => {
+                login_argv == argv
+            }
+            _ => false,
+        });
+        let flag_or_slash = argv.first().is_some_and(|s| {
+            if s.starts_with('-') {
+                true
+            } else if s.starts_with('/') {
+                let win_cmd_switch = cfg!(windows)
+                    && (s.eq_ignore_ascii_case("/d")
+                        || s.eq_ignore_ascii_case("/c")
+                        || s.eq_ignore_ascii_case("/k"));
+                !win_cmd_switch && !Path::new(s).exists()
+            } else {
+                false
+            }
+        });
+        matches_login || flag_or_slash
+    });
+
     let (command, args, env_overrides) = if let Some(argv) = custom_argv {
-        let (cmd, args) = resolve_argv_command(&argv);
-        (cmd, args, BTreeMap::new())
+        if route_argv_through_adapter {
+            let mut req = SpawnRequest::new(
+                minted_session_id.clone(),
+                &worker.isolation_root,
+                &cwd,
+                transport,
+            );
+            req.argv = Some(argv);
+            let ctx = PlanContext::host();
+            let plan = state
+                .adapters
+                .plan(&worker.adapter_id, &req, &ctx)
+                .map_err(|e| {
+                    let cli_name = adapter_info
+                        .as_ref()
+                        .map(|info| info.command.clone())
+                        .unwrap_or_else(|| worker.adapter_id.clone());
+                    format!("{cli_name}: {e}")
+                })?;
+            (
+                plan.command.to_string_lossy().into_owned(),
+                plan.args,
+                plan.env,
+            )
+        } else {
+            let (cmd, args) = resolve_argv_command(&argv);
+            (cmd, args, BTreeMap::new())
+        }
     } else {
         let req = SpawnRequest::new(
             minted_session_id.clone(),
@@ -252,11 +315,10 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
             .adapters
             .plan(&worker.adapter_id, &req, &ctx)
             .map_err(|e| {
-                let cli_name = state
-                    .adapters
-                    .get(&worker.adapter_id)
-                    .map(|a| a.info().command.clone())
-                    .unwrap_or_else(|_| worker.adapter_id.clone());
+                let cli_name = adapter_info
+                    .as_ref()
+                    .map(|info| info.command.clone())
+                    .unwrap_or_else(|| worker.adapter_id.clone());
                 format!("{cli_name}: {e}")
             })?;
         (

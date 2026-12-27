@@ -225,7 +225,7 @@ fn rpc_adapter_list(state: &RpcState) -> Result<Value, String> {
 
 fn probe_cli_version(path: &Path, command: &str) -> Option<String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let args: &[&str] = if cfg!(windows) && command.eq_ignore_ascii_case("cmd") {
@@ -237,9 +237,9 @@ fn probe_cli_version(path: &Path, command: &str) -> Option<String> {
     };
 
     let launch = warmstart_os::launchable(path);
-    let mut cmd = Command::new(&launch.command);
-    cmd.args(&launch.prefix_args);
-    cmd.args(args);
+    let mut all_args = launch.prefix_args;
+    all_args.extend(args.iter().map(|a| (*a).to_string()));
+    let mut cmd = warmstart_os::std_command_for(&launch.command, &all_args);
     cmd.env_clear();
     cmd.envs(warmstart_os::spawn_env());
     cmd.stdin(Stdio::null());

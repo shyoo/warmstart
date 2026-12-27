@@ -578,8 +578,9 @@ pub fn probe_codex_cli_quota(
     now: i64,
 ) -> Result<QuotaSnapshot, String> {
     let launch = launchable(binary);
-    let mut cmd = Command::new(&launch.command);
-    cmd.args(&launch.prefix_args).arg("app-server");
+    let mut all_args = launch.prefix_args;
+    all_args.push("app-server".to_string());
+    let mut cmd = warmstart_os::std_command_for(&launch.command, &all_args);
     #[cfg(not(windows))]
     {
         use std::os::unix::process::CommandExt;

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,13 +25,13 @@ const AGY_EFFORT_SUFFIXES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DiscoveredAgyModel {
+struct DiscoveredModelEntry {
     id: String,
     label: Option<String>,
     effort_levels: Vec<String>,
 }
 
-static AGY_DISCOVERY_CACHE: Mutex<Option<(i64, Vec<DiscoveredAgyModel>)>> = Mutex::new(None);
+static AGY_DISCOVERY_CACHE: Mutex<Option<(i64, Vec<DiscoveredModelEntry>)>> = Mutex::new(None);
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -303,9 +303,9 @@ fn run_command_bounded(
     timeout: Duration,
 ) -> Result<(String, String), String> {
     let launch = launchable(bin);
-    let mut cmd = Command::new(&launch.command);
-    cmd.args(&launch.prefix_args);
-    cmd.args(args);
+    let mut all_args = launch.prefix_args;
+    all_args.extend(args.iter().map(|a| (*a).to_string()));
+    let mut cmd = warmstart_os::std_command_for(&launch.command, &all_args);
     cmd.env_clear();
     let mut env = spawn_env();
     for (k, v) in env_overrides {
@@ -435,15 +435,396 @@ fn decode_base64_url_str(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn email_from_jwt(jwt: &str) -> Option<String> {
+fn parse_jwt_payload_json(jwt: &str) -> Option<Value> {
     let payload_b64 = jwt.split('.').nth(1)?;
     let decoded = decode_base64_url_str(payload_b64)?;
-    let v: Value = serde_json::from_str(&decoded).ok()?;
+    serde_json::from_str(&decoded).ok()
+}
+
+fn email_from_jwt(jwt: &str) -> Option<String> {
+    let v = parse_jwt_payload_json(jwt)?;
     v.get("email")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| s.contains('@'))
         .map(ToOwned::to_owned)
+}
+
+fn format_codex_plan(plan: Option<&str>) -> Option<String> {
+    let trimmed = plan?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let formatted = match trimmed.to_ascii_lowercase().as_str() {
+        "plus" => "Plus".to_string(),
+        "pro" => "Pro".to_string(),
+        "free" => "Free".to_string(),
+        "team" => "Team".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        "business" => "Business".to_string(),
+        _ => {
+            let mut chars = trimmed.chars();
+            let first = chars.next()?;
+            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+        }
+    };
+    Some(formatted)
+}
+
+fn parse_rfc3339_ms(v: Option<&Value>) -> Option<i64> {
+    let raw = v?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn codex_billing_from_claim(auth_claim: Option<&serde_json::Map<String, Value>>) -> Option<Value> {
+    let claim = auth_claim?;
+    let period_ends_at = parse_rfc3339_ms(claim.get("chatgpt_subscription_active_until"))?;
+    let vendor_checked_at = parse_rfc3339_ms(claim.get("chatgpt_subscription_last_checked"));
+    Some(json!({
+        "basis": "published",
+        "periodEndsAt": period_ends_at,
+        "monthlyFrom": Value::Null,
+        "source": "The end of the paid period, as ChatGPT states it in the sign-in token (chatgpt_subscription_active_until).",
+        "vendorCheckedAt": vendor_checked_at,
+    }))
+}
+
+#[derive(Debug, Clone)]
+struct CodexAuthIdentity {
+    logged_in: bool,
+    account: Option<String>,
+    subscription_type: Option<String>,
+    billing: Option<Value>,
+}
+
+fn parse_codex_auth_identity(isolation_root: &std::path::Path) -> Option<CodexAuthIdentity> {
+    let auth_path = isolation_root.join("auth.json");
+    let raw = std::fs::read_to_string(&auth_path).ok()?;
+    let auth: Value = serde_json::from_str(&raw).ok()?;
+    if auth
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Some(CodexAuthIdentity {
+            logged_in: true,
+            account: None,
+            subscription_type: Some("API Key".to_string()),
+            billing: None,
+        });
+    }
+    let tokens = auth.get("tokens");
+    let id_payload = tokens
+        .and_then(|t| t.get("id_token"))
+        .and_then(Value::as_str)
+        .and_then(parse_jwt_payload_json);
+    let access_payload = tokens
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .and_then(parse_jwt_payload_json);
+
+    let profile = access_payload
+        .as_ref()
+        .and_then(|p| p.get("https://api.openai.com/profile"))
+        .and_then(Value::as_object);
+    let auth_claim = id_payload
+        .as_ref()
+        .and_then(|p| p.get("https://api.openai.com/auth"))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            access_payload
+                .as_ref()
+                .and_then(|p| p.get("https://api.openai.com/auth"))
+                .and_then(Value::as_object)
+        });
+
+    let account = id_payload
+        .as_ref()
+        .and_then(|p| p.get("email"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .and_then(|p| p.get("email"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned);
+
+    let raw_plan = auth_claim
+        .and_then(|c| c.get("chatgpt_plan_type"))
+        .and_then(Value::as_str);
+    let subscription_type = format_codex_plan(raw_plan);
+    let billing = codex_billing_from_claim(auth_claim);
+
+    Some(CodexAuthIdentity {
+        logged_in: true,
+        account,
+        subscription_type,
+        billing,
+    })
+}
+
+fn is_valid_codex_slug(slug: &str) -> bool {
+    let mut chars = slug.bytes();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn is_valid_codex_effort(effort: &str) -> bool {
+    let mut chars = effort.bytes();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn parse_codex_models(raw: &str) -> Vec<DiscoveredModelEntry> {
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(models) = data.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: BTreeMap<String, DiscoveredModelEntry> = BTreeMap::new();
+    for entry in models {
+        let Some(m) = entry.as_object() else {
+            continue;
+        };
+        if m.get("visibility").and_then(Value::as_str) != Some("list") {
+            continue;
+        }
+        let Some(slug) = m
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_codex_slug(s))
+        else {
+            continue;
+        };
+        let label = m
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let mut efforts = Vec::new();
+        if let Some(levels) = m.get("supported_reasoning_levels").and_then(Value::as_array) {
+            for level in levels {
+                if let Some(eff) = level
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .filter(|e| is_valid_codex_effort(e))
+                {
+                    if !efforts.iter().any(|existing: &String| existing == eff) {
+                        efforts.push(eff.to_string());
+                    }
+                }
+            }
+        }
+        if !by_id.contains_key(slug) {
+            order.push(slug.to_string());
+        }
+        by_id.insert(
+            slug.to_string(),
+            DiscoveredModelEntry {
+                id: slug.to_string(),
+                label,
+                effort_levels: efforts,
+            },
+        );
+    }
+    order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
+
+fn is_codex_paid_tier_model(slug: &str) -> bool {
+    let lower = slug.to_ascii_lowercase();
+    if lower.starts_with("gpt-7") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("gpt-6") {
+        let after_ver = if let Some(after_dot) = rest.strip_prefix('.') {
+            let digits_end = after_dot
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            if digits_end == 0 {
+                return false;
+            }
+            &after_dot[digits_end..]
+        } else {
+            rest
+        };
+        return after_ver.starts_with("-sol")
+            || after_ver.starts_with("-astra")
+            || after_ver.starts_with("-terra");
+    }
+    false
+}
+
+fn read_codex_available_models(
+    isolation_root: &std::path::Path,
+    subscription_type: Option<&str>,
+) -> Option<Vec<String>> {
+    let path = isolation_root.join("models_cache.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cache: Value = serde_json::from_str(&raw).ok()?;
+    let models = cache.get("models").and_then(Value::as_array)?;
+    let slugs: Vec<String> = models
+        .iter()
+        .filter(|m| m.get("visibility").and_then(Value::as_str) == Some("list"))
+        .filter_map(|m| {
+            m.get("slug")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    if slugs.is_empty() {
+        return None;
+    }
+    let is_paid = subscription_type
+        .map(|s| !s.to_ascii_lowercase().contains("free") && s != "API Key")
+        .unwrap_or(false);
+    if is_paid && !slugs.iter().any(|s| is_codex_paid_tier_model(s)) {
+        return None;
+    }
+    Some(slugs)
+}
+
+fn read_codex_discovered_models(
+    isolation_root: &std::path::Path,
+) -> Option<(i64, Vec<DiscoveredModelEntry>)> {
+    let path = isolation_root.join("models_cache.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let models = parse_codex_models(&raw);
+    if models.is_empty() {
+        return None;
+    }
+    let mtime_ms = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(now_ms);
+    Some((mtime_ms, models))
+}
+
+fn probe_codex_identity(worker: &Worker, checked_at: i64, force_discovery: bool) -> Value {
+    let iso_root = std::path::Path::new(&worker.isolation_root);
+    let auth_ident = parse_codex_auth_identity(iso_root);
+    let env_overrides = [("CODEX_HOME", worker.isolation_root.as_str())];
+    let codex_bin = which("codex");
+
+    let mut cli_version: Option<String> = None;
+    if let Some(ref bin) = codex_bin {
+        if let Ok((stdout, _)) =
+            run_command_bounded(bin, &["doctor", "--json"], &env_overrides, IDENTITY_PROBE_TIMEOUT)
+        {
+            if let Ok(report) = serde_json::from_str::<Value>(&stdout) {
+                cli_version = report
+                    .get("codexVersion")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+        }
+    }
+
+    if let Some(ident) = auth_ident {
+        let cached_available =
+            read_codex_available_models(iso_root, ident.subscription_type.as_deref());
+        let mut discovery: Option<(i64, Vec<DiscoveredModelEntry>)> = if cached_available.is_some()
+        {
+            read_codex_discovered_models(iso_root)
+        } else {
+            None
+        };
+
+        if ident.logged_in && (force_discovery || discovery.is_none()) {
+            if let Some(ref bin) = codex_bin {
+                if let Ok((stdout, _)) = run_command_bounded(
+                    bin,
+                    &["debug", "models"],
+                    &env_overrides,
+                    IDENTITY_PROBE_TIMEOUT,
+                ) {
+                    let models = parse_codex_models(&stdout);
+                    if !models.is_empty() {
+                        discovery = Some((checked_at, models));
+                    }
+                }
+            }
+        }
+        if discovery.is_none() {
+            discovery = prior_discovery_from_worker(worker);
+        }
+
+        let mut out = json!({
+            "loggedIn": ident.logged_in,
+            "signedIn": ident.logged_in,
+            "checkedAt": checked_at,
+            "billing": ident.billing,
+            "raw": json!({
+                "loggedIn": ident.logged_in,
+                "account": ident.account,
+                "subscriptionType": ident.subscription_type,
+                "source": "auth.json",
+            }).to_string(),
+        });
+        if let Some(account) = ident.account {
+            out["account"] = Value::String(account);
+        }
+        if let Some(sub) = ident.subscription_type {
+            out["subscriptionType"] = Value::String(sub);
+        }
+        if let Some(ver) = cli_version {
+            out["cliVersion"] = Value::String(ver);
+        }
+        if let Some((at, models)) = discovery {
+            let available: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+            out["discoveredModels"] = serde_json::to_value(&models).unwrap_or(Value::Null);
+            out["discoveredAt"] = json!(at);
+            out["availableModels"] = serde_json::to_value(&available).unwrap_or(Value::Null);
+        } else if let Some(available) = cached_available {
+            out["availableModels"] = serde_json::to_value(&available).unwrap_or(Value::Null);
+        }
+        return out;
+    }
+
+    let auth_exists = iso_root.join("auth.json").is_file();
+    if auth_exists {
+        let mut out = json!({
+            "loggedIn": true,
+            "signedIn": true,
+            "checkedAt": checked_at,
+            "raw": json!({ "loggedIn": true, "source": "auth.json exists" }).to_string(),
+        });
+        if let Some(ver) = cli_version {
+            out["cliVersion"] = Value::String(ver);
+        }
+        out
+    } else {
+        json!({
+            "loggedIn": false,
+            "signedIn": false,
+            "checkedAt": checked_at,
+            "raw": json!({
+                "loggedIn": false,
+                "reason": format!("no auth.json in {}", worker.isolation_root),
+            }).to_string(),
+        })
+    }
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -568,7 +949,7 @@ fn strip_effort_suffix<'a>(id: &'a str, label: Option<&'a str>) -> (&'a str, Opt
     (id, None, label.map(ToOwned::to_owned))
 }
 
-fn parse_agy_models(stdout: &str) -> Vec<DiscoveredAgyModel> {
+fn parse_agy_models(stdout: &str) -> Vec<DiscoveredModelEntry> {
     let mut order: Vec<String> = Vec::new();
     let mut by_id: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
 
@@ -612,7 +993,7 @@ fn parse_agy_models(stdout: &str) -> Vec<DiscoveredAgyModel> {
                 .filter(|&&e| efforts.iter().any(|x| x == e))
                 .map(|&e| e.to_string())
                 .collect();
-            Some(DiscoveredAgyModel {
+            Some(DiscoveredModelEntry {
                 id,
                 label,
                 effort_levels: ordered_efforts,
@@ -621,7 +1002,7 @@ fn parse_agy_models(stdout: &str) -> Vec<DiscoveredAgyModel> {
         .collect()
 }
 
-fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredAgyModel>)> {
+fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredModelEntry>)> {
     if !force {
         if let Ok(guard) = AGY_DISCOVERY_CACHE.lock() {
             if let Some((at, ref models)) = *guard {
@@ -655,10 +1036,10 @@ fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredAgyM
     }
 }
 
-fn prior_discovery_from_worker(worker: &Worker) -> Option<(i64, Vec<DiscoveredAgyModel>)> {
+fn prior_discovery_from_worker(worker: &Worker) -> Option<(i64, Vec<DiscoveredModelEntry>)> {
     let raw = worker.identity_json.as_deref()?;
     let v: Value = serde_json::from_str(raw).ok()?;
-    let models: Vec<DiscoveredAgyModel> =
+    let models: Vec<DiscoveredModelEntry> =
         serde_json::from_value(v.get("discoveredModels")?.clone()).ok()?;
     if models.is_empty() {
         return None;
@@ -746,6 +1127,9 @@ fn probe_identity_for_worker_opts(
     let info = adapter.info();
     if info.command == "agy" {
         return probe_antigravity_identity(worker, checked_at, force_discovery);
+    }
+    if info.command == "codex" {
+        return probe_codex_identity(worker, checked_at, force_discovery);
     }
     let Some(bin) = which(&info.command) else {
         return json!({
@@ -954,5 +1338,112 @@ claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
         assert!(parsed[2].effort_levels.is_empty());
         assert_eq!(parsed[3].id, "claude-opus-5-5");
         assert_eq!(parsed[3].effort_levels, vec!["medium"]);
+    }
+
+    fn fake_jwt(payload: &Value) -> String {
+        use std::fmt::Write;
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            let _ = write!(out, "{}", TABLE[((n >> 18) & 63) as usize] as char);
+            let _ = write!(out, "{}", TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                let _ = write!(out, "{}", TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                let _ = write!(out, "{}", TABLE[(n & 63) as usize] as char);
+            }
+        }
+        format!("hdr.{out}.sig")
+    }
+
+    #[test]
+    fn codex_auth_identity_models_and_paid_stale_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-codex-probe-unit-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing auth.json.
+        assert!(parse_codex_auth_identity(&dir).is_none());
+
+        // API key auth.
+        std::fs::write(dir.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
+        let api_ident = parse_codex_auth_identity(&dir).expect("api key identity");
+        assert!(api_ident.logged_in);
+        assert_eq!(api_ident.subscription_type.as_deref(), Some("API Key"));
+
+        // JWT Plus auth with billing period.
+        let id_tok = fake_jwt(&json!({
+            "email": "dev@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "plus",
+                "chatgpt_subscription_active_until": "2027-01-15T00:00:00Z",
+                "chatgpt_subscription_last_checked": "2026-12-20T12:00:00Z"
+            }
+        }));
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({ "tokens": { "id_token": id_tok } }).to_string(),
+        )
+        .unwrap();
+        let ident = parse_codex_auth_identity(&dir).expect("jwt identity");
+        assert!(ident.logged_in);
+        assert_eq!(ident.account.as_deref(), Some("dev@example.com"));
+        assert_eq!(ident.subscription_type.as_deref(), Some("Plus"));
+        let billing = ident.billing.expect("billing");
+        assert_eq!(billing["basis"], "published");
+        assert!(billing["periodEndsAt"].as_i64().is_some());
+
+        // Stale free-tier cache on paid Plus plan yields None.
+        let free_cache = json!({
+            "models": [
+                { "slug": "gpt-6-luna", "visibility": "list", "display_name": "GPT-6 Luna" }
+            ]
+        });
+        std::fs::write(dir.join("models_cache.json"), free_cache.to_string()).unwrap();
+        assert!(read_codex_available_models(&dir, Some("Plus")).is_none());
+        assert_eq!(
+            read_codex_available_models(&dir, Some("Free")),
+            Some(vec!["gpt-6-luna".to_string()])
+        );
+
+        // Plus cache with list/hide filtering and efforts.
+        let plus_cache = json!({
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "visibility": "list",
+                    "display_name": "GPT-6.2-Sol",
+                    "supported_reasoning_levels": [
+                        { "effort": "medium" },
+                        { "effort": "high" },
+                        { "effort": "medium" },
+                        { "effort": "INVALID" }
+                    ]
+                },
+                { "slug": "hidden-model", "visibility": "hide" },
+                { "slug": "gpt-6-luna", "visibility": "list", "display_name": "GPT-6-Luna" }
+            ]
+        });
+        std::fs::write(dir.join("models_cache.json"), plus_cache.to_string()).unwrap();
+        assert_eq!(
+            read_codex_available_models(&dir, Some("Plus")),
+            Some(vec!["gpt-6.2-sol".to_string(), "gpt-6-luna".to_string()])
+        );
+        let parsed = parse_codex_models(&plus_cache.to_string());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "gpt-6.2-sol");
+        assert_eq!(parsed[0].label.as_deref(), Some("GPT-6.2-Sol"));
+        assert_eq!(parsed[0].effort_levels, vec!["medium", "high"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -561,6 +561,19 @@ fn handle_session_exit(
     let session_row = read_session_row(state, session_id);
     let session_failed = acc.is_error || (!deliberate_close && exit_code.is_some_and(|c| c != 0));
     let session_state = if session_failed { "failed" } else { "closed" };
+    let diagnostics = if session_failed {
+        state.sessions.diagnostics(session_id)
+    } else {
+        None
+    };
+    if session_failed {
+        tracing::warn!(
+            session_id = %session_id,
+            exit_code = ?exit_code,
+            diagnostics = ?diagnostics,
+            "session exited with failure"
+        );
+    }
 
     // Always close the session row if it exists.
     let _ = state.db.write(|tx| {
@@ -622,7 +635,8 @@ fn handle_session_exit(
                     cost_model_id = coalesce(?, cost_model_id),
                     list_usd = coalesce(?, list_usd),
                     ended_at = coalesce(ended_at, ?),
-                    outcome = coalesce(outcome, ?)
+                    outcome = coalesce(outcome, ?),
+                    note = coalesce(note, ?)
               where id = ?",
             (
                 acc.input_tokens,
@@ -634,6 +648,7 @@ fn handle_session_exit(
                 list_usd,
                 now,
                 run_outcome,
+                diagnostics.as_deref(),
                 &run.id,
             ),
         )?;
@@ -766,12 +781,34 @@ fn handle_session_exit(
         None => "no exit code".to_string(),
     };
     let reason = if acc.is_error {
-        format!("Run ended with an error ({exit_note}) without calling task_complete.")
+        match diagnostics.as_deref().filter(|d| !d.trim().is_empty()) {
+            Some(diag) => format!(
+                "Run ended with an error ({exit_note}) without calling task_complete: {diag}"
+            ),
+            None => format!("Run ended with an error ({exit_note}) without calling task_complete."),
+        }
     } else if !deliberate_close && exit_code.is_some_and(|c| c != 0) {
-        format!("Run exited unexpectedly ({exit_note}) without calling task_complete.")
+        match diagnostics.as_deref().filter(|d| !d.trim().is_empty()) {
+            Some(diag) => format!(
+                "Run exited unexpectedly ({exit_note}) without calling task_complete: {diag}"
+            ),
+            None => format!(
+                "Run exited unexpectedly ({exit_note}) without calling task_complete."
+            ),
+        }
     } else {
         format!("Run exited ({exit_note}) without calling task_complete; handed back for review.")
     };
+    if diagnostics.is_none() && session_failed {
+        // Nothing emitted on stderr; keep the run note aligned with the failure reason.
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update runs set note = coalesce(note, ?) where id = ?",
+                (&reason, &run.id),
+            )?;
+            Ok(())
+        });
+    }
     let _ = append_task_message(
         &state.db,
         &task.id,

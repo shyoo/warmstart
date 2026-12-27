@@ -106,6 +106,9 @@ pub fn path_key(env: &BTreeMap<String, String>) -> String {
 }
 
 /// Wrap `.cmd` / `.bat` shims on Windows via `cmd.exe /d /c <resolved>` (never `/s`).
+///
+/// Pair with [`format_cmd_invocation`] / [`std_command_for`] when actually spawning so `cmd.exe`
+/// receives `/s /c "<quoted-command-line>"` verbatim and preserves spaces and embedded quotes.
 pub fn launchable(resolved: impl AsRef<Path>) -> Launchable {
     let path = resolved.as_ref();
     if cfg!(windows) {
@@ -131,6 +134,142 @@ pub fn launchable(resolved: impl AsRef<Path>) -> Launchable {
         command: path.to_path_buf(),
         prefix_args: Vec::new(),
     }
+}
+
+/// Formatted command invocation ready for `std::process::Command` or `tokio::process::Command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdInvocation {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    /// Verbatim outer-quoted tail argument to pass with Windows `CommandExt::raw_arg`.
+    pub raw_tail_arg: Option<String>,
+}
+
+/// Quote an argument for Windows command-line parsing (`CommandLineToArgvW` algorithm),
+/// mirroring `quoteCmdArg` in `src/daemon/which.ts`.
+pub fn quote_cmd_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let chars: Vec<char> = arg.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut bs = 0usize;
+        while i < chars.len() && chars[i] == '\\' {
+            bs += 1;
+            i += 1;
+        }
+        if i == chars.len() {
+            for _ in 0..(bs * 2) {
+                out.push('\\');
+            }
+            break;
+        } else if chars[i] == '"' {
+            for _ in 0..(bs * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+        } else {
+            for _ in 0..bs {
+                out.push('\\');
+            }
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out.push('"');
+    out
+}
+
+/// Format a `cmd.exe /c` invocation on Windows so `cmd.exe` does not strip quotes when multiple
+/// arguments contain spaces or embedded quotes (mirrors `formatCmdInvocation` in
+/// `src/daemon/which.ts`).
+pub fn format_cmd_invocation(command: &Path, args: &[String]) -> CmdInvocation {
+    format_cmd_invocation_for_platform(command, args, cfg!(windows))
+}
+
+fn format_cmd_invocation_for_platform(
+    command: &Path,
+    args: &[String],
+    windows: bool,
+) -> CmdInvocation {
+    if !windows {
+        return CmdInvocation {
+            command: command.to_path_buf(),
+            args: args.to_vec(),
+            raw_tail_arg: None,
+        };
+    }
+    let lower = command.to_string_lossy().to_ascii_lowercase();
+    if !lower.ends_with("cmd.exe") && !lower.ends_with("cmd") {
+        return CmdInvocation {
+            command: command.to_path_buf(),
+            args: args.to_vec(),
+            raw_tail_arg: None,
+        };
+    }
+    let Some(c_idx) = args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))
+    else {
+        return CmdInvocation {
+            command: command.to_path_buf(),
+            args: args.to_vec(),
+            raw_tail_arg: None,
+        };
+    };
+    let cmd_and_args = &args[c_idx + 1..];
+    // Leave single-arg payloads untouched: callers pass raw shell strings like
+    // `"set /p _="` or `"echo READY & ping -n 60 127.0.0.1"` after `/c`, and quoting
+    // the whole string turns it into a single executable name.
+    if cmd_and_args.len() < 2 {
+        return CmdInvocation {
+            command: command.to_path_buf(),
+            args: args.to_vec(),
+            raw_tail_arg: None,
+        };
+    }
+
+    let mut out_args: Vec<String> = args[..c_idx]
+        .iter()
+        .filter(|a| !a.eq_ignore_ascii_case("/s"))
+        .cloned()
+        .collect();
+    out_args.push("/s".to_string());
+    out_args.push(args[c_idx].clone());
+
+    let full_cmd = cmd_and_args
+        .iter()
+        .map(|a| quote_cmd_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    CmdInvocation {
+        command: command.to_path_buf(),
+        args: out_args,
+        raw_tail_arg: Some(format!("\"{full_cmd}\"")),
+    }
+}
+
+/// Build a `std::process::Command` with Windows `cmd.exe /s /c "<quoted>"` verbatim formatting.
+pub fn std_command_for(command: &Path, args: &[String]) -> std::process::Command {
+    let inv = format_cmd_invocation(command, args);
+    let mut cmd = std::process::Command::new(&inv.command);
+    cmd.args(&inv.args);
+    #[cfg(windows)]
+    if let Some(raw) = &inv.raw_tail_arg {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(raw);
+    }
+    cmd
 }
 
 fn find_env_os(target: &str) -> Option<OsString> {
@@ -337,5 +476,160 @@ mod tests {
             which_in("tool", Some(tmp.0.as_os_str()), None),
             Some(non_exec)
         );
+    }
+
+    #[test]
+    fn quote_cmd_arg_matches_commandline_to_argv_rules() {
+        assert_eq!(quote_cmd_arg(""), "\"\"");
+        assert_eq!(quote_cmd_arg("--json"), "--json");
+        assert_eq!(
+            quote_cmd_arg(r"C:\Users\First Last\codex.CMD"),
+            r#""C:\Users\First Last\codex.CMD""#
+        );
+        assert_eq!(
+            quote_cmd_arg(r#"mcp_servers.warmstart.command="C:\\Apps\\mcp.exe""#),
+            r#""mcp_servers.warmstart.command=\"C:\\Apps\\mcp.exe\"""#
+        );
+        assert_eq!(
+            quote_cmd_arg(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
+    }
+
+    #[test]
+    fn format_cmd_invocation_wraps_cmd_exe_with_s_and_outer_quotes() {
+        let non_cmd = format_cmd_invocation_for_platform(
+            Path::new("git.exe"),
+            &["merge-base".to_string(), "main".to_string()],
+            true,
+        );
+        assert_eq!(non_cmd.command, PathBuf::from("git.exe"));
+        assert_eq!(non_cmd.args, vec!["merge-base", "main"]);
+        assert!(non_cmd.raw_tail_arg.is_none());
+
+        let cmd_no_c = format_cmd_invocation_for_platform(
+            Path::new("cmd.exe"),
+            &["/d".to_string()],
+            true,
+        );
+        assert_eq!(cmd_no_c.args, vec!["/d"]);
+        assert!(cmd_no_c.raw_tail_arg.is_none());
+
+        let single_shell_cmd = format_cmd_invocation_for_platform(
+            Path::new("cmd.exe"),
+            &[
+                "/d".to_string(),
+                "/c".to_string(),
+                "echo READY & ping -n 60 127.0.0.1".to_string(),
+            ],
+            true,
+        );
+        assert_eq!(
+            single_shell_cmd.args,
+            vec!["/d", "/c", "echo READY & ping -n 60 127.0.0.1"]
+        );
+        assert!(single_shell_cmd.raw_tail_arg.is_none());
+
+        let wrapped = format_cmd_invocation_for_platform(
+            Path::new(r"C:\Windows\system32\cmd.exe"),
+            &[
+                "/d".to_string(),
+                "/s".to_string(),
+                "/c".to_string(),
+                r"C:\Users\First Last\npm\codex.CMD".to_string(),
+                "exec".to_string(),
+                "-c".to_string(),
+                r#"mcp_servers.warmstart.env.WARMSTART_DATA_DIR="C:\\Users\\First Last\\warmstart""#.to_string(),
+            ],
+            true,
+        );
+        assert_eq!(wrapped.args, vec!["/d", "/s", "/c"]);
+        let expected_raw = format!(
+            "\"{}\"",
+            [
+                quote_cmd_arg(r"C:\Users\First Last\npm\codex.CMD"),
+                quote_cmd_arg("exec"),
+                quote_cmd_arg("-c"),
+                quote_cmd_arg(
+                    r#"mcp_servers.warmstart.env.WARMSTART_DATA_DIR="C:\\Users\\First Last\\warmstart""#
+                ),
+            ]
+            .join(" ")
+        );
+        assert_eq!(wrapped.raw_tail_arg.as_deref(), Some(expected_raw.as_str()));
+
+        let unix = format_cmd_invocation_for_platform(
+            Path::new("cmd.exe"),
+            &["/d".to_string(), "/c".to_string(), "echo".to_string()],
+            false,
+        );
+        assert!(unix.raw_tail_arg.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn std_command_for_round_trips_codex_args_through_spaced_cmd_shim() {
+        let Some(node_bin) = which("node") else {
+            return;
+        };
+        let tmp = TempDir::new("ws space dir");
+        let js_file = tmp.0.join("echo-argv.js");
+        let cmd_file = tmp.0.join("fake-codex.CMD");
+        std::fs::write(
+            &js_file,
+            "process.stdout.write(process.argv.slice(2).join('\\0'));\n",
+        )
+        .expect("write echo-argv.js");
+        std::fs::write(
+            &cmd_file,
+            format!(
+                "@ECHO off\r\n\"{}\" \"{}\" %*\r\n",
+                node_bin.display(),
+                js_file.display()
+            ),
+        )
+        .expect("write fake-codex.CMD");
+
+        let expected_args = vec![
+            "exec".to_string(),
+            "--json".to_string(),
+            "--dangerously-bypass-approvals-and-sandbox".to_string(),
+            "--cd".to_string(),
+            r"C:\Dev\warmstart_workspaces\ws1".to_string(),
+            "--add-dir".to_string(),
+            r"C:\Users\First Last\My Folder".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--model".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "-c".to_string(),
+            "model_reasoning_effort=medium".to_string(),
+            "-c".to_string(),
+            r#"mcp_servers.warmstart.command="C:\\Users\\First Last\\bin\\warmstart-mcp.exe""#
+                .to_string(),
+            "-c".to_string(),
+            "mcp_servers.warmstart.args=[]".to_string(),
+            "-c".to_string(),
+            r#"mcp_servers.warmstart.env.WARMSTART_DATA_DIR="C:\\Users\\First Last\\AppData\\Roaming\\warmstart""#.to_string(),
+            "-c".to_string(),
+            r#"mcp_servers.warmstart.default_tools_approval_mode="approve""#.to_string(),
+        ];
+
+        let launch = launchable(&cmd_file);
+        let mut all_args = launch.prefix_args;
+        all_args.extend(expected_args.iter().cloned());
+
+        let output = std_command_for(&launch.command, &all_args)
+            .output()
+            .expect("spawn fake-codex.CMD");
+        assert!(
+            output.status.success(),
+            "expected exit 0, got {:?}, stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let got: Vec<&str> = stdout.split('\0').collect();
+        let expected_refs: Vec<&str> = expected_args.iter().map(String::as_str).collect();
+        assert_eq!(got, expected_refs);
     }
 }

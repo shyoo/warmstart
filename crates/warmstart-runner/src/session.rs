@@ -241,8 +241,9 @@ impl SessionRegistry {
             env.insert("WARMSTART_AGENT_URL".to_string(), agent_url.clone());
         }
 
-        let mut cmd = Command::new(&spec.command);
-        cmd.args(&spec.args)
+        let inv = warmstart_os::format_cmd_invocation(&spec.command, &spec.args);
+        let mut cmd = Command::new(&inv.command);
+        cmd.args(&inv.args)
             .current_dir(&spec.cwd)
             .env_clear()
             .envs(&env)
@@ -251,6 +252,9 @@ impl SessionRegistry {
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
+            if let Some(raw) = &inv.raw_tail_arg {
+                cmd.raw_arg(raw);
+            }
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }

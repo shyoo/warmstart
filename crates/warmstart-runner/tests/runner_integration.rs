@@ -407,3 +407,186 @@ async fn close_and_wait_kills_grandchild_inheriting_stdout() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[tokio::test]
+async fn codex_spaced_cmd_shim_stdin_eof_and_argv_round_trip() {
+    let Some(node_bin) = warmstart_os::which("node") else {
+        return;
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "warmstart codex space {}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).expect("create spaced temp dir");
+    let js_path = tmp.join("mock-codex.cjs");
+    std::fs::write(
+        &js_path,
+        r#"
+let prompt = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { prompt += chunk; });
+process.stdin.on('end', () => {
+  const argv = process.argv.slice(2);
+  process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thr-123' }) + '\n');
+  process.stdout.write(JSON.stringify({
+    type: 'item.completed',
+    item: {
+      id: 'msg-1',
+      type: 'agent_message',
+      phase: 'final_answer',
+      text: JSON.stringify({ argv, prompt: prompt.trim() })
+    }
+  }) + '\n');
+  process.stdout.write(JSON.stringify({
+    type: 'turn.completed',
+    usage: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 15 }
+  }) + '\n');
+  process.exit(0);
+});
+"#,
+    )
+    .expect("write mock-codex.cjs");
+
+    let shim_path = if cfg!(windows) {
+        let p = tmp.join("codex.CMD");
+        std::fs::write(
+            &p,
+            format!(
+                "@ECHO off\r\n\"{}\" \"{}\" %*\r\n",
+                node_bin.display(),
+                js_path.display()
+            ),
+        )
+        .expect("write codex.CMD");
+        p
+    } else {
+        let p = tmp.join("codex");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
+                node_bin.display(),
+                js_path.display()
+            ),
+        )
+        .expect("write codex sh shim");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    let launch = warmstart_os::launchable(&shim_path);
+    let expected_args = vec![
+        "exec".to_string(),
+        "--json".to_string(),
+        "--dangerously-bypass-approvals-and-sandbox".to_string(),
+        "--cd".to_string(),
+        r"C:\Dev\warmstart_workspaces\ws1".to_string(),
+        "--skip-git-repo-check".to_string(),
+        "--model".to_string(),
+        "gpt-6.2-sol".to_string(),
+        "-c".to_string(),
+        "model_reasoning_effort=medium".to_string(),
+        "-c".to_string(),
+        r#"mcp_servers.warmstart.command="C:\\Users\\First Last\\bin\\warmstart-mcp.exe""#
+            .to_string(),
+        "-c".to_string(),
+        "mcp_servers.warmstart.args=[]".to_string(),
+        "-c".to_string(),
+        r#"mcp_servers.warmstart.env.WARMSTART_DATA_DIR="C:\\Users\\First Last\\warmstart""#
+            .to_string(),
+    ];
+    let mut args = launch.prefix_args;
+    args.extend(expected_args.iter().cloned());
+
+    let registry = Arc::new(SessionRegistry::default());
+    let mut rx = registry.subscribe();
+    let decoder = warmstart_adapters::AdapterRegistry::builtin()
+        .get("openai-compatible")
+        .expect("openai-compatible adapter")
+        .stream_decoder(warmstart_adapters::DecodeOptions::default());
+
+    let sid = registry
+        .spawn_stream(StreamSpawnSpec {
+            session_id: Some("sess-codex-roundtrip".to_string()),
+            worker_id: "worker-codex".to_string(),
+            adapter_id: "openai-compatible".to_string(),
+            command: launch.command,
+            args,
+            cwd: tmp.clone(),
+            env_overrides: BTreeMap::new(),
+            task_id: Some("task-codex".to_string()),
+            run_id: Some("run-codex".to_string()),
+            output_framing: OutputFraming::Message,
+            decoder,
+            agent_url: None,
+        })
+        .expect("spawn codex shim stream");
+
+    registry
+        .write_input(&sid, b"Hello codex EOF prompt\n")
+        .expect("write prompt");
+    registry.end_input(&sid).expect("close stdin EOF");
+
+    let mut saw_init = false;
+    let mut saw_text: Option<String> = None;
+    let mut saw_usage = false;
+    let mut exit_code: Option<Option<i32>> = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await else {
+            continue;
+        };
+        match ev {
+            RunnerEvent::SessionStream { session_id, event } if session_id == sid => {
+                match event["kind"].as_str() {
+                    Some("init") if event["session_id"].as_str() == Some("thr-123") => {
+                        saw_init = true;
+                    }
+                    Some("assistant_text") => {
+                        saw_text = event["text"].as_str().map(ToOwned::to_owned);
+                    }
+                    Some("usage") => {
+                        assert_eq!(event["usage"]["input"], 80);
+                        assert_eq!(event["usage"]["cacheRead"], 20);
+                        assert_eq!(event["usage"]["output"], 15);
+                        saw_usage = true;
+                    }
+                    _ => {}
+                }
+            }
+            RunnerEvent::SessionExit {
+                session_id,
+                exit_code: code,
+                ..
+            } if session_id == sid => {
+                exit_code = Some(code);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert_eq!(exit_code, Some(Some(0)), "diagnostics: {:?}", registry.diagnostics(&sid));
+    assert!(saw_init, "expected thread.started -> Init");
+    assert!(saw_usage, "expected turn.completed -> Usage");
+    let text = saw_text.expect("expected decoded agent_message");
+    let payload: Value = serde_json::from_str(&text).expect("parse mock echo json");
+    let got_argv: Vec<String> = payload["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got_argv, expected_args);
+    assert_eq!(payload["prompt"], "Hello codex EOF prompt");
+}
