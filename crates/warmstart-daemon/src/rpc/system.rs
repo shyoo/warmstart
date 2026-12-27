@@ -779,7 +779,7 @@ fn load_bundled_cost_models() -> CostModelCatalog {
     CostModelCatalog::load_from_dirs(sources).unwrap_or_default()
 }
 
-fn effective_cost_models(state: &RpcState) -> &CostModelCatalog {
+pub(crate) fn effective_cost_models(state: &RpcState) -> &CostModelCatalog {
     if !state.cost_models.all().is_empty() {
         &state.cost_models
     } else {
@@ -940,6 +940,9 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
 
     let settings = load_all_settings(state).unwrap_or_else(|_| json!({}));
 
+    let cost_factors = crate::pricing::compute_cost_factors(state);
+    let spend = crate::pricing::load_latest_spend_readings(state);
+
     Ok(json!({
         "generatedAt": now,
         "objective": objective,
@@ -948,20 +951,8 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
         "recent": [],
         "medianHumanLatencyMs": median_human_latency_ms,
         "settings": settings,
-        "costFactors": {
-            "keys": [],
-            "warmFactor": 1.0,
-            "coldFactor": 1.0,
-            "warmSamples": 0,
-            "coldSamples": 0,
-            "neutralPriced": 0,
-            "neutralRaw": 0,
-            "neutralUsd": Value::Null,
-            "samples": 0,
-            "usdSamples": 0,
-            "assumed": true,
-        },
-        "spend": [],
+        "costFactors": cost_factors,
+        "spend": spend,
         "workers": workers_report,
     }))
 }

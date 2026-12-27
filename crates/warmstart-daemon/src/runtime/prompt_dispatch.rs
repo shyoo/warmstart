@@ -984,13 +984,32 @@ pub fn dispatch_planned_task(
         return Err(err.to_string());
     }
 
+    let cost_model_id = if info.policy.cost_model_id.is_empty() {
+        None
+    } else {
+        Some(info.policy.cost_model_id.as_str())
+    };
     let _ = state.db.write(|tx| {
         tx.execute(
-            "update runs set prompt = ? where id = ?",
-            (&prompt_text, &run_id),
+            "update runs set prompt = ?, cost_model_id = coalesce(?, cost_model_id) where id = ?",
+            (&prompt_text, cost_model_id, &run_id),
         )?;
         Ok(())
     });
+    if let Some(ref ov_json) = worker.pricing_override_json {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update runs set pricing_override_json = ?, plan_source = 'override' where id = ?",
+                (ov_json, &run_id),
+            )?;
+            Ok(())
+        });
+    } else {
+        crate::pricing::stamp_run_plan(state, &run_id, &[]);
+    }
+    if let Some(quota_before) = crate::pricing::snapshot_to_run_quota_json(state, &worker.id, now) {
+        crate::pricing::set_run_quota(state, &run_id, "before", Some(&quota_before));
+    }
 
     let decoder = adapter.stream_decoder(DecodeOptions::default());
     let framing = match info.capabilities.output_framing.value {

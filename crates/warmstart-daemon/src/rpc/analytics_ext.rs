@@ -20,7 +20,7 @@ use warmstart_adapters::capabilities::Transport;
 use warmstart_core::modelroutes::read_routes;
 use warmstart_core::routing::WeightName;
 use warmstart_core::tasks::{pool_verdict, windows_for_pool};
-use warmstart_cost::{stamp_quota_freshness, PriceVerdict, RunUsage};
+use warmstart_cost::stamp_quota_freshness;
 use warmstart_db::{Project, Task, Worker};
 use warmstart_scheduler::eligibility::account_unavailability;
 use warmstart_scheduler::objective::weights as objective_weights;
@@ -3328,27 +3328,30 @@ fn pair_cost_estimate(
     adapter_id: &str,
     model: &str,
 ) -> (Option<f64>, &'static str) {
-    let prices: Vec<f64> = state
+    let run_ids: Vec<String> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select list_usd from runs
+                "select id from runs
                   where kind = 'work'
                     and outcome = 'completed'
                     and adapter_id = ?
                     and model = ?
-                    and list_usd is not null
                   order by started_at desc
                   limit 200",
             )?;
             let mut list = stmt.query((adapter_id, model))?;
             let mut out = Vec::new();
             while let Some(r) = list.next()? {
-                out.push(r.get::<_, f64>(0)?);
+                out.push(r.get::<_, String>(0)?);
             }
             Ok(out)
         })
         .unwrap_or_default();
+    let prices: Vec<f64> = run_ids
+        .into_iter()
+        .filter_map(|id| crate::pricing::price_for_run(state, &id).and_then(|p| p.usd))
+        .collect();
     if prices.is_empty() {
         return (None, "none");
     }
@@ -3818,143 +3821,11 @@ struct StatSample {
     active_ms: i64,
 }
 
-struct TaskPriceRunRow {
-    adapter_id: Option<String>,
-    cost_model_id: Option<String>,
-    list_usd: Option<f64>,
-    on_overage: Option<i64>,
-    q_before_raw: Option<String>,
-    q_after_raw: Option<String>,
-    model: Option<String>,
-    in_tok: i64,
-    out_tok: i64,
-    cr_tok: i64,
-    cw_tok: i64,
-}
-
 fn task_price_for_stats(
     state: &RpcState,
     task_id: &str,
 ) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
-    let runs: Vec<TaskPriceRunRow> = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select adapter_id, cost_model_id, list_usd, on_overage,
-                        quota_before_json, quota_after_json, model,
-                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-                   from runs
-                  where task_id = ? and kind = 'work'",
-            )?;
-            let mut list = stmt.query((task_id,))?;
-            let mut out = Vec::new();
-            while let Some(r) = list.next()? {
-                out.push(TaskPriceRunRow {
-                    adapter_id: r.get(0)?,
-                    cost_model_id: r.get(1)?,
-                    list_usd: r.get(2)?,
-                    on_overage: r.get(3)?,
-                    q_before_raw: r.get(4)?,
-                    q_after_raw: r.get(5)?,
-                    model: r.get(6)?,
-                    in_tok: r.get(7)?,
-                    out_tok: r.get(8)?,
-                    cr_tok: r.get(9)?,
-                    cw_tok: r.get(10)?,
-                });
-            }
-            Ok(out)
-        })
-        .unwrap_or_default();
-
-    let mut total_sub = 0.0f64;
-    let mut total_over = 0.0f64;
-    let mut priced_any = false;
-    let mut estimated = false;
-
-    for TaskPriceRunRow {
-        adapter_id,
-        cost_model_id,
-        list_usd,
-        on_overage,
-        q_before_raw,
-        q_after_raw,
-        model,
-        in_tok,
-        out_tok,
-        cr_tok,
-        cw_tok,
-    } in runs
-    {
-        if on_overage == Some(1) {
-            if let Some(usd) = list_usd {
-                total_over += usd.max(0.0);
-                priced_any = true;
-                continue;
-            }
-        }
-        if let (Some(qb_s), Some(qa_s), Some(cm_id)) = (q_before_raw, q_after_raw, cost_model_id) {
-            if let (Ok(qb), Ok(qa), Some(cm)) = (
-                serde_json::from_str::<Value>(&qb_s),
-                serde_json::from_str::<Value>(&qa_s),
-                state.cost_models.get(&cm_id),
-            ) {
-                let before_pct = qb
-                    .get("windows")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.iter().find_map(|w| w.get("percent").and_then(Value::as_f64)));
-                let after_pct = qa
-                    .get("windows")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.iter().find_map(|w| w.get("percent").and_then(Value::as_f64)));
-                if let (Some(b), Some(a)) = (before_pct, after_pct) {
-                    let delta = (a - b).max(0.0);
-                    let plan_id = cm.resolve_plan(None, &[]).map(|p| p.id);
-                    if let Some(pid) = plan_id {
-                        if let PriceVerdict::Priced { value, .. } =
-                            cm.price_of_window_percent(&pid, delta, None)
-                        {
-                            total_sub += value;
-                            priced_any = true;
-                            estimated = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(usd) = list_usd {
-            total_sub += usd.max(0.0);
-            priced_any = true;
-            estimated = true;
-            continue;
-        }
-        if let (Some(aid), Some(mid)) = (adapter_id, model) {
-            if let Ok(ad) = state.adapters.get(&aid) {
-                if let Some(cm) = state.cost_models.get(&ad.info().policy.cost_model_id) {
-                    let usage = RunUsage {
-                        input_tokens: in_tok.max(0) as u64,
-                        output_tokens: out_tok.max(0) as u64,
-                        cache_read_tokens: cr_tok.max(0) as u64,
-                        cache_write_tokens: cw_tok.max(0) as u64,
-                    };
-                    if usage.input_tokens > 0 || usage.output_tokens > 0 {
-                        if let PriceVerdict::Priced { value, .. } = cm.list_price_usd(&mid, usage) {
-                            total_sub += value;
-                            priced_any = true;
-                            estimated = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if !priced_any {
-        return (None, None, None, false);
-    }
-    let total = total_sub + total_over;
-    (Some(total), Some(total_sub), Some(total_over), estimated)
+    crate::pricing::task_price_layers(state, task_id)
 }
 
 fn build_stat_tree<F>(

@@ -7,6 +7,7 @@ pub mod agent_bridge;
 pub mod lifecycle;
 pub mod paths;
 pub mod performance;
+pub mod pricing;
 pub mod rpc;
 pub mod runtime;
 pub mod scheduler_loop;

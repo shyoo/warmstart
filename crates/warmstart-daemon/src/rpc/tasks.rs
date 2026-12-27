@@ -178,7 +178,8 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                 "select id, worker_id, session_id, adapter_id, model, started_at, ended_at,
                         outcome, note, kind, task_id, prompt, input_tokens, output_tokens,
                         cache_read_tokens, cache_write_tokens, quota_unverified, cost_model_id,
-                        started_warm, plan_id, plan_source, list_usd
+                        started_warm, plan_id, plan_source, list_usd,
+                        quota_before_json, quota_after_json, on_overage
                    from runs
                   where task_id = ?
                   order by started_at desc",
@@ -186,8 +187,21 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             let mut rows = stmt.query((&task.id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                let mut m = serde_json::Map::with_capacity(24);
-                m.insert("id".to_string(), json!(r.get::<_, String>(0)?));
+                let run_id = r.get::<_, String>(0)?;
+                let quota_before: Value = r
+                    .get::<_, Option<String>>(22)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let quota_after: Value = r
+                    .get::<_, Option<String>>(23)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let on_overage = r.get::<_, Option<i64>>(24)?.map(|v| v != 0);
+                let price_json = crate::pricing::price_for_run(state, &run_id)
+                    .and_then(|p| serde_json::to_value(p).ok())
+                    .unwrap_or(Value::Null);
+                let mut m = serde_json::Map::with_capacity(28);
+                m.insert("id".to_string(), json!(run_id));
                 m.insert("workerId".to_string(), json!(r.get::<_, String>(1)?));
                 m.insert("sessionId".to_string(), json!(r.get::<_, Option<String>>(2)?));
                 m.insert("adapterId".to_string(), json!(r.get::<_, Option<String>>(3)?));
@@ -209,6 +223,10 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                 m.insert("planId".to_string(), json!(r.get::<_, Option<String>>(19)?));
                 m.insert("planSource".to_string(), json!(r.get::<_, Option<String>>(20)?));
                 m.insert("listUsd".to_string(), json!(r.get::<_, Option<f64>>(21)?));
+                m.insert("quotaBefore".to_string(), quota_before);
+                m.insert("quotaAfter".to_string(), quota_after);
+                m.insert("onOverage".to_string(), json!(on_overage));
+                m.insert("price".to_string(), price_json);
                 out.push(Value::Object(m));
             }
             Ok(out)
@@ -2185,6 +2203,22 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
     if let Some(b) = budget.as_object_mut() {
         b.entry("grantedTokens").or_insert_with(|| json!(0));
         b.entry("spentTokens").or_insert_with(|| json!(0));
+        match crate::pricing::price_for_task(state, &t.id) {
+            Some(price) => {
+                b.insert("spentUsd".to_string(), json!(price.usd));
+                b.insert("spentUsdEstimated".to_string(), json!(price.estimated));
+                b.insert("spentUsdPartial".to_string(), json!(price.partial));
+                b.insert("spentOverageUsd".to_string(), json!(price.overage_usd));
+                b.insert("spentListUsd".to_string(), json!(price.list_usd));
+            }
+            None => {
+                b.insert("spentUsd".to_string(), Value::Null);
+                b.insert("spentUsdEstimated".to_string(), json!(false));
+                b.insert("spentUsdPartial".to_string(), json!(false));
+                b.insert("spentOverageUsd".to_string(), Value::Null);
+                b.insert("spentListUsd".to_string(), Value::Null);
+            }
+        }
     }
     let requires: Value = serde_json::from_str(&t.requires_json).unwrap_or_else(|_| json!([]));
     let constraints: Value =

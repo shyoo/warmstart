@@ -271,6 +271,39 @@ fn handle_session_exit(
         Ok(())
     });
 
+    // Stamp plan and closing quota snapshot when available (never clobbering existing values).
+    if let Ok(Some((worker_id, started_at, plan_id, plan_source, quota_after_json))) =
+        state.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "select worker_id, started_at, plan_id, plan_source, quota_after_json
+                   from runs where id = ?",
+            )?;
+            let mut rows = stmt.query((&run.id,))?;
+            match rows.next()? {
+                Some(r) => Ok(Some((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))),
+                None => Ok(None),
+            }
+        })
+    {
+        if plan_id.is_none() && plan_source.as_deref() != Some("override") {
+            crate::pricing::stamp_run_plan(state, &run.id, &[]);
+        }
+        if quota_after_json.is_none() {
+            if let Some(q) = crate::pricing::snapshot_to_run_quota_json(state, &worker_id, now) {
+                let sampled_at = q.get("sampledAt").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                if sampled_at >= started_at {
+                    crate::pricing::set_run_quota(state, &run.id, "after", Some(&q));
+                }
+            }
+        }
+    }
+
     // Post closing assistant reply once for this run when non-empty.
     let closing = acc.closing_reply.trim();
     if !closing.is_empty() && !run_has_agent_message(state, &run.id, closing) {

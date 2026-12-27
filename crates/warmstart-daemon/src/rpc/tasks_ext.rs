@@ -829,7 +829,36 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         })
         .collect();
 
+    let price_map = if sort == "price" {
+        Some(crate::pricing::task_usd_map(state))
+    } else {
+        None
+    };
+
     filtered.sort_by(|a, b| {
+        if let Some(ref prices) = price_map {
+            let pa = prices.get(&a.id).copied().flatten();
+            let pb = prices.get(&b.id).copied().flatten();
+            return match (pa, pb) {
+                (None, None) => {
+                    if asc {
+                        a.seq.cmp(&b.seq)
+                    } else {
+                        b.seq.cmp(&a.seq)
+                    }
+                }
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(va), Some(vb)) => {
+                    let ord = va.total_cmp(&vb);
+                    if asc {
+                        ord.then_with(|| a.seq.cmp(&b.seq))
+                    } else {
+                        ord.reverse().then_with(|| b.seq.cmp(&a.seq))
+                    }
+                }
+            };
+        }
         let ord = match sort {
             "title" => a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()),
             "kind" => a.kind.cmp(&b.kind),
@@ -841,7 +870,6 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
                 .cmp(b.assignee.as_deref().unwrap_or("")),
             "dep" => a.parent_task_id.cmp(&b.parent_task_id),
             "took" => (a.updated_at - a.created_at).cmp(&(b.updated_at - b.created_at)),
-            "price" => a.est_tokens.cmp(&b.est_tokens),
             "quality" => a
                 .quality_review_score
                 .unwrap_or(-1.0)

@@ -94,6 +94,7 @@ pub struct RpcState {
     pub dispatch_override: Arc<Mutex<Option<crate::runtime::prompt_dispatch::DispatchOptions>>>,
     pub quota_poller: crate::runtime::quota_poller::QuotaPoller,
     pub transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer,
+    pub pricing_cache: crate::pricing::PricingCache,
 }
 
 impl RpcState {
@@ -130,6 +131,7 @@ impl RpcState {
             dispatch_override: Arc::new(Mutex::new(None)),
             quota_poller: crate::runtime::quota_poller::QuotaPoller::default(),
             transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer::default(),
+            pricing_cache: crate::pricing::PricingCache::default(),
         }
     }
 

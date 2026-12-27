@@ -1,0 +1,1360 @@
+//! DB-backed layered money pricing engine mirroring `src/daemon/price.ts`.
+//!
+//! Invariants:
+//! - Derived on read from `runs`, `quota_samples`, and `spend_samples`, never stored on `tasks`.
+//! - Cached against `Db::write_epoch()` (plus a short TTL when any work run is still open).
+//! - Zero inline pricing math: delegates every formula to `warmstart_cost`.
+//! - Layered money: `usd = subscription_usd + overage_usd`; `list_usd` is carried separately and
+//!   never added into `usd`.
+//! - `None` is absent (`n/a`), never `0.0` (`$0.00`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use warmstart_core::orchestrator::{is_orchestrator_preset_id, read_orchestrator_presets, OrchestratorPreset};
+use warmstart_cost::{
+    attribute, combine_run_price, stamp_quota_freshness, AttributeOptions, Attribution,
+    AttributionReason, AttributionRun, BillingWindowRef, CostModel, OverageLayer, PlanOverride,
+    PlanRef, PlanSource, PriceReason, PriceVerdict, Reading, RunPrice, RunQuotaSnapshot,
+    SeriesDirection, SpendMeterDirection, SpendMeterSpec, SpendMeterUnit, SubscriptionLayer,
+};
+use warmstart_protocol::QuotaWindow;
+
+use crate::performance::now_ms;
+use crate::rpc::system::effective_cost_models;
+use crate::rpc::RpcState;
+
+/// Recompute TTL while any work run is still open (in-flight runs advance against `now`).
+const OPEN_RUN_CACHE_TTL_MS: i64 = 5_000;
+
+/// Folded money totals for a task across its work runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPrice {
+    pub usd: Option<f64>,
+    pub sub_usd: Option<f64>,
+    pub estimated: bool,
+    pub partial: bool,
+    pub overage_usd: Option<f64>,
+    pub overage_partial: bool,
+    pub list_usd: Option<f64>,
+    pub list_partial: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MemoizedPrices {
+    epoch: u64,
+    computed_at: i64,
+    has_open_runs: bool,
+    runs: HashMap<String, RunPrice>,
+    tasks: HashMap<String, TaskPrice>,
+}
+
+/// Thread-safe cache of derived run and task prices keyed on `Db::write_epoch()`.
+#[derive(Clone, Default)]
+pub struct PricingCache {
+    inner: Arc<Mutex<Option<MemoizedPrices>>>,
+}
+
+#[derive(Debug)]
+struct PricedRunRow {
+    id: String,
+    task_id: Option<String>,
+    worker_id: String,
+    started_at: i64,
+    ended_at: Option<i64>,
+    cost_model_id: Option<String>,
+    model: Option<String>,
+    plan_id: Option<String>,
+    plan_source: Option<String>,
+    pricing_override_json: Option<String>,
+    quota_before_json: Option<String>,
+    quota_after_json: Option<String>,
+    list_usd: Option<f64>,
+    on_overage: Option<i64>,
+}
+
+#[derive(Debug)]
+struct WorkerMeta {
+    subscription_type: Option<String>,
+    presets: Vec<OrchestratorPreset>,
+}
+
+#[derive(Debug, Clone)]
+struct MeterSeries {
+    meter: SpendMeterSpec,
+    direction: SeriesDirection,
+    readings: Vec<Reading>,
+}
+
+/// Compute (or return cached) derived prices and run `f` against them.
+fn with_prices<R>(state: &RpcState, f: impl FnOnce(&MemoizedPrices) -> R) -> R {
+    let epoch = state.db.write_epoch();
+    let now = now_ms();
+    {
+        let guard = state
+            .pricing_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(memo) = guard.as_ref() {
+            let fresh = memo.epoch == epoch
+                && (!memo.has_open_runs || now.saturating_sub(memo.computed_at) < OPEN_RUN_CACHE_TTL_MS);
+            if fresh {
+                return f(memo);
+            }
+        }
+    }
+
+    let built = build(state, epoch, now);
+    let out = f(&built);
+    let mut guard = state
+        .pricing_cache
+        .inner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = Some(built);
+    out
+}
+
+/// Look up the derived layered price for a single run.
+pub fn price_for_run(state: &RpcState, run_id: &str) -> Option<RunPrice> {
+    with_prices(state, |m| m.runs.get(run_id).cloned())
+}
+
+/// Look up the folded derived price for a single task across its work runs.
+pub fn price_for_task(state: &RpcState, task_id: &str) -> Option<TaskPrice> {
+    with_prices(state, |m| m.tasks.get(task_id).cloned())
+}
+
+/// Return a snapshot map of all derived run prices.
+pub fn all_run_prices(state: &RpcState) -> HashMap<String, RunPrice> {
+    with_prices(state, |m| m.runs.clone())
+}
+
+/// Return `(usd, subscription_usd, overage_usd, estimated)` for a task's work runs.
+pub fn task_price_layers(
+    state: &RpcState,
+    task_id: &str,
+) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
+    with_prices(state, |m| match m.tasks.get(task_id) {
+        Some(t) => (t.usd, t.sub_usd, t.overage_usd, t.estimated),
+        None => (None, None, None, false),
+    })
+}
+
+/// Extract a task's headline USD for bulk operations (e.g. `task.page` sorting).
+pub fn task_usd_map(state: &RpcState) -> HashMap<String, Option<f64>> {
+    with_prices(state, |m| {
+        m.tasks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.usd))
+            .collect()
+    })
+}
+
+fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
+    let run_rows: Vec<PricedRunRow> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, task_id, worker_id, started_at, ended_at,
+                        cost_model_id, model, plan_id, plan_source, pricing_override_json,
+                        quota_before_json, quota_after_json, list_usd, on_overage
+                   from runs
+                  where kind = 'work'
+                  order by started_at asc",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(PricedRunRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    worker_id: r.get(2)?,
+                    started_at: r.get(3)?,
+                    ended_at: r.get(4)?,
+                    cost_model_id: r.get(5)?,
+                    model: r.get(6)?,
+                    plan_id: r.get(7)?,
+                    plan_source: r.get(8)?,
+                    pricing_override_json: r.get(9)?,
+                    quota_before_json: r.get(10)?,
+                    quota_after_json: r.get(11)?,
+                    list_usd: r.get(12)?,
+                    on_overage: r.get(13)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    if run_rows.is_empty() {
+        return MemoizedPrices {
+            epoch,
+            computed_at: now,
+            has_open_runs: false,
+            runs: HashMap::new(),
+            tasks: HashMap::new(),
+        };
+    }
+
+    let has_open_runs = run_rows.iter().any(|r| r.ended_at.is_none());
+
+    let mut workers: HashMap<String, WorkerMeta> = HashMap::new();
+    let mut presets_by_cost_model: HashMap<String, Vec<OrchestratorPreset>> = HashMap::new();
+    let _ = state.db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select id, adapter_id, identity_json, orchestrator_presets_json from workers",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let adapter_id: String = r.get(1)?;
+            let identity_json: Option<String> = r.get(2)?;
+            let presets_json: Option<String> = r.get(3)?;
+            let presets = presets_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|val| read_orchestrator_presets(&val))
+                .unwrap_or_default();
+            if !presets.is_empty() {
+                if let Ok(ad) = state.adapters.get(&adapter_id) {
+                    let cm_id = ad.info().policy.cost_model_id.clone();
+                    presets_by_cost_model
+                        .entry(cm_id)
+                        .or_default()
+                        .extend(presets.iter().cloned());
+                }
+            }
+            workers.insert(
+                id,
+                WorkerMeta {
+                    subscription_type: subscription_of(identity_json.as_deref()),
+                    presets,
+                },
+            );
+        }
+        Ok(())
+    });
+
+    // Quota readings per `(worker_id, window_id)`.
+    let mut series: BTreeMap<(String, String), Vec<Reading>> = BTreeMap::new();
+    let _ = state.db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select worker_id, window_id, percent, sampled_at
+               from quota_samples
+              where window_id != ''",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let worker_id: String = r.get(0)?;
+            let window_id: String = r.get(1)?;
+            let percent: f64 = r.get(2)?;
+            let sampled_at: i64 = r.get(3)?;
+            series
+                .entry((worker_id, window_id))
+                .or_default()
+                .push(Reading {
+                    at: sampled_at,
+                    value: percent,
+                    stale: false,
+                });
+        }
+        Ok(())
+    });
+
+    // Snapshots carried on runs themselves (covers workers with empty `window_id` history).
+    let mut windows_of_run: HashMap<String, Vec<String>> = HashMap::with_capacity(run_rows.len());
+    for r in &run_rows {
+        let mut seen = BTreeSet::new();
+        for raw in [&r.quota_before_json, &r.quota_after_json] {
+            if let Some(q) = parse_run_quota(raw.as_deref()) {
+                for w in q.windows {
+                    if !w.id.is_empty() {
+                        series
+                            .entry((r.worker_id.clone(), w.id.clone()))
+                            .or_default()
+                            .push(Reading {
+                                at: q.sampled_at,
+                                value: w.percent,
+                                stale: q.stale,
+                            });
+                        seen.insert(w.id);
+                    }
+                }
+            }
+        }
+        windows_of_run.insert(r.id.clone(), seen.into_iter().collect());
+    }
+
+    // Worker window index for runs carrying no snapshot of their own.
+    let mut worker_windows: HashMap<String, Vec<String>> = HashMap::new();
+    for (wid, win_id) in series.keys() {
+        worker_windows
+            .entry(wid.clone())
+            .or_default()
+            .push(win_id.clone());
+    }
+
+    // Money / spend meters per worker.
+    let mut meters: HashMap<String, BTreeMap<String, MeterSeries>> = HashMap::new();
+    let _ = state.db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select worker_id, meter_id, label, unit, balance, direction, usd_per_unit, sampled_at
+               from spend_samples
+              where meter_id != '' and balance is not null
+              order by sampled_at asc",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let worker_id: String = r.get(0)?;
+            let meter_id: String = r.get(1)?;
+            let label: String = r.get(2)?;
+            let unit_raw: String = r.get(3)?;
+            let balance: f64 = r.get(4)?;
+            let dir_raw: String = r.get(5)?;
+            let usd_per_unit: Option<f64> = r.get(6)?;
+            let sampled_at: i64 = r.get(7)?;
+
+            let unit = if unit_raw == "credits" {
+                SpendMeterUnit::Credits
+            } else {
+                SpendMeterUnit::Usd
+            };
+            let direction_spec = if dir_raw == "balance_falls" {
+                SpendMeterDirection::BalanceFalls
+            } else {
+                SpendMeterDirection::SpendRises
+            };
+            let spec = SpendMeterSpec {
+                id: meter_id.clone(),
+                label,
+                unit,
+                direction: direction_spec,
+                usd_per_unit: if unit == SpendMeterUnit::Credits {
+                    usd_per_unit
+                } else {
+                    Some(1.0)
+                },
+            };
+            let dir = SeriesDirection::from(direction_spec);
+            let by_meter = meters.entry(worker_id).or_default();
+            if let Some(existing) = by_meter.get_mut(&meter_id) {
+                existing.meter = spec;
+                existing.direction = dir;
+                existing.readings.push(Reading {
+                    at: sampled_at,
+                    value: balance,
+                    stale: false,
+                });
+            } else {
+                by_meter.insert(
+                    meter_id,
+                    MeterSeries {
+                        meter: spec,
+                        direction: dir,
+                        readings: vec![Reading {
+                            at: sampled_at,
+                            value: balance,
+                            stale: false,
+                        }],
+                    },
+                );
+            }
+        }
+        Ok(())
+    });
+
+    // Group runs by worker for interval-sweep attribution.
+    let mut runs_by_worker: HashMap<String, Vec<AttributionRun>> = HashMap::new();
+    for r in &run_rows {
+        runs_by_worker
+            .entry(r.worker_id.clone())
+            .or_default()
+            .push(AttributionRun {
+                id: r.id.clone(),
+                started_at: r.started_at,
+                ended_at: r.ended_at,
+            });
+    }
+
+    let catalog = effective_cost_models(state);
+    let mut window_attributions: HashMap<(String, String), BTreeMap<String, Attribution>> =
+        HashMap::new();
+    let mut meter_attributions: HashMap<(String, String), BTreeMap<String, Attribution>> =
+        HashMap::new();
+
+    let mut run_prices: HashMap<String, RunPrice> = HashMap::with_capacity(run_rows.len());
+    let mut task_prices: HashMap<String, TaskPrice> = HashMap::new();
+
+    for r in &run_rows {
+        let cm = r.cost_model_id.as_deref().and_then(|id| catalog.get(id));
+        let worker_meta = workers.get(&r.worker_id);
+        let fallback_presets = r
+            .cost_model_id
+            .as_deref()
+            .and_then(|id| presets_by_cost_model.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let sub = subscription_part(
+            r,
+            cm,
+            worker_meta,
+            fallback_presets,
+            &windows_of_run,
+            &worker_windows,
+            &series,
+            &runs_by_worker,
+            &mut window_attributions,
+            now,
+        );
+        let overage = overage_part(
+            r,
+            cm,
+            &meters,
+            &runs_by_worker,
+            &mut meter_attributions,
+            now,
+        );
+        let on_overage = r.on_overage.map(|v| v != 0);
+        let price = combine_run_price(sub, overage, r.list_usd, on_overage);
+
+        if let Some(ref task_id) = r.task_id {
+            let entry = task_prices.entry(task_id.clone()).or_insert(TaskPrice {
+                usd: None,
+                sub_usd: None,
+                estimated: false,
+                partial: false,
+                overage_usd: None,
+                overage_partial: false,
+                list_usd: None,
+                list_partial: false,
+            });
+            match price.usd {
+                None => entry.partial = true,
+                Some(usd) => {
+                    entry.usd = Some(entry.usd.unwrap_or(0.0) + usd);
+                    entry.estimated = entry.estimated || price.estimated;
+                }
+            }
+            if let Some(sub_usd) = price.subscription_usd {
+                entry.sub_usd = Some(entry.sub_usd.unwrap_or(0.0) + sub_usd);
+            }
+            match price.overage_usd {
+                None => entry.overage_partial = true,
+                Some(ov) => entry.overage_usd = Some(entry.overage_usd.unwrap_or(0.0) + ov),
+            }
+            match price.list_usd {
+                None => entry.list_partial = true,
+                Some(list) => entry.list_usd = Some(entry.list_usd.unwrap_or(0.0) + list),
+            }
+        }
+
+        run_prices.insert(r.id.clone(), price);
+    }
+
+    MemoizedPrices {
+        epoch,
+        computed_at: now,
+        has_open_runs,
+        runs: run_prices,
+        tasks: task_prices,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subscription_part(
+    r: &PricedRunRow,
+    cm: Option<&CostModel>,
+    worker_meta: Option<&WorkerMeta>,
+    fallback_presets: &[OrchestratorPreset],
+    windows_of_run: &HashMap<String, Vec<String>>,
+    worker_windows: &HashMap<String, Vec<String>>,
+    series: &BTreeMap<(String, String), Vec<Reading>>,
+    runs_by_worker: &HashMap<String, Vec<AttributionRun>>,
+    attr_cache: &mut HashMap<(String, String), BTreeMap<String, Attribution>>,
+    now: i64,
+) -> SubscriptionLayer {
+    let na = |reason: PriceReason, basis: String, plan: Option<&PlanRef>| SubscriptionLayer {
+        usd: None,
+        percent: None,
+        estimated: false,
+        unmeasured_ms: 0,
+        reason,
+        basis,
+        plan_id: plan.map(|p| p.id.clone()),
+        plan_label: plan.map(|p| p.label.clone()),
+        plan_source: parse_plan_source(r.plan_source.as_deref()).or_else(|| plan.map(|p| p.source)),
+        window_id: None,
+        parallel_run_ids: Vec::new(),
+    };
+
+    let Some(cm_id) = r.cost_model_id.as_deref().filter(|s| !s.is_empty()) else {
+        return na(
+            PriceReason::NoPlan,
+            "This run predates the cost-model column, so nothing knows what it was billed against."
+                .to_string(),
+            None,
+        );
+    };
+    let Some(cm) = cm else {
+        return na(
+            PriceReason::NoPlan,
+            format!("No cost model '{cm_id}' is loaded, so this run has no subscription to divide."),
+            None,
+        );
+    };
+
+    let own_windows: &[String] = windows_of_run
+        .get(&r.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let own_window_refs: Vec<&str> = own_windows.iter().map(String::as_str).collect();
+
+    let override_plan: Option<PlanOverride> = r
+        .pricing_override_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<PlanOverride>(raw).ok())
+        .filter(|ov| ov.monthly_usd.is_finite() && ov.monthly_usd >= 0.0);
+
+    let plan = if let Some(ref ov) = override_plan {
+        PlanRef {
+            id: "custom".to_string(),
+            label: ov.label.clone(),
+            monthly_usd: ov.monthly_usd,
+            priced: true,
+            source: PlanSource::Override,
+        }
+    } else {
+        let resolved = r
+            .plan_id
+            .as_deref()
+            .and_then(|pid| cm.plan_by_id(pid))
+            .or_else(|| {
+                cm.resolve_plan(
+                    worker_meta.and_then(|w| w.subscription_type.as_deref()),
+                    &own_window_refs,
+                )
+            });
+        match resolved {
+            Some(p) => p,
+            None => {
+                return na(
+                    PriceReason::NoPlan,
+                    format!(
+                        "{} declares no subscription plans, so there is no price to divide.",
+                        cm.provider()
+                    ),
+                    None,
+                );
+            }
+        }
+    };
+
+    if !plan.priced {
+        return na(
+            PriceReason::UnpricedPlan,
+            format!(
+                "{} has no subscription price to divide, so a run on it costs no measurable money.",
+                plan.label
+            ),
+            Some(&plan),
+        );
+    }
+
+    let pool = r.model.as_deref().and_then(|model| {
+        let worker_presets = worker_meta.map(|w| w.presets.as_slice()).unwrap_or(&[]);
+        resolve_model_pool(cm, model, worker_presets, fallback_presets)
+    });
+
+    let candidates: &[String] = if !own_windows.is_empty() {
+        own_windows
+    } else {
+        worker_windows
+            .get(&r.worker_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    let windows = cm.billing_windows_for(&candidate_refs, pool.as_deref());
+    if windows.is_empty() {
+        return na(
+            PriceReason::NoWindow,
+            format!(
+                "{} reported no billing window for this run, so there is nothing to take a fraction of.",
+                cm.provider()
+            ),
+            Some(&plan),
+        );
+    }
+
+    let mut usage: Vec<(BillingWindowRef, f64)> = Vec::new();
+    let mut parallel: BTreeSet<String> = BTreeSet::new();
+    let mut estimated = false;
+    let mut saw_reset = false;
+    let mut unmeasured_ms = 0i64;
+
+    for w in windows {
+        let key = (r.worker_id.clone(), w.id.clone());
+        let attrs = attr_cache.entry(key.clone()).or_insert_with(|| {
+            let worker_runs = runs_by_worker
+                .get(&key.0)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let readings = series.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            attribute(worker_runs, readings, now, AttributeOptions::default())
+        });
+        let Some(a) = attrs.get(&r.id) else {
+            continue;
+        };
+        if a.reason == AttributionReason::WindowReset {
+            saw_reset = true;
+            continue;
+        }
+        let Some(amount) = a.amount else {
+            continue;
+        };
+        usage.push((w, amount));
+        estimated = estimated || a.estimated;
+        unmeasured_ms = unmeasured_ms.max(a.unmeasured_ms);
+        for id in &a.parallel_run_ids {
+            parallel.insert(id.clone());
+        }
+    }
+
+    if usage.is_empty() {
+        return if saw_reset {
+            na(
+                PriceReason::WindowReset,
+                "The account’s weekly window rolled over while this run was in flight, so the difference either side of it is not a cost.".to_string(),
+                Some(&plan),
+            )
+        } else {
+            na(
+                PriceReason::NoReading,
+                "This run has no complete pair of window readings — one before it and one after it — so there is no difference to price.".to_string(),
+                Some(&plan),
+            )
+        };
+    }
+
+    let PriceVerdict::Priced {
+        value: usd,
+        basis: raw_basis,
+    } = cm.price_of_window_usage(&plan.id, &usage, override_plan.as_ref())
+    else {
+        return na(
+            PriceReason::UnpricedPlan,
+            format!("{} has no subscription price to divide.", plan.label),
+            Some(&plan),
+        );
+    };
+
+    let percent: f64 = usage.iter().map(|(_, p)| *p).sum();
+    let window_id = usage
+        .iter()
+        .map(|(w, _)| w.id.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let basis = if unmeasured_ms > 0 {
+        format!(
+            "{raw_basis} At least this much: {} of this run fell outside the window readings, and whatever it spent there is not in this number.",
+            describe_gap(unmeasured_ms)
+        )
+    } else {
+        raw_basis
+    };
+    let reason = if estimated && !parallel.is_empty() {
+        PriceReason::SharedWindow
+    } else {
+        PriceReason::Measured
+    };
+
+    SubscriptionLayer {
+        usd: Some(usd),
+        percent: Some(percent),
+        estimated,
+        unmeasured_ms,
+        reason,
+        basis,
+        plan_id: Some(plan.id),
+        plan_label: Some(plan.label),
+        plan_source: parse_plan_source(r.plan_source.as_deref()).or(Some(plan.source)),
+        window_id: Some(window_id),
+        parallel_run_ids: parallel.into_iter().collect(),
+    }
+}
+
+fn overage_part(
+    r: &PricedRunRow,
+    cm: Option<&CostModel>,
+    meters: &HashMap<String, BTreeMap<String, MeterSeries>>,
+    runs_by_worker: &HashMap<String, Vec<AttributionRun>>,
+    attr_cache: &mut HashMap<(String, String), BTreeMap<String, Attribution>>,
+    now: i64,
+) -> OverageLayer {
+    let Some(by_meter) = meters.get(&r.worker_id).filter(|m| !m.is_empty()) else {
+        return OverageLayer {
+            usd: None,
+            estimated: false,
+            basis: "No spend meter has been read for this account, so nothing is known about money billed on top of the subscription.".to_string(),
+            parallel_run_ids: Vec::new(),
+            meters_count: 0,
+        };
+    };
+    let meters_count = by_meter.len();
+    let Some(cm) = cm else {
+        return OverageLayer {
+            usd: None,
+            estimated: false,
+            basis: "No cost model is loaded for this run, so its meters cannot be converted to dollars.".to_string(),
+            parallel_run_ids: Vec::new(),
+            meters_count,
+        };
+    };
+
+    let mut usd = 0.0f64;
+    let mut estimated = false;
+    let mut parts: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut parallel: BTreeSet<String> = BTreeSet::new();
+
+    for m in by_meter.values() {
+        let key = (r.worker_id.clone(), m.meter.id.clone());
+        let attrs = attr_cache.entry(key.clone()).or_insert_with(|| {
+            let worker_runs = runs_by_worker
+                .get(&key.0)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            attribute(
+                worker_runs,
+                &m.readings,
+                now,
+                AttributeOptions {
+                    direction: m.direction,
+                    reset_threshold: None,
+                },
+            )
+        });
+        let Some(a) = attrs.get(&r.id) else {
+            unknown.push(format!(
+                "{} has no complete pair of readings around this run",
+                m.meter.label
+            ));
+            continue;
+        };
+        let Some(amount) = a.amount else {
+            unknown.push(if a.reason == AttributionReason::WindowReset {
+                format!(
+                    "{} was topped up or rolled over while this run was in flight",
+                    m.meter.label
+                )
+            } else {
+                format!(
+                    "{} has no complete pair of readings around this run",
+                    m.meter.label
+                )
+            });
+            continue;
+        };
+        match cm.price_of_meter_usage(&m.meter, amount) {
+            PriceVerdict::Priced { value, basis } => {
+                usd += value;
+                estimated = estimated || a.estimated;
+                for id in &a.parallel_run_ids {
+                    parallel.insert(id.clone());
+                }
+                parts.push(basis);
+            }
+            PriceVerdict::Unpriced { .. } => {
+                unknown.push(format!(
+                    "{} is metered in credits with no published dollar value",
+                    m.meter.label
+                ));
+            }
+        }
+    }
+
+    if !unknown.is_empty() {
+        return OverageLayer {
+            usd: None,
+            estimated,
+            basis: format!(
+                "Directly-billed money is unknown for this run: {}.",
+                unknown.join("; ")
+            ),
+            parallel_run_ids: parallel.into_iter().collect(),
+            meters_count,
+        };
+    }
+
+    OverageLayer {
+        usd: Some(usd),
+        estimated,
+        basis: parts.join(" + "),
+        parallel_run_ids: parallel.into_iter().collect(),
+        meters_count,
+    }
+}
+
+fn resolve_model_pool(
+    cm: &CostModel,
+    model_id: &str,
+    worker_presets: &[OrchestratorPreset],
+    fallback_presets: &[OrchestratorPreset],
+) -> Option<String> {
+    if let Some(pool) = cm
+        .model_spec(model_id)
+        .and_then(|s| s.pool)
+        .or_else(|| cm.discovered_model_spec(model_id, Vec::new()).and_then(|s| s.pool))
+    {
+        return Some(pool);
+    }
+    if is_orchestrator_preset_id(Some(model_id)) {
+        let preset = worker_presets
+            .iter()
+            .find(|p| p.id == model_id)
+            .or_else(|| fallback_presets.iter().find(|p| p.id == model_id))?;
+        for role_model in [&preset.planner_model, &preset.executor_model] {
+            if let Some(pool) = cm
+                .model_spec(role_model)
+                .and_then(|s| s.pool)
+                .or_else(|| cm.discovered_model_spec(role_model, Vec::new()).and_then(|s| s.pool))
+            {
+                return Some(pool);
+            }
+        }
+    }
+    None
+}
+
+fn parse_run_quota(raw: Option<&str>) -> Option<RunQuotaSnapshot> {
+    let raw = raw?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let sampled_at = v.get("sampledAt").and_then(Value::as_i64)?;
+    let stale = v.get("stale").and_then(Value::as_bool).unwrap_or(false);
+    let arr = v.get("windows").and_then(Value::as_array)?;
+    let mut windows = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.get("id").and_then(Value::as_str)?.to_string();
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_string();
+        let percent = item.get("percent").and_then(Value::as_f64)?;
+        let group = item
+            .get("group")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        windows.push(warmstart_cost::RunQuotaWindow {
+            id,
+            label,
+            percent,
+            group,
+        });
+    }
+    Some(RunQuotaSnapshot {
+        sampled_at,
+        stale,
+        windows,
+    })
+}
+
+fn parse_plan_source(raw: Option<&str>) -> Option<PlanSource> {
+    match raw? {
+        "window_shape" => Some(PlanSource::WindowShape),
+        "identity" => Some(PlanSource::Identity),
+        "neighbour" => Some(PlanSource::Neighbour),
+        "default" => Some(PlanSource::Default),
+        "stored" => Some(PlanSource::Stored),
+        "override" => Some(PlanSource::Override),
+        _ => None,
+    }
+}
+
+fn subscription_of(identity_json: Option<&str>) -> Option<String> {
+    let raw = identity_json?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    v.get("subscriptionType")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn describe_gap(ms: i64) -> String {
+    let seconds = ((ms as f64) / 1000.0).round().max(1.0) as i64;
+    if seconds < 90 {
+        format!("{seconds}s")
+    } else {
+        let minutes = ((seconds as f64) / 60.0).round() as i64;
+        if minutes < 90 {
+            format!("{minutes}m")
+        } else {
+            format!("{:.1}h", minutes as f64 / 60.0)
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- run metadata stamping
+
+/// Record which subscription plan a run is billed against.
+/// Never overwrites `window_shape` or `override` verdicts (mirrors `stampPlan` in `src/daemon/tasks.ts`).
+pub fn stamp_run_plan(state: &RpcState, run_id: &str, window_ids: &[&str]) {
+    let row: Option<(String, Option<String>, Option<String>)> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select worker_id, cost_model_id, plan_source from runs where id = ?",
+            )?;
+            let mut rows = stmt.query((run_id,))?;
+            match rows.next()? {
+                Some(r) => Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?))),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten();
+    let Some((worker_id, Some(cm_id), plan_source)) = row else {
+        return;
+    };
+    if matches!(plan_source.as_deref(), Some("window_shape") | Some("override")) {
+        return;
+    }
+    let catalog = effective_cost_models(state);
+    let Some(cm) = catalog.get(&cm_id) else {
+        return;
+    };
+    let identity_json: Option<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare("select identity_json from workers where id = ?")?;
+            let mut rows = stmt.query((&worker_id,))?;
+            match rows.next()? {
+                Some(r) => Ok(r.get::<_, Option<String>>(0)?),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten();
+    let raw = subscription_of(identity_json.as_deref());
+    let Some(plan) = cm.resolve_plan(raw.as_deref(), window_ids) else {
+        return;
+    };
+    let source_str = match plan.source {
+        PlanSource::WindowShape => "window_shape",
+        PlanSource::Identity => "identity",
+        PlanSource::Neighbour => "neighbour",
+        PlanSource::Default => "default",
+        PlanSource::Stored => "stored",
+        PlanSource::Override => "override",
+    };
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update runs set plan_id = ?, plan_raw = ?, plan_source = ? where id = ?",
+            (&plan.id, raw.as_deref(), source_str, run_id),
+        )?;
+        Ok(())
+    });
+}
+
+/// Attach a `before` or `after` `RunQuota` snapshot to a run and upgrade its resolved plan.
+pub fn set_run_quota(state: &RpcState, run_id: &str, which: &str, quota: Option<&Value>) {
+    let column = if which == "before" {
+        "quota_before_json"
+    } else {
+        "quota_after_json"
+    };
+    let serialized = quota.and_then(|q| serde_json::to_string(q).ok());
+    let sql = format!("update runs set {column} = ? where id = ?");
+    let _ = state.db.write(|tx| {
+        tx.execute(&sql, (serialized.as_deref(), run_id))?;
+        Ok(())
+    });
+    if let Some(q) = quota {
+        let ids: Vec<&str> = q
+            .get("windows")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|w| w.get("id").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            stamp_run_plan(state, run_id, &ids);
+        }
+    }
+}
+
+/// Read the latest quota snapshot for `worker_id` formatted as a `RunQuota` JSON object.
+pub fn snapshot_to_run_quota_json(state: &RpcState, worker_id: &str, now: i64) -> Option<Value> {
+    let snap = state.db.latest_quota_snapshot(worker_id).ok()??;
+    if snap.windows.is_empty() {
+        return None;
+    }
+    let dated = stamp_quota_freshness(snap, false, now);
+    let windows: Vec<Value> = dated
+        .snapshot
+        .windows
+        .iter()
+        .map(quota_window_to_run_window)
+        .collect();
+    Some(json!({
+        "windows": windows,
+        "sampledAt": dated.snapshot.sampled_at,
+        "stale": dated.stale,
+    }))
+}
+
+fn quota_window_to_run_window(w: &QuotaWindow) -> Value {
+    let mut obj = serde_json::Map::with_capacity(4);
+    obj.insert("id".to_string(), json!(w.id));
+    obj.insert("label".to_string(), json!(w.label));
+    obj.insert("percent".to_string(), json!(w.percent));
+    if let Some(ref g) = w.group {
+        obj.insert("group".to_string(), json!(g));
+    }
+    Value::Object(obj)
+}
+
+/// Helper for computing per-run `cost_factors` used by `cost.report`.
+pub fn compute_cost_factors(state: &RpcState) -> Value {
+    let run_prices = all_run_prices(state);
+    let catalog = effective_cost_models(state);
+
+    struct Sample {
+        adapter_id: Option<String>,
+        model: Option<String>,
+        warm: Option<bool>,
+        priced: f64,
+        usd: Option<f64>,
+        assumed: bool,
+    }
+
+    struct RawFactorRow {
+        id: String,
+        adapter_id: Option<String>,
+        model: Option<String>,
+        cost_model_id: Option<String>,
+        started_warm: Option<i64>,
+        inp: i64,
+        out: i64,
+        cr: i64,
+        cw: i64,
+    }
+
+    let raw_rows: Vec<RawFactorRow> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, adapter_id, model, cost_model_id, started_warm,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+                   from runs
+                  where kind = 'work'
+                    and outcome = 'completed'
+                    and (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) > 0
+                  order by started_at desc
+                  limit 200",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(RawFactorRow {
+                    id: r.get(0)?,
+                    adapter_id: r.get(1)?,
+                    model: r.get(2)?,
+                    cost_model_id: r.get(3)?,
+                    started_warm: r.get(4)?,
+                    inp: r.get(5)?,
+                    out: r.get(6)?,
+                    cr: r.get(7)?,
+                    cw: r.get(8)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    let mut samples = Vec::with_capacity(raw_rows.len());
+    for RawFactorRow {
+        id,
+        adapter_id,
+        model,
+        cost_model_id,
+        started_warm,
+        inp,
+        out,
+        cr,
+        cw,
+    } in raw_rows
+    {
+        let usage = warmstart_cost::RunUsage {
+            input_tokens: inp.max(0) as u64,
+            output_tokens: out.max(0) as u64,
+            cache_read_tokens: cr.max(0) as u64,
+            cache_write_tokens: cw.max(0) as u64,
+        };
+        let (priced, assumed) = if let Some(cm) = cost_model_id.as_deref().and_then(|c| catalog.get(c)) {
+            let t = cm.price_run_tokens(usage);
+            (t.tokens as f64, t.assumed)
+        } else {
+            let fallback = usage.input_tokens as f64
+                + warmstart_cost::OUTPUT_MULTIPLE * usage.output_tokens as f64
+                + warmstart_cost::ASSUMED_CACHE_READ * usage.cache_read_tokens as f64
+                + warmstart_cost::ASSUMED_CACHE_WRITE * usage.cache_write_tokens as f64;
+            (fallback.round(), true)
+        };
+        let usd = run_prices.get(&id).and_then(|p| p.usd);
+        samples.push(Sample {
+            adapter_id,
+            model,
+            warm: started_warm.map(|v| v != 0),
+            priced,
+            usd,
+            assumed,
+        });
+    }
+
+    let shrink = |ratio: f64, n: usize| -> f64 {
+        let k = 4.0f64;
+        ((n as f64 * ratio + k) / (n as f64 + k)).clamp(0.1, 10.0)
+    };
+    let median_f64 = |vals: &[f64]| -> Option<f64> {
+        if vals.is_empty() {
+            return None;
+        }
+        let mut s = vals.to_vec();
+        s.sort_by(f64::total_cmp);
+        let mid = s.len() / 2;
+        if s.len() % 2 == 1 {
+            Some(s[mid])
+        } else {
+            Some((s[mid - 1] + s[mid]) / 2.0)
+        }
+    };
+
+    let all_priced: Vec<f64> = samples.iter().map(|s| s.priced).collect();
+    let global_priced = median_f64(&all_priced).unwrap_or(0.0);
+    let all_usd: Vec<f64> = samples.iter().filter_map(|s| s.usd).collect();
+    let global_usd = median_f64(&all_usd).unwrap_or(0.0);
+
+    let mut groups: HashMap<(String, Option<String>), Vec<&Sample>> = HashMap::new();
+    for s in &samples {
+        let Some(ref aid) = s.adapter_id else {
+            continue;
+        };
+        if s.model.is_some() {
+            groups
+                .entry((aid.clone(), s.model.clone()))
+                .or_default()
+                .push(s);
+        }
+        groups.entry((aid.clone(), None)).or_default().push(s);
+    }
+
+    const USD_MIN_SAMPLES: usize = 3;
+    let mut keys: Vec<(usize, Value)> = Vec::with_capacity(groups.len());
+    let mut factor_lookup: HashMap<(String, Option<String>), f64> = HashMap::new();
+
+    for ((aid, model), list) in &groups {
+        let pvals: Vec<f64> = list.iter().map(|s| s.priced).collect();
+        let median_priced = median_f64(&pvals).unwrap_or(0.0).round();
+        let uvals: Vec<f64> = list.iter().filter_map(|s| s.usd).collect();
+        let median_usd = median_f64(&uvals);
+        let from_usd =
+            uvals.len() >= USD_MIN_SAMPLES && global_usd > 0.0 && median_usd.unwrap_or(0.0) > 0.0;
+        let ratio = if from_usd {
+            median_usd.unwrap_or(0.0) / global_usd
+        } else if global_priced > 0.0 {
+            median_priced / global_priced
+        } else {
+            1.0
+        };
+        let factor = shrink(ratio, if from_usd { uvals.len() } else { list.len() });
+        factor_lookup.insert((aid.clone(), model.clone()), factor);
+        let assumed = list.iter().any(|s| s.assumed);
+        keys.push((
+            list.len(),
+            json!({
+                "adapterId": aid,
+                "model": model,
+                "samples": list.len(),
+                "medianPriced": median_priced,
+                "medianUsd": median_usd,
+                "usdSamples": uvals.len(),
+                "learnedFrom": if from_usd { "usd" } else { "priced_tokens" },
+                "ratio": ratio,
+                "factor": factor,
+                "assumed": assumed,
+            }),
+        ));
+    }
+    keys.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let keys_json: Vec<Value> = keys.into_iter().map(|(_, v)| v).collect();
+
+    let factor_of = |aid: &str, model: Option<&str>| -> f64 {
+        factor_lookup
+            .get(&(aid.to_string(), model.map(ToOwned::to_owned)))
+            .or_else(|| factor_lookup.get(&(aid.to_string(), None)))
+            .copied()
+            .unwrap_or(1.0)
+    };
+
+    let mut neutral_vals = Vec::new();
+    let mut warm_vals = Vec::new();
+    let mut cold_vals = Vec::new();
+    for s in &samples {
+        let Some(ref aid) = s.adapter_id else {
+            continue;
+        };
+        let f = factor_of(aid, s.model.as_deref());
+        let v = s.priced / f;
+        neutral_vals.push(v);
+        match s.warm {
+            Some(true) => warm_vals.push(v),
+            Some(false) => cold_vals.push(v),
+            None => {}
+        }
+    }
+    let mid_neutral = median_f64(&neutral_vals).unwrap_or(0.0);
+    let warm_factor = if mid_neutral > 0.0 && !warm_vals.is_empty() {
+        shrink(median_f64(&warm_vals).unwrap_or(0.0) / mid_neutral, warm_vals.len())
+    } else {
+        1.0
+    };
+    let cold_factor = if mid_neutral > 0.0 && !cold_vals.is_empty() {
+        shrink(median_f64(&cold_vals).unwrap_or(0.0) / mid_neutral, cold_vals.len())
+    } else {
+        1.0
+    };
+
+    let mut usd_neutral = Vec::new();
+    let mut raw_totals = Vec::new();
+    for s in &samples {
+        let divisor = match s.adapter_id.as_deref() {
+            Some(aid) => {
+                let wf = match s.warm {
+                    Some(true) => warm_factor,
+                    Some(false) => cold_factor,
+                    None => 1.0,
+                };
+                factor_of(aid, s.model.as_deref()) * wf
+            }
+            None => 1.0,
+        };
+        raw_totals.push(s.priced / divisor);
+        if let Some(u) = s.usd {
+            usd_neutral.push(u / divisor);
+        }
+    }
+
+    let neutral_priced = mid_neutral.round();
+    let neutral_raw = median_f64(&raw_totals).unwrap_or(0.0).round();
+    let neutral_usd = median_f64(&usd_neutral);
+    let any_assumed = samples.iter().any(|s| s.assumed);
+
+    json!({
+        "keys": keys_json,
+        "warmFactor": warm_factor,
+        "coldFactor": cold_factor,
+        "warmSamples": warm_vals.len(),
+        "coldSamples": cold_vals.len(),
+        "neutralPriced": neutral_priced,
+        "neutralRaw": neutral_raw,
+        "neutralUsd": neutral_usd,
+        "samples": samples.len(),
+        "usdSamples": all_usd.len(),
+        "assumed": any_assumed,
+    })
+}
+
+/// Latest spend meter reading per active worker for `cost.report`.
+pub fn load_latest_spend_readings(state: &RpcState) -> Vec<Value> {
+    let workers: Vec<(String, String)> = state
+        .db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("select id, label from workers where retired_at is null order by label asc")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get(0)?, r.get(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for (worker_id, label) in workers {
+        let reading: Option<(i64, Option<String>, Vec<Value>)> = state
+            .db
+            .read(|conn| {
+                let latest: Option<i64> = conn
+                    .query_row(
+                        "select max(sampled_at) from spend_samples where worker_id = ?",
+                        (&worker_id,),
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let Some(ts) = latest else {
+                    return Ok(None);
+                };
+                let mut stmt = conn.prepare(
+                    "select meter_id, label, unit, balance, direction, usd_per_unit, error
+                       from spend_samples
+                      where worker_id = ? and sampled_at = ?
+                      order by meter_id asc",
+                )?;
+                let mut rows = stmt.query((&worker_id, ts))?;
+                let mut meters = Vec::new();
+                let mut unavailable = false;
+                let mut last_error: Option<String> = None;
+                while let Some(r) = rows.next()? {
+                    let meter_id: String = r.get(0)?;
+                    let m_label: String = r.get(1)?;
+                    let unit: String = r.get(2)?;
+                    let balance: Option<f64> = r.get(3)?;
+                    let direction: String = r.get(4)?;
+                    let usd_per_unit: Option<f64> = r.get(5)?;
+                    let err: Option<String> = r.get(6)?;
+                    if last_error.is_none() && err.is_some() {
+                        last_error = err;
+                    }
+                    if meter_id.is_empty() {
+                        unavailable = true;
+                        continue;
+                    }
+                    meters.push(json!({
+                        "id": meter_id,
+                        "label": m_label,
+                        "unit": unit,
+                        "balance": balance,
+                        "direction": direction,
+                        "usdPerUnit": usd_per_unit,
+                    }));
+                }
+                if unavailable {
+                    meters.clear();
+                }
+                Ok(Some((ts, last_error, meters)))
+            })
+            .ok()
+            .flatten();
+
+        if let Some((sampled_at, error, meters)) = reading {
+            out.push(json!({
+                "workerId": worker_id,
+                "label": label,
+                "meters": meters,
+                "sampledAt": sampled_at,
+                "error": error,
+            }));
+        }
+    }
+    out
+}

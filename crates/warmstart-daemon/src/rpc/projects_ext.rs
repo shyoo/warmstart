@@ -1987,6 +1987,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
             }),
         ));
         if status == "completed" {
+            let price_usd = crate::pricing::price_for_task(state, tid).and_then(|p| p.usd);
             events.push((
                 *updated_at,
                 json!({
@@ -1997,17 +1998,18 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
                     "kind": "completed",
                     "at": updated_at,
                     "status": status,
+                    "priceUsd": price_usd,
                 }),
             ));
         }
     }
 
-    type RunActivityRow = (String, String, i64, String, i64, Option<i64>, Option<f64>);
+    type RunActivityRow = (String, String, i64, String, i64, Option<i64>);
     let runs: Vec<RunActivityRow> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select r.id, r.task_id, t.seq, t.title, r.started_at, r.ended_at, r.list_usd
+                "select r.id, r.task_id, t.seq, t.title, r.started_at, r.ended_at
                  from runs r
                  join tasks t on t.id = r.task_id
                  where t.project_id = ? and t.deleted_at is null",
@@ -2022,14 +2024,13 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ));
             }
             Ok(out)
         })
         .map_err(err_str)?;
 
-    for (rid, tid, seq, title, started_at, ended_at, list_usd) in runs {
+    for (rid, tid, seq, title, started_at, ended_at) in runs {
         events.push((
             started_at,
             json!({
@@ -2042,6 +2043,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
             }),
         ));
         if let Some(end) = ended_at {
+            let price_usd = crate::pricing::price_for_run(state, &rid).and_then(|p| p.usd);
             events.push((
                 end,
                 json!({
@@ -2052,7 +2054,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
                     "kind": "run_finished",
                     "at": end,
                     "activeMs": (end - started_at).max(0),
-                    "priceUsd": list_usd,
+                    "priceUsd": price_usd,
                 }),
             ));
         }

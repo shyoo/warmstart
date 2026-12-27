@@ -345,6 +345,11 @@ async fn start_daemon_inner(
                                     &bridge_state.data_dir,
                                     &sid,
                                 );
+                                // Non-blocking closing quota capture for the finished work run.
+                                let q_state = bridge_state.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    capture_quota_after_exit(&q_state, &sid);
+                                });
                             }
                             if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
                                 let land_state = bridge_state.clone();
@@ -510,6 +515,89 @@ async fn finish_teardown(
     let pid = std::process::id();
     let _ = clear_endpoint_if_owned(&endpoint_path, pid, &token);
     drop(lock);
+}
+
+fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
+    struct ExitRunRow {
+        id: String,
+        task_id: Option<String>,
+        worker_id: String,
+        started_at: i64,
+        quota_after_json: Option<String>,
+    }
+    let row: Option<ExitRunRow> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, task_id, worker_id, started_at, quota_after_json
+                   from runs
+                  where session_id = ? and kind = 'work'
+                  order by started_at desc
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((session_id,))?;
+            match rows.next()? {
+                Some(r) => Ok(Some(ExitRunRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    worker_id: r.get(2)?,
+                    started_at: r.get(3)?,
+                    quota_after_json: r.get(4)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten();
+    let Some(ExitRunRow {
+        id: run_id,
+        task_id,
+        worker_id,
+        started_at,
+        quota_after_json: None,
+    }) = row
+    else {
+        return;
+    };
+    let Ok(Some(worker)) = state.db.get_worker(&worker_id) else {
+        return;
+    };
+    let Ok(adapter) = state.adapters.get(&worker.adapter_id) else {
+        return;
+    };
+    let caps = &adapter.info().capabilities;
+    if caps.quota_probe.value == warmstart_adapters::capabilities::QuotaProbe::None
+        || caps.spend_probe.value != warmstart_adapters::capabilities::SpendProbe::ConfigCache
+    {
+        return;
+    }
+
+    let now = now_ms();
+    let _ = crate::runtime::quota_poller::probe_worker_live(
+        state,
+        &state.quota_poller,
+        &worker_id,
+        false,
+        now,
+    );
+    if let Some(q) = crate::pricing::snapshot_to_run_quota_json(state, &worker_id, now) {
+        let sampled_at = q
+            .get("sampledAt")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if sampled_at >= started_at {
+            crate::pricing::set_run_quota(state, &run_id, "after", Some(&q));
+            if let Some(tid) = task_id {
+                if let Ok(Some(task)) = state.db.get_task(&tid) {
+                    let payload = crate::rpc::tasks::task_to_json(state, &task);
+                    state.broadcast(&serde_json::json!({
+                        "type": "task.changed",
+                        "task": payload,
+                    }));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

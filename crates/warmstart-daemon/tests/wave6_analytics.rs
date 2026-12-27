@@ -215,12 +215,41 @@ fn seed_completed_task(
                     ended,
                 ),
             )?;
+            let (cost_model_id, plan_id, plan_source, qb_json, qa_json) = if list_usd.is_some() {
+                let cm_id = match adapter_id {
+                    "claude-code" => "anthropic.subscription.2026-08",
+                    "openai-compatible" => "openai.codex.2026-08",
+                    "antigravity-cli" => "google.antigravity.2026-08",
+                    _ => "anthropic.subscription.2026-08",
+                };
+                let win_id = match adapter_id {
+                    "openai-compatible" => "7d",
+                    "antigravity-cli" => "weekly:gemini",
+                    _ => "weekly_all",
+                };
+                let qb = json!({
+                    "windows": [{ "id": win_id, "label": "Weekly", "percent": 10.0 }],
+                    "sampledAt": started,
+                    "stale": false
+                })
+                .to_string();
+                let qa = json!({
+                    "windows": [{ "id": win_id, "label": "Weekly", "percent": 12.5 }],
+                    "sampledAt": ended,
+                    "stale": false
+                })
+                .to_string();
+                (Some(cm_id), Some("pro"), Some("identity"), Some(qb), Some(qa))
+            } else {
+                (None, None, None, None, None)
+            };
             tx.execute(
                 "insert into runs
                     (id, task_id, project_id, session_id, worker_id, adapter_id, model,
                      started_at, ended_at, outcome, kind, list_usd, on_overage,
+                     cost_model_id, plan_id, plan_source, quota_before_json, quota_after_json,
                      input_tokens, output_tokens)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'work', ?, ?, 1000, 500)",
+                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'work', ?, ?, ?, ?, ?, ?, ?, 1000, 500)",
                 (
                     &run_id,
                     &task_id,
@@ -233,6 +262,11 @@ fn seed_completed_task(
                     ended,
                     list_usd,
                     if on_overage { 1i64 } else { 0i64 },
+                    cost_model_id,
+                    plan_id,
+                    plan_source,
+                    qb_json,
+                    qa_json,
                 ),
             )?;
             if record_commit {

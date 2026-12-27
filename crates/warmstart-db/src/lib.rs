@@ -10,7 +10,10 @@ pub use warmstart_protocol::SCHEMA_BASELINE_VERSION;
 
 use std::{
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -45,6 +48,7 @@ pub enum DbError {
 pub struct Db {
     writer: Mutex<Connection>,
     readers: ReadPool,
+    write_epoch: AtomicU64,
 }
 
 impl Db {
@@ -67,6 +71,7 @@ impl Db {
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
+            write_epoch: AtomicU64::new(1),
         })
     }
 
@@ -84,6 +89,12 @@ impl Db {
         result
     }
 
+    /// Monotonic counter incremented after every committed write transaction.
+    /// Derived caches (such as run/task pricing) key on this to stay fresh across all writers.
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
     /// Run an atomic write under the writer mutex. An error rolls back the whole transaction.
     /// Callers should keep the callback short and issue all of its writes through the transaction.
     pub fn write<T>(
@@ -94,6 +105,7 @@ impl Db {
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = action(&tx)?;
         tx.commit()?;
+        self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(result)
     }
 
