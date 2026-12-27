@@ -109,6 +109,32 @@ fn json_str(v: &str) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
 }
 
+/// True when `id` names a custom orchestrator preset (`orchestrator:<slug>`) or built-in
+/// orchestrator slug (`gemini-pro-orchestrator*`). Mirrors `warmstart_core::orchestrator`.
+fn is_orchestrator_model_id(id: Option<&str>) -> bool {
+    let Some(s) = id else {
+        return false;
+    };
+    if s.starts_with("orchestrator:") && s.len() > "orchestrator:".len() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"orchestrator";
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find("orchestrator") {
+        let idx = start + pos;
+        let left_ok = idx == 0 || bytes[idx - 1] == b'-';
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || bytes[end] == b'-';
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 impl Adapter for AntigravityCli {
     fn info(&self) -> &AdapterInfo {
         &self.info
@@ -156,7 +182,9 @@ impl Adapter for AntigravityCli {
                 args.extend([s("--model"), model.clone()]);
             }
             if let Some(effort) = &req.effort {
-                args.extend([s("--effort"), effort.clone()]);
+                if !is_orchestrator_model_id(req.model.as_deref()) {
+                    args.extend([s("--effort"), effort.clone()]);
+                }
             }
         }
         let mode = req

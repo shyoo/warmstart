@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { isOrchestratorModelId } from '@shared/orchestrator.js'
 import {
   PRIORITY_ORDER,
   ROOT_MANDATE,
@@ -289,7 +290,7 @@ function toTask(r: TaskRow, timing: ActiveTiming = ZERO_TIMING): Task {
     activeSince: timing.activeSince,
     ranOn: r.last_run_worker_id ?? null,
     ranModel: r.last_run_model ?? null,
-    ranEffort: r.last_run_effort ?? null,
+    ranEffort: isOrchestratorModelId(r.last_run_model) ? null : (r.last_run_effort ?? null),
     deletedAt: r.deleted_at,
     createdAt: r.created_at,
     updatedAt: r.updated_at

@@ -904,7 +904,7 @@ pub fn dispatch_planned_task(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| worker.default_model.clone());
-    let effective_effort = if info.capabilities.selectable_effort.value {
+    let mut effective_effort = if info.capabilities.selectable_effort.value {
         effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -913,6 +913,22 @@ pub fn dispatch_planned_task(
     } else {
         None
     };
+    if warmstart_core::orchestrator::is_orchestrator_model_id(effective_model.as_deref()) {
+        effective_effort = None;
+    } else if effective_effort.is_some() {
+        if let Some(ref m) = effective_model {
+            if let Ok(spec) = crate::rpc::tasks::resolve_adapter_model_spec(
+                state,
+                &worker.adapter_id,
+                Some(&worker),
+                m,
+            ) {
+                if spec.effort_levels.is_empty() {
+                    effective_effort = None;
+                }
+            }
+        }
+    }
 
     let attachments_rows = load_task_attachments(state, &task.id);
     let grant_dirs = load_granted_dirs(state, &task.id, &attachments_rows);

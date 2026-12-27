@@ -1,5 +1,10 @@
 import { isLocalModelId, localModelLabel } from '@shared/localmodel'
-import { isOrchestratorPresetId, orchestratorPresetLabel, type OrchestratorPreset } from '@shared/orchestrator'
+import {
+  isOrchestratorModelId,
+  isOrchestratorPresetId,
+  orchestratorPresetLabel,
+  type OrchestratorPreset
+} from '@shared/orchestrator'
 
 /**
  * Live `preset.id -> preset.label` map synced from `useFleet` (`daemon.ts`) so renaming a custom
@@ -119,7 +124,7 @@ export function modelLabel(model: string | null | undefined, effort?: string | n
     words.push(word(token))
   })
 
-  const suffix = trailingEffort ?? effortLabel(effort)
+  const suffix = trailingEffort ?? (isOrchestratorModelId(model) ? null : effortLabel(effort))
   return [words.join(' '), suffix].filter(Boolean).join(' ') || null
 }
 

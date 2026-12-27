@@ -135,6 +135,22 @@ describe('custom orchestrator presets (t1451)', () => {
     expect(plan.args).not.toContain('--effort')
   })
 
+  it('antigravity-cli plan() omits --effort for built-in and custom orchestrator model ids without preset (t1684)', () => {
+    const ad = adapter('antigravity-cli')
+    for (const model of ['gemini-pro-orchestrator', 'orchestrator:neon-high-orchestrator']) {
+      const plan = ad.plan({
+        sessionId: `sess-${model}`,
+        isolationRoot: dir,
+        cwd: dir,
+        transport: 'stream',
+        model,
+        effort: 'medium'
+      })
+      expect(plan.args).toContain(model)
+      expect(plan.args).not.toContain('--effort')
+    }
+  })
+
   it('antigravity-cli plan() omits effort suffix when a role has null effort', () => {
     const plan = adapter('antigravity-cli').plan({
       sessionId: 'sess-2',

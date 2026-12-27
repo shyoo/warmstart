@@ -152,4 +152,10 @@ describe('compactModelLabel', () => {
     }
     expect(modelLabel('orchestrator:carbon-high-orchestrator')).toBe('Orchestrator: Carbon High Orchestrator')
   })
+
+  it('never appends an effort suffix to orchestrator model ids (t1684)', () => {
+    expect(modelLabel('gemini-pro-orchestrator', 'medium')).toBe('Gemini Pro Orchestrator')
+    expect(modelLabel('gemini-pro-orchestrator-neon', 'medium')).toBe('Gemini Pro Orchestrator Neon')
+    expect(modelLabel('orchestrator:neon-high-orchestrator', 'medium')).toBe('Orchestrator: Neon High Orchestrator')
+  })
 })

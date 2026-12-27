@@ -436,14 +436,25 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                             .into_iter()
                             .filter_map(|mid| {
                                 let spec = cm.model_spec(mid)?;
+                                let has_efforts = !spec.effort_levels.is_empty()
+                                    && !warmstart_core::orchestrator::is_orchestrator_model_id(
+                                        Some(mid),
+                                    );
                                 Some(CandidateModelSlot {
                                     model: Some(mid.to_string()),
-                                    effort: w.default_effort.clone(),
+                                    effort: if has_efforts {
+                                        w.default_effort.clone()
+                                    } else {
+                                        None
+                                    },
                                     pool: spec.pool.clone(),
                                     offered: is_offered_to_worker(mid),
                                     priceable: true,
-                                    supported_efforts: Some(spec.effort_levels)
-                                        .filter(|v| !v.is_empty()),
+                                    supported_efforts: Some(if has_efforts {
+                                        spec.effort_levels
+                                    } else {
+                                        Vec::new()
+                                    }),
                                     estimated_usd: None,
                                     estimated_priced_tokens: None,
                                     blended_fitness: None,
@@ -485,14 +496,25 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                                     })
                                     .unwrap_or_default();
                                 if let Some(spec) = cm.discovered_model_spec(mid, efforts) {
+                                    let has_efforts = !spec.effort_levels.is_empty()
+                                        && !warmstart_core::orchestrator::is_orchestrator_model_id(
+                                            Some(&spec.id),
+                                        );
                                     slots.push(CandidateModelSlot {
                                         model: Some(spec.id),
-                                        effort: w.default_effort.clone(),
+                                        effort: if has_efforts {
+                                            w.default_effort.clone()
+                                        } else {
+                                            None
+                                        },
                                         pool: spec.pool,
                                         offered: is_offered_to_worker(mid),
                                         priceable: true,
-                                        supported_efforts: Some(spec.effort_levels)
-                                            .filter(|v| !v.is_empty()),
+                                        supported_efforts: Some(if has_efforts {
+                                            spec.effort_levels
+                                        } else {
+                                            Vec::new()
+                                        }),
                                         estimated_usd: None,
                                         estimated_priced_tokens: None,
                                         blended_fitness: None,
@@ -532,7 +554,7 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                                             pool,
                                             offered,
                                             priceable: true,
-                                            supported_efforts: None,
+                                            supported_efforts: Some(Vec::new()),
                                             estimated_usd: None,
                                             estimated_priced_tokens: None,
                                             blended_fitness: None,
@@ -734,13 +756,14 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
 }
 
 fn default_model_slot(model: Option<String>, effort: Option<String>) -> CandidateModelSlot {
+    let is_orch = warmstart_core::orchestrator::is_orchestrator_model_id(model.as_deref());
     CandidateModelSlot {
         model,
-        effort,
+        effort: if is_orch { None } else { effort },
         pool: None,
         offered: true,
         priceable: true,
-        supported_efforts: None,
+        supported_efforts: if is_orch { Some(Vec::new()) } else { None },
         estimated_usd: None,
         estimated_priced_tokens: None,
         blended_fitness: None,

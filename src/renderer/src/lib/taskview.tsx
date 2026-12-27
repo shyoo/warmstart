@@ -15,6 +15,7 @@ import {
 import type { ModelOptions, Session } from '@shared/protocol'
 import type { QualityReview } from '@shared/review'
 import { autoModelCount, autoRoutes, type ModelRoute } from '@shared/modelroutes'
+import { isOrchestratorModelId } from '@shared/orchestrator'
 import { tagsLabel } from '@shared/modeltags'
 import type { FleetEntry } from './daemon'
 import { duration } from './format'
@@ -641,7 +642,12 @@ export function modelLine(
     return { label: autoModelLabel(task.constraints), id: null, ran: false, undecided: true, routable: 0, unrouted: true }
   }
   const entry = fleet.find((f) => f.worker.id === account) ?? null
-  const options = modelOptions.find((o) => o.adapterId === entry?.worker.adapterId) ?? null
+  const options = entry?.worker
+    ? (modelOptions.find((o) => o.workerId === entry.worker.id) ??
+      modelOptions.find((o) => o.adapterId === entry.worker.adapterId && !o.workerId) ??
+      modelOptions.find((o) => o.adapterId === entry.worker.adapterId) ??
+      null)
+    : null
   const resolved = resolveModelChoice(
     task.constraints,
     entry?.worker,
@@ -669,7 +675,10 @@ export function modelLine(
   // whose adapter failed to price, knows nothing about its levels — and silence there is not zero.
   const spec = options?.models.find((m) => m.id === id) ?? null
   const effort = task.ranModel !== null ? (task.ranEffort ?? resolved.effort) : resolved.effort
-  const label = modelLabel(id, spec && spec.effortLevels.length === 0 ? null : effort)
+  const label = modelLabel(
+    id,
+    isOrchestratorModelId(id) || (spec && spec.effortLevels.length === 0) ? null : effort
+  )
   if (!label) return null
   return { label, id, ran: task.ranModel !== null, undecided: false, routable: 0 }
 }
@@ -723,7 +732,7 @@ export function modelFacts(input: {
 } {
   const { observed, ran, requested } = input
   const model = observed?.model ?? ran ?? null
-  const effort = observed?.effort ?? input.ranEffort ?? null
+  const effort = isOrchestratorModelId(model) ? null : (observed?.effort ?? input.ranEffort ?? null)
   // ⚠️ The CLI's own default is a real answer and reads as one. "—" would look like a broken field.
   const asked = requested.undecided
     ? (requested.label ?? 'chosen at dispatch')
@@ -884,6 +893,7 @@ export function reassignmentModel(model: string, offeredModels: ReadonlyArray<{ 
  */
 export function filedReassignEffort(selectedModel: string, effort: string, offered: readonly string[]): string | null {
   if (!effort) return null
+  if (isOrchestratorModelId(selectedModel)) return null
   if (selectedModel.startsWith('__auto__') && !offered.includes(effort)) return null
   return effort
 }

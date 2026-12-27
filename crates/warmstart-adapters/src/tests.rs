@@ -730,6 +730,19 @@ fn agy_modes_orchestrator_and_compact() {
     assert_eq!(p.args[i + 1], r#"{"orchestrator":{"planner":"gemini-4-argon-high","executor":"gemini-3.8-flash"}}"#);
     assert!(!p.args.contains(&"--effort".to_string()));
 
+    // Built-in orchestrator slug without an orchestrator_preset must also omit --effort.
+    let mut builtin_orch = req(Transport::Stream);
+    builtin_orch.model = Some("gemini-pro-orchestrator".into());
+    builtin_orch.effort = Some("medium".into());
+    let bp = build("antigravity-cli", &builtin_orch);
+    assert!(bp.args.contains(&"gemini-pro-orchestrator".to_string()));
+    assert!(!bp.args.contains(&"--effort".to_string()));
+
+    let mut custom_id = req(Transport::Stream);
+    custom_id.model = Some("orchestrator:neon-high-orchestrator".into());
+    custom_id.effort = Some("medium".into());
+    assert!(!build("antigravity-cli", &custom_id).args.contains(&"--effort".to_string()));
+
     let mut c = req(Transport::Pty);
     c.compact = true;
     assert!(matches!(reg().plan("antigravity-cli", &c, &fake_ctx(false)), Err(AdapterError::Message(_))));

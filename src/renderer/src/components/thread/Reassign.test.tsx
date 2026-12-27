@@ -753,4 +753,129 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     })
     expect(autoPayload).toEqual({ id: splitTask.id, workerId: null, modelTags: [] })
   })
+
+  it('never displays · Med for custom/built-in orchestrators or zero-effort models (t1684)', () => {
+    // 1. pillLabels hides stale current.effort on custom orchestrator preset.
+    const customLabels = pillLabels({
+      workerId: 'w-agy',
+      model: 'orchestrator:neon-high-orchestrator',
+      effort: '',
+      changed: false,
+      worker: { label: 'Antigravity', defaultEffort: 'medium' },
+      inheritedLabel: 'Opus 5.5',
+      current: { workerId: 'w-agy', model: 'orchestrator:neon-high-orchestrator', effort: 'medium' },
+      currentWorkerLabel: 'Antigravity',
+      modelName: (id) => (id === 'orchestrator:neon-high-orchestrator' ? 'Neon High Orchestrator' : null)
+    })
+    expect(customLabels.modelLabel).toBe('Neon High Orchestrator')
+    expect(customLabels.currentEffort).toBe(false)
+    expect(customLabels.noEffort).toBe(true)
+
+    // 2. Switching pin from a prior run on Opus (medium) to an orchestrator must not leak · Med.
+    const switchedLabels = pillLabels({
+      workerId: 'w-agy',
+      model: 'orchestrator:neon-high-orchestrator',
+      effort: '',
+      changed: true,
+      worker: { label: 'Antigravity', defaultEffort: 'medium' },
+      inheritedLabel: 'Opus 5.5',
+      current: { workerId: 'w-agy', model: 'claude-opus-5-5', effort: 'medium' },
+      currentWorkerLabel: 'Antigravity',
+      modelName: (id) => (id === 'orchestrator:neon-high-orchestrator' ? 'Neon High Orchestrator' : null)
+    })
+    expect(switchedLabels.currentEffort).toBe(false)
+    expect(switchedLabels.noEffort).toBe(true)
+
+    // 3. Switching pin to a different concrete model without pinning effort must not borrow prior run's effort.
+    const switchedConcrete = pillLabels({
+      workerId: 'w-agy',
+      model: 'claude-sonnet-5-5',
+      effort: '',
+      changed: true,
+      worker: { label: 'Antigravity', defaultEffort: 'medium' },
+      inheritedLabel: 'Opus 5.5',
+      current: { workerId: 'w-agy', model: 'claude-opus-5-5', effort: 'medium' },
+      currentWorkerLabel: 'Antigravity'
+    })
+    expect(switchedConcrete.currentEffort).toBe(false)
+
+    // 4. useReassignChoice + AssignPills render `Neon High Orchestrator` without `· Med`.
+    const agyFleet: FleetEntry[] = [
+      {
+        worker: {
+          ...makeFleet()[0]!.worker,
+          id: 'w-agy',
+          label: 'Antigravity',
+          adapterId: 'antigravity-cli',
+          defaultModel: 'claude-opus-5-5',
+          defaultEffort: 'medium',
+          orchestratorPresets: [
+            {
+              id: 'orchestrator:neon-high-orchestrator',
+              label: 'Neon High Orchestrator',
+              plannerModel: 'gemini-4-neon',
+              plannerEffort: 'high',
+              executorModel: 'gemini-4-hydrogen',
+              executorEffort: 'high'
+            }
+          ]
+        },
+        quota: null,
+        sessions: []
+      }
+    ]
+    const agyOptions: ModelOptions[] = [
+      {
+        adapterId: 'antigravity-cli',
+        workerId: 'w-agy',
+        costModelId: 'google.antigravity.2026-08',
+        selectableEffort: true,
+        customOrchestrator: true,
+        models: [
+          {
+            id: 'orchestrator:neon-high-orchestrator',
+            label: 'Neon High Orchestrator',
+            contextWindow: null,
+            effortLevels: []
+          },
+          {
+            id: 'gemini-pro-orchestrator',
+            label: 'Orchestrator (Carbon)',
+            contextWindow: null,
+            effortLevels: []
+          },
+          {
+            id: 'claude-haiku-4-5',
+            label: 'Haiku 4.5',
+            contextWindow: 200000,
+            effortLevels: []
+          }
+        ]
+      }
+    ]
+
+    for (const [model, expectedLabel] of [
+      ['orchestrator:neon-high-orchestrator', 'Neon High Orchestrator'],
+      ['gemini-pro-orchestrator', 'Orchestrator (Carbon)'],
+      ['claude-haiku-4-5', 'Haiku 4.5']
+    ] as const) {
+      let captured!: ReassignChoice
+      const html = renderToStaticMarkup(
+        <Harness
+          task={makeTask({ workerId: 'w-agy', model })}
+          fleet={agyFleet}
+          options={agyOptions}
+          current={{ workerId: 'w-agy', model, effort: 'medium' }}
+          onChoice={(c) => {
+            captured = c
+          }}
+        />
+      )
+      expect(captured.modelLabel).toBe(expectedLabel)
+      expect(captured.noEffort).toBe(true)
+      expect(captured.currentEffort).toBe(false)
+      expect(html).toContain(expectedLabel)
+      expect(html).not.toContain('· Med')
+    }
+  })
 })

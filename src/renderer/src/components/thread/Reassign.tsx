@@ -13,6 +13,7 @@ import { ModelEffortMenu, type ModelEffortOption } from '../ModelEffortPicker'
  * Account default (when pinned), and concrete models (across enabled workers when on Auto worker).
  */
 import { canWork, type ModelOptions } from '@shared/protocol'
+import { isOrchestratorModelId } from '@shared/orchestrator'
 import { routableTags, tagsRoutable, type ModelRoute } from '@shared/modelroutes'
 import {
   BUILTIN_TAGS,
@@ -104,6 +105,8 @@ export function pillLabels(input: {
   invalidConcreteModel?: boolean
   /** The selected Auto tags have no pair on the selected account. */
   invalidAutoTags?: boolean
+  /** True when the displayed model declares no effort levels (or is an orchestrator model). */
+  modelHasNoEffort?: boolean
   tags?: readonly string[]
   /** Optional model label resolver (e.g. for live renamed custom orchestrator presets). */
   modelName?: (id: string) => string | null
@@ -112,6 +115,7 @@ export function pillLabels(input: {
   modelLabel: string
   effortLabel: string
   currentEffort: boolean
+  noEffort: boolean
   selectedWorkerId: string
 } {
   const { workerId, model, effort, worker, current } = input
@@ -119,10 +123,18 @@ export function pillLabels(input: {
   const onCurrent =
     !input.changed && !!current && (!workerId || workerId === current.workerId)
   const autoModel = !model || model === '__inherit__' || model.startsWith('__auto__')
+  const displayedModel =
+    onCurrent && autoModel && current?.model
+      ? current.model
+      : !autoModel
+        ? model
+        : null
+  const noEffort = Boolean(input.modelHasNoEffort || isOrchestratorModelId(displayedModel))
   const defaultEffort = worker?.defaultEffort
     ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
     : 'Auto effort'
-  const currentEffort = onCurrent && !effort && !!current?.effort
+  const onCurrentModel = onCurrent && (autoModel || !current?.model || model === current.model)
+  const currentEffort = !noEffort && onCurrentModel && !effort && !!current?.effort
   const selectedWorkerId =
     onCurrent && !workerId && current?.workerId ? current.workerId : workerId
   return {
@@ -149,12 +161,15 @@ export function pillLabels(input: {
           : !model || model === '__inherit__'
             ? input.inheritedLabel
             : formatModel(model),
-    effortLabel: effort
-      ? (effortLabel(effort) ?? effort)
-      : currentEffort && current?.effort
-        ? (effortLabel(current.effort) ?? current.effort)
-        : defaultEffort,
+    effortLabel: noEffort
+      ? defaultEffort
+      : effort
+        ? (effortLabel(effort) ?? effort)
+        : currentEffort && current?.effort
+          ? (effortLabel(current.effort) ?? current.effort)
+          : defaultEffort,
     currentEffort,
+    noEffort,
     selectedWorkerId
   }
 }
@@ -254,6 +269,8 @@ export interface ReassignChoice {
   effortLabel: string
   /** The effort pill names the latest run's effort, which is worth showing even with no list to pick from. */
   currentEffort: boolean
+  /** True when the displayed model has no effort levels (or is an orchestrator model). */
+  noEffort: boolean
   /** A previously selected Auto tag requirement cannot run on the newly picked account. */
   invalidModelMessage: string | null
   /** The tags Auto Model must find on one pair. Meaningful only while `model` is Auto. */
@@ -401,6 +418,22 @@ export function useReassignChoice(
   const defaultEffort = worker?.defaultEffort
     ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
     : 'Auto effort'
+  const onCurrent = !changed && !!current && (!workerId || workerId === current.workerId)
+  const autoModel = !model || model === '__inherit__' || model.startsWith('__auto__')
+  const displayedModel =
+    onCurrent && autoModel && current?.model
+      ? current.model
+      : !autoModel
+        ? model
+        : model.startsWith('__auto__')
+          ? null
+          : inheritedModel
+  const displayedSpec = displayedModel
+    ? (offeredModels.find((m) => m.id === displayedModel) ?? null)
+    : null
+  const modelHasNoEffort =
+    isOrchestratorModelId(displayedModel) ||
+    (displayedSpec !== null && displayedSpec.effortLevels.length === 0)
   const labels = pillLabels({
     workerId,
     model,
@@ -414,6 +447,7 @@ export function useReassignChoice(
       : null,
     invalidConcreteModel: isInvalidConcreteModel,
     invalidAutoTags: unavailableTags !== null,
+    modelHasNoEffort,
     tags,
     modelName: resolveName
   })
@@ -503,14 +537,26 @@ export function useReassignChoice(
       // ⚠️ The label is written for a person; the value stays the id the CLI and cost model use.
       ...concreteModelOptions
     ],
-    concreteModelOptions: concreteModelOptions.map((o) => ({ ...o, effortLevels: canSetEffort ? offeredModels.find((m) => m.id === o.value)?.effortLevels : [] })),
+    concreteModelOptions: concreteModelOptions.map((o) => ({
+      ...o,
+      effortLevels:
+        canSetEffort && !isOrchestratorModelId(o.value)
+          ? offeredModels.find((m) => m.id === o.value)?.effortLevels
+          : []
+    })),
     fleetModelOptions,
     modelEfforts: Object.fromEntries(fleet.flatMap(({ worker: w }) => {
       const catalog = options.find((o) => o.workerId === w.id) ?? options.find((o) => o.adapterId === w.adapterId && !o.workerId)
-      return (catalog?.models ?? []).map((m) => [`${w.id}:${m.id}`, catalog?.selectableEffort ? m.effortLevels : []])
+      return (catalog?.models ?? []).map((m) => [
+        `${w.id}:${m.id}`,
+        catalog?.selectableEffort && !isOrchestratorModelId(m.id) ? m.effortLevels : []
+      ])
     })),
     inheritedModelLabel: inheritedLabel,
-    inheritedEfforts: canSetEffort ? offeredModels.find((m) => m.id === inheritedModel)?.effortLevels : [],
+    inheritedEfforts:
+      canSetEffort && !isOrchestratorModelId(inheritedModel)
+        ? offeredModels.find((m) => m.id === inheritedModel)?.effortLevels
+        : [],
     effortOptions: offeredEfforts.length
       ? [
           { value: '', label: defaultEffort },
@@ -722,7 +768,7 @@ export function AssignPills({
         <Pill
           className={cls}
           menuClassName="model-effort-popover"
-          label={`${choice.modelLabel}${choice.effort || choice.currentEffort ? ` · ${choice.effortLabel}` : ''}`}
+          label={`${choice.modelLabel}${!choice.noEffort && (choice.effort || choice.currentEffort) ? ` · ${choice.effortLabel}` : ''}`}
           ariaLabel="Reassign model"
           title={hint}
           muted={!choice.model || choice.model.startsWith('__auto__')}

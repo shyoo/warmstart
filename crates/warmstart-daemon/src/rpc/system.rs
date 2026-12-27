@@ -638,9 +638,17 @@ fn rpc_model_options(state: &RpcState) -> Result<Value, String> {
                         return obj;
                     }
                     if let Some((spec, label, seen_at)) = discovered_specs.get(&mid) {
+                        let effort_levels =
+                            if warmstart_core::orchestrator::is_orchestrator_model_id(Some(
+                                &spec.id,
+                            )) {
+                                Vec::new()
+                            } else {
+                                spec.effort_levels.clone()
+                            };
                         let mut obj = json!({
                             "id": spec.id,
-                            "effortLevels": spec.effort_levels,
+                            "effortLevels": effort_levels,
                             "contextWindow": spec.context_window,
                             "discovered": format!("listed by the CLI, last seen {}", chrono_iso(*seen_at)),
                         });
@@ -653,9 +661,17 @@ fn rpc_model_options(state: &RpcState) -> Result<Value, String> {
                         return obj;
                     }
                     if let Some(spec) = cm.model_spec(&mid) {
+                        let effort_levels =
+                            if warmstart_core::orchestrator::is_orchestrator_model_id(Some(
+                                &spec.id,
+                            )) {
+                                Vec::new()
+                            } else {
+                                spec.effort_levels
+                            };
                         let mut obj = json!({
                             "id": spec.id,
-                            "effortLevels": spec.effort_levels,
+                            "effortLevels": effort_levels,
                             "contextWindow": spec.context_window,
                         });
                         if let Some(p) = spec.pool {

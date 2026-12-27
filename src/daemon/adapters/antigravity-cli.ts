@@ -17,6 +17,7 @@ import { grantedWritableRoots } from './grants.js'
 import { log } from '../log.js'
 import { launchArgs, launchable, spawnEnv, which } from '../which.js'
 import { errorMessage } from '@shared/errors.js'
+import { isOrchestratorModelId } from '@shared/orchestrator.js'
 
 /**
  * Antigravity CLI (`agy`) — the Google adapter.
@@ -1585,7 +1586,7 @@ export const antigravityCli: AgentAdapter = {
       // ⚠️ Only ever set when this adapter declares `selectableEffort` — the scheduler drops it
       // otherwise (adapters/types.ts), so this line is inert until the capability is promoted on
       // measured evidence rather than on the flag existing in `--help`.
-      if (req.effort) args.push('--effort', req.effort)
+      if (req.effort && !isOrchestratorModelId(req.model)) args.push('--effort', req.effort)
     }
 
     const mode = req.permissionMode ?? info.policy.defaultPermissionMode

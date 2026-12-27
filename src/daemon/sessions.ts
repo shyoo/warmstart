@@ -18,6 +18,7 @@ import type {
   Worker
 } from '@shared/protocol.js'
 import { sessionEnded } from '@shared/protocol.js'
+import { isOrchestratorModelId } from '@shared/orchestrator.js'
 import { TERMINAL_STATUSES, type Attachment, type CacheMove } from '@shared/tasks.js'
 import { taskOfSession } from './tasks.js'
 import { grantedDirsFor } from './attachments.js'
@@ -429,7 +430,7 @@ function toSession(r: SessionRow): Session {
     projectId: r.project_id,
     cwd: r.cwd,
     model: r.model,
-    effort: r.effort,
+    effort: isOrchestratorModelId(r.model) ? null : r.effort,
     state: r.state as SessionState,
     pid: r.pid,
     purpose: (r.purpose as SessionPurpose) ?? 'work',
@@ -1149,6 +1150,7 @@ export function spawnSession(opts: SpawnOptions): Session {
     worker.unattendedAuthority
   )
   const effectiveModel = opts.model ?? resuming?.model
+  const effectiveEffort = isOrchestratorModelId(effectiveModel) ? undefined : opts.effort
   const orchestratorPreset =
     ad.info.capabilities.customOrchestrator && effectiveModel
       ? worker.orchestratorPresets?.find((p) => p.id === effectiveModel)
@@ -1159,7 +1161,7 @@ export function spawnSession(opts: SpawnOptions): Session {
     cwd,
     transport,
     model: opts.model,
-    effort: opts.effort,
+    effort: effectiveEffort,
     ...(orchestratorPreset ? { orchestratorPreset } : {}),
     partialMessages,
     permissionMode,
@@ -1358,7 +1360,7 @@ export function spawnSession(opts: SpawnOptions): Session {
       // `noteModelChosen`): a mid-conversation report never rewrites it, because a vendor may
       // serve — or a CLI may report — a model nobody configured (t675), and that recording must
       // not become the next dispatch. Per-turn truth still lands on every `turns` row.
-      opts.effort ?? null,
+      effectiveEffort ?? null,
       opts.projectId ?? null
     )
 
@@ -1380,7 +1382,7 @@ export function spawnSession(opts: SpawnOptions): Session {
     promptedOnce: false,
     promptedAt: null,
     lastActivityAt: null,
-    asked: { model: opts.model ?? null, effort: opts.effort ?? null, permissionMode: permissionMode ?? null }
+    asked: { model: opts.model ?? null, effort: effectiveEffort ?? null, permissionMode: permissionMode ?? null }
   })
 
   log.info(

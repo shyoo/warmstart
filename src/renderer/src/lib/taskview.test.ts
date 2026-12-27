@@ -925,6 +925,35 @@ describe('the model under the account, in the Worker column', () => {
     expect(modelLine(routed(), fleet(), priced)?.label).toBe('Sonnet 5 Med')
   })
 
+  it('shows no effort beside orchestrator models even when worker default or ranEffort is set (t1684)', () => {
+    const agy = worker({ adapterId: 'antigravity-cli', defaultModel: 'claude-opus-5-5', defaultEffort: 'medium' })
+    const agyOptions: ModelOptions[] = [
+      {
+        adapterId: 'antigravity-cli',
+        costModelId: 'google.antigravity.2026-08',
+        selectableEffort: true,
+        models: [
+          { id: 'claude-opus-5-5', contextWindow: null, effortLevels: ['low', 'medium', 'high'] },
+          { id: 'gemini-pro-orchestrator', contextWindow: null, effortLevels: [] }
+        ]
+      }
+    ]
+    expect(
+      modelLine(
+        routed({ ranOn: agy.id, ranModel: 'orchestrator:neon-high-orchestrator', ranEffort: 'medium' }),
+        fleet(agy),
+        agyOptions
+      )?.label
+    ).toBe('Orchestrator: Neon High Orchestrator')
+    expect(
+      modelLine(
+        routed({ ranOn: agy.id, ranModel: 'gemini-pro-orchestrator', ranEffort: 'medium' }),
+        fleet(agy),
+        agyOptions
+      )?.label
+    ).toBe('Gemini Pro Orchestrator')
+  })
+
   it('says nothing where no model has been chosen and none has run', () => {
     // ⚠️ Not a placeholder. "The CLI picks" is the true answer, and the cell shows the account alone.
     expect(modelLine(routed(), fleet(worker({ defaultModel: null })), options)).toBeNull()
@@ -1101,6 +1130,24 @@ describe('the model row in the thread', () => {
       requested: requested()
     })
     expect(headline.text).toBe('Sonnet 5 High')
+  })
+
+  it('drops stale observed/ran effort for orchestrator models (t1684)', () => {
+    expect(
+      modelFacts({
+        observed: { model: 'orchestrator:neon-high-orchestrator', effort: 'medium' },
+        ran: null,
+        requested: requested({ model: 'orchestrator:neon-high-orchestrator', effort: null })
+      }).headline.text
+    ).toBe('Orchestrator: Neon High Orchestrator')
+    expect(
+      modelFacts({
+        observed: null,
+        ran: 'gemini-pro-orchestrator',
+        ranEffort: 'medium',
+        requested: requested({ model: 'gemini-pro-orchestrator', effort: null })
+      }).headline.text
+    ).toBe('Gemini Pro Orchestrator')
   })
 
   it('does not repeat a confirmation when the model agrees', () => {
@@ -1745,6 +1792,11 @@ describe('filedReassignEffort (t811)', () => {
     expect(filedReassignEffort('__inherit__', 'xhigh', [])).toBe('xhigh')
     expect(filedReassignEffort('', 'low', [])).toBe('low')
     expect(filedReassignEffort('__auto__:med', '', [])).toBeNull()
+  })
+
+  it('drops effort for orchestrator models (t1684)', () => {
+    expect(filedReassignEffort('orchestrator:neon-high-orchestrator', 'medium', [])).toBeNull()
+    expect(filedReassignEffort('gemini-pro-orchestrator', 'high', ['low', 'medium', 'high'])).toBeNull()
   })
 })
 

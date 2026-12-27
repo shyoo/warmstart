@@ -30,6 +30,7 @@ import {
 import type { AdapterInfo, ModelOptions, Session } from '@shared/protocol'
 import type { ManualReview, QualityReview } from '@shared/review'
 import { autoModelCount, routableTags } from '@shared/modelroutes'
+import { isOrchestratorModelId } from '@shared/orchestrator'
 import { fleetTags, tagsLabel } from '@shared/modeltags'
 import { rpc, useActivity, useDaemonEvents, useNow, type ActivityLine, type FleetEntry } from '../lib/daemon'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
@@ -515,8 +516,12 @@ function TaskDetail({
         return caps ? Boolean(caps.mcp || caps.agentCli) : null
       })()
     : null
-  const canSetEffort =
-    modelOptions.find((o) => o.adapterId === assigned?.adapterId)?.selectableEffort ?? false
+  const assignedOptions = assigned
+    ? (modelOptions.find((o) => o.workerId === assigned.id) ??
+      modelOptions.find((o) => o.adapterId === assigned.adapterId && !o.workerId) ??
+      modelOptions.find((o) => o.adapterId === assigned.adapterId))
+    : undefined
+  const canSetEffort = assignedOptions?.selectableEffort ?? false
   // ⛔ With the account's own quota reading, because that is what the dispatch resolves against. A
   // worker with more than one model pool picks the emptier one at spawn time (`resolveModelChoice`),
   // so predicting without the reading here does not predict the same model the scheduler will run —
@@ -527,7 +532,7 @@ function TaskDetail({
     canSetEffort,
     fleet.find((e) => e.worker.id === assigned?.id)?.quota
   )
-  const offered = modelOptions.find((o) => o.adapterId === assigned?.adapterId)?.models ?? []
+  const offered = assignedOptions?.models ?? []
   const resolvedSpec = offered.find((m) => m.id === (resolved.model ?? '')) ?? null
   // Effort needs both halves: a CLI that takes the flag, and a chosen model that has levels.
   /**
@@ -556,7 +561,12 @@ function TaskDetail({
     // effort at all, and this row read *Haiku 4.5 Med* for a flag nothing applied.
     // ⚠️ Only where the model list actually describes it — an unlisted model says nothing about
     // its levels, and dropping there would hide one the CLI is really being sent.
-    effort: unrouted || (resolvedSpec && resolvedSpec.effortLevels.length === 0) ? null : resolved.effort,
+    effort:
+      unrouted ||
+      isOrchestratorModelId(resolved.model) ||
+      (resolvedSpec && resolvedSpec.effortLevels.length === 0)
+        ? null
+        : resolved.effort,
     source: unrouted
       ? 'as filed — the scheduler picks the account and the model together at dispatch'
       : routerPicks

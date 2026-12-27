@@ -5,6 +5,7 @@ import { resolveAutoCompact, resolveWorkspaceMode, trunkPolicyConflict, windowHi
 import type { Task, WorkspaceModeChoice } from '@shared/tasks.js'
 import { checkTags, tagsFromLegacyClass, withExclusiveTier } from '@shared/modeltags.js'
 import { modelOffered } from '@shared/modelroutes.js'
+import { isOrchestratorModelId } from '@shared/orchestrator.js'
 import { resolveCompletionMode } from '@shared/policy.js'
 import { adapter } from '../adapters/index.js'
 import { costModel } from '../costmodel.js'
@@ -120,9 +121,13 @@ function reassignForResolveRetry(
     ? (choice.effort !== undefined ? (choice.effort ?? undefined) : (adapterChanged ? undefined : task.constraints.effort))
     : undefined
   if (model && effort) {
-    const spec = targetCm.modelSpec(model)
-    if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+    if (isOrchestratorModelId(model)) {
       effort = undefined
+    } else {
+      const spec = targetCm.modelSpec(model)
+      if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+        effort = undefined
+      }
     }
   }
   const modelPolicy = adapterChanged || !model ? (choice.modelPolicy ?? 'inherit') : (choice.modelPolicy ?? 'inherit')
@@ -407,7 +412,9 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       }
 
       let effort = p.effort !== undefined ? (p.effort ? p.effort : undefined) : task.constraints.effort
-      if (task.constraints.adapterId && model) {
+      if (model && effort && isOrchestratorModelId(model)) {
+        effort = undefined
+      } else if (task.constraints.adapterId && model) {
         try {
           const info = adapter(task.constraints.adapterId).info
           const cm = costModel(info.policy.costModelId)
@@ -486,9 +493,13 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
         ? (p.effort ?? undefined)
         : (model ? (adapterChanged ? undefined : task.constraints.effort) : undefined)
       if (model && effort) {
-        const spec = targetCm.modelSpec(model)
-        if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+        if (isOrchestratorModelId(model)) {
           effort = undefined
+        } else {
+          const spec = targetCm.modelSpec(model)
+          if (spec && Array.isArray(spec.effort_levels) && !spec.effort_levels.includes(effort)) {
+            effort = undefined
+          }
         }
       }
       const modelPolicy = hasModelChoice

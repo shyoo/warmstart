@@ -416,7 +416,9 @@ pub fn resolve_model_choice(
         ModelSource::Cli
     };
 
-    if !selectable_effort {
+    if !selectable_effort
+        || crate::orchestrator::is_orchestrator_model_id(resolved_model.as_deref())
+    {
         return ResolvedModelChoice {
             model: resolved_model,
             model_source,
@@ -617,5 +619,40 @@ mod tests {
         assert_eq!(session_window_for(&windows, Some("claude")).unwrap().percent, 96.0);
         assert_eq!(session_window_for(&windows, None).unwrap().percent, 96.0);
         assert_eq!(windows_for_pool(&windows, Some("gemini")).len(), 2);
+    }
+
+    #[test]
+    fn resolve_model_choice_drops_effort_for_orchestrator_models() {
+        let worker = ModelChoiceWorker {
+            id: Some("w-agy".into()),
+            default_model: Some("claude-opus-5-5".into()),
+            default_effort: Some("medium".into()),
+            ..Default::default()
+        };
+        for model in [
+            "orchestrator:neon-high-orchestrator",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+        ] {
+            let constraints = ModelChoiceConstraints {
+                model: Some(model.into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            };
+            let resolved = resolve_model_choice(Some(&constraints), Some(&worker), true, None);
+            assert_eq!(resolved.model.as_deref(), Some(model));
+            assert_eq!(resolved.model_source, ModelSource::Task);
+            assert_eq!(resolved.effort, None, "effort must be None for {model}");
+            assert_eq!(resolved.effort_source, ModelSource::Cli);
+
+            // Even with no task-level effort pin, worker.default_effort must not leak onto orchestrators.
+            let no_pin_effort = ModelChoiceConstraints {
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            let r2 = resolve_model_choice(Some(&no_pin_effort), Some(&worker), true, None);
+            assert_eq!(r2.effort, None, "worker default effort must not leak onto {model}");
+            assert_eq!(r2.effort_source, ModelSource::Cli);
+        }
     }
 }

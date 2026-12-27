@@ -99,7 +99,11 @@ pub(crate) fn session_wire_json(
         .and_then(|r| r.pid.map(i64::from))
         .or_else(|| db_row.and_then(|r| r.pid));
     let model = db_row.and_then(|r| r.model.as_deref());
-    let effort = db_row.and_then(|r| r.effort.as_deref());
+    let effort = if warmstart_core::orchestrator::is_orchestrator_model_id(model) {
+        None
+    } else {
+        db_row.and_then(|r| r.effort.as_deref())
+    };
     let context_tokens = db_row.and_then(|r| r.context_tokens);
     let context_window = session_context_window(state, adapter_id, model);
     let cache_expires_at = db_row.and_then(|r| r.cache_expires_at);
@@ -325,7 +329,13 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         started_at: now,
         project_id: opt_str(params, "projectId").map(ToOwned::to_owned),
         model: worker.default_model.clone(),
-        effort: worker.default_effort.clone(),
+        effort: if warmstart_core::orchestrator::is_orchestrator_model_id(
+            worker.default_model.as_deref(),
+        ) {
+            None
+        } else {
+            worker.default_effort.clone()
+        },
     }) {
         if transcript_path.is_some() || purpose != "work" {
             row.transcript_path = transcript_path.clone();

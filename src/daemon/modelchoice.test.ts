@@ -209,3 +209,33 @@ describe('an Auto class with a task effort beside it (t811)', () => {
     expect(resolveModelChoice({ modelTags: ['Med'], effort: 'high' }, claudeFirst, false).effort).toBeNull()
   })
 })
+
+describe('orchestrator models never carry an effort level (t1684)', () => {
+  const agy = {
+    defaultModel: 'claude-opus-5-5',
+    defaultEffort: 'medium'
+  }
+
+  it('drops both worker defaultEffort and pinned effort for custom and built-in orchestrators', () => {
+    for (const model of [
+      'orchestrator:neon-high-orchestrator',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-neon'
+    ]) {
+      const inherited = resolveModelChoice({ model }, agy, true)
+      expect(inherited).toEqual({
+        model,
+        modelSource: 'task',
+        effort: null,
+        effortSource: 'cli'
+      })
+      const explicit = resolveModelChoice({ model, effort: 'high' }, agy, true)
+      expect(explicit).toEqual({
+        model,
+        modelSource: 'task',
+        effort: null,
+        effortSource: 'cli'
+      })
+    }
+  })
+})

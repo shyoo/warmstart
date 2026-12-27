@@ -1,4 +1,5 @@
 import { sessionEnded } from '@shared/protocol.js'
+import { isOrchestratorModelId } from '@shared/orchestrator.js'
 import { helperEndedLastRun } from './agentcli.js'
 import { delegationsFor, reportDelegationIfSettled } from './delegation.js'
 import { checkSubtaskBriefAlarms, onSubtaskSettledForBrief } from './subtaskbrief.js'
@@ -1785,9 +1786,13 @@ export function dispatchModelChoice(
   // ⚠️ Only where the cost model actually declares the model. An id it cannot price says nothing
   // about which levels exist, and dropping there would throw away a level the CLI would have honoured.
   if (picked.effort && picked.model) {
-    const spec = costModel(adapter(worker.adapterId).info.policy.costModelId).modelSpec(picked.model)
-    if (spec && Array.isArray(spec.effort_levels) && spec.effort_levels.length === 0) {
+    if (isOrchestratorModelId(picked.model)) {
       picked.effort = null
+    } else {
+      const spec = costModel(adapter(worker.adapterId).info.policy.costModelId).modelSpec(picked.model)
+      if (spec && Array.isArray(spec.effort_levels) && spec.effort_levels.length === 0) {
+        picked.effort = null
+      }
     }
   }
   return picked

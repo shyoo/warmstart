@@ -1628,6 +1628,10 @@ fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value,
     };
 
     if let Some(ref m) = model {
+        let is_orch = warmstart_core::orchestrator::is_orchestrator_model_id(Some(m));
+        if is_orch {
+            effort = None;
+        }
         let worker_opt = map
             .get("workerId")
             .and_then(Value::as_str)
@@ -1638,9 +1642,12 @@ fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value,
             .or_else(|| map.get("adapterId").and_then(Value::as_str));
         if let Some(adapter_id) = adapter_id {
             let spec = resolve_adapter_model_spec(state, adapter_id, worker_opt.as_ref(), m)?;
-            if let Some(ref eff) = effort {
-                if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == eff) {
-                    effort = None;
+            if !is_orch {
+                if let Some(ref eff) = effort {
+                    if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == eff)
+                    {
+                        effort = None;
+                    }
                 }
             }
         }
@@ -1812,7 +1819,11 @@ fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> Result<Value
     };
 
     if let (Some(ref m), Some(ref eff)) = (&model, &effort) {
-        if let Ok(spec) = resolve_adapter_model_spec(state, &worker.adapter_id, Some(&worker), m) {
+        if warmstart_core::orchestrator::is_orchestrator_model_id(Some(m)) {
+            effort = None;
+        } else if let Ok(spec) =
+            resolve_adapter_model_spec(state, &worker.adapter_id, Some(&worker), m)
+        {
             if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == eff) {
                 effort = None;
             }

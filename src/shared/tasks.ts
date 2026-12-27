@@ -17,6 +17,7 @@
 
 import type { QuotaSnapshot, QuotaWindow, Worker } from './protocol.js'
 import { modelOffered, pairWithTags, routeEffortFor, type ModelRoute } from './modelroutes.js'
+import { isOrchestratorModelId } from './orchestrator.js'
 
 export type { ModelClass } from './modelclass.js'
 
@@ -3889,7 +3890,7 @@ export function resolveModelChoice(
   const resolvedModel = model ?? workerModel
   const modelSource: ModelSource = model ? 'task' : workerModel ? 'worker' : 'cli'
 
-  if (!selectableEffort) {
+  if (!selectableEffort || isOrchestratorModelId(resolvedModel)) {
     return { model: resolvedModel, modelSource, effort: null, effortSource: 'cli' }
   }
 

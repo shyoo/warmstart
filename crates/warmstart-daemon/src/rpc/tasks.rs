@@ -2296,11 +2296,17 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
                 )?;
                 let mut last_rows = last_stmt.query((&t.id,))?;
                 let (ran_on, ran_model, ran_effort) = match last_rows.next()? {
-                    Some(r) => (
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ),
+                    Some(r) => {
+                        let rm = r.get::<_, Option<String>>(1)?;
+                        let re = if warmstart_core::orchestrator::is_orchestrator_model_id(
+                            rm.as_deref(),
+                        ) {
+                            None
+                        } else {
+                            r.get::<_, Option<String>>(2)?
+                        };
+                        (r.get::<_, Option<String>>(0)?, rm, re)
+                    }
                     None => (None, None, None),
                 };
 
