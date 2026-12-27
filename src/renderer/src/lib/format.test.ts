@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Worker } from '@shared/protocol'
 import { QUOTA_STALE_AFTER_MS, quotaFreshness } from '@shared/tasks'
 import { claudeBilling, codexBilling } from '@shared/billing'
-import { billingLine, cacheRemaining, countdown, formatCowCapability, formatDependencyStoreStatus, formatMeasuredAge, formatPoolBytes, formatPoolMemberSize, money, quotaGap, quotaWindowDeltas, spendDeltas, timeRange, when, whenParts } from './format'
+import { activityAge, billingLine, cacheRemaining, countdown, formatCowCapability, formatDependencyStoreStatus, formatMeasuredAge, formatPoolBytes, formatPoolMemberSize, money, quotaGap, quotaWindowDeltas, spendDeltas, timeRange, when, whenParts } from './format'
 
 describe('countdown', () => {
   const NOW = Date.UTC(2026, 8, 2, 12, 0, 0)
@@ -17,6 +17,17 @@ describe('countdown', () => {
 
   it('does not make an unknown reset look like a time', () => {
     expect(countdown(null, NOW)).toBe('--')
+  })
+})
+
+describe('activityAge', () => {
+  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0)
+
+  it('formats sub-second as just now and preserves seconds/minutes/hours', () => {
+    expect(activityAge(NOW - 400, NOW)).toBe('just now')
+    expect(activityAge(NOW - 10_000, NOW)).toBe('10s ago')
+    expect(activityAge(NOW - 125_000, NOW)).toBe('2m 5s ago')
+    expect(activityAge(NOW - 3_780_000, NOW)).toBe('1h 3m ago')
   })
 })
 

@@ -1069,6 +1069,18 @@ pub fn land_completed_task(
         return hold_task(state, task_id, &reason, "empty_commit_guard", now);
     }
 
+    let _ = append_task_message(
+        &state.db,
+        task_id,
+        "system",
+        &format!("Landing `{branch}` onto `{target}`…"),
+        None,
+        Some("landing.started"),
+        None,
+        now,
+    );
+    broadcast_task(state, task_id);
+
     let worktree = match prepare_worktree(&root, &branch, &target, requires_trunk) {
         Ok(wt) => wt,
         Err(reason) => return hold_task(state, task_id, &reason, "landing.failed", now),

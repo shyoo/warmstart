@@ -75,4 +75,34 @@ describe('fleet quota rows', () => {
     expect(html).toContain('24% used · 14% elapsed (−10% hot)')
     expect(html).toContain('50% used · 20% elapsed (−30% very hot)')
   })
+
+  it('renders blinking live working dot when a work session is active', () => {
+    const now = Date.UTC(2026, 11, 26, 12, 0, 0)
+    const entry: FleetEntry = {
+      worker: {
+        id: 'agy', label: 'Antigravity', adapterId: 'antigravity-cli',
+        enabled: true, maxConcurrent: 1
+      } as FleetEntry['worker'],
+      sessions: [
+        {
+          id: 'sess-1',
+          workerId: 'agy',
+          adapterId: 'antigravity-cli',
+          transport: 'stream',
+          purpose: 'work',
+          cwd: 'C:/Dev/warmstart_workspaces/ws1',
+          state: 'live',
+          pid: 1234,
+          startedAt: now - 5_000,
+          closedAt: null
+        } as unknown as FleetEntry['sessions'][number]
+      ],
+      quota: {
+        workerId: 'agy', sampledAt: now, ageMs: 0, stale: false, source: 'cli',
+        windows: [{ id: '5h', label: 'Gemini 5h', percent: 10, resetsAt: now + 3_600_000 }]
+      }
+    }
+    const html = renderToStaticMarkup(<FleetStrip fleet={[entry]} now={now} onProbe={async () => {}} />)
+    expect(html).toContain('wstatus--live wstatus--working')
+  })
 })

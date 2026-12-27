@@ -114,3 +114,49 @@ describe('Thread rendering for queued follow-up prompts (t1464)', () => {
     expect(answer2Idx).toBeGreaterThan(queuedIdx)
   })
 })
+
+describe('Thread live activity disclosure and last activity age (t1683)', () => {
+  it('folds live activity lines into a collapsed expandable badge showing step count and last activity age', () => {
+    const now = 1_700_000_020_000
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[msg({ id: 1, role: 'human', text: 'Investigate bug', ts: now - 30_000, deliveredAt: now - 29_000 })]}
+        runs={[run('r1', now - 29_000, 'Investigate prompt')]}
+        activity={[
+          { text: '[Tool: read_file]', ts: now - 20_000, afterMessageId: 1 },
+          { text: '[run: cargo test]', ts: now - 10_000, afterMessageId: 1 }
+        ]}
+        activityCount={45}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    expect(html).toContain('class="msg-chip-disclosure msg-live-disclosure"')
+    expect(html).not.toContain('msg-live-disclosure" open=')
+    expect(html).toContain('Agent is working in 45 steps…')
+    expect(html).toContain('[Tool: read_file]')
+    expect(html).toContain('[run: cargo test]')
+    expect(html).toContain('Last activity 10s ago')
+  })
+
+  it('shows Started age under empty Thinking bubble when no activity lines have arrived yet', () => {
+    const now = 1_700_000_020_000
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[msg({ id: 1, role: 'human', text: 'Start work', ts: now - 12_000, deliveredAt: now - 10_000 })]}
+        runs={[run('r1', now - 10_000, 'Start prompt')]}
+        activity={[]}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    expect(html).toContain('Thinking…')
+    expect(html).toContain('Started 10s ago')
+  })
+})

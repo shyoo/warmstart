@@ -11,12 +11,16 @@
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
+use warmstart_adapters::capabilities::StreamPrompts;
 use warmstart_cost::{CostModelCatalog, PriceVerdict, RunUsage};
 use warmstart_protocol::TaskStatus;
 use warmstart_runner::RunnerEvent;
-use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
+use warmstart_workflow::lifecycle::{
+    append_task_message, complete_by_signal, set_status, StatusExtra,
+};
 use warmstart_workflow::questions::{
-    get_question, open_questions, open_questions_for_session, park_question,
+    create_question, get_question, open_questions, open_questions_for_session, park_question,
+    NewQuestionInput,
 };
 
 use crate::rpc::tasks::task_to_json;
@@ -108,7 +112,7 @@ pub fn handle_runner_event(
 ) -> TurnOutcome {
     match event {
         RunnerEvent::SessionStream { session_id, event } => {
-            handle_session_stream(state, turns, session_id, event)
+            handle_session_stream(state, tracker, turns, session_id, event, now)
         }
         RunnerEvent::SessionExit {
             session_id,
@@ -121,9 +125,11 @@ pub fn handle_runner_event(
 
 fn handle_session_stream(
     state: &RpcState,
+    tracker: &RuntimeTracker,
     turns: &mut TurnTracker,
     session_id: &str,
     event: &Value,
+    now: i64,
 ) -> TurnOutcome {
     let kind = event
         .get("kind")
@@ -179,9 +185,367 @@ fn handle_session_stream(
         acc.result_seen = true;
         let snapshot = acc.clone();
         persist_stream_result_usage(state, session_id, &snapshot);
+        return settle_conversation_stream_result(
+            state,
+            tracker,
+            session_id,
+            event,
+            &snapshot,
+            now,
+        );
     }
 
     TurnOutcome::Updated
+}
+
+fn settle_conversation_stream_result(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    session_id: &str,
+    event: &Value,
+    acc: &TurnAccumulator,
+    now: i64,
+) -> TurnOutcome {
+    let Some(session_row) = read_session_row(state, session_id) else {
+        return TurnOutcome::Updated;
+    };
+    let Ok(adapter) = state.adapters.get(&session_row.adapter_id) else {
+        return TurnOutcome::Updated;
+    };
+    let info = adapter.info();
+    if info.capabilities.stream_prompts.value != StreamPrompts::Conversation {
+        return TurnOutcome::Updated;
+    }
+
+    let Some(run) = latest_run_for_session(state, session_id) else {
+        return TurnOutcome::Updated;
+    };
+    let Some(task_id) = run.task_id.clone() else {
+        return TurnOutcome::Updated;
+    };
+    let Ok(Some(task)) = state.db.get_task(&task_id) else {
+        return TurnOutcome::Updated;
+    };
+
+    let peephole_reply = state.sessions.peephole.closing_reply(&run.id);
+    let event_reply = extract_reply_text(event);
+    let effective_reply = event_reply
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let t = acc.closing_reply.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .or_else(|| {
+            let t = peephole_reply.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .unwrap_or("")
+        .to_string();
+
+    if run.ended_at.is_some() {
+        if !acc.is_error && !effective_reply.is_empty() && !run_has_agent_message(state, &run.id, &effective_reply) {
+            let _ = append_task_message(
+                &state.db,
+                &task.id,
+                "agent",
+                &effective_reply,
+                Some(&run.id),
+                None,
+                None,
+                now,
+            );
+        }
+        if matches!(task.status.as_str(), "completed" | "cancelled" | "failed") {
+            state.sessions.close_session(session_id);
+        }
+        return TurnOutcome::Updated;
+    }
+
+    if task.status != "running" {
+        return TurnOutcome::Updated;
+    }
+
+    let mcp_less = !info.capabilities.mcp.value;
+    let contract_source = if !effective_reply.is_empty() {
+        effective_reply.as_str()
+    } else {
+        acc.closing_reply.as_str()
+    };
+
+    if mcp_less {
+        if let Some(asked) = parse_needs_decision(contract_source) {
+            if let Some(prose) = prose_above_contract(&asked.prose) {
+                if !run_has_agent_message(state, &run.id, &prose) {
+                    let _ = append_task_message(
+                        &state.db,
+                        &task.id,
+                        "agent",
+                        &prose,
+                        Some(&run.id),
+                        None,
+                        None,
+                        now,
+                    );
+                }
+            }
+            let options_json = if asked.options.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&asked.options).ok()
+            };
+            if let Ok(q) = create_question(
+                &state.db,
+                NewQuestionInput {
+                    id: None,
+                    session_id: session_id.to_string(),
+                    run_id: Some(run.id.clone()),
+                    task_id: Some(task.id.clone()),
+                    project_id: task.project_id.clone(),
+                    origin: "ask_human".to_string(),
+                    kind: asked.kind.to_string(),
+                    question: asked.question.clone(),
+                    header: None,
+                    options_json,
+                    wait_ms: None,
+                    action_json: None,
+                },
+                now,
+            ) {
+                let _ = park_question(&state.db, &q.id, now);
+                if let Ok(Some(parked)) = get_question(&state.db, &q.id) {
+                    state.broadcast(&json!({
+                        "type": "question.opened",
+                        "question": crate::rpc::workflow::question_record_to_json(&parked),
+                    }));
+                }
+            }
+            close_run_row(state, &run.id, "blocked", now);
+            stamp_closing_plan_and_quota(state, &run.id, now);
+            release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+            tracker.release_all_trunks_for_task(&task.id);
+            let short_q: String = asked.question.chars().take(400).collect();
+            let reason = format!("The agent stopped to ask you something: \"{short_q}\"");
+            let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(reason), now);
+            state.sessions.close_session(session_id);
+            return out;
+        }
+
+        if let Some(done) = parse_task_complete(contract_source) {
+            if let Some(prose) = prose_above_contract(&done.prose) {
+                if !run_has_agent_message(state, &run.id, &prose) {
+                    let _ = append_task_message(
+                        &state.db,
+                        &task.id,
+                        "agent",
+                        &prose,
+                        Some(&run.id),
+                        None,
+                        None,
+                        now,
+                    );
+                }
+            }
+            let _ = complete_by_signal(&state.db, &task.id, Some(&run.id), &done.summary, now);
+            crate::rpc::workflow::void_open_questions_for_task(state, &task.id, "task completed", now);
+            stamp_closing_plan_and_quota(state, &run.id, now);
+            release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+            tracker.release_all_trunks_for_task(&task.id);
+            if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                broadcast_task_changed(state, &updated);
+            }
+            state.sessions.close_session(session_id);
+            if task.kind == "work" {
+                return TurnOutcome::NeedsAutoLand { task_id: task.id };
+            }
+            return TurnOutcome::Updated;
+        }
+    }
+
+    if acc.is_error {
+        let why = if !effective_reply.is_empty() {
+            format!("The agent reported a failure: {effective_reply}")
+        } else {
+            "The agent reported a failure and said nothing about it.".to_string()
+        };
+        let _ = append_task_message(
+            &state.db,
+            &task.id,
+            "system",
+            &why,
+            Some(&run.id),
+            None,
+            None,
+            now,
+        );
+        close_run_row(state, &run.id, "failed", now);
+        stamp_closing_plan_and_quota(state, &run.id, now);
+        release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+        tracker.release_all_trunks_for_task(&task.id);
+        let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(why), now);
+        state.sessions.close_session(session_id);
+        return out;
+    }
+
+    if !effective_reply.is_empty() && !run_has_agent_message(state, &run.id, &effective_reply) {
+        let _ = append_task_message(
+            &state.db,
+            &task.id,
+            "agent",
+            &effective_reply,
+            Some(&run.id),
+            None,
+            None,
+            now,
+        );
+    }
+
+    close_run_row(state, &run.id, "ended", now);
+    stamp_closing_plan_and_quota(state, &run.id, now);
+    release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+    tracker.release_all_trunks_for_task(&task.id);
+
+    if count_queued_followups(state, &task.id) > 0 {
+        if let Ok(updated) = set_status(
+            &state.db,
+            &task.id,
+            TaskStatus::Ready,
+            StatusExtra {
+                hold_reason: Some(None),
+                ..Default::default()
+            },
+            now,
+        ) {
+            broadcast_task_changed(state, &updated);
+            state.nudge_scheduler();
+            state.sessions.close_session(session_id);
+            return TurnOutcome::Requeued {
+                task_id: updated.id,
+            };
+        }
+    }
+
+    let hold_reason = if task.kind == "conversation" {
+        None
+    } else {
+        let note = "Turn ended without calling task_complete; handed back for review.".to_string();
+        if effective_reply.is_empty() {
+            let _ = append_task_message(
+                &state.db,
+                &task.id,
+                "system",
+                &note,
+                Some(&run.id),
+                None,
+                None,
+                now,
+            );
+        }
+        Some(note)
+    };
+    let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, hold_reason, now);
+    state.sessions.close_session(session_id);
+    out
+}
+
+fn close_run_row(state: &RpcState, run_id: &str, outcome: &str, now: i64) {
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update runs
+                set ended_at = coalesce(ended_at, ?),
+                    outcome = coalesce(outcome, ?)
+              where id = ?",
+            (now, outcome, run_id),
+        )?;
+        Ok(())
+    });
+}
+
+struct ParsedCompletion {
+    summary: String,
+    prose: String,
+}
+
+struct ParsedDecision {
+    kind: &'static str,
+    question: String,
+    options: Vec<Value>,
+    prose: String,
+}
+
+fn prose_above_contract(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_task_complete(text: &str) -> Option<ParsedCompletion> {
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let idx = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("TASK COMPLETE:"))?;
+    let trimmed = lines[idx].trim_start();
+    let summary = trimmed.strip_prefix("TASK COMPLETE:")?.trim();
+    let summary = if summary.is_empty() {
+        "Completed"
+    } else {
+        summary
+    };
+    let prose = lines[..idx].join("\n").trim().to_string();
+    Some(ParsedCompletion {
+        summary: summary.to_string(),
+        prose,
+    })
+}
+
+fn parse_needs_decision(text: &str) -> Option<ParsedDecision> {
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let idx = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("NEEDS DECISION:"))?;
+    let rest = lines[idx].trim_start().strip_prefix("NEEDS DECISION:")?.trim();
+    let (kind, question) = if let Some(q) = rest.strip_prefix("[multi]") {
+        ("multi", q.trim())
+    } else if rest.to_ascii_lowercase().contains("(multi-select)")
+        || rest.to_ascii_lowercase().contains("(select all that apply)")
+    {
+        ("multi", rest)
+    } else {
+        ("choice", rest)
+    };
+    if question.is_empty() {
+        return None;
+    }
+    let mut options = Vec::new();
+    for line in &lines[idx + 1..] {
+        let t = line.trim();
+        let Some(body) = t.strip_prefix("- ") else {
+            break;
+        };
+        let (label, detail) = if let Some((l, d)) = body.split_once(" \u{2014} ") {
+            (l.trim(), Some(d.trim()))
+        } else {
+            (body.trim(), None)
+        };
+        if !label.is_empty() {
+            options.push(json!({
+                "id": format!("opt-{}", options.len() + 1),
+                "label": label,
+                "detail": detail,
+            }));
+        }
+        if options.len() >= 8 {
+            break;
+        }
+    }
+    let prose = lines[..idx].join("\n").trim().to_string();
+    Some(ParsedDecision {
+        kind,
+        question: question.to_string(),
+        options,
+        prose,
+    })
 }
 
 fn handle_session_exit(
@@ -208,7 +572,7 @@ fn handle_session_exit(
     });
 
     // Release any open resource claims held directly by this session even if no run row exists.
-    release_session_claims(state, session_id, now);
+    release_session_claims(state, session_id, None, None, now);
 
     let Some(run) = latest_run_for_session(state, session_id) else {
         return TurnOutcome::Ignored;
@@ -221,6 +585,7 @@ fn handle_session_exit(
         return TurnOutcome::Ignored;
     };
 
+    release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
     tracker.release_all_trunks_for_task(&task.id);
 
     let task_already_completed = matches!(task.status.as_str(), "completed" | "landing_queued");
@@ -275,38 +640,7 @@ fn handle_session_exit(
         Ok(())
     });
 
-    // Stamp plan and closing quota snapshot when available (never clobbering existing values).
-    if let Ok(Some((worker_id, started_at, plan_id, plan_source, quota_after_json))) =
-        state.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "select worker_id, started_at, plan_id, plan_source, quota_after_json
-                   from runs where id = ?",
-            )?;
-            let mut rows = stmt.query((&run.id,))?;
-            match rows.next()? {
-                Some(r) => Ok(Some((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))),
-                None => Ok(None),
-            }
-        })
-    {
-        if plan_id.is_none() && plan_source.as_deref() != Some("override") {
-            crate::pricing::stamp_run_plan(state, &run.id, &[]);
-        }
-        if quota_after_json.is_none() {
-            if let Some(q) = crate::pricing::snapshot_to_run_quota_json(state, &worker_id, now) {
-                let sampled_at = q.get("sampledAt").and_then(serde_json::Value::as_i64).unwrap_or(0);
-                if sampled_at >= started_at {
-                    crate::pricing::set_run_quota(state, &run.id, "after", Some(&q));
-                }
-            }
-        }
-    }
+    stamp_closing_plan_and_quota(state, &run.id, now);
 
     // Post closing assistant reply once for this run when non-empty.
     let closing = acc.closing_reply.trim();
@@ -315,7 +649,10 @@ fn handle_session_exit(
     }
 
     if task_already_completed {
-        if task.kind == "work" {
+        if task.kind == "work"
+            && task.landed_head_sha.is_none()
+            && !tracker.is_task_landing(&task.id)
+        {
             return TurnOutcome::NeedsAutoLand { task_id: task.id };
         }
         return TurnOutcome::Updated;
@@ -382,7 +719,7 @@ fn handle_session_exit(
             None,
             now,
         );
-        return park_task(state, &task.id, TaskStatus::AwaitingHuman, reason, now);
+        return park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(reason), now);
     }
 
     // If a helper call (`deferQuestion` / `agent.awaitHuman`) already ended this run, do not
@@ -445,14 +782,49 @@ fn handle_session_exit(
         None,
         now,
     );
-    park_task(state, &task.id, target_status, reason, now)
+    park_task(state, &task.id, target_status, Some(reason), now)
+}
+
+fn stamp_closing_plan_and_quota(state: &RpcState, run_id: &str, now: i64) {
+    // Stamp plan and closing quota snapshot when available (never clobbering existing values).
+    if let Ok(Some((worker_id, started_at, plan_id, plan_source, quota_after_json))) =
+        state.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "select worker_id, started_at, plan_id, plan_source, quota_after_json
+                   from runs where id = ?",
+            )?;
+            let mut rows = stmt.query((run_id,))?;
+            match rows.next()? {
+                Some(r) => Ok(Some((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))),
+                None => Ok(None),
+            }
+        })
+    {
+        if plan_id.is_none() && plan_source.as_deref() != Some("override") {
+            crate::pricing::stamp_run_plan(state, run_id, &[]);
+        }
+        if quota_after_json.is_none() {
+            if let Some(q) = crate::pricing::snapshot_to_run_quota_json(state, &worker_id, now) {
+                let sampled_at = q.get("sampledAt").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                if sampled_at >= started_at {
+                    crate::pricing::set_run_quota(state, run_id, "after", Some(&q));
+                }
+            }
+        }
+    }
 }
 
 fn park_task(
     state: &RpcState,
     task_id: &str,
     status: TaskStatus,
-    reason: String,
+    reason: Option<String>,
     now: i64,
 ) -> TurnOutcome {
     match set_status(
@@ -460,7 +832,7 @@ fn park_task(
         task_id,
         status,
         StatusExtra {
-            hold_reason: Some(Some(reason)),
+            hold_reason: Some(reason),
             ..Default::default()
         },
         now,
@@ -624,12 +996,26 @@ fn latest_run_for_session(state: &RpcState, session_id: &str) -> Option<RunRow> 
         .flatten()
 }
 
-fn release_session_claims(state: &RpcState, session_id: &str, now: i64) {
+fn release_session_claims(
+    state: &RpcState,
+    session_id: &str,
+    task_id: Option<&str>,
+    project_id: Option<&str>,
+    now: i64,
+) {
     let _ = state.db.write(|tx| {
         tx.execute(
             "update resource_claims set released_at = ? where holder = ? and released_at is null",
             (now, session_id),
         )?;
+        if let (Some(tid), Some(pid)) = (task_id, project_id) {
+            let trunk_res = format!("trunk:{pid}");
+            tx.execute(
+                "update resource_claims set released_at = ?
+                  where resource_id = ? and holder = ? and released_at is null",
+                (now, &trunk_res, tid),
+            )?;
+        }
         Ok(())
     });
 }

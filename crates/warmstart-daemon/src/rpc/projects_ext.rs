@@ -1635,11 +1635,44 @@ fn rpc_project_write_config(state: &RpcState, params: Option<&Value>) -> Result<
     Ok(json!({ "path": path_str }))
 }
 
+fn latest_task_for_session(state: &RpcState, session_id: &str) -> Option<String> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select task_id from runs
+                  where session_id = ? and task_id is not null
+                  order by (ended_at is null) desc, started_at desc
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((session_id,))?;
+            match rows.next()? {
+                Some(row) => Ok(row.get::<_, Option<String>>(0)?),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+fn is_terminal_task_status(status: &str) -> bool {
+    matches!(status, "completed" | "cancelled" | "failed")
+}
+
+fn flow_short_label(path: &Path, fallback: &str) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let project_id = req_str(params, "projectId")?;
     let project = require_project(state, project_id)?;
     let root = Path::new(&project.root);
+    let root_real = real_canonical_path(root);
     let resource_id = format!("workspace:{}", project.id);
+    let trunk_resource_id = format!("trunk:{}", project.id);
 
     // Read-only lookup of configured pool members and active claims.
     let pool_members: Vec<String> = state
@@ -1677,12 +1710,28 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         })
         .map_err(err_str)?;
 
+    let trunk_claim: Option<(String, i64)> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select holder, acquired_at from resource_claims
+                 where resource_id = ? and released_at is null
+                 order by acquired_at desc limit 1",
+            )?;
+            let mut rows = stmt.query((&trunk_resource_id,))?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))),
+                None => Ok(None),
+            }
+        })
+        .map_err(err_str)?;
+
     let live_sessions: Vec<(String, String, String, String)> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
                 "select id, worker_id, adapter_id, cwd from sessions
-                 where project_id = ? and closed_at is null",
+                 where project_id = ? and closed_at is null and purpose = 'work'",
             )?;
             let mut rows = stmt.query((&project.id,))?;
             let mut out = Vec::new();
@@ -1701,72 +1750,129 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     let ws_root = project_workspace_root(&project);
     let mut rows = Vec::new();
 
-    // Always include trunk row for git projects.
-    if project.vcs == "git" {
+    // Always include trunk row for git and colocated jj projects.
+    if project.vcs == "git" || project.vcs == "jj" {
         let trunk_branch = run_git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let trunk_sess = live_sessions
+            .iter()
+            .find(|(_, _, _, cwd)| same_path(real_canonical_path(cwd), &root_real));
+        let (raw_holding, raw_task_id, claimed_at) = if let Some((ref holder, at)) = trunk_claim {
+            if let Some(tid) = holder.strip_prefix("reland:") {
+                (Some("landing"), Some(tid.to_string()), Some(at))
+            } else if state.db.get_task(holder).ok().flatten().is_some() {
+                (Some("task"), Some(holder.clone()), Some(at))
+            } else {
+                let tid = latest_task_for_session(state, holder)
+                    .or_else(|| trunk_sess.and_then(|(sid, _, _, _)| latest_task_for_session(state, sid)));
+                (Some("session"), tid, Some(at))
+            }
+        } else if let Some((sid, _, _, _)) = trunk_sess {
+            (Some("session"), latest_task_for_session(state, sid), None)
+        } else {
+            (None, None, None)
+        };
+        let task = raw_task_id
+            .as_deref()
+            .and_then(|tid| state.db.get_task(tid).ok().flatten())
+            .filter(|t| !is_terminal_task_status(&t.status));
+        let (holding, task_id) = match (&task, raw_holding) {
+            (Some(t), Some(h)) => (Some(h), Some(t.id.clone())),
+            (None, Some("landing")) => (None, None),
+            (None, Some("task")) => (None, None),
+            (None, Some("session")) => (None, None),
+            _ => (None, None),
+        };
+        let worker_id = trunk_sess
+            .map(|(_, wid, _, _)| wid.clone())
+            .or_else(|| task.as_ref().and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
+        let worker_obj = worker_id
+            .as_deref()
+            .and_then(|wid| state.db.get_worker(wid).ok().flatten());
+        let adapter_id = trunk_sess
+            .map(|(_, _, aid, _)| aid.clone())
+            .or_else(|| worker_obj.as_ref().map(|w| w.adapter_id.clone()));
+        let worker_label = worker_obj.map(|w| w.label);
+
         rows.push(json!({
             "path": project.root,
             "label": project_landing_target(&project),
             "kind": "trunk",
             "defaultMode": project_default_workspace_mode(&project),
             "inPool": true,
-            "holding": Value::Null,
-            "taskId": Value::Null,
-            "taskSeq": Value::Null,
-            "taskTitle": Value::Null,
-            "taskStatus": Value::Null,
-            "workerId": Value::Null,
-            "workerLabel": Value::Null,
-            "adapterId": Value::Null,
-            "sessionId": Value::Null,
+            "holding": holding,
+            "taskId": task_id,
+            "taskSeq": task.as_ref().map(|t| t.seq),
+            "taskTitle": task.as_ref().map(|t| t.title.clone()),
+            "taskStatus": task.as_ref().map(|t| t.status.clone()),
+            "workerId": worker_id,
+            "workerLabel": worker_label,
+            "adapterId": adapter_id,
+            "sessionId": trunk_sess.map(|(sid, _, _, _)| sid.clone()),
             "branch": trunk_branch,
-            "claimedAt": Value::Null,
+            "claimedAt": claimed_at,
         }));
     }
 
-    let mut seen_members: HashSet<String> = HashSet::new();
-    let mut ordered_members: Vec<(String, bool)> = Vec::new();
-    for m in &pool_members {
-        if seen_members.insert(m.clone()) {
-            ordered_members.push((m.clone(), true));
+    let mut ordered_members: Vec<(String, PathBuf, bool)> = Vec::new();
+    let push_unique = |list: &mut Vec<(String, PathBuf, bool)>, raw: &str, in_pool: bool| {
+        let candidate = ws_root.join(raw);
+        let cand_real = real_canonical_path(&candidate);
+        if !list
+            .iter()
+            .any(|(_, existing, _)| same_path(real_canonical_path(existing), &cand_real))
+        {
+            list.push((raw.to_string(), candidate, in_pool));
         }
+    };
+    for m in &pool_members {
+        push_unique(&mut ordered_members, m, true);
     }
     for (m_opt, _, _) in &claims {
         if let Some(m) = m_opt {
-            if seen_members.insert(m.clone()) {
-                ordered_members.push((m.clone(), false));
-            }
+            push_unique(&mut ordered_members, m, false);
         }
     }
 
-    for (member, in_pool) in ordered_members {
-        let member_path = ws_root.join(&member);
+    for (member, member_path, in_pool) in ordered_members {
         let member_path_str = member_path.to_string_lossy().into_owned();
-        let claim = claims
-            .iter()
-            .find(|(m, _, _)| m.as_deref() == Some(member.as_str()));
         let member_real = real_canonical_path(&member_path);
+        let claim = claims.iter().find(|(m, _, _)| {
+            m.as_deref().is_some_and(|raw| {
+                let cp = ws_root.join(raw);
+                same_path(real_canonical_path(&cp), &member_real)
+            })
+        });
         let sess = live_sessions
             .iter()
             .find(|(_, _, _, cwd)| same_path(real_canonical_path(cwd), &member_real));
 
-        let (holding, task_id, claimed_at) = if let Some((_, holder, at)) = claim {
+        let (raw_holding, raw_task_id, claimed_at) = if let Some((_, holder, at)) = claim {
             if let Some(tid) = holder.strip_prefix("reland:") {
                 (Some("landing"), Some(tid.to_string()), Some(*at))
             } else if sess.is_some_and(|(sid, _, _, _)| sid == holder) {
-                (Some("session"), None, Some(*at))
-            } else {
+                let tid = latest_task_for_session(state, holder);
+                (Some("session"), tid, Some(*at))
+            } else if state.db.get_task(holder).ok().flatten().is_some() {
                 (Some("task"), Some(holder.clone()), Some(*at))
+            } else {
+                let tid = latest_task_for_session(state, holder)
+                    .or_else(|| sess.and_then(|(sid, _, _, _)| latest_task_for_session(state, sid)));
+                (Some("session"), tid, Some(*at))
             }
-        } else if sess.is_some() {
-            (Some("session"), None, None)
+        } else if let Some((sid, _, _, _)) = sess {
+            (Some("session"), latest_task_for_session(state, sid), None)
         } else {
             (None, None, None)
         };
 
-        let task = task_id
+        let task = raw_task_id
             .as_deref()
-            .and_then(|tid| state.db.get_task(tid).ok().flatten());
+            .and_then(|tid| state.db.get_task(tid).ok().flatten())
+            .filter(|t| !is_terminal_task_status(&t.status));
+        let (holding, task_id) = match (&task, raw_holding) {
+            (Some(t), Some(h)) => (Some(h), Some(t.id.clone())),
+            _ => (None, None),
+        };
         let branch = if member_path.exists() {
             run_git_text(&member_path, &["rev-parse", "--abbrev-ref", "HEAD"])
                 .or_else(|| task.as_ref().and_then(|t| t.branch.clone()))
@@ -1774,24 +1880,24 @@ fn rpc_project_flow(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             task.as_ref().and_then(|t| t.branch.clone())
         };
 
-        let worker_id = sess.map(|(_, wid, _, _)| wid.clone());
-        let adapter_id = sess.map(|(_, _, aid, _)| aid.clone());
-        let worker_label = worker_id.as_deref().and_then(|wid| {
-            state
-                .db
-                .get_worker(wid)
-                .ok()
-                .flatten()
-                .map(|w| w.label)
-        });
+        let worker_id = sess
+            .map(|(_, wid, _, _)| wid.clone())
+            .or_else(|| task.as_ref().and_then(|t| t.assignee.clone()).filter(|a| a != "human"));
+        let worker_obj = worker_id
+            .as_deref()
+            .and_then(|wid| state.db.get_worker(wid).ok().flatten());
+        let adapter_id = sess
+            .map(|(_, _, aid, _)| aid.clone())
+            .or_else(|| worker_obj.as_ref().map(|w| w.adapter_id.clone()));
+        let worker_label = worker_obj.map(|w| w.label);
 
         rows.push(json!({
             "path": member_path_str,
-            "label": member,
+            "label": flow_short_label(&member_path, &member),
             "kind": "worktree",
             "inPool": in_pool,
             "holding": holding,
-            "taskId": task.as_ref().map(|t| t.id.clone()).or(task_id),
+            "taskId": task_id,
             "taskSeq": task.as_ref().map(|t| t.seq),
             "taskTitle": task.as_ref().map(|t| t.title.clone()),
             "taskStatus": task.as_ref().map(|t| t.status.clone()),

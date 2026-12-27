@@ -49,7 +49,7 @@ import { effectiveWorkspaceMode } from '../lib/finishlevel'
 import { outcomeHintStale } from '../lib/composeoutcome'
 import { codeSpans } from '../lib/codespans'
 import { bubbleSide, buildThreadItems, promptAnchors } from '../lib/threadbubble'
-import { duration, tokens, when } from '../lib/format'
+import { activityAge, duration, tokens, when } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
 import { modelLabel } from '../lib/modelname'
 import {
@@ -199,7 +199,7 @@ export function TaskThread({
    */
   scratchpad?: React.ReactNode
 }): React.JSX.Element {
-  const { activity, seed } = useActivity()
+  const { activity, activityCounts, seed } = useActivity()
   const now = useNow(1000)
 
   // ⛔ A detail is held only for the task the route names (`lib/threaddetail.ts`). This used to be a
@@ -264,6 +264,7 @@ export function TaskThread({
       key={detail.task.id}
       detail={detail}
       activity={activity[detail.task.id] ?? EMPTY_ACTIVITY}
+      activityCount={activityCounts[detail.task.id]}
       fleet={fleet}
       blocking={detail.blocking}
       now={now}
@@ -288,6 +289,7 @@ export function TaskThread({
 function TaskDetail({
   detail,
   activity,
+  activityCount,
   fleet,
   blocking,
   now,
@@ -299,6 +301,8 @@ function TaskDetail({
   detail: TaskDetailData
   /** The live tail, kept outside the detail so it survives a re-fetch of it. */
   activity: ActivityLine[]
+  /** Monotonic step count for the current turn, which continues incrementing past the 40-line cap. */
+  activityCount?: number
   fleet: FleetEntry[]
   /** How many tasks are waiting on this one — the concrete consequence of finishing it or not. */
   blocking: number
@@ -622,6 +626,7 @@ function TaskDetail({
             messages={messages}
             runs={runs}
             activity={activity}
+            activityCount={activityCount}
             live={live}
             landing={Boolean(task.landing)}
             landingProgress={task.landingProgress}
@@ -1115,7 +1120,16 @@ function TaskDetail({
             {task.projectId && (
               <Fact label="workspace" className="fact--workspace">
                 {detail.runs.some((r) => r.kind === 'work') ? (
-                  <span title="Workspace mode is fixed after the first run.">{workspaceChoice(task, detail.inheritedWorkspaceMode).displayLabel}</span>
+                  workspace ? (
+                    <span
+                      className="mono"
+                      title={`${workspace} (${workspaceChoice(task, detail.inheritedWorkspaceMode).displayLabel} — workspace mode is fixed after the first run.)`}
+                    >
+                      {workspace}
+                    </span>
+                  ) : (
+                    <span title="Workspace mode is fixed after the first run.">{workspaceChoice(task, detail.inheritedWorkspaceMode).displayLabel}</span>
+                  )
                 ) : <TaskSettingPicker
                   choice={workspaceChoice(task, detail.inheritedWorkspaceMode)}
                   ariaLabel="Workspace mode"
@@ -1306,7 +1320,7 @@ function TaskDetail({
                 {tokens(task.budget.spentTokens || null)}
               </span>
             </Fact>
-            {workspace && (
+            {workspace && !(task.projectId && detail.runs.some((r) => r.kind === 'work')) && (
               <Fact label="directory" className="fact--directory">
                 <span className="mono" title={workspace}>
                   {workspace}
@@ -1548,6 +1562,7 @@ export const Thread = memo(function Thread({
   messages,
   runs,
   activity,
+  activityCount,
   live,
   landing,
   landingProgress,
@@ -1558,6 +1573,7 @@ export const Thread = memo(function Thread({
   messages: TaskMessage[]
   runs: Run[]
   activity: ActivityLine[]
+  activityCount?: number
   live: boolean
   landing: boolean
   landingProgress?: LandingProgress
@@ -1685,6 +1701,19 @@ export const Thread = memo(function Thread({
 
         const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
         if (landing && item.lines.length === 0) return null
+        const stepCount = item.isLiveTail ? Math.max(item.lines.length, activityCount ?? 0) : item.lines.length
+        const stepLabel = item.isLiveTail && working
+          ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
+          : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
+        const liveAgeText = now === undefined
+          ? null
+          : lastLine
+            ? `Last activity ${activityAge(lastLine.ts, now)}`
+            : liveRun?.startedAt
+              ? `Started ${activityAge(liveRun.startedAt, now)}`
+              : null
+        const liveAgeTs = lastLine?.ts ?? liveRun?.startedAt ?? null
+        const showUnanchoredPrompt = Boolean(item.isLiveTail && liveRun?.prompt && ![...anchors.values()].includes(liveRun.id))
         return (
           <div key={item.id} className="msg msg--agent msg--left msg--live">
             <div className="msg-body">
@@ -1694,21 +1723,45 @@ export const Thread = memo(function Thread({
                     <span className="msg-live-status dim">
                       <SparkleIcon size={12} className="msg-live-sparkle" />
                       <span>{landing ? 'Landing — rebasing, verifying and merging…' : 'Thinking…'}</span>
+                      {item.isLiveTail && working && <Working />}
                     </span>
                   ) : (
-                    item.lines.map((line, i) => (
-                      <span key={`${line.ts}-${i}`} className="msg-live-line">
-                        {line.text}
-                      </span>
-                    ))
+                    <details className="msg-chip-disclosure msg-live-disclosure">
+                      <summary>
+                        <ChevronDownIcon size={11} className="disclosure-chevron" />
+                        <SparkleIcon size={12} className="activity-disclosure-sparkle" />
+                        <span>{stepLabel}</span>
+                        {item.isLiveTail && working && <Working />}
+                      </summary>
+                      <div className="msg-live-disclosure-body">
+                        {item.lines.map((line, i) => (
+                          <span
+                            key={`${line.ts}-${i}`}
+                            className="msg-live-line"
+                            title={new Date(line.ts).toLocaleString()}
+                          >
+                            {line.text}
+                          </span>
+                        ))}
+                      </div>
+                    </details>
                   )}
-                  {item.isLiveTail && working && <Working />}
                 </span>
               </div>
               {item.isLiveTail ? (
-                liveRun?.prompt && ![...anchors.values()].includes(liveRun.id) && (
+                (liveAgeText || showUnanchoredPrompt) && (
                   <div className="msg-meta">
-                    <PromptChip prompt={liveRun.prompt} />
+                    {liveAgeText && liveAgeTs !== null && (
+                      <span
+                        className="msg-when msg-live-activity-age"
+                        title={new Date(liveAgeTs).toLocaleString()}
+                      >
+                        {liveAgeText}
+                      </span>
+                    )}
+                    {showUnanchoredPrompt && liveRun?.prompt && (
+                      <PromptChip prompt={liveRun.prompt} />
+                    )}
                   </div>
                 )
               ) : (

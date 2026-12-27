@@ -308,6 +308,24 @@ fn rpc_adapter_detect(state: &RpcState) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+fn status_facts_for_adapter(adapter: &dyn warmstart_adapters::Adapter) -> Value {
+    let info = adapter.info();
+    let quota_probe = match info.capabilities.quota_probe.value {
+        warmstart_adapters::capabilities::QuotaProbe::Cli => "cli",
+        warmstart_adapters::capabilities::QuotaProbe::Api => "api",
+        warmstart_adapters::capabilities::QuotaProbe::None => "none",
+    };
+    let login_kind = match info.login {
+        warmstart_adapters::spec::AdapterLogin::Cli { .. } => "cli",
+        warmstart_adapters::spec::AdapterLogin::External { .. } => "external",
+    };
+    json!({
+        "quotaProbe": quota_probe,
+        "loginKind": login_kind,
+        "accountCheck": false,
+    })
+}
+
 fn rpc_fleet_list(state: &RpcState) -> Result<Value, String> {
     let now = now_ms();
     let ids = active_worker_ids(state)?;
@@ -325,18 +343,25 @@ fn rpc_fleet_list(state: &RpcState) -> Result<Value, String> {
                 let dated = stamp_quota_freshness(snap, false, now);
                 super::workers::dated_quota_to_flat_json(&dated)
             });
-        let sessions = state.sessions.sessions_for_worker(&worker.id);
-        let adapter_json = state
-            .adapters
-            .get(&worker.adapter_id)
-            .ok()
-            .map(adapter_to_json);
+        let sessions: Vec<Value> = state
+            .sessions
+            .sessions_for_worker(&worker.id)
+            .into_iter()
+            .filter_map(|rec| {
+                let db_row = state.db.get_session(&rec.session_id).ok().flatten();
+                super::sessions::session_wire_json(state, db_row.as_ref(), Some(&rec))
+            })
+            .collect();
+        let adapter = state.adapters.get(&worker.adapter_id).ok();
+        let adapter_json = adapter.map(adapter_to_json);
+        let status_facts = adapter.map(status_facts_for_adapter);
         out.push(json!({
             "worker": worker_to_json(&worker),
             "quota": quota,
             "liveSessions": sessions.len(),
             "sessions": sessions,
             "adapter": adapter_json,
+            "statusFacts": status_facts,
         }));
     }
     Ok(Value::Array(out))

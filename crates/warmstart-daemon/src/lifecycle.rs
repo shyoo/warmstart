@@ -326,7 +326,29 @@ async fn start_daemon_inner(
                 ev = runner_rx.recv() => {
                     match ev {
                         Ok(event) => {
-                            if let Ok(value) = serde_json::to_value(&event) {
+                            if let warmstart_runner::RunnerEvent::SessionChanged {
+                                session_id,
+                                worker_id,
+                                state,
+                                pid,
+                            } = &event
+                            {
+                                let session = crate::rpc::sessions::session_json_by_id(
+                                    &bridge_state,
+                                    session_id,
+                                );
+                                let mut payload = serde_json::json!({
+                                    "type": "session.changed",
+                                    "sessionId": session_id,
+                                    "workerId": worker_id,
+                                    "state": state,
+                                    "pid": pid,
+                                });
+                                if let Some(sess) = session {
+                                    payload["session"] = sess;
+                                }
+                                bridge_state.broadcast(&payload);
+                            } else if let Ok(value) = serde_json::to_value(&event) {
                                 bridge_state.broadcast(&value);
                             }
                             let exit_session_id = match &event {

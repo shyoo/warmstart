@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use warmstart_adapters::{DecodeOptions, PlanContext, SpawnRequest, Transport};
-use warmstart_db::NewSession;
-use warmstart_runner::{OutputFraming, PtySpawnSpec, RunnerEvent, SessionRecord, StreamSpawnSpec};
+use warmstart_db::{NewSession, Session as DbSession};
+use warmstart_runner::{
+    OutputFraming, PtySpawnSpec, RunnerEvent, SessionRecord, SessionState, StreamSpawnSpec,
+};
 
 use super::{err_str, opt_str, opt_u64, req_str, RpcState};
 use crate::performance::now_ms;
@@ -42,22 +44,111 @@ pub(crate) fn compute_transcript_path(isolation_root: &str, cwd: &Path, session_
         .into_owned()
 }
 
-fn session_to_json(rec: &SessionRecord, transcript_path: Option<&str>) -> Value {
-    json!({
-        "id": rec.session_id,
-        "sessionId": rec.session_id,
-        "workerId": rec.worker_id,
-        "adapterId": rec.adapter_id,
-        "transport": rec.transport,
-        "cwd": rec.cwd.to_string_lossy().into_owned(),
-        "taskId": rec.task_id,
-        "runId": rec.run_id,
-        "state": rec.state,
-        "pid": rec.pid,
+fn session_state_str(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Starting => "starting",
+        SessionState::Live => "live",
+        SessionState::Closing => "closing",
+        SessionState::Closed => "closed",
+        SessionState::Failed => "failed",
+    }
+}
+
+fn session_context_window(state: &RpcState, adapter_id: &str, model: Option<&str>) -> Option<u64> {
+    let model = model.filter(|m| !m.trim().is_empty())?;
+    let ad = state.adapters.get(adapter_id).ok()?;
+    let cm = state.cost_models.get(&ad.info().policy.cost_model_id)?;
+    cm.model_spec(model).and_then(|spec| spec.context_window)
+}
+
+/// Canonical renderer-facing `Session` wire object combining DB metadata with live runtime state.
+pub(crate) fn session_wire_json(
+    state: &RpcState,
+    db_row: Option<&DbSession>,
+    live: Option<&SessionRecord>,
+) -> Option<Value> {
+    let id = live
+        .map(|r| r.session_id.as_str())
+        .or_else(|| db_row.map(|r| r.id.as_str()))?;
+    let worker_id = live
+        .map(|r| r.worker_id.as_str())
+        .or_else(|| db_row.map(|r| r.worker_id.as_str()))?;
+    let adapter_id = live
+        .map(|r| r.adapter_id.as_str())
+        .or_else(|| db_row.map(|r| r.adapter_id.as_str()))?;
+    let transport = live
+        .map(|r| r.transport.as_str())
+        .or_else(|| db_row.map(|r| r.transport.as_str()))
+        .unwrap_or("stream");
+    let purpose = db_row
+        .map(|r| r.purpose.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("work");
+    let cwd = live
+        .map(|r| r.cwd.to_string_lossy().into_owned())
+        .or_else(|| db_row.map(|r| r.cwd.clone()))
+        .unwrap_or_default();
+    let project_id = db_row.and_then(|r| r.project_id.as_deref());
+    let task_id = live.and_then(|r| r.task_id.as_deref());
+    let run_id = live.and_then(|r| r.run_id.as_deref());
+    let state_str = live
+        .map(|r| session_state_str(r.state))
+        .or_else(|| db_row.map(|r| r.state.as_str()))
+        .unwrap_or("closed");
+    let pid = live
+        .and_then(|r| r.pid.map(i64::from))
+        .or_else(|| db_row.and_then(|r| r.pid));
+    let model = db_row.and_then(|r| r.model.as_deref());
+    let effort = db_row.and_then(|r| r.effort.as_deref());
+    let context_tokens = db_row.and_then(|r| r.context_tokens);
+    let context_window = session_context_window(state, adapter_id, model);
+    let cache_expires_at = db_row.and_then(|r| r.cache_expires_at);
+    let last_request_started_at = db_row.and_then(|r| r.last_request_started_at);
+    let tokens_since_compact = db_row.map(|r| r.tokens_since_compact).unwrap_or(0);
+    let transcript_path = db_row.and_then(|r| r.transcript_path.as_deref());
+    let started_at = live
+        .map(|r| r.started_at)
+        .or_else(|| db_row.map(|r| r.started_at))
+        .unwrap_or(0);
+    let closed_at = live
+        .and_then(|r| r.closed_at)
+        .or_else(|| db_row.and_then(|r| r.closed_at));
+    let last_activity_at = live.and_then(|r| r.last_activity_at);
+    let prompted_at = live.and_then(|r| r.prompted_at);
+
+    Some(json!({
+        "id": id,
+        "sessionId": id,
+        "workerId": worker_id,
+        "adapterId": adapter_id,
+        "transport": transport,
+        "purpose": purpose,
+        "cwd": cwd,
+        "projectId": project_id,
+        "taskId": task_id,
+        "runId": run_id,
+        "state": state_str,
+        "pid": pid,
+        "model": model,
+        "effort": effort,
+        "contextTokens": context_tokens,
+        "contextWindow": context_window,
+        "cacheExpiresAt": cache_expires_at,
+        "lastRequestStartedAt": last_request_started_at,
+        "tokensSinceCompact": tokens_since_compact,
         "transcriptPath": transcript_path,
-        "startedAt": rec.started_at,
-        "closedAt": rec.closed_at,
-    })
+        "startedAt": started_at,
+        "closedAt": closed_at,
+        "lastActivityAt": last_activity_at,
+        "promptedAt": prompted_at,
+        "idle": state_str == "idle",
+    }))
+}
+
+pub(crate) fn session_json_by_id(state: &RpcState, session_id: &str) -> Option<Value> {
+    let live = state.sessions.get(session_id);
+    let db_row = state.db.get_session(session_id).ok().flatten();
+    session_wire_json(state, db_row.as_ref(), live.as_ref())
 }
 
 fn rpc_session_list(state: &RpcState) -> Result<Value, String> {
@@ -65,14 +156,9 @@ fn rpc_session_list(state: &RpcState) -> Result<Value, String> {
         .sessions
         .list_live()
         .iter()
-        .map(|rec| {
-            let transcript_path = state
-                .db
-                .get_session(&rec.session_id)
-                .ok()
-                .flatten()
-                .and_then(|row| row.transcript_path);
-            session_to_json(rec, transcript_path.as_deref())
+        .filter_map(|rec| {
+            let db_row = state.db.get_session(&rec.session_id).ok().flatten();
+            session_wire_json(state, db_row.as_ref(), Some(rec))
         })
         .collect();
     Ok(Value::Array(out))
@@ -302,7 +388,9 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         .sessions
         .get(&session_id)
         .ok_or_else(|| format!("session '{session_id}' vanished after spawn"))?;
-    Ok(session_to_json(&rec, transcript_path.as_deref()))
+    let db_row = state.db.get_session(&session_id).ok().flatten();
+    session_wire_json(state, db_row.as_ref(), Some(&rec))
+        .ok_or_else(|| format!("session '{session_id}' vanished after spawn"))
 }
 
 fn rpc_session_backscroll(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

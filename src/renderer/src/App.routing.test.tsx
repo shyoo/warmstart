@@ -379,4 +379,10 @@ describe('Tauri renderer routing and regressions', () => {
     const dummyTask: Pick<Task, 'id' | 'projectId'> = { id: 't1', projectId: 'p1' }
     expect(dummyTask.projectId).toBe('p1')
   })
+
+  it('shows full workspace path in WORKSPACE fact without duplicating directory fact after a work run', () => {
+    const src = readFileSync(resolve('src/renderer/src/components/TaskThread.tsx'), 'utf8')
+    expect(src).toContain('workspace ? (\n                    <span\n                      className="mono"\n                      title={`${workspace} (${workspaceChoice(task, detail.inheritedWorkspaceMode).displayLabel}')
+    expect(src).toContain('{workspace && !(task.projectId && detail.runs.some((r) => r.kind === \'work\')) && (')
+  })
 })

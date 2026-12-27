@@ -306,21 +306,32 @@ function activityLine(event: { text: string; ts: number; afterMessageId?: number
  */
 export function useActivity(): {
   activity: Record<string, ActivityLine[]>
+  activityCounts: Record<string, number>
   seed: (taskId: string, lines: ActivityLine[]) => void
 } {
   const [activity, setActivity] = useState<Record<string, ActivityLine[]>>({})
+  const [activityCounts, setActivityCounts] = useState<Record<string, number>>({})
 
   const seed = useCallback((taskId: string, lines: ActivityLine[]) => {
     if (lines.length === 0) return
     // ⚠️ Only into an empty pane. Seeding over a tail this hook has been building would replay lines
     // already on screen and reorder them against the ones still arriving.
     setActivity((prev) => (prev[taskId]?.length ? prev : { ...prev, [taskId]: lines }))
+    setActivityCounts((prev) => ({
+      ...prev,
+      [taskId]: Math.max(prev[taskId] ?? 0, lines.length)
+    }))
   }, [])
 
   useDaemonEvents((event) => {
     if (event.type !== 'task.activity') return
     setActivity((prev) => applyActivityEvent(prev, event))
+    if (event.reset) {
+      setActivityCounts((prev) => ({ ...prev, [event.taskId]: 0 }))
+    } else if (!event.append) {
+      setActivityCounts((prev) => ({ ...prev, [event.taskId]: (prev[event.taskId] ?? 0) + 1 }))
+    }
   })
 
-  return { activity, seed }
+  return { activity, activityCounts, seed }
 }

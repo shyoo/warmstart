@@ -52,8 +52,13 @@ one starts. `lib/threadbubble.ts` uses that boundary to keep new narration below
 wall-clock timestamps tie or shift. Older activity events without the boundary use timestamps.
 Activity chunks break only between consecutive mid-flight human replies; activity preceding an agent or
 system message belongs to that completed turn and stays in its disclosure rather than drawing redundant
-live bubbles. Requeuing a task for continuation clears the live tail so a resumed turn starts with a clean
-pane.
+live bubbles. Mid-turn live activity lines fold into a collapsed disclosure chip (`Agent is working in X steps…`,
+`.msg-live-disclosure`) whose monotonic counter (`useActivity().activityCounts`) keeps counting past the 40-line
+ring buffer cap and expands on click; the live/thinking bubble's `.msg-meta` line shows second-resolution
+last-activity age (`Last activity X ago` / `Started X ago` via `activityAge` in `src/renderer/src/lib/format.ts`).
+Once a work run has a session `cwd`, the task status pane's `WORKSPACE` row (`.fact--workspace`) renders the
+full workspace path and suppresses a duplicate `DIRECTORY` row when equal. Requeuing a task for continuation
+clears the live tail so a resumed turn starts with a clean pane.
 
 Durable thread messages use their database insertion order, not their wall-clock timestamp. A newly
 saved reply remains below the message it answers if the host clock moves backwards; the row id also

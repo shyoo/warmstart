@@ -38,6 +38,13 @@ export function age(ms: number): string {
   return `${Math.round(hours / 24)}d ago`
 }
 
+/** How long ago an agent last emitted activity, keeping second resolution for live stalls. */
+export function activityAge(ts: number, now = Date.now()): string {
+  const ms = Math.max(0, now - ts)
+  if (ms < 1000) return 'just now'
+  return `${duration(ms)} ago`
+}
+
 /**
  * How long something took, at the resolution a person cares about.
  *

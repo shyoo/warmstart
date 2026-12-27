@@ -975,10 +975,7 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
                 "uncommittedArtifacts": [],
             }));
         } else {
-            let unlanded = landed_ref(&backend, root, &target)
-                .ok()
-                .and_then(|ref_name| commits_only_on(&backend, root, br, &ref_name, &[]).ok())
-                .unwrap_or(0);
+            let unlanded = commits_only_on(&backend, root, br, &target, &[]).unwrap_or(0);
             return Ok(json!({
                 "supported": true,
                 "reason": "",
@@ -1010,10 +1007,7 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
         }
     }
     let unlanded_commits = match branch_opt.as_deref() {
-        Some(br) => landed_ref(&backend, root, &target)
-            .ok()
-            .and_then(|ref_name| commits_only_on(&backend, root, br, &ref_name, &[]).ok())
-            .unwrap_or(0),
+        Some(br) => commits_only_on(&backend, root, br, &target, &[]).unwrap_or(0),
         None => 0,
     };
 
@@ -2111,7 +2105,7 @@ fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, String> {
         Ok(r) => r,
         Err(e) => return fail(e.to_string(), task),
     };
-    let unique = match commits_only_on(&backend, root, branch, &ref_name, &[]) {
+    let unique = match commits_only_on(&backend, root, branch, &target, &[]) {
         Ok(n) => n,
         Err(e) => return fail(e.to_string(), task),
     };

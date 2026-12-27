@@ -48,6 +48,7 @@ pub struct ClaimedWorkspace {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub is_trunk: bool,
+    pub pool_slots: Vec<PathBuf>,
 }
 
 /// A contended workspace resource hold (never a task failure).
@@ -538,6 +539,7 @@ fn claim_trunk_workspace(
         path: root,
         branch,
         is_trunk: true,
+        pool_slots: Vec::new(),
     })
 }
 
@@ -578,16 +580,16 @@ fn claim_worktree_workspace(
     let ws_entries = backend.list_workspaces(&root).unwrap_or_default();
 
     let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
-    for (idx, slot_path) in slots.into_iter().enumerate() {
-        let busy = live_cwds.iter().any(|cwd| same_path(cwd, &slot_path));
+    for (idx, slot_path) in slots.iter().enumerate() {
+        let busy = live_cwds.iter().any(|cwd| same_path(cwd, slot_path));
         if busy {
             continue;
         }
         let slot_branch = ws_entries
             .iter()
-            .find(|entry| same_path(&entry.path, &slot_path))
+            .find(|entry| same_path(&entry.path, slot_path))
             .and_then(|entry| entry.branch.clone());
-        free_slots.push((idx + 1, slot_path, slot_branch));
+        free_slots.push((idx + 1, slot_path.clone(), slot_branch));
     }
 
     if free_slots.is_empty() {
@@ -623,6 +625,7 @@ fn claim_worktree_workspace(
         path: slot_path,
         branch: Some(branch),
         is_trunk: false,
+        pool_slots: slots,
     })
 }
 
@@ -641,6 +644,7 @@ pub fn claim_task_workspace(
             path: PathBuf::from(&project.root),
             branch: None,
             is_trunk: true,
+            pool_slots: Vec::new(),
         });
     }
     let task_mode = parse_workspace_mode(&task.workspace_mode);
@@ -651,6 +655,75 @@ pub fn claim_task_workspace(
         WorkspaceMode::Trunk => claim_trunk_workspace(tracker, task, project),
         WorkspaceMode::Worktree => claim_worktree_workspace(state, task, project),
     }
+}
+
+fn ensure_workspace_resource(state: &RpcState, project: &Project, slots: &[PathBuf]) {
+    let resource_id = format!("workspace:{}", project.id);
+    let label = format!("{} workspaces", project.name);
+    let members: Vec<String> = slots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let members_json = serde_json::to_string(&members).unwrap_or_else(|_| "[]".to_string());
+    let capacity = members.len().max(1) as i64;
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "insert into resources (id, project_id, kind, label, capacity, members_json, meta_json)
+             values (?, ?, 'workspace', ?, ?, ?, '{}')
+             on conflict(id) do update set
+                 project_id = excluded.project_id,
+                 kind = excluded.kind,
+                 label = excluded.label,
+                 capacity = excluded.capacity,
+                 members_json = excluded.members_json",
+            (&resource_id, &project.id, &label, capacity, &members_json),
+        )?;
+        Ok(())
+    });
+}
+
+fn ensure_trunk_resource(state: &RpcState, project: &Project) {
+    let resource_id = format!("trunk:{}", project.id);
+    let label = format!("{} trunk", project.name);
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "insert into resources (id, project_id, kind, label, capacity, members_json, meta_json)
+             values (?, ?, 'exclusive', ?, 1, '[]', '{}')
+             on conflict(id) do update set
+                 project_id = excluded.project_id,
+                 kind = excluded.kind,
+                 label = excluded.label,
+                 capacity = 1",
+            (&resource_id, &project.id, &label),
+        )?;
+        Ok(())
+    });
+}
+
+fn acquire_workspace_claim(
+    state: &RpcState,
+    resource_id: &str,
+    member: Option<&str>,
+    holder: &str,
+    now: i64,
+) {
+    let claim_id = Uuid::new_v4().to_string();
+    let _ = state.db.write(|tx| {
+        // Release any stale open claim on the same member/resource before inserting the new one.
+        if let Some(m) = member {
+            tx.execute(
+                "update resource_claims set released_at = ?
+                  where resource_id = ? and member = ? and released_at is null",
+                (now, resource_id, m),
+            )?;
+        }
+        tx.execute(
+            "insert into resource_claims (id, resource_id, member, holder, amount, acquired_at, released_at)
+             values (?, ?, ?, ?, 1, ?, null)",
+            (&claim_id, resource_id, member, holder, now),
+        )?;
+        Ok(())
+    });
 }
 
 fn close_failed_dispatch(
@@ -675,6 +748,18 @@ fn close_failed_dispatch(
             "update sessions set state = 'failed', closed_at = coalesce(closed_at, ?) where id = ?",
             (now, session_id),
         )?;
+        tx.execute(
+            "update resource_claims set released_at = ? where holder = ? and released_at is null",
+            (now, session_id),
+        )?;
+        if let Some(pid) = acquired_trunk_project {
+            let trunk_res = format!("trunk:{pid}");
+            tx.execute(
+                "update resource_claims set released_at = ?
+                  where resource_id = ? and holder = ? and released_at is null",
+                (now, &trunk_res, task_id),
+            )?;
+        }
         Ok(())
     });
 }
@@ -752,6 +837,7 @@ pub fn dispatch_planned_task(
                     path: PathBuf::from(&proj.root),
                     branch: None,
                     is_trunk: false,
+                    pool_slots: Vec::new(),
                 }
             }
         }
@@ -771,6 +857,7 @@ pub fn dispatch_planned_task(
                 path: scratch,
                 branch: None,
                 is_trunk: false,
+                pool_slots: Vec::new(),
             }
         }
     };
@@ -1083,6 +1170,31 @@ pub fn dispatch_planned_task(
             Ok(())
         });
     }
+
+    if let Some(ref proj) = project {
+        let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
+        if uses_branches {
+            if claimed.is_trunk {
+                ensure_trunk_resource(state, proj);
+                let trunk_res = format!("trunk:{}", proj.id);
+                acquire_workspace_claim(state, &trunk_res, None, &task.id, now);
+            } else {
+                ensure_workspace_resource(state, proj, &claimed.pool_slots);
+                let ws_res = format!("workspace:{}", proj.id);
+                let member = claimed.path.to_string_lossy().into_owned();
+                acquire_workspace_claim(state, &ws_res, Some(&member), &spawned_sid, now);
+            }
+        }
+    }
+
+    let reset_ev = state.sessions.peephole.clear_activity(&task.id, now);
+    state.broadcast(&json!({
+        "type": "task.activity",
+        "taskId": reset_ev.task_id,
+        "text": reset_ev.text,
+        "ts": reset_ev.ts,
+        "reset": true,
+    }));
 
     let _ = state.db.write(|tx| {
         tx.execute(

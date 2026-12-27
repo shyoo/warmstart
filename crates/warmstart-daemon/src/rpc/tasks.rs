@@ -200,7 +200,8 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                 let price_json = crate::pricing::price_for_run(state, &run_id)
                     .and_then(|p| serde_json::to_value(p).ok())
                     .unwrap_or(Value::Null);
-                let mut m = serde_json::Map::with_capacity(28);
+                let run_activity = state.sessions.peephole.run_activity_for(&run_id);
+                let mut m = serde_json::Map::with_capacity(29);
                 m.insert("id".to_string(), json!(run_id));
                 m.insert("workerId".to_string(), json!(r.get::<_, String>(1)?));
                 m.insert("sessionId".to_string(), json!(r.get::<_, Option<String>>(2)?));
@@ -227,6 +228,9 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                 m.insert("quotaAfter".to_string(), quota_after);
                 m.insert("onOverage".to_string(), json!(on_overage));
                 m.insert("price".to_string(), price_json);
+                if !run_activity.is_empty() {
+                    m.insert("activity".to_string(), json!(run_activity));
+                }
                 out.push(Value::Object(m));
             }
             Ok(out)
@@ -527,14 +531,27 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         })
         .unwrap_or_default();
 
+    let mut seen_sessions = std::collections::HashSet::new();
+    let mut sessions = Vec::new();
+    for run in &runs {
+        if let Some(sid) = run.get("sessionId").and_then(Value::as_str) {
+            if seen_sessions.insert(sid.to_string()) {
+                if let Some(sess_json) = super::sessions::session_json_by_id(state, sid) {
+                    sessions.push(sess_json);
+                }
+            }
+        }
+    }
+    let activity = state.sessions.peephole.activity_for(&task.id);
+
     let mut out = serde_json::Map::with_capacity(32);
     out.insert("task".to_string(), task_to_json(state, &task));
     out.insert("messages".to_string(), Value::Array(messages));
     out.insert("runs".to_string(), Value::Array(runs));
-    out.insert("sessions".to_string(), json!([]));
+    out.insert("sessions".to_string(), Value::Array(sessions));
     out.insert("compactions".to_string(), json!([]));
     out.insert("commits".to_string(), Value::Array(commits));
-    out.insert("activity".to_string(), json!([]));
+    out.insert("activity".to_string(), json!(activity));
     out.insert("reviews".to_string(), json!([]));
     out.insert("manualReviews".to_string(), json!([]));
     out.insert("blocking".to_string(), json!(blocking));
@@ -1996,7 +2013,7 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
     ensure_jj_exported(state, &task, root_path);
     let backend = GitBackend;
     let ref_name = landed_ref(&backend, root_path, &target).map_err(err_str)?;
-    let unique = commits_only_on(&backend, root_path, branch, &ref_name, &[]).map_err(err_str)?;
+    let unique = commits_only_on(&backend, root_path, branch, &target, &[]).map_err(err_str)?;
 
     if unique == 0 {
         return Ok(json!({
@@ -2385,6 +2402,10 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
     map.insert("qualityReviewedAt".to_string(), json!(t.quality_review_at));
     map.insert("qualityReviewer".to_string(), json!(t.quality_reviewer));
     map.insert("qualityManualCount".to_string(), json!(quality_manual_count));
+    map.insert(
+        "landing".to_string(),
+        json!(state.runtime_tracker.is_task_landing(&t.id)),
+    );
     map.insert("excludedFromStats".to_string(), json!(t.stats_excluded));
     map.insert("nonGradable".to_string(), json!(t.non_gradable));
     map.insert("deletedAt".to_string(), json!(t.deleted_at));
