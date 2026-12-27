@@ -13,8 +13,49 @@ import { delimiter, extname, isAbsolute, join } from 'node:path'
  * `execFile` with `shell: true` hides this, which is why detection can succeed while spawning fails.
  * Both paths go through here now so they agree.
  */
+const WHICH_CACHE_MAX = 256
+const WHICH_MISS_TTL_MS = 2_000
+const whichCache = new Map<string, { resolved: string | null; expiresAt: number }>()
+
+/** Clear cached `which()` lookups (tests only). */
+export function clearWhichCache(): void {
+  whichCache.clear()
+}
+
+function whichCacheKey(command: string): string {
+  return `${process.platform}\0${process.env.PATH ?? ''}\0${process.env.PATHEXT ?? ''}\0${command}`
+}
+
+function storeWhichCache(key: string, resolved: string | null): void {
+  if (whichCache.size >= WHICH_CACHE_MAX) whichCache.clear()
+  whichCache.set(key, {
+    resolved,
+    expiresAt: resolved === null ? Date.now() + WHICH_MISS_TTL_MS : Number.POSITIVE_INFINITY
+  })
+}
+
 export function which(command: string): string | null {
   if (isAbsolute(command)) return existsSync(command) ? command : null
+
+  const cacheKey = whichCacheKey(command)
+  const cached = whichCache.get(cacheKey)
+  if (cached !== undefined) {
+    if (cached.resolved !== null) {
+      try {
+        if (statSync(cached.resolved).isFile()) {
+          if (process.platform !== 'win32') accessSync(cached.resolved, constants.X_OK)
+          return cached.resolved
+        }
+      } catch {
+        // Cached target disappeared or lost exec permission; fall through and re-scan.
+      }
+      whichCache.delete(cacheKey)
+    } else if (Date.now() < cached.expiresAt) {
+      return null
+    } else {
+      whichCache.delete(cacheKey)
+    }
+  }
 
   const pathext =
     process.platform === 'win32'
@@ -36,12 +77,14 @@ export function which(command: string): string | null {
             continue
           }
         }
+        storeWhichCache(cacheKey, candidate)
         return candidate
       } catch {
         // Not here; keep looking.
       }
     }
   }
+  storeWhichCache(cacheKey, null)
   return null
 }
 

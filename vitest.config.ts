@@ -1,7 +1,57 @@
 import { availableParallelism } from 'node:os'
 import { resolve } from 'node:path'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
+import { BaseSequencer, type TestSpecification } from 'vitest/node'
 import { resolveVersion } from './scripts/version.mjs'
+
+const ISOLATED_RENDERER_FILES = [
+  'src/renderer/src/App.routing.test.tsx',
+  'src/renderer/src/components/FleetStrip.test.tsx',
+  'src/renderer/src/components/ProjectMenus.test.ts',
+  'src/renderer/src/components/Questions.test.tsx',
+  'src/renderer/src/components/thread/Reassign.test.tsx',
+  'src/renderer/src/lib/taskview.test.ts',
+  'src/renderer/src/lib/zoom.test.ts',
+  'src/renderer/src/main.test.tsx'
+]
+
+const SLOW_TIERS: RegExp[] = [
+  /worktrees-branches\.test\.ts$|worktrees-resume\.test\.ts$|landing\.test\.ts$|landing-jj\.test\.ts$|conversationland\.test\.ts$|worktrees-landed\.test\.ts$|landingcorners-branches\.test\.ts$|forkhome\.test\.ts$|vcsmigration\.test\.ts$|landing-concurrent\.test\.ts$|trunkmode\.test\.ts$|landing-empty\.test\.ts$|jj-workflows\.test\.ts$|taskdiff\.test\.ts$/,
+  /mergebranch\.test\.ts$|commitlanding\.test\.ts$|landing-pr\.test\.ts$|basesync\.test\.ts$|projectsetup\.test\.ts$|worktrees\.test\.ts$|landingcorners\.test\.ts$|trunkonly\.test\.ts$|adapters\.test\.ts$|conversationkind\.test\.ts$|reviewdiff\.test\.ts$|vcs[\\/]git\.test\.ts$|vcs[\\/]jj\.test\.ts$/
+]
+
+function slowRank(moduleId: string): number {
+  for (let i = 0; i < SLOW_TIERS.length; i++) {
+    if (SLOW_TIERS[i]!.test(moduleId)) return i
+  }
+  return SLOW_TIERS.length
+}
+
+class SlowFirstSequencer extends BaseSequencer {
+  override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
+    const sorted = await super.sort(files)
+    return [...sorted].sort((a, b) => slowRank(a.moduleId) - slowRank(b.moduleId))
+  }
+}
+
+const SHARED_DEFINE = { __APP_VERSION__: JSON.stringify(resolveVersion()) }
+const SHARED_ALIAS = {
+  '@shared': resolve('src/shared'),
+  '@renderer': resolve('src/renderer/src'),
+  /**
+   * ⛔ **L1 gets a PTY that refuses to spawn**, so `no L1 test starts a process` fails loudly and
+   * by name rather than as whatever a stubbed `PATH` entry happens to do when executed.
+   *
+   * ⚠️ **Belt to the `PATH` shim's braces, and honestly second.** This was written first on the
+   * theory that `pty.spawn` was the leak's spawn site; it is not, and aliasing it changed nothing
+   * — the clones kept coming. `test/l1-temproot.ts` names the real route (`codex doctor --json`
+   * via `probeIdentity`, an `execFile`) and the shim that closes it. Kept because it is the only
+   * thing that gives a clear message for the PTY route, which `sessions.ts` still has.
+   */
+  '@lydell/node-pty': resolve('test/stubs/node-pty.ts')
+}
+const MAX_WORKERS = Math.min(14, availableParallelism())
+const SETUP_FILES = ['./test/l1-define.ts']
 
 /**
  * Tests run against the source, so they need the same `@shared` alias the three bundles get from
@@ -9,36 +59,61 @@ import { resolveVersion } from './scripts/version.mjs'
  * which passes for a while and then fails the moment a test touches a real exported value.
  */
 export default defineConfig({
-  define: { __APP_VERSION__: JSON.stringify(resolveVersion()) },
-  resolve: {
-    alias: {
-      '@shared': resolve('src/shared'),
-      '@renderer': resolve('src/renderer/src'),
-      /**
-       * ⛔ **L1 gets a PTY that refuses to spawn**, so `no L1 test starts a process` fails loudly and
-       * by name rather than as whatever a stubbed `PATH` entry happens to do when executed.
-       *
-       * ⚠️ **Belt to the `PATH` shim's braces, and honestly second.** This was written first on the
-       * theory that `pty.spawn` was the leak's spawn site; it is not, and aliasing it changed nothing
-       * — the clones kept coming. `test/l1-temproot.ts` names the real route (`codex doctor --json`
-       * via `probeIdentity`, an `execFile`) and the shim that closes it. Kept because it is the only
-       * thing that gives a clear message for the PTY route, which `sessions.ts` still has.
-       */
-      '@lydell/node-pty': resolve('test/stubs/node-pty.ts')
-    }
-  },
+  define: SHARED_DEFINE,
+  resolve: { alias: SHARED_ALIAS },
   test: {
-    // ⛔ `.test.tsx` as well as `.test.ts`. The pattern was `.test.ts` alone until 2026-09-07, which
-    // meant a check written beside a component — the natural place to put one — would never be
-    // collected and would report nothing rather than failing. A suite that silently does not run is
-    // the most expensive kind of false pass this project has.
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     environment: 'node',
     testTimeout: 60_000,
     hookTimeout: 30_000,
-    // Uncapped 20-worker runs starve Windows git/SQLite hook setup (`539.6s` and 11s `beforeAll`
-    // timeouts measured vs `278.2s` at 8 workers); cap at 6 while keeping smaller CI hosts intact.
-    maxWorkers: Math.min(6, availableParallelism()),
+    // Tuned empirically on Windows 11 (20 logical CPUs) after splitting the slowest git/jj suites
+    // and caching which()/template repos; keep smaller CI hosts bounded to availableParallelism().
+    maxWorkers: MAX_WORKERS,
+    sequence: { sequencer: SlowFirstSequencer },
+    // Do NOT use `extends: true` on child projects in Vitest 3: it re-runs `globalSetup` per
+    // project (nesting temp roots) and merges root `include` globs (running files twice).
+    projects: [
+      {
+        define: SHARED_DEFINE,
+        resolve: { alias: SHARED_ALIAS },
+        test: {
+          name: 'unit',
+          pool: 'threads',
+          isolate: false,
+          environment: 'node',
+          testTimeout: 60_000,
+          hookTimeout: 30_000,
+          setupFiles: SETUP_FILES,
+          include: [
+            'src/shared/**/*.test.ts',
+            'src/mobile/**/*.test.ts',
+            'src/mobile/**/*.test.tsx',
+            'src/renderer/**/*.test.ts',
+            'src/renderer/**/*.test.tsx'
+          ],
+          exclude: [...configDefaults.exclude, ...ISOLATED_RENDERER_FILES]
+        }
+      },
+      {
+        define: SHARED_DEFINE,
+        resolve: { alias: SHARED_ALIAS },
+        test: {
+          name: 'isolated',
+          pool: 'forks',
+          isolate: true,
+          environment: 'node',
+          testTimeout: 60_000,
+          hookTimeout: 30_000,
+          setupFiles: SETUP_FILES,
+          sequence: { sequencer: SlowFirstSequencer },
+          include: [
+            'src/!(shared|mobile|renderer)/**/*.test.ts',
+            'src/!(shared|mobile|renderer)/**/*.test.tsx',
+            ...ISOLATED_RENDERER_FILES
+          ],
+          exclude: configDefaults.exclude
+        }
+      }
+    ],
     /**
      * ⛔ **One temp root per run, removed when the run ends, and a `PATH` no vendor CLI can be
      * launched from.** Both live in this file because both are answers to the same measurement: 24,322

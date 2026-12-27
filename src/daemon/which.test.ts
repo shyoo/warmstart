@@ -1,9 +1,11 @@
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { samePath } from './fspath.js'
 import { describe, expect, it } from 'vitest'
 import {
   augmentPath,
+  clearWhichCache,
   formatCmdInvocation,
   pathKey,
   quoteCmdArg,
@@ -138,6 +140,72 @@ describe('which', () => {
       }
     } finally {
       process.env.PATH = origPath
+    }
+  })
+
+  it('caches positive lookups, invalidates on PATH change or deletion, and honors clearWhichCache', () => {
+    const origPath = process.env.PATH
+    const dirA = mkdtempSync(join(tmpdir(), 'which-a-'))
+    const dirB = mkdtempSync(join(tmpdir(), 'which-b-'))
+    const ext = process.platform === 'win32' ? '.exe' : ''
+    const cmd = 'warmstart_which_cache_probe'
+    const binA = join(dirA, `${cmd}${ext}`)
+    const binB = join(dirB, `${cmd}${ext}`)
+    try {
+      clearWhichCache()
+      writeFileSync(binA, '')
+      chmodSync(binA, 0o755)
+
+      process.env.PATH = dirA
+      const firstHit = which(cmd)
+      expect(firstHit && samePath(firstHit, binA)).toBe(true)
+      // Repeated lookup hits cache and returns the same path.
+      expect(which(cmd)).toBe(firstHit)
+
+      // Changing PATH misses immediately.
+      process.env.PATH = dirB
+      expect(which(cmd)).toBeNull()
+
+      // Creating a binary after a negative hit stays cached until cleared.
+      writeFileSync(binB, '')
+      chmodSync(binB, 0o755)
+      expect(which(cmd)).toBeNull()
+      clearWhichCache()
+      const secondHit = which(cmd)
+      expect(secondHit && samePath(secondHit, binB)).toBe(true)
+
+      // Deleting a cached positive target invalidates immediately without clearing.
+      rmSync(binB)
+      expect(which(cmd)).toBeNull()
+    } finally {
+      process.env.PATH = origPath
+      clearWhichCache()
+      rmSync(dirA, { recursive: true, force: true })
+      rmSync(dirB, { recursive: true, force: true })
+    }
+  })
+
+  it('does not collide cached lookups when PATHEXT changes on Windows', () => {
+    if (process.platform !== 'win32') return
+    const origPath = process.env.PATH
+    const origPathext = process.env.PATHEXT
+    const dir = mkdtempSync(join(tmpdir(), 'which-ext-'))
+    const cmd = 'warmstart_pathext_probe'
+    const bin = join(dir, `${cmd}.CMD`)
+    try {
+      clearWhichCache()
+      writeFileSync(bin, '@echo off\r\n')
+      process.env.PATH = dir
+      process.env.PATHEXT = '.EXE'
+      expect(which(cmd)).toBeNull()
+      process.env.PATHEXT = `.CMD${delimiter}.EXE`.replace(delimiter, ';')
+      expect(which(cmd)).toBe(bin)
+    } finally {
+      process.env.PATH = origPath
+      if (origPathext === undefined) delete process.env.PATHEXT
+      else process.env.PATHEXT = origPathext
+      clearWhichCache()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

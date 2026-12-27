@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -45,6 +45,33 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+let commitTemplate: string
+
+function ensureCommitTemplate(): string {
+  if (commitTemplate) return commitTemplate
+  const tpl = join(dir, '_tpl-commitland')
+  mkdirSync(join(tpl, '.warmstart'), { recursive: true })
+  git(tpl, 'init', '--template=', '--initial-branch=main')
+  git(tpl, 'config', 'user.name', 'agentyard test')
+  git(tpl, 'config', 'user.email', 'test@example.invalid')
+  git(tpl, 'config', 'gc.auto', '0')
+  writeFileSync(
+    join(tpl, '.warmstart', 'project.json'),
+    JSON.stringify({
+      schema_version: 1,
+      name: 'commitland-fixture',
+      vcs: 'git',
+      workspaces: { poolSize: 1 },
+      check: ['node --version'],
+      landing: { target: 'main', finish: 'commit-and-merge' }
+    })
+  )
+  writeFileSync(join(tpl, 'README.md'), '# fixture\n')
+  git(tpl, 'add', '-A')
+  git(tpl, 'commit', '-m', 'initial')
+  commitTemplate = tpl
+  return tpl
+}
 
 interface Fixture {
   project: Project
@@ -62,24 +89,7 @@ interface Fixture {
 async function seedConversation(title: string, adapterId?: string): Promise<Fixture> {
   seq += 1
   const root = join(dir, `chat${seq}`)
-  mkdirSync(join(root, '.warmstart'), { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
-  writeFileSync(
-    join(root, '.warmstart', 'project.json'),
-    JSON.stringify({
-      schema_version: 1,
-      name: `chat${seq}`,
-      vcs: 'git',
-      workspaces: { poolSize: 1 },
-      check: ['node --version'],
-      landing: { target: 'main', finish: 'commit-and-merge' }
-    })
-  )
-  writeFileSync(join(root, 'README.md'), '# fixture\n')
-  git(root, 'add', '-A')
-  git(root, 'commit', '-m', 'initial')
+  cpSync(ensureCommitTemplate(), root, { recursive: true })
 
   const project = projects.addProject({ root })
   const [member] = await worktrees.ensurePool(project)

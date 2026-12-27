@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -29,25 +29,25 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+const baseTemplates = new Map<FinishPolicy, { root: string; origin: string }>()
 
-/**
- * A repo with a real `origin` that has been pushed once and then left behind, which is the resting
- * state of every `commit-and-merge` project.
- */
-function makeProject(finish: FinishPolicy): { project: Project; root: string } {
-  seq += 1
-  const root = join(dir, `repo${seq}`)
-  const origin = join(dir, `origin${seq}.git`)
+function ensureBaseTemplate(finish: FinishPolicy): { root: string; origin: string } {
+  const existing = baseTemplates.get(finish)
+  if (existing) return existing
+  const tplDir = join(dir, `_tpl-base-${finish}`)
+  const root = join(tplDir, 'root')
+  const origin = join(tplDir, 'origin.git')
   mkdirSync(join(root, '.warmstart'), { recursive: true })
-  git(dir, 'init', '--bare', '--initial-branch=main', origin)
-  git(root, 'init', '--initial-branch=main')
+  git(dir, 'init', '--template=', '--bare', '--initial-branch=main', origin)
+  git(root, 'init', '--template=', '--initial-branch=main')
   git(root, 'config', 'user.name', 'agentyard test')
   git(root, 'config', 'user.email', 'test@example.invalid')
+  git(root, 'config', 'gc.auto', '0')
   writeFileSync(
     join(root, '.warmstart', 'project.json'),
     JSON.stringify({
       schema_version: 1,
-      name: `repo${seq}`,
+      name: `base-${finish}-fixture`,
       vcs: 'git',
       check: [],
       workspaces: { poolSize: 1 },
@@ -59,6 +59,28 @@ function makeProject(finish: FinishPolicy): { project: Project; root: string } {
   git(root, 'commit', '-m', 'initial')
   git(root, 'remote', 'add', 'origin', origin)
   git(root, 'push', '-u', 'origin', 'main')
+  const created = { root, origin }
+  baseTemplates.set(finish, created)
+  return created
+}
+
+/**
+ * A repo with a real `origin` that has been pushed once and then left behind, which is the resting
+ * state of every `commit-and-merge` project.
+ */
+function makeProject(finish: FinishPolicy): { project: Project; root: string } {
+  const tpl = ensureBaseTemplate(finish)
+  seq += 1
+  const root = join(dir, `repo${seq}`)
+  const origin = join(dir, `origin${seq}.git`)
+  cpSync(tpl.origin, origin, { recursive: true })
+  cpSync(tpl.root, root, { recursive: true })
+  const cfgPath = join(root, '.git', 'config')
+  const cfg = readFileSync(cfgPath, 'utf8')
+    .replaceAll(tpl.origin.replaceAll('\\', '/'), origin.replaceAll('\\', '/'))
+    .replaceAll(tpl.origin.replaceAll('\\', '\\\\'), origin.replaceAll('\\', '\\\\'))
+    .replaceAll(tpl.origin, origin)
+  writeFileSync(cfgPath, cfg)
   return { project: projects.addProject({ root }), root }
 }
 

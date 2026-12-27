@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -42,35 +42,45 @@ function commitFile(cwd: string, name: string, content: string, message: string)
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-/**
- * An upstream with one commit, a fork of it carrying one fork-only commit, and a checkout whose
- * remotes are laid out as `layout` says.
- */
-function seed(layout: 't897' | 'home'): { root: string; upBare: string; forkBare: string; base: string; forkOnly: string } {
-  seq += 1
-  const upBare = join(dir, `up${seq}.git`)
-  const forkBare = join(dir, `fork${seq}.git`)
-  const work = join(dir, `seedwork${seq}`)
+interface SeedTemplate {
+  upBare: string
+  forkBare: string
+  root: string
+  base: string
+  forkOnly: string
+}
+
+const seedTemplates: Partial<Record<'t897' | 'home', SeedTemplate>> = {}
+
+function buildSeedTemplate(layout: 't897' | 'home'): SeedTemplate {
+  const tplDir = join(dir, `_tpl-${layout}`)
+  mkdirSync(tplDir, { recursive: true })
+  const upBare = join(tplDir, 'up.git')
+  const forkBare = join(tplDir, 'fork.git')
+  const work = join(tplDir, 'seedwork')
   mkdirSync(work)
-  git(work, 'init', '-q', '-b', 'main')
+  git(work, 'init', '-q', '--template=', '-b', 'main')
   git(work, 'config', 'user.email', 'test@example.invalid')
   git(work, 'config', 'user.name', 'Test')
+  git(work, 'config', 'gc.auto', '0')
   const base = commitFile(work, 'README.md', 'upstream\n', 'upstream: first')
-  git(dir, 'init', '-q', '--bare', '-b', 'main', upBare)
+  git(tplDir, 'init', '-q', '--template=', '--bare', '-b', 'main', upBare)
   git(work, 'push', '-q', upBare, 'main')
   const forkOnly = commitFile(work, 'AGENTS.md', 'my own notes\n', 'fork: my own AGENTS.md')
-  git(dir, 'init', '-q', '--bare', '-b', 'main', forkBare)
+  git(tplDir, 'init', '-q', '--template=', '--bare', '-b', 'main', forkBare)
   git(work, 'push', '-q', forkBare, 'main')
 
-  const root = join(dir, `root${seq}`)
+  const root = join(tplDir, 'root')
   mkdirSync(root)
-  git(root, 'init', '-q', '-b', 'main')
+  git(root, 'init', '-q', '--template=', '-b', 'main')
   git(root, 'config', 'user.email', 'test@example.invalid')
   git(root, 'config', 'user.name', 'Test')
+  git(root, 'config', 'gc.auto', '0')
   // `addProject` writes `.warmstart/` into the checkout; the add wizard keeps it out of git like this.
+  mkdirSync(join(root, '.git', 'info'), { recursive: true })
   writeFileSync(join(root, '.git', 'info', 'exclude'), '.warmstart/\n')
-  git(root, 'config', `url.${upBare}.insteadOf`, UP_URL)
-  git(root, 'config', `url.${forkBare}.insteadOf`, FORK_URL)
+  git(root, 'config', `url.${upBare.replaceAll('\\', '/')}.insteadOf`, UP_URL)
+  git(root, 'config', `url.${forkBare.replaceAll('\\', '/')}.insteadOf`, FORK_URL)
   if (layout === 't897') {
     git(root, 'remote', 'add', 'origin', UP_URL)
     git(root, 'remote', 'add', 'fork', FORK_URL)
@@ -84,7 +94,36 @@ function seed(layout: 't897' | 'home'): { root: string; upBare: string; forkBare
     git(root, 'fetch', '-q', 'upstream')
     git(root, 'checkout', '-q', '-B', 'main', '--track', 'origin/main')
   }
-  return { root, upBare, forkBare, base, forkOnly }
+  return { upBare, forkBare, root, base, forkOnly }
+}
+
+/**
+ * An upstream with one commit, a fork of it carrying one fork-only commit, and a checkout whose
+ * remotes are laid out as `layout` says. Cloned from a once-built template via `cpSync` (0 git spawns).
+ */
+function seed(layout: 't897' | 'home'): { root: string; upBare: string; forkBare: string; base: string; forkOnly: string } {
+  const tpl = seedTemplates[layout] ?? (seedTemplates[layout] = buildSeedTemplate(layout))
+  seq += 1
+  const upBare = join(dir, `up${seq}.git`)
+  const forkBare = join(dir, `fork${seq}.git`)
+  const root = join(dir, `root${seq}`)
+  cpSync(tpl.upBare, upBare, { recursive: true })
+  cpSync(tpl.forkBare, forkBare, { recursive: true })
+  cpSync(tpl.root, root, { recursive: true })
+  const cfgPath = join(root, '.git', 'config')
+  const tplUpFwd = tpl.upBare.replaceAll('\\', '/')
+  const tplForkFwd = tpl.forkBare.replaceAll('\\', '/')
+  const upFwd = upBare.replaceAll('\\', '/')
+  const forkFwd = forkBare.replaceAll('\\', '/')
+  const cfg = readFileSync(cfgPath, 'utf8')
+    .replaceAll(tplUpFwd, upFwd)
+    .replaceAll(tplForkFwd, forkFwd)
+    .replaceAll(tpl.upBare.replaceAll('\\', '\\\\'), upBare.replaceAll('\\', '\\\\'))
+    .replaceAll(tpl.forkBare.replaceAll('\\', '\\\\'), forkBare.replaceAll('\\', '\\\\'))
+    .replaceAll(tpl.upBare, upBare)
+    .replaceAll(tpl.forkBare, forkBare)
+  writeFileSync(cfgPath, cfg)
+  return { root, upBare, forkBare, base: tpl.base, forkOnly: tpl.forkOnly }
 }
 
 /** Fake `gh`: a permission for `repo view`, a URL for `pr create`, and every call recorded. */

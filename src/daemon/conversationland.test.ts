@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -35,6 +35,7 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+let convoTemplate: string
 
 interface Fixture {
   project: Project
@@ -53,24 +54,7 @@ interface Fixture {
 async function seedConversation(title = 'talk it through'): Promise<Fixture> {
   seq += 1
   const root = join(dir, `convo${seq}`)
-  mkdirSync(join(root, '.warmstart'), { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
-  writeFileSync(
-    join(root, '.warmstart', 'project.json'),
-    JSON.stringify({
-      schema_version: 1,
-      name: `convo${seq}`,
-      vcs: 'git',
-      workspaces: { poolSize: 1 },
-      check: ['node --version'],
-      landing: { target: 'main', finish: 'commit-and-merge' }
-    })
-  )
-  writeFileSync(join(root, 'README.md'), '# fixture\n')
-  git(root, 'add', '-A')
-  git(root, 'commit', '-m', 'initial')
+  cpSync(convoTemplate, root, { recursive: true })
 
   const project = projects.addProject({ root })
   const [member] = await worktrees.ensurePool(project)
@@ -110,6 +94,26 @@ beforeAll(async () => {
   api = await import('./api/agent.js')
   workers = await import('./workers.js')
   db.openDb(join(dir, 'convoland.db'))
+  convoTemplate = join(dir, '_tpl-convo')
+  mkdirSync(join(convoTemplate, '.warmstart'), { recursive: true })
+  git(convoTemplate, 'init', '--template=', '--initial-branch=main')
+  git(convoTemplate, 'config', 'user.name', 'agentyard test')
+  git(convoTemplate, 'config', 'user.email', 'test@example.invalid')
+  git(convoTemplate, 'config', 'gc.auto', '0')
+  writeFileSync(
+    join(convoTemplate, '.warmstart', 'project.json'),
+    JSON.stringify({
+      schema_version: 1,
+      name: 'convo-template',
+      vcs: 'git',
+      workspaces: { poolSize: 1 },
+      check: ['node --version'],
+      landing: { target: 'main', finish: 'commit-and-merge' }
+    })
+  )
+  writeFileSync(join(convoTemplate, 'README.md'), '# fixture\n')
+  git(convoTemplate, 'add', '-A')
+  git(convoTemplate, 'commit', '-m', 'initial')
 })
 
 afterAll(() => {

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -28,6 +28,32 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+let splitTemplate: string
+
+function ensureSplitTemplate(): string {
+  if (splitTemplate) return splitTemplate
+  const tpl = join(dir, '_tpl-split')
+  mkdirSync(join(tpl, '.warmstart'), { recursive: true })
+  git(tpl, 'init', '--template=', '--initial-branch=main')
+  git(tpl, 'config', 'user.name', 'agentyard test')
+  git(tpl, 'config', 'user.email', 'test@example.invalid')
+  git(tpl, 'config', 'gc.auto', '0')
+  writeFileSync(
+    join(tpl, '.warmstart', 'project.json'),
+    JSON.stringify({
+      schema_version: 1,
+      name: 'split-fixture',
+      vcs: 'git',
+      check: [],
+      landing: { strategy: 'merge-local', target: 'main' }
+    })
+  )
+  writeFileSync(join(tpl, 'README.md'), '# fixture\n')
+  git(tpl, 'add', '-A')
+  git(tpl, 'commit', '-m', 'initial')
+  splitTemplate = tpl
+  return tpl
+}
 
 /**
  * A trunk on `main`, a plan branch off it, and a child worktree branched from the plan branch with
@@ -43,24 +69,7 @@ function seedSplit(): {
 } {
   seq += 1
   const root = join(dir, `split${seq}`)
-  mkdirSync(root, { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
-  mkdirSync(join(root, '.warmstart'), { recursive: true })
-  writeFileSync(
-    join(root, '.warmstart', 'project.json'),
-    JSON.stringify({
-      schema_version: 1,
-      name: `split${seq}`,
-      vcs: 'git',
-      check: [],
-      landing: { strategy: 'merge-local', target: 'main' }
-    })
-  )
-  writeFileSync(join(root, 'README.md'), '# fixture\n')
-  git(root, 'add', '-A')
-  git(root, 'commit', '-m', 'initial')
+  cpSync(ensureSplitTemplate(), root, { recursive: true })
 
   const project = projects.addProject({ root })
   const planBranch = `warmstart/t${seq}00-the-plan`

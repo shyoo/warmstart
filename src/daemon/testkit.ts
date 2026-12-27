@@ -31,7 +31,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { Session, Worker } from '@shared/protocol.js'
@@ -389,6 +389,69 @@ export function makeProject(opts: {
   return addProject({ root })
 }
 
+const emptyGitTemplateByTmpdir = new Map<string, string>()
+const repoTemplateCache = new Map<string, string>()
+
+function ensureEmptyGitTemplate(): string {
+  const base = tmpdir()
+  const existing = emptyGitTemplateByTmpdir.get(base)
+  if (existing) return existing
+  const root = mkdtempSync(join(base, 'agentyard-gittpl-'))
+  git(root, 'init', '--template=', '--initial-branch=main')
+  git(root, 'config', 'user.name', 'agentyard test')
+  git(root, 'config', 'user.email', 'test@example.invalid')
+  git(root, 'config', 'gc.auto', '0')
+  emptyGitTemplateByTmpdir.set(base, root)
+  return root
+}
+
+/**
+ * Create a single template git repository with `--template=`, `gc.auto 0`, and one initial commit.
+ * Clone it per test via `cloneGitRepoTemplate` (`cpSync`, 0 git spawns) instead of running 5
+ * `git` processes per test fixture.
+ */
+export function createGitRepoTemplate(opts: {
+  dir?: string
+  projectJson?: Record<string, unknown>
+  files?: Record<string, string>
+  docs?: string[]
+  commitMessage?: string
+} = {}): string {
+  const base = opts.dir ?? tmpdir()
+  const root = mkdtempSync(join(base, 'agentyard-repotpl-'))
+  cpSync(ensureEmptyGitTemplate(), root, { recursive: true })
+  if (opts.projectJson !== undefined) {
+    mkdirSync(join(root, '.warmstart'), { recursive: true })
+    writeFileSync(join(root, '.warmstart', 'project.json'), JSON.stringify(opts.projectJson, null, 2))
+  }
+  const files = opts.files ?? { 'kept.txt': 'as committed\n' }
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(join(root, name, '..'), { recursive: true })
+    writeFileSync(join(root, name), content)
+  }
+  for (const name of opts.docs ?? []) {
+    mkdirSync(join(root, name, '..'), { recursive: true })
+    writeFileSync(join(root, name), `# ${name}\n`)
+  }
+  git(root, 'add', '-A')
+  git(root, 'commit', '-m', opts.commitMessage ?? 'initial')
+  return root
+}
+
+/** Copy a pre-built template git repository into `dest` using `cpSync` (0 git spawns). */
+export function cloneGitRepoTemplate(
+  templateRoot: string,
+  dest: string,
+  opts: { projectJson?: Record<string, unknown> } = {}
+): string {
+  cpSync(templateRoot, dest, { recursive: true })
+  if (opts.projectJson !== undefined) {
+    mkdirSync(join(dest, '.warmstart'), { recursive: true })
+    writeFileSync(join(dest, '.warmstart', 'project.json'), JSON.stringify(opts.projectJson, null, 2))
+  }
+  return dest
+}
+
 /**
  * A git repo with an initial commit and a `project.json`, **not** registered — the caller
  * decides whether `addProject` (a `Project`) or a raw row (a controlled id) follows.
@@ -401,15 +464,27 @@ export function makeRepo(opts: {
   docs?: string[]
 }): string {
   const root = join(opts.dir, opts.name)
-  mkdirSync(root, { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
+  const fullProjectJson = { schema_version: 1, name: opts.name, ...(opts.projectJson ?? {}) }
+  const cacheKey = `${tmpdir()}\0${JSON.stringify(fullProjectJson)}\0${JSON.stringify(opts.files ?? null)}\0${JSON.stringify(opts.docs ?? null)}`
+  const cached = repoTemplateCache.get(cacheKey)
+  if (cached) {
+    return cloneGitRepoTemplate(cached, root)
+  }
+  // Cache committed templates only when the exact payload is reusable across calls (avoid
+  // unbounded growth when tests pass unique `name` per call). Wait: even with unique `name`,
+  // copying the empty pre-configured template saves 4 git spawns per call (`init` + 3 `config`).
+  if (repoTemplateCache.size < 32 && Object.keys(opts.projectJson ?? {}).length <= 4 && !opts.name.match(/\d+$/)) {
+    const tpl = createGitRepoTemplate({
+      projectJson: fullProjectJson,
+      files: opts.files,
+      docs: opts.docs
+    })
+    repoTemplateCache.set(cacheKey, tpl)
+    return cloneGitRepoTemplate(tpl, root)
+  }
+  cpSync(ensureEmptyGitTemplate(), root, { recursive: true })
   mkdirSync(join(root, '.warmstart'), { recursive: true })
-  writeFileSync(
-    join(root, '.warmstart', 'project.json'),
-    JSON.stringify({ schema_version: 1, name: opts.name, ...(opts.projectJson ?? {}) }, null, 2)
-  )
+  writeFileSync(join(root, '.warmstart', 'project.json'), JSON.stringify(fullProjectJson, null, 2))
   const files = opts.files ?? { 'kept.txt': 'as committed\n' }
   for (const [name, content] of Object.entries(files)) writeFileSync(join(root, name), content)
   for (const name of opts.docs ?? []) writeFileSync(join(root, name), `# ${name}\n`)

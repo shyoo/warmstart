@@ -447,6 +447,24 @@ of it, because CI has no vendor CLI and `which()` failed first.
   resolves and execution fails into the `catch` that is already there. ⚠️ Only what is *already*
   installed is stubbed: shimming unconditionally would make `isInstalled()` true on CI for CLIs it
   has never had, flipping every suite that asserts an account with no CLI is undispatchable.
+- **L1 speed and parallel check pipeline (`t1692`, measured 2026-12-27 on Windows 11, 20 logical CPUs).**
+  `vitest.config.ts` uses two inline `projects` (`unit`: `pool: 'threads'`, `isolate: false` for
+  pure `shared`/`mobile`/`renderer` files; `isolated`: `pool: 'forks'`, `isolate: true` for
+  daemon/main/mcp/agentcli and global-mutating renderer files), without `extends: true` (in Vitest 3,
+  `extends: true` re-runs `globalSetup` per project and merges root `include` globs). Because inline
+  projects do not apply Vite `define`, `test/l1-temproot.ts` resolves `resolveVersion()` once into
+  `process.env.__WARMSTART_TEST_APP_VERSION__` and `test/l1-define.ts` stamps `globalThis.__APP_VERSION__`.
+  `SlowFirstSequencer` schedules the heaviest git/jj suites in tiers at `t=0` with
+  `maxWorkers: Math.min(14, availableParallelism())`. `which()` (`src/daemon/which.ts`) caches positive
+  lookups keyed by `(platform, PATH, PATHEXT, command)` with a live `statSync` check and a 2s negative
+  TTL (`clearWhichCache()`). `testkit.ts` exposes `createGitRepoTemplate`/`cloneGitRepoTemplate`
+  (`--template=`, `gc.auto 0`, `cpSync`), adopted alongside splits of `landing.test.ts` (5 files),
+  `worktrees.test.ts` (4 files), `landingcorners.test.ts` (2 files), and `vcs/jj.test.ts` (2 files).
+  `scripts/lint.mjs` runs ESLint with `--concurrency=min(4, cpus)`; `scripts/run-parallel.mjs` runs
+  `tsc` projects and desktop/mobile Vite builds in parallel via direct JS bins.
+  Measured before → after: `npm test` **199.22s → 77.83s** (330 unique files, **5,254 passed | 3 skipped**;
+  two concurrent runs pass at **129.67s / 129.73s**), `npm run typecheck` **3.64s → 2.44s**,
+  `npm run lint` **42.68s → 24.71s**, `npm run build` **9.64s → 8.49s** (**255.18s → 113.47s** sequential total).
 
 ⚠️ **A synchronous test that times out is never about its own code**, and a test that passes alone and
 fails in the suite is reporting on the machine. If `%TEMP%` fills again, the question is which

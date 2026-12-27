@@ -37,6 +37,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { resolveVersion } from '../scripts/version.mjs'
 
 const ROOT_PREFIX = 'agentyard-l1-'
 const STALE_PREFIXES = [
@@ -83,6 +84,7 @@ export function setup(): void {
   // and `dataDir()` ran `adoptLegacyDataDir` against the real profile. Unconditional, not `??=`: a
   // check the daemon runs inherits whatever it was started with, and L1 must not write there.
   process.env.WARMSTART_DATA_DIR = join(root, 'data')
+  process.env.__WARMSTART_TEST_APP_VERSION__ = resolveVersion()
   shimVendorClis(root)
 }
 
