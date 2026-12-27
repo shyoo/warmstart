@@ -35,7 +35,7 @@ macro_rules! entity {
         }
 
         impl $record {
-            fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+            pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
                 Ok(Self {
                     id: row.get("id")?,
                     $first: row.get(stringify!($first))?,

@@ -393,4 +393,68 @@ describe('ProjectSettings pool storage, CoW, and dependency store', () => {
     expect(html).toContain('ws2 · 2.0 MB · measured 1 min ago')
     expect(html).toContain('Remove extra workslots')
   })
+
+  it('renders active resource claims without crashing and falls back cleanly if claims are absent', () => {
+    const htmlWithClaims = renderToStaticMarkup(
+      <ProjectSettings
+        project={makeProject({ vcs: 'git' })}
+        resources={[
+          {
+            resource: {
+              id: 'workspace:proj-1',
+              projectId: 'proj-1',
+              kind: 'counted',
+              label: 'Workspace pool',
+              capacity: 3,
+              members: ['ws1', 'ws2', 'ws3'],
+              meta: {}
+            },
+            inUse: 1,
+            free: 2,
+            claims: [
+              {
+                id: 'claim-1',
+                resourceId: 'workspace:proj-1',
+                member: 'ws1',
+                holder: 't1679',
+                amount: 1,
+                acquiredAt: 1000,
+                releasedAt: null
+              }
+            ]
+          }
+        ]}
+        refreshProjects={async () => undefined}
+      />
+    )
+
+    expect(htmlWithClaims).toContain('What this project contends for')
+    expect(htmlWithClaims).toContain('2/3')
+    expect(htmlWithClaims).toContain('t1679')
+
+    // Regression: an older/incomplete daemon response missing `claims` while `inUse > 0` must not crash React.
+    const htmlMissingClaims = renderToStaticMarkup(
+      <ProjectSettings
+        project={makeProject({ vcs: 'git' })}
+        resources={[
+          {
+            resource: {
+              id: 'workspace:proj-1',
+              projectId: 'proj-1',
+              kind: 'counted',
+              label: 'Workspace pool',
+              capacity: 3,
+              members: ['ws1', 'ws2', 'ws3'],
+              meta: {}
+            },
+            inUse: 1,
+            free: 2
+          } as unknown as import('@shared/tasks').ResourceAvailability
+        ]}
+        refreshProjects={async () => undefined}
+      />
+    )
+
+    expect(htmlMissingClaims).toContain('1 in use')
+  })
 })

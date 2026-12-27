@@ -101,6 +101,12 @@ Tauri 2 shell lives separately in `src-tauri/` (`src-tauri/Cargo.toml`).
   overlay leaving tracked `src-tauri/tauri.conf.json` free of `externalBin`. On Windows 11 (`0.3.18+82`),
   `npm run dist:tauri` produced **11.31 MiB** NSIS (`Warmstart_0.3.18+82_x64-setup.exe`) and
   **15.05 MiB** MSI (`Warmstart_0.3.18+82_x64_en-US.msi`) bundles (`warmstart-tauri.exe` 16.62 MiB).
+- `src-tauri/build.rs` and `crates/warmstart-daemon/build.rs` embed `WARMSTART_APP_VERSION`
+  (from `WARMSTART_VERSION` or `git describe --tags --match 'v*' --long --dirty`, matching
+  `scripts/version.mjs`) for `get_app_info` and `/health`, while `toTauriSemver()` supplies the
+  MSI-safe bundle version. `src-tauri/src/windowstate.rs` atomically persists
+  `<dataDir>/window-state.json` (validating minimum `960x600` size and monitor overlap, debounced
+  500 ms, flushed on close/exit).
 - `scripts/pack.mjs` stages built `target/release/warmstart-{daemon,agent,mcp}(.exe)` binaries into
   `out/rust-bin/` (`resources/bin/` in the packaged app, beside `costmodels/` and `benchmarks/`). Pass
   `--build-rust` to run `scripts/build-rust.mjs --release` first, or `--no-rust` (or

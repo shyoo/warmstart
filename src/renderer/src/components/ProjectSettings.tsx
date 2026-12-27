@@ -126,8 +126,15 @@ export function ProjectSettings({
 function RemoteProjectAccess({ project }: { project: ProjectRecord }): React.JSX.Element {
   const [enabled, setEnabled] = useState(false)
   const [global, setGlobal] = useState(false)
-  useEffect(() => { void rpc('remote.status').then((s) => { setGlobal(s.enabled); setEnabled(s.projects.find((p) => p.id === project.id)?.enabled ?? false) }) }, [project.id])
-  return <div className="panel"><header className="panel-head"><div><h2>Remote access</h2><p className="panel-sub">This is stored on this machine, never in project.json. A phone can reach this project only when remote access is on globally and enabled here.</p></div></header><div className="setting-list"><SettingRow title="Allow paired phones" description={global ? (enabled ? 'This project is reachable by paired phones.' : 'Remote access is on, but this project is not reachable.') : 'Remote access is off globally, so this project is not reachable.'} control={<SettingSwitch label="Allow paired phones for this project" on={enabled} busy={false} onToggle={() => void rpc('remote.setProject', { projectId: project.id, enabled: !enabled }).then((s) => setEnabled(s.projects.find((p) => p.id === project.id)?.enabled ?? false))} />}/></div></div>
+  useEffect(() => {
+    void rpc('remote.status')
+      .then((s) => {
+        setGlobal(Boolean(s?.enabled))
+        setEnabled(s?.projects?.find((p) => p.id === project.id)?.enabled ?? false)
+      })
+      .catch(() => undefined)
+  }, [project.id])
+  return <div className="panel"><header className="panel-head"><div><h2>Remote access</h2><p className="panel-sub">This is stored on this machine, never in project.json. A phone can reach this project only when remote access is on globally and enabled here.</p></div></header><div className="setting-list"><SettingRow title="Allow paired phones" description={global ? (enabled ? 'This project is reachable by paired phones.' : 'Remote access is on, but this project is not reachable.') : 'Remote access is off globally, so this project is not reachable.'} control={<SettingSwitch label="Allow paired phones for this project" on={enabled} busy={false} onToggle={() => void rpc('remote.setProject', { projectId: project.id, enabled: !enabled }).then((s) => setEnabled(s?.projects?.find((p) => p.id === project.id)?.enabled ?? false)).catch(() => undefined)} />}/></div></div>
 }
 
 /**
@@ -1652,7 +1659,7 @@ function ProjectResources({
               <td className="dim">
                 {r.inUse === 0
                   ? 'nothing'
-                  : r.claims
+                  : (r.claims ?? [])
                       .filter((c) => c.releasedAt === null)
                       .map((c) => c.holder)
                       .join(', ') || `${r.inUse} in use`}

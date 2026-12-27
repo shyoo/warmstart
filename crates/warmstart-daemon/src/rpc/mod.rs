@@ -428,7 +428,23 @@ pub async fn dispatch_rpc_async(state: &RpcState, request: &RpcRequest) -> (u16,
         | "remote.pairingCode"
         | "remote.revokeDevice"
         | "remote.recheck" => remote_rpc::dispatch(state, method, params).await,
-        _ => return dispatch_rpc(state, request),
+        _ => {
+            let state = state.clone();
+            let req_id = request.id.clone();
+            let request = request.clone();
+            return match tokio::task::spawn_blocking(move || dispatch_rpc(&state, &request)).await
+            {
+                Ok(out) => out,
+                Err(err) => (
+                    500,
+                    RpcResponse::err(
+                        req_id,
+                        format!("internal rpc worker error: {err}"),
+                        None,
+                    ),
+                ),
+            };
+        }
     };
     rpc_response(request, result)
 }

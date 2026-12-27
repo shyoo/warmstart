@@ -318,27 +318,34 @@ export function Tasks({
   const selection = JSON.stringify([projectId, views, sort, asc, page, pageSize, deferredSearch])
   const refresh = useCallback(async () => {
     await requests.current.run(selection, async (current) => {
-    if (!loadedOnce.current) setTasksLoaded(false)
-    const got = await rpc('task.page', {
-      ...(projectId ? { projectId } : {}),
-      views,
-      sort,
-      asc,
-      limit: pageSize,
-      offset: page * pageSize,
-      ...(deferredSearch.trim() ? { query: deferredSearch.trim() } : {})
-    })
-    if (!current()) return
-    rememberTaskProjects(got.tasks)
-    if (page > 0 && page * pageSize >= got.total) {
-      setPage(Math.max(0, Math.ceil(got.total / pageSize) - 1))
-      return
-    }
-    setTasks(got.tasks)
-    setTotal(got.total)
-    setCounts(got.counts)
-    setTasksLoaded(true)
-    loadedOnce.current = true
+      if (!loadedOnce.current) setTasksLoaded(false)
+      try {
+        const got = await rpc('task.page', {
+          ...(projectId ? { projectId } : {}),
+          views,
+          sort,
+          asc,
+          limit: pageSize,
+          offset: page * pageSize,
+          ...(deferredSearch.trim() ? { query: deferredSearch.trim() } : {})
+        })
+        if (!current()) return
+        rememberTaskProjects(got.tasks)
+        if (page > 0 && page * pageSize >= got.total) {
+          setPage(Math.max(0, Math.ceil(got.total / pageSize) - 1))
+          return
+        }
+        setError(null)
+        setTasks(got.tasks)
+        setTotal(got.total)
+        setCounts(got.counts)
+        setTasksLoaded(true)
+        loadedOnce.current = true
+      } catch (err) {
+        if (!current()) return
+        setError(errorMessage(err))
+        setTasksLoaded(true)
+      }
     })
   }, [projectId, views, sort, asc, page, pageSize, deferredSearch, selection])
 
@@ -353,15 +360,17 @@ export function Tasks({
   // that now has one page renders an empty table over a chip reading `Done 3`, which reads as a
   // broken screen rather than as a stale offset.
   //
-  // ⚠️ Not on the first run. An effect fires once on mount with nothing changed, and that pass would
-  // undo the offset the initial state just restored — the reset is for a filter somebody *changed*,
-  // which cannot have happened before the table has been drawn once.
-  const listed = useRef(false)
+  // ⚠️ Compare against the previous filter key rather than a boolean flag so StrictMode's
+  // double-effect invocation never clobbers a page offset restored from localStorage.
+  const filterKey = JSON.stringify([views, sort, asc, projectId, pageSize, deferredSearch])
+  const prevFilterKey = useRef(filterKey)
   useEffect(() => {
-    if (listed.current) setPage(0)
-    listed.current = true
+    if (prevFilterKey.current !== filterKey) {
+      prevFilterKey.current = filterKey
+      setPage(0)
+    }
     setMenuTaskId(null)
-  }, [views, sort, asc, projectId, pageSize, deferredSearch])
+  }, [filterKey])
 
   // ⛔ Written on every change, not on unmount: a cleanup does not run when the window is closed,
   // and the page you were on has to survive that too.

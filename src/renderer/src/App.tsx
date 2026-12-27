@@ -1,5 +1,5 @@
 import { sessionEnded } from '@shared/protocol'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import type { Project, PullRequestDelivery, ResourceAvailability, Task } from '@shared/tasks'
 import {
   fleetCounts,
@@ -103,7 +103,7 @@ import { SidebarFooter } from './components/SidebarFooter'
  * list you visited, not the thing work belongs to. A route that carries a project id is what makes
  * "the project is the unit of work" true of the code and not only of the sidebar.
  */
-type Route =
+export type Route =
   | { kind: 'scratchpad'; projectId: string | null }
   | { kind: 'overview'; page: 'dashboard' | 'controller' }
   /**
@@ -912,7 +912,12 @@ export function App({
         <div className="content">
           {!connected ? (
             <DaemonNotice status={status} remoteLabel={target.kind === 'remote' ? target.label : null} />
-          ) : route.kind === 'overview' && route.page === 'dashboard' ? (
+          ) : (
+            <RouteErrorBoundary
+              resetKey={JSON.stringify(route)}
+              onRecover={() => setRoute({ kind: 'overview', page: 'dashboard' })}
+            >
+              {route.kind === 'overview' && route.page === 'dashboard' ? (
             <Overview />
           ) : route.kind === 'overview' && route.page === 'controller' ? (
             <Controller now={now} />
@@ -1040,6 +1045,8 @@ export function App({
               composeFrom={(seed) => openNewTask(route.id, seed)}
             />
           ) : null}
+            </RouteErrorBoundary>
+          )}
         </div>
       </main>
 
@@ -1337,4 +1344,61 @@ function ProjectRoute({
       composeFrom={composeFrom}
     />
   )
+}
+
+interface RouteErrorBoundaryProps {
+  resetKey: string
+  onRecover: () => void
+  children: ReactNode
+}
+
+interface RouteErrorBoundaryState {
+  error: Error | null
+}
+
+/** Ensures a render error inside one route never blanks the entire shell or bricks navigation. */
+export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  override state: RouteErrorBoundaryState = { error: null }
+
+  static getDerivedStateFromError(error: Error): RouteErrorBoundaryState {
+    return { error }
+  }
+
+  override componentDidUpdate(prevProps: RouteErrorBoundaryProps): void {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null })
+    }
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('Route render failed:', error, info.componentStack)
+  }
+
+  override render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <div className="panel" role="alert">
+          <header className="panel-head">
+            <div>
+              <h2>This view failed to render</h2>
+              <p className="panel-sub">{this.state.error.message || 'Unexpected UI error.'}</p>
+            </div>
+          </header>
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => {
+                this.setState({ error: null })
+                this.props.onRecover()
+              }}
+            >
+              Back to Overview
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }

@@ -113,7 +113,7 @@ impl Default for DaemonConfig {
             data_dir: None,
             port: 0,
             token: None,
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("WARMSTART_APP_VERSION").to_string(),
             cost_models_dirs: Vec::new(),
             agent_auth: None,
         }

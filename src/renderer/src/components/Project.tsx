@@ -137,9 +137,10 @@ export function Project({
       </div>
 
       {tab === 'flow' ? (
-        <Flow projectId={project.id} fleet={fleet} onOpenTask={openTask} />
+        <Flow key={project.id} projectId={project.id} fleet={fleet} onOpenTask={openTask} />
       ) : tab === 'tasks' ? (
         <Tasks
+          key={project.id}
           projects={projects}
           projectId={project.id}
           fleet={fleet}
@@ -196,9 +197,10 @@ export function Project({
       ) : tab === 'conversations' ? (
         // ⛔ The same component History renders, given a project. See Conversations.tsx: the two
         // views answer the same question at two scopes, and a second table would drift.
-        <Conversations projectId={project.id} projectName={project.name} onOpenTask={openTask} />
+        <Conversations key={project.id} projectId={project.id} projectName={project.name} onOpenTask={openTask} />
       ) : tab === 'sessionTui' ? (
         <ProjectSessions
+          key={project.id}
           project={project}
           fleet={fleet}
           keyboard={keyboard}
@@ -208,6 +210,7 @@ export function Project({
         />
       ) : (
         <ProjectSettings
+          key={project.id}
           project={project}
           resources={resources}
           refreshProjects={refreshProjects}

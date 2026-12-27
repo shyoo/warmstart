@@ -21,6 +21,7 @@ pub mod remoteclient;
 pub mod sleep;
 pub mod uisettings;
 pub mod updates;
+pub mod windowstate;
 
 pub use daemon::{DaemonEndpointRecord, RemoteCredential, SecretToken};
 
@@ -331,6 +332,7 @@ pub enum ShellError {
 
 #[derive(Debug)]
 struct InnerState {
+    app_version: String,
     endpoint: Option<DaemonEndpointRecord>,
     connected_at: Option<u64>,
     daemon_error: Option<String>,
@@ -345,6 +347,9 @@ struct InnerState {
     remote_states: HashMap<String, RemoteClientState>,
     next_rpc_id: u64,
     resource_dir: Option<PathBuf>,
+    window_bounds: Option<windowstate::WindowBounds>,
+    window_bounds_dirty: bool,
+    window_bounds_gen: u64,
 }
 
 /// Wraps a [`PowerExecutor`] so Sleep/Hibernate pause OS sleep inhibition during the transition.
@@ -383,6 +388,7 @@ pub struct ShellState {
     pub quit_confirmation: Arc<QuitConfirmation>,
     quitting: AtomicBool,
     quit_pending: AtomicBool,
+    bounds_tracking_ready: AtomicBool,
     events_stream: Mutex<Option<EventsStreamHandle>>,
     remote_stream: Mutex<Option<EventsStreamHandle>>,
 }
@@ -495,6 +501,7 @@ impl ShellState {
 
         Self {
             inner: Mutex::new(InnerState {
+                app_version: version_str.clone(),
                 endpoint: None,
                 connected_at: None,
                 daemon_error: None,
@@ -517,6 +524,9 @@ impl ShellState {
                 remote_states,
                 next_rpc_id: 1,
                 resource_dir: None,
+                window_bounds: None,
+                window_bounds_dirty: false,
+                window_bounds_gen: 0,
             }),
             http: client,
             data_dir,
@@ -528,9 +538,92 @@ impl ShellState {
             quit_confirmation: Arc::new(QuitConfirmation::new()),
             quitting: AtomicBool::new(false),
             quit_pending: AtomicBool::new(false),
+            bounds_tracking_ready: AtomicBool::new(false),
             events_stream: Mutex::new(None),
             remote_stream: Mutex::new(None),
         }
+    }
+
+    pub fn app_version(&self) -> String {
+        self.inner
+            .lock()
+            .expect("shell state mutex poisoned")
+            .app_version
+            .clone()
+    }
+
+    pub fn app_info_snapshot(&self) -> AppInfo {
+        AppInfo {
+            name: APP_NAME.to_string(),
+            version: self.app_version(),
+            platform: node_platform_name().to_string(),
+        }
+    }
+
+    pub fn seed_window_bounds(&self, bounds: Option<windowstate::WindowBounds>) {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
+        s.window_bounds = bounds;
+        s.window_bounds_dirty = false;
+    }
+
+    pub fn set_bounds_tracking_ready(&self, ready: bool) {
+        self.bounds_tracking_ready.store(ready, Ordering::SeqCst);
+    }
+
+    pub fn record_window_geometry(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        minimized: bool,
+        maximized: bool,
+    ) -> Option<u64> {
+        let mut s = self.inner.lock().expect("shell state mutex poisoned");
+        let next = windowstate::merge_window_bounds(
+            s.window_bounds,
+            x,
+            y,
+            width,
+            height,
+            minimized,
+            maximized,
+        );
+        if next != s.window_bounds {
+            s.window_bounds = next;
+            s.window_bounds_dirty = next.is_some();
+            s.window_bounds_gen = s.window_bounds_gen.wrapping_add(1);
+            return next.map(|_| s.window_bounds_gen);
+        }
+        None
+    }
+
+    pub fn persist_window_bounds_if_generation(&self, gen: Option<u64>) {
+        let (bounds_opt, data_dir) = {
+            let mut s = self.inner.lock().expect("shell state mutex poisoned");
+            if let Some(expected) = gen {
+                if s.window_bounds_gen != expected {
+                    return;
+                }
+            }
+            if !s.window_bounds_dirty {
+                return;
+            }
+            let Some(bounds) = s.window_bounds else {
+                return;
+            };
+            s.window_bounds_dirty = false;
+            (Some(bounds), self.data_dir.clone())
+        };
+        if let (Some(bounds), Some(dir)) = (bounds_opt, data_dir) {
+            if let Err(err) = windowstate::write_window_bounds_atomic(&dir, &bounds) {
+                eprintln!("warning: {err}");
+            }
+        }
+    }
+
+    pub fn flush_window_bounds(&self) {
+        self.persist_window_bounds_if_generation(None);
     }
 
     pub fn set_resource_dir(&self, dir: Option<PathBuf>) {
@@ -1547,12 +1640,8 @@ fn answer_quit_confirmation(
 }
 
 #[tauri::command]
-fn get_app_info(app: AppHandle) -> AppInfo {
-    AppInfo {
-        name: APP_NAME.to_string(),
-        version: app.package_info().version.to_string(),
-        platform: node_platform_name().to_string(),
-    }
+fn get_app_info(state: State<'_, ShellState>) -> AppInfo {
+    state.app_info_snapshot()
 }
 
 #[tauri::command]
@@ -1832,7 +1921,7 @@ pub fn run() {
     let headless = is_headless();
     let isolated_profile = has_data_dir_override();
     let data_dir = resolve_data_dir();
-    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let app_version = env!("WARMSTART_APP_VERSION").to_string();
     let shell_state = ShellState::new(app_version, data_dir.clone());
     if let Some(dir) = &data_dir {
         let _ = shell_state.load_local_endpoint_from_dir(dir);
@@ -1864,6 +1953,48 @@ pub fn run() {
                 if let Some(win) = app.get_webview_window("main") {
                     #[cfg(target_os = "linux")]
                     let _ = win.set_decorations(true);
+                    if let Some(dir) = state.data_dir.as_deref() {
+                        let monitors: Vec<windowstate::MonitorRect> = win
+                            .available_monitors()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|m| {
+                                let pos = m.position();
+                                let size = m.size();
+                                windowstate::MonitorRect {
+                                    x: pos.x,
+                                    y: pos.y,
+                                    width: size.width,
+                                    height: size.height,
+                                }
+                            })
+                            .collect();
+                        if let Some(saved) = windowstate::read_window_bounds(dir, &monitors) {
+                            let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                                saved.width,
+                                saved.height,
+                            )));
+                            let _ = win.set_position(tauri::Position::Physical(
+                                tauri::PhysicalPosition::new(saved.x, saved.y),
+                            ));
+                            state.seed_window_bounds(Some(saved));
+                            if saved.maximized {
+                                let _ = win.maximize();
+                            }
+                        } else if let (Ok(pos), Ok(size)) =
+                            (win.outer_position(), win.inner_size())
+                        {
+                            let _ = state.record_window_geometry(
+                                pos.x,
+                                pos.y,
+                                size.width,
+                                size.height,
+                                win.is_minimized().unwrap_or(false),
+                                win.is_maximized().unwrap_or(false),
+                            );
+                        }
+                    }
+                    state.set_bounds_tracking_ready(true);
                     let _ = win.show();
                 }
                 sync_tray(&handle, initial_settings.tray);
@@ -1920,9 +2051,41 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                if window.label() != "main" {
+                    return;
+                }
+                let app = window.app_handle().clone();
+                let state = app.state::<ShellState>();
+                if !state.bounds_tracking_ready.load(Ordering::SeqCst) || state.is_quitting() {
+                    return;
+                }
+                let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                    return;
+                };
+                let minimized = window.is_minimized().unwrap_or(false);
+                let maximized = window.is_maximized().unwrap_or(false);
+                if let Some(gen) = state.record_window_geometry(
+                    pos.x,
+                    pos.y,
+                    size.width,
+                    size.height,
+                    minimized,
+                    maximized,
+                ) {
+                    let save_app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        save_app
+                            .state::<ShellState>()
+                            .persist_window_bounds_if_generation(Some(gen));
+                    });
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle().clone();
                 let state = app.state::<ShellState>();
+                state.flush_window_bounds();
                 if state.is_quitting() {
                     return;
                 }
@@ -1981,7 +2144,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            app_handle.state::<ShellState>().shutdown_background_tasks();
+            let state = app_handle.state::<ShellState>();
+            state.flush_window_bounds();
+            state.shutdown_background_tasks();
         }
     });
 }
@@ -2291,5 +2456,49 @@ mod tests {
         assert!(!is_headless_value(Some("true")));
         assert!(!is_headless_value(Some("")));
         assert!(!is_headless_value(None));
+    }
+
+    #[test]
+    fn app_info_uses_git_described_version_and_shell_state_flushes_window_bounds() {
+        let embedded_ver = env!("WARMSTART_APP_VERSION");
+        assert!(
+            updates::parse_version(embedded_ver).is_some(),
+            "WARMSTART_APP_VERSION '{embedded_ver}' must be valid semver"
+        );
+        let dev_ver = "0.3.18+84.gc61bbdcdd";
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-appinfo-winbounds-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = ShellState::new(dev_ver, Some(dir.clone()));
+        let info = state.app_info_snapshot();
+        assert_eq!(info.name, APP_NAME);
+        assert_eq!(info.version, dev_ver);
+
+        let monitor = windowstate::MonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let gen = state
+            .record_window_geometry(140, 90, 1600, 960, false, false)
+            .expect("valid geometry should record a generation");
+        state.persist_window_bounds_if_generation(Some(gen + 1));
+        assert_eq!(windowstate::read_window_bounds(&dir, &[monitor]), None);
+
+        state.flush_window_bounds();
+        assert_eq!(
+            windowstate::read_window_bounds(&dir, &[monitor]),
+            Some(windowstate::WindowBounds {
+                x: 140,
+                y: 90,
+                width: 1600,
+                height: 960,
+                maximized: false,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

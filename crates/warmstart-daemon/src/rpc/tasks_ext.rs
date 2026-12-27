@@ -23,7 +23,7 @@ use warmstart_workflow::lifecycle::{
 use warmstart_workflow::questions::void_for_task;
 use warmstart_workflow::parse_status;
 
-use super::tasks::task_to_json;
+use super::tasks::{resolve_adapter_model_spec, task_to_json};
 use super::{err_str, opt_bool, opt_i64, opt_str, opt_u64, req_str, RpcState};
 use crate::performance::now_ms;
 
@@ -361,6 +361,7 @@ fn validate_constraints_map(
         .get("adapterId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let mut resolved_worker = None;
 
     if let Some(worker_id) = raw.get("workerId").and_then(Value::as_str) {
         let worker = state
@@ -375,7 +376,8 @@ fn validate_constraints_map(
             "adapterId".to_string(),
             Value::String(worker.adapter_id.clone()),
         );
-        resolved_adapter = Some(worker.adapter_id);
+        resolved_adapter = Some(worker.adapter_id.clone());
+        resolved_worker = Some(worker);
     }
 
     if let Some(model_id) = raw.get("model").and_then(Value::as_str) {
@@ -387,13 +389,7 @@ fn validate_constraints_map(
             .get(adapter_id)
             .map_err(|e| format!("unknown adapter '{adapter_id}': {e}"))?;
         let info = ad.info();
-        let cm = state
-            .cost_models
-            .get(&info.policy.cost_model_id)
-            .ok_or_else(|| format!("'{model_id}' is not a model known to {}", info.label))?;
-        let spec = cm
-            .model_spec(model_id)
-            .ok_or_else(|| format!("'{model_id}' is not a model priced for {}", info.label))?;
+        let spec = resolve_adapter_model_spec(state, adapter_id, resolved_worker.as_ref(), model_id)?;
         if let Some(effort) = raw.get("effort").and_then(Value::as_str) {
             if !info.capabilities.selectable_effort.value {
                 return Err(format!(
@@ -765,10 +761,10 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         }
     }
 
-    let ids: Vec<String> = state
+    let all_tasks: Vec<Task> = state
         .db
         .read(|conn| {
-            let mut sql = String::from("select id from tasks where 1=1");
+            let mut sql = String::from("select * from tasks where 1=1");
             if !include_deleted {
                 sql.push_str(" and deleted_at is null");
             }
@@ -780,12 +776,12 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             let mut stmt = conn.prepare(&sql)?;
             let mut mapped = Vec::new();
             if let Some(Some(pid)) = &project_filter {
-                let mut iter = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map([pid], Task::from_row)?;
                 for item in &mut iter {
                     mapped.push(item?);
                 }
             } else {
-                let mut iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map([], Task::from_row)?;
                 for item in &mut iter {
                     mapped.push(item?);
                 }
@@ -793,13 +789,6 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             Ok(mapped)
         })
         .map_err(err_str)?;
-
-    let mut all_tasks = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(t) = state.db.get_task(&id).map_err(err_str)? {
-            all_tasks.push(t);
-        }
-    }
 
     // Unfiltered bucket counts across the project/deleted scope (ignoring views & query).
     let mut c_active = 0usize;
@@ -1615,18 +1604,20 @@ fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Result<Value,
             .map(ToOwned::to_owned),
     };
 
-    if let (Some(adapter_id), Some(ref m), Some(ref eff)) = (
-        map.get("adapterId").and_then(Value::as_str),
-        &model,
-        &effort,
-    ) {
-        if let Ok(ad) = state.adapters.get(adapter_id) {
-            if let Some(cm) = state.cost_models.get(&ad.info().policy.cost_model_id) {
-                if let Some(spec) = cm.model_spec(m) {
-                    if !spec.effort_levels.is_empty() && !spec.effort_levels.iter().any(|e| e == eff)
-                    {
-                        effort = None;
-                    }
+    if let Some(ref m) = model {
+        let worker_opt = map
+            .get("workerId")
+            .and_then(Value::as_str)
+            .and_then(|wid| state.db.get_worker(wid).ok().flatten());
+        let adapter_id = worker_opt
+            .as_ref()
+            .map(|w| w.adapter_id.as_str())
+            .or_else(|| map.get("adapterId").and_then(Value::as_str));
+        if let Some(adapter_id) = adapter_id {
+            let spec = resolve_adapter_model_spec(state, adapter_id, worker_opt.as_ref(), m)?;
+            if let Some(ref eff) = effort {
+                if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == eff) {
+                    effort = None;
                 }
             }
         }
@@ -1767,20 +1758,18 @@ fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> Result<Value
     });
 
     let model: Option<String> = if has_model_choice {
-        opt_str(params, "model")
+        let requested = opt_str(params, "model")
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .map(ToOwned::to_owned);
+        if let Some(ref m) = requested {
+            let _ = resolve_adapter_model_spec(state, &worker.adapter_id, Some(&worker), m)?;
+        }
+        requested
     } else if !adapter_changed {
         map.get("model")
             .and_then(Value::as_str)
             .filter(|existing| {
-                state
-                    .adapters
-                    .get(&worker.adapter_id)
-                    .ok()
-                    .and_then(|ad| state.cost_models.get(&ad.info().policy.cost_model_id))
-                    .and_then(|cm| cm.model_spec(existing))
-                    .is_some()
+                resolve_adapter_model_spec(state, &worker.adapter_id, Some(&worker), existing).is_ok()
             })
             .map(ToOwned::to_owned)
     } else {
@@ -1800,14 +1789,9 @@ fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> Result<Value
     };
 
     if let (Some(ref m), Some(ref eff)) = (&model, &effort) {
-        if let Ok(ad) = state.adapters.get(&worker.adapter_id) {
-            if let Some(cm) = state.cost_models.get(&ad.info().policy.cost_model_id) {
-                if let Some(spec) = cm.model_spec(m) {
-                    if !spec.effort_levels.is_empty() && !spec.effort_levels.iter().any(|e| e == eff)
-                    {
-                        effort = None;
-                    }
-                }
+        if let Ok(spec) = resolve_adapter_model_spec(state, &worker.adapter_id, Some(&worker), m) {
+            if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == eff) {
+                effort = None;
             }
         }
     }

@@ -969,14 +969,13 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
 // --------------------------------------------------------------------------- resources & doctor
 
 fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
-    let rows = state
+    let (rows, claims_by_resource) = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select r.id, r.project_id, r.kind, r.label, r.capacity, r.members_json, r.meta_json,
-                        (select count(*) from resource_claims c where c.resource_id = r.id and c.released_at is null)
-                   from resources r
-                  order by r.id asc",
+                "select id, project_id, kind, label, capacity, members_json, meta_json
+                   from resources
+                  order by label asc, id asc",
             )?;
             let mut list = Vec::new();
             let mut iter = stmt.query_map([], |r| {
@@ -988,21 +987,64 @@ fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
                 ))
             })?;
             for item in &mut iter {
                 list.push(item?);
             }
-            Ok(list)
+
+            let mut claim_stmt = conn.prepare(
+                "select id, resource_id, member, holder, amount, acquired_at, released_at
+                   from resource_claims
+                  where released_at is null
+                  order by acquired_at asc, id asc",
+            )?;
+            let mut claims_map: BTreeMap<String, Vec<(Value, i64)>> = BTreeMap::new();
+            let mut claim_iter = claim_stmt.query_map([], |r| {
+                let claim_id = r.get::<_, String>(0)?;
+                let resource_id = r.get::<_, String>(1)?;
+                let member = r.get::<_, Option<String>>(2)?;
+                let holder = r.get::<_, String>(3)?;
+                let amount = r.get::<_, i64>(4)?;
+                let acquired_at = r.get::<_, i64>(5)?;
+                let released_at = r.get::<_, Option<i64>>(6)?;
+                Ok((
+                    resource_id.clone(),
+                    json!({
+                        "id": claim_id,
+                        "resourceId": resource_id,
+                        "member": member,
+                        "holder": holder,
+                        "amount": amount,
+                        "acquiredAt": acquired_at,
+                        "releasedAt": released_at,
+                    }),
+                    amount,
+                ))
+            })?;
+            for item in &mut claim_iter {
+                let (resource_id, claim_json, amount) = item?;
+                claims_map
+                    .entry(resource_id)
+                    .or_default()
+                    .push((claim_json, amount));
+            }
+            Ok((list, claims_map))
         })
         .map_err(err_str)?;
 
     let out: Vec<Value> = rows
         .into_iter()
-        .map(|(id, project_id, kind, label, capacity, members_raw, meta_raw, in_use)| {
+        .map(|(id, project_id, kind, label, capacity, members_raw, meta_raw)| {
             let members: Value = serde_json::from_str(&members_raw).unwrap_or_else(|_| json!([]));
             let meta: Value = serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({}));
+            let open_claims = claims_by_resource.get(&id);
+            let in_use: i64 = open_claims
+                .map(|list| list.iter().map(|(_, amt)| *amt).sum())
+                .unwrap_or(0);
+            let claims: Vec<Value> = open_claims
+                .map(|list| list.iter().map(|(c, _)| c.clone()).collect())
+                .unwrap_or_default();
             json!({
                 "resource": {
                     "id": id,
@@ -1015,6 +1057,7 @@ fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
                 },
                 "inUse": in_use,
                 "free": (capacity - in_use).max(0),
+                "claims": claims,
             })
         })
         .collect();

@@ -80,10 +80,10 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
     };
     let include_deleted = opt_bool(params, "includeDeleted").unwrap_or(false);
 
-    let ids = state
+    let tasks: Vec<Task> = state
         .db
         .read(|conn| {
-            let mut sql = String::from("select id from tasks where 1=1");
+            let mut sql = String::from("select * from tasks where 1=1");
             if !include_deleted {
                 sql.push_str(" and deleted_at is null");
             }
@@ -96,12 +96,12 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             let mut stmt = conn.prepare(&sql)?;
             let mut mapped = Vec::new();
             if let Some(Some(pid)) = &project_filter {
-                let mut iter = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map([pid], Task::from_row)?;
                 for item in &mut iter {
                     mapped.push(item?);
                 }
             } else {
-                let mut iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map([], Task::from_row)?;
                 for item in &mut iter {
                     mapped.push(item?);
                 }
@@ -110,12 +110,7 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         })
         .map_err(err_str)?;
 
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(t) = state.db.get_task(&id).map_err(err_str)? {
-            out.push(task_to_json(state, &t));
-        }
-    }
+    let out: Vec<Value> = tasks.iter().map(|t| task_to_json(state, t)).collect();
     Ok(Value::Array(out))
 }
 
@@ -596,6 +591,157 @@ fn settle_overtaken_consults(
     });
 }
 
+fn active_workers_for_adapter(state: &RpcState, adapter_id: &str) -> Vec<Worker> {
+    let ids = state
+        .db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("select id from workers where adapter_id = ? and retired_at is null")?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query([adapter_id])?;
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    ids.into_iter()
+        .filter_map(|id| state.db.get_worker(&id).ok().flatten())
+        .collect()
+}
+
+fn discovered_spec_in_workers(
+    cm: &warmstart_cost::CostModel,
+    workers: &[&Worker],
+    model_id: &str,
+) -> Option<warmstart_cost::ModelSpec> {
+    let mut found_efforts: Vec<String> = Vec::new();
+    let mut matched = false;
+    for w in workers {
+        let Some(arr) = w
+            .identity_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("discoveredModels").cloned())
+            .and_then(|v| v.as_array().cloned())
+        else {
+            continue;
+        };
+        for item in arr {
+            let id_hit = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| id == model_id);
+            if !id_hit {
+                continue;
+            }
+            matched = true;
+            if let Some(levels) = item.get("effortLevels").and_then(Value::as_array) {
+                for lvl in levels.iter().filter_map(Value::as_str) {
+                    if !found_efforts.iter().any(|e| e == lvl) {
+                        found_efforts.push(lvl.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !matched {
+        return None;
+    }
+    cm.discovered_model_spec(model_id, found_efforts)
+}
+
+/// Resolve a model ID against static cost models, CLI-discovered models, and custom orchestrator presets.
+pub(crate) fn resolve_adapter_model_spec(
+    state: &RpcState,
+    adapter_id: &str,
+    worker: Option<&Worker>,
+    model_id: &str,
+) -> Result<warmstart_cost::ModelSpec, String> {
+    let ad = state
+        .adapters
+        .get(adapter_id)
+        .map_err(|e| format!("unknown adapter '{adapter_id}': {e}"))?;
+    let info = ad.info();
+    let cm = state
+        .cost_models
+        .get(&info.policy.cost_model_id)
+        .ok_or_else(|| format!("'{model_id}' is not a model known to {}", info.label))?;
+
+    if let Some(spec) = cm.model_spec(model_id) {
+        return Ok(spec);
+    }
+
+    let owned_workers: Vec<Worker>;
+    let candidates: Vec<&Worker> = if let Some(w) = worker.filter(|w| w.adapter_id == adapter_id) {
+        vec![w]
+    } else {
+        owned_workers = active_workers_for_adapter(state, adapter_id);
+        owned_workers.iter().collect()
+    };
+
+    if warmstart_core::orchestrator::is_orchestrator_preset_id(Some(model_id)) {
+        if info.capabilities.custom_orchestrator.value {
+            for w in &candidates {
+                let Some(raw) = w.orchestrator_presets_json.as_deref() else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                if let Some(preset) = warmstart_core::orchestrator::read_orchestrator_presets(&val)
+                    .into_iter()
+                    .find(|p| p.id == model_id)
+                {
+                    let planner_spec = cm
+                        .model_spec(&preset.planner_model)
+                        .or_else(|| discovered_spec_in_workers(cm, &candidates, &preset.planner_model));
+                    let exec_spec = cm
+                        .model_spec(&preset.executor_model)
+                        .or_else(|| discovered_spec_in_workers(cm, &candidates, &preset.executor_model));
+                    let pool = planner_spec
+                        .as_ref()
+                        .and_then(|s| s.pool.clone())
+                        .or_else(|| exec_spec.as_ref().and_then(|s| s.pool.clone()));
+                    let context_window = [
+                        planner_spec.as_ref().and_then(|s| s.context_window),
+                        exec_spec.as_ref().and_then(|s| s.context_window),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&w| w > 0)
+                    .min();
+                    let tokenizer = planner_spec
+                        .as_ref()
+                        .map(|s| s.tokenizer.clone())
+                        .or_else(|| exec_spec.as_ref().map(|s| s.tokenizer.clone()))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    return Ok(warmstart_cost::ModelSpec {
+                        id: preset.id,
+                        context_window,
+                        input_per_mtok: None,
+                        output_per_mtok: None,
+                        tokenizer,
+                        context_awareness: false,
+                        effort_levels: Vec::new(),
+                        pool,
+                        retired: None,
+                        discovered: None,
+                    });
+                }
+            }
+        }
+        return Err(format!("'{model_id}' is not a model priced for {}", info.label));
+    }
+
+    if let Some(spec) = discovered_spec_in_workers(cm, &candidates, model_id) {
+        return Ok(spec);
+    }
+
+    Err(format!("'{model_id}' is not a model priced for {}", info.label))
+}
+
 fn validate_and_normalize_constraints(
     state: &RpcState,
     raw: Option<&Value>,
@@ -615,21 +761,7 @@ fn validate_and_normalize_constraints(
                 .get_worker(w_id)
                 .map_err(err_str)?
                 .ok_or_else(|| format!("unknown worker '{w_id}'"))?;
-            let ad = state
-                .adapters
-                .get(&w.adapter_id)
-                .map_err(|e| format!("unknown adapter '{}': {e}", w.adapter_id))?;
-            let info = ad.info();
-            let cm = state
-                .cost_models
-                .get(&info.policy.cost_model_id)
-                .ok_or_else(|| format!("'{model}' is not a model known to {}", info.label))?;
-            if cm.model_spec(model).is_none() {
-                return Err(format!(
-                    "'{model}' is not a model {} can be priced for",
-                    info.label
-                ));
-            }
+            resolve_adapter_model_spec(state, &w.adapter_id, Some(&w), model)?;
         }
     }
 
@@ -661,13 +793,7 @@ fn validate_and_normalize_constraints(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let cm = state
-                    .cost_models
-                    .get(&info.policy.cost_model_id)
-                    .ok_or_else(|| format!("'{model}' is not a model known to {}", info.label))?;
-                let spec = cm.model_spec(model).ok_or_else(|| {
-                    format!("'{model}' is not a model {} can be priced for", info.label)
-                })?;
+                let spec = resolve_adapter_model_spec(state, &w.adapter_id, Some(&w), model)?;
                 if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == effort)
                 {
                     return Err(format!("'{model}' has no effort level '{effort}'"));
@@ -736,13 +862,12 @@ fn validate_and_normalize_constraints(
         }
 
         if let Some(model_id) = model_opt {
-            let cm = state
-                .cost_models
-                .get(&info.policy.cost_model_id)
-                .ok_or_else(|| format!("'{model_id}' is not a model known to {}", info.label))?;
-            let spec = cm.model_spec(model_id).ok_or_else(|| {
-                format!("'{model_id}' is not a model priced for {}", info.label)
-            })?;
+            let spec = resolve_adapter_model_spec(
+                state,
+                adapter_id,
+                resolved_worker.as_ref(),
+                model_id,
+            )?;
             if let Some(effort) = effort_opt {
                 if spec.effort_levels.is_empty() || !spec.effort_levels.iter().any(|e| e == effort)
                 {
@@ -756,17 +881,14 @@ fn validate_and_normalize_constraints(
                     "an effort level means nothing without a model to apply it to".to_string(),
                 );
             }
-            let cm = state
-                .cost_models
-                .get(&info.policy.cost_model_id)
-                .ok_or_else(|| {
-                    format!("'{}' is not a model known to {}", inherited[0], info.label)
-                })?;
             let mut takes_effort = false;
             for m in &inherited {
-                let spec = cm.model_spec(m).ok_or_else(|| {
-                    format!("'{m}' is not a model {} can be priced for", info.label)
-                })?;
+                let spec = resolve_adapter_model_spec(
+                    state,
+                    adapter_id,
+                    resolved_worker.as_ref(),
+                    m,
+                )?;
                 if spec.effort_levels.is_empty() {
                     continue;
                 }
