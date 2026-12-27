@@ -326,76 +326,55 @@ async fn start_daemon_inner(
                 ev = runner_rx.recv() => {
                     match ev {
                         Ok(event) => {
-                            if let warmstart_runner::RunnerEvent::SessionChanged {
-                                session_id,
-                                worker_id,
-                                state,
-                                pid,
-                            } = &event
-                            {
-                                let session = crate::rpc::sessions::session_json_by_id(
-                                    &bridge_state,
-                                    session_id,
-                                );
-                                let mut payload = serde_json::json!({
-                                    "type": "session.changed",
-                                    "sessionId": session_id,
-                                    "workerId": worker_id,
-                                    "state": state,
-                                    "pid": pid,
-                                });
-                                if let Some(sess) = session {
-                                    payload["session"] = sess;
+                            let is_heavy = match &event {
+                                warmstart_runner::RunnerEvent::SessionChanged { .. }
+                                | warmstart_runner::RunnerEvent::SessionExit { .. } => true,
+                                warmstart_runner::RunnerEvent::SessionStream { event: payload, .. } => {
+                                    payload
+                                        .get("kind")
+                                        .or_else(|| payload.get("type"))
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some("result")
                                 }
-                                bridge_state.broadcast(&payload);
-                            } else if let Ok(value) = serde_json::to_value(&event) {
-                                bridge_state.broadcast(&value);
-                            }
-                            let exit_session_id = match &event {
-                                warmstart_runner::RunnerEvent::SessionExit { session_id, .. } => {
-                                    let _ = crate::runtime::transcript_tailer::poll_session(
-                                        &bridge_state,
-                                        &bridge_state.transcript_tailer,
-                                        session_id,
-                                        crate::performance::now_ms(),
-                                    );
-                                    Some(session_id.clone())
-                                }
-                                _ => None,
+                                _ => false,
                             };
-                            let outcome = crate::runtime::turn_handler::handle_runner_event(
-                                &bridge_state,
-                                &bridge_state.runtime_tracker,
-                                &mut turns,
-                                &event,
-                                crate::performance::now_ms(),
-                            );
-                            if let Some(sid) = exit_session_id {
-                                bridge_state.transcript_tailer.forget_session(&sid);
-                                crate::runtime::helpers::remove_mcp_config(
-                                    &bridge_state.data_dir,
-                                    &sid,
-                                );
-                                // Non-blocking closing quota capture for the finished work run.
-                                let q_state = bridge_state.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    capture_quota_after_exit(&q_state, &sid);
-                                });
-                            }
-                            if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
-                                let land_state = bridge_state.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    if let Err(err) = crate::runtime::auto_land::land_completed_task(
-                                        &land_state,
-                                        &land_state.runtime_tracker,
-                                        &land_state.check_cache,
-                                        &task_id,
-                                        crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
-                                        crate::performance::now_ms(),
-                                    ) {
-                                        tracing::warn!("auto-land failed for {task_id}: {err}");
+
+                            let outcome = if is_heavy {
+                                let state = bridge_state.clone();
+                                let ev_owned = event;
+                                let mut turns_in = std::mem::take(&mut turns);
+                                match tokio::task::spawn_blocking(move || {
+                                    let outcome = process_runner_event(
+                                        &state,
+                                        &mut turns_in,
+                                        &ev_owned,
+                                    );
+                                    (turns_in, outcome)
+                                })
+                                .await
+                                {
+                                    Ok((turns_out, outcome)) => {
+                                        turns = turns_out;
+                                        outcome
                                     }
-                                });
+                                    Err(err) => {
+                                        tracing::error!("event bridge worker panicked: {err}");
+                                        crate::runtime::turn_handler::TurnOutcome::Ignored
+                                    }
+                                }
+                            } else {
+                                process_runner_event(&bridge_state, &mut turns, &event)
+                            };
+
+                            if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
+                                crate::runtime::auto_land::spawn_land_completed_task(
+                                    &bridge_state,
+                                    &bridge_state.runtime_tracker,
+                                    &bridge_state.check_cache,
+                                    task_id,
+                                    crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+                                    crate::performance::now_ms(),
+                                );
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -629,6 +608,68 @@ fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
             }
         }
     }
+}
+
+fn process_runner_event(
+    state: &RpcState,
+    turns: &mut crate::runtime::turn_handler::TurnTracker,
+    event: &warmstart_runner::RunnerEvent,
+) -> crate::runtime::turn_handler::TurnOutcome {
+    if let warmstart_runner::RunnerEvent::SessionChanged {
+        session_id,
+        worker_id,
+        state: session_state,
+        pid,
+    } = event
+    {
+        let session = crate::rpc::sessions::session_json_by_id(state, session_id);
+        let mut payload = serde_json::json!({
+            "type": "session.changed",
+            "sessionId": session_id,
+            "workerId": worker_id,
+            "state": session_state,
+            "pid": pid,
+        });
+        if let Some(sess) = session {
+            payload["session"] = sess;
+        }
+        state.broadcast(&payload);
+    } else if let Ok(value) = serde_json::to_value(event) {
+        state.broadcast(&value);
+    }
+
+    let exit_session_id = match event {
+        warmstart_runner::RunnerEvent::SessionExit { session_id, .. } => {
+            let _ = crate::runtime::transcript_tailer::poll_session(
+                state,
+                &state.transcript_tailer,
+                session_id,
+                crate::performance::now_ms(),
+            );
+            Some(session_id.clone())
+        }
+        _ => None,
+    };
+
+    let outcome = crate::runtime::turn_handler::handle_runner_event(
+        state,
+        &state.runtime_tracker,
+        turns,
+        event,
+        crate::performance::now_ms(),
+    );
+
+    if let Some(sid) = exit_session_id {
+        state.transcript_tailer.forget_session(&sid);
+        crate::runtime::helpers::remove_mcp_config(&state.data_dir, &sid);
+        // Non-blocking closing quota capture for the finished work run.
+        let q_state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            capture_quota_after_exit(&q_state, &sid);
+        });
+    }
+
+    outcome
 }
 
 #[cfg(test)]

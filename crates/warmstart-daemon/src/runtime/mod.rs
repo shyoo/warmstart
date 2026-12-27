@@ -94,6 +94,16 @@ impl RuntimeTracker {
         inner.landing_tasks.insert(task_id.to_string());
     }
 
+    /// Atomically mark `task_id` as landing if it is not already marked.
+    /// Returns `true` when the caller acquired the landing slot.
+    pub fn try_mark_landing(&self, task_id: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.landing_tasks.insert(task_id.to_string())
+    }
+
     /// Clear the landing mark for `task_id`.
     pub fn clear_landing(&self, task_id: &str) {
         let mut inner = self

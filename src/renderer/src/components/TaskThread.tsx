@@ -167,6 +167,35 @@ export interface TaskDetailData {
 // A fresh [] here would defeat Thread's memo on every one-second ledger tick for an idle task.
 const EMPTY_ACTIVITY: ActivityLine[] = []
 
+export function ThreadLoadingView({
+  back,
+  error,
+  onRetry
+}: {
+  back: React.ReactNode
+  error: string | null
+  onRetry: () => void
+}): React.JSX.Element {
+  if (error !== null) {
+    return (
+      <div className="empty-inline">
+        {back}
+        <p>Could not load this task.</p>
+        <p className="dim">{error}</p>
+        <button className="btn" onClick={onRetry}>
+          Retry
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="empty-inline">
+      {back}
+      <p className="dim">Loading…</p>
+    </div>
+  )
+}
+
 /**
  * One task, as a place you can be.
  *
@@ -207,24 +236,32 @@ export function TaskThread({
   // bare `useState` that took whichever `task.get` answered last, so a slow read of the task you had
   // just left put its thread — and its composer — back under the new route (t936's question was
   // delivered to t948 twice).
+  const [loadError, setLoadError] = useState<{ taskId: string; message: string } | null>(null)
   const [store] = useState(
     () =>
       new TaskDetailStore<TaskDetailData>(async (id) => {
-        const got = await rpc('task.get', { id })
-        // Seed the tail once from whatever the daemon is holding, so opening a task that is already
-        // running does not start from a blank pane. Events take over from here.
-        if (got) seed(got.task.id, got.activity)
-        return got
+        try {
+          const got = await rpc('task.get', { id })
+          setLoadError((prev) => (prev?.taskId === id ? null : prev))
+          // Seed the tail once from whatever the daemon is holding, so opening a task that is already
+          // running does not start from a blank pane. Events take over from here.
+          if (got) seed(got.task.id, got.activity)
+          return got
+        } catch (err) {
+          setLoadError({ taskId: id, message: errorMessage(err) })
+          throw err
+        }
       }, taskId)
   ) // ⚠️ `seed` is a stable callback (`useActivity`), so the first one is the only one needed.
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const { detail, missing } = viewFor(state, taskId)
 
-  const refresh = useCallback(() => store.refresh(), [store])
+  const refresh = useCallback(() => store.refresh().catch(() => {}), [store])
 
   useEffect(() => {
+    setLoadError((prev) => (prev?.taskId === taskId ? prev : null))
     store.open(taskId)
-    void store.refresh()
+    void store.refresh().catch(() => {})
   }, [store, taskId])
 
   useDaemonEvents((event) => {
@@ -252,10 +289,14 @@ export function TaskThread({
 
   if (!detail) {
     return (
-      <div className="empty-inline">
-        {back}
-        <p className="dim">Loading…</p>
-      </div>
+      <ThreadLoadingView
+        back={back}
+        error={loadError?.taskId === taskId ? loadError.message : null}
+        onRetry={() => {
+          setLoadError(null)
+          void refresh()
+        }}
+      />
     )
   }
 

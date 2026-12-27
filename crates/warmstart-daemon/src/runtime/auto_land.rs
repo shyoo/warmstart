@@ -1337,16 +1337,7 @@ pub fn land_completed_task(
     })
 }
 
-/// Retry all `landing_queued` tasks whose project trunk lease is currently free.
-///
-/// Returns the number of tasks that transitioned to [`AutoLandResult::Landed`].
-pub fn retry_queued_landings(
-    state: &RpcState,
-    tracker: &RuntimeTracker,
-    cache: &CheckPassCache,
-    check_timeout_ms: u64,
-    now: i64,
-) -> usize {
+fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Vec<String> {
     let queued: Vec<(String, Option<String>)> = state
         .db
         .read(|conn| {
@@ -1365,7 +1356,7 @@ pub fn retry_queued_landings(
         })
         .unwrap_or_default();
 
-    let mut landed_count = 0usize;
+    let mut eligible = Vec::new();
     for (task_id, project_id) in queued {
         if let Some(ref pid) = project_id {
             if let Some(holder) = tracker.trunk_holder(pid) {
@@ -1374,6 +1365,23 @@ pub fn retry_queued_landings(
                 }
             }
         }
+        eligible.push(task_id);
+    }
+    eligible
+}
+
+/// Retry all `landing_queued` tasks whose project trunk lease is currently free.
+///
+/// Returns the number of tasks that transitioned to [`AutoLandResult::Landed`].
+pub fn retry_queued_landings(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    check_timeout_ms: u64,
+    now: i64,
+) -> usize {
+    let mut landed_count = 0usize;
+    for task_id in eligible_queued_landing_ids(state, tracker) {
         if let Ok(AutoLandResult::Landed { .. }) =
             land_completed_task(state, tracker, cache, &task_id, check_timeout_ms, now)
         {
@@ -1381,6 +1389,74 @@ pub fn retry_queued_landings(
         }
     }
     landed_count
+}
+
+struct LandingSlotGuard {
+    tracker: RuntimeTracker,
+    task_id: String,
+}
+
+impl Drop for LandingSlotGuard {
+    fn drop(&mut self) {
+        self.tracker.clear_landing(&self.task_id);
+    }
+}
+
+/// Atomically reserve the landing slot for `task_id` and run `land_completed_task` on a blocking
+/// worker thread so slow check commands never stall async workers or race a duplicate landing.
+pub fn spawn_land_completed_task(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task_id: String,
+    check_timeout_ms: u64,
+    now: i64,
+) -> bool {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    if !tracker.try_mark_landing(&task_id) {
+        return false;
+    }
+    let task_state = state.clone();
+    let task_tracker = tracker.clone();
+    let task_cache = cache.clone();
+    let task_id_clone = task_id.clone();
+    handle.spawn_blocking(move || {
+        let _guard = LandingSlotGuard {
+            tracker: task_tracker.clone(),
+            task_id: task_id_clone.clone(),
+        };
+        if let Err(err) = land_completed_task(
+            &task_state,
+            &task_tracker,
+            &task_cache,
+            &task_id_clone,
+            check_timeout_ms,
+            now,
+        ) {
+            tracing::warn!("auto-land failed for {task_id_clone}: {err}");
+        }
+    });
+    true
+}
+
+/// Spawn detached blocking workers for eligible `landing_queued` tasks so slow check commands
+/// never stall the scheduler loop or RPC handlers.
+pub fn spawn_queued_landings(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    check_timeout_ms: u64,
+    now: i64,
+) -> usize {
+    let mut spawned = 0usize;
+    for task_id in eligible_queued_landing_ids(state, tracker) {
+        if spawn_land_completed_task(state, tracker, cache, task_id, check_timeout_ms, now) {
+            spawned += 1;
+        }
+    }
+    spawned
 }
 
 #[cfg(test)]

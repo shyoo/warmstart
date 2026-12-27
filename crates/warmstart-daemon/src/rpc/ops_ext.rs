@@ -2471,29 +2471,29 @@ fn rpc_conversation_list(state: &RpcState, params: Option<&Value>) -> Result<Val
         .map(|n| (n as usize).clamp(1, MAX_CONVERSATION_LIMIT))
         .unwrap_or(DEFAULT_CONVERSATION_LIMIT) as i64;
 
-    let ids = state
+    let tasks: Vec<warmstart_db::Task> = state
         .db
         .read(|conn| {
             let mut out = Vec::new();
             if let Some(pid) = project_id {
                 let mut stmt = conn.prepare(
-                    "select id from tasks
+                    "select * from tasks
                       where deleted_at is null and kind = 'conversation' and project_id = ?
                       order by updated_at desc, created_at desc
                       limit ?",
                 )?;
-                let mut iter = stmt.query_map((pid, limit), |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map((pid, limit), warmstart_db::Task::from_row)?;
                 for item in &mut iter {
                     out.push(item?);
                 }
             } else {
                 let mut stmt = conn.prepare(
-                    "select id from tasks
+                    "select * from tasks
                       where deleted_at is null and kind = 'conversation'
                       order by updated_at desc, created_at desc
                       limit ?",
                 )?;
-                let mut iter = stmt.query_map((limit,), |r| r.get::<_, String>(0))?;
+                let mut iter = stmt.query_map((limit,), warmstart_db::Task::from_row)?;
                 for item in &mut iter {
                     out.push(item?);
                 }
@@ -2502,12 +2502,7 @@ fn rpc_conversation_list(state: &RpcState, params: Option<&Value>) -> Result<Val
         })
         .map_err(err_str)?;
 
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(t) = state.db.get_task(&id).map_err(err_str)? {
-            out.push(task_to_json(state, &t));
-        }
-    }
+    let out = super::tasks::tasks_to_json(state, &tasks);
     Ok(Value::Array(out))
 }
 

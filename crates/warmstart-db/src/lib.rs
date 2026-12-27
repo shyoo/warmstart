@@ -6,13 +6,21 @@ mod repositories;
 pub use repositories::{
     NewProject, NewRun, NewSession, NewTask, NewWorker, Project, Run, Session, Task, Worker,
 };
+pub use rusqlite::Row;
 pub use warmstart_protocol::SCHEMA_BASELINE_VERSION;
+
+/// Borrow a UTF-8 `TEXT` column from a SQLite row without allocating a `String`.
+pub fn row_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(idx)?.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
 
 use std::{
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -20,7 +28,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-const MAX_IDLE_READERS: usize = 4;
+const MAX_IDLE_READERS: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -49,6 +57,15 @@ pub struct Db {
     writer: Mutex<Connection>,
     readers: ReadPool,
     write_epoch: AtomicU64,
+    pricing_epoch: AtomicU64,
+    pricing_dirty: Arc<AtomicBool>,
+}
+
+fn is_pricing_table(table: &str) -> bool {
+    table.eq_ignore_ascii_case("runs")
+        || table.eq_ignore_ascii_case("quota_samples")
+        || table.eq_ignore_ascii_case("spend_samples")
+        || table.eq_ignore_ascii_case("workers")
 }
 
 impl Db {
@@ -64,6 +81,16 @@ impl Db {
             return Err(DbError::WalUnavailable(mode));
         }
 
+        let pricing_dirty = Arc::new(AtomicBool::new(false));
+        let hook_dirty = Arc::clone(&pricing_dirty);
+        writer.update_hook(Some(
+            move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+                if is_pricing_table(table) {
+                    hook_dirty.store(true, Ordering::Release);
+                }
+            },
+        ));
+
         let readers = ReadPool {
             path,
             idle: Mutex::new(Vec::with_capacity(MAX_IDLE_READERS)),
@@ -72,6 +99,8 @@ impl Db {
             writer: Mutex::new(writer),
             readers,
             write_epoch: AtomicU64::new(1),
+            pricing_epoch: AtomicU64::new(1),
+            pricing_dirty,
         })
     }
 
@@ -90,9 +119,14 @@ impl Db {
     }
 
     /// Monotonic counter incremented after every committed write transaction.
-    /// Derived caches (such as run/task pricing) key on this to stay fresh across all writers.
     pub fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented only when a committed write transaction touched a pricing
+    /// input table (`runs`, `quota_samples`, `spend_samples`, or `workers`).
+    pub fn pricing_epoch(&self) -> u64 {
+        self.pricing_epoch.load(Ordering::Acquire)
     }
 
     /// Run an atomic write under the writer mutex. An error rolls back the whole transaction.
@@ -102,11 +136,26 @@ impl Db {
         action: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
         let mut writer = self.writer.lock().map_err(|_| DbError::WriterPoisoned)?;
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = action(&tx)?;
-        tx.commit()?;
-        self.write_epoch.fetch_add(1, Ordering::Release);
-        Ok(result)
+        self.pricing_dirty.store(false, Ordering::Release);
+        let outcome = (|| {
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = action(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })();
+        match outcome {
+            Ok(result) => {
+                self.write_epoch.fetch_add(1, Ordering::Release);
+                if self.pricing_dirty.swap(false, Ordering::AcqRel) {
+                    self.pricing_epoch.fetch_add(1, Ordering::Release);
+                }
+                Ok(result)
+            }
+            Err(err) => {
+                self.pricing_dirty.store(false, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     /// Repair paths after the data directory has been adopted, before serving RPCs. Supply all
@@ -208,5 +257,94 @@ impl ReadPool {
         if idle.len() < MAX_IDLE_READERS {
             idle.push(reader);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart_db_epoch_test_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("test.db")
+    }
+
+    #[test]
+    fn pricing_epoch_ignores_unrelated_writes_and_rollbacks() {
+        let path = temp_db_path("pricing_epoch");
+        let db = Db::open(&path).unwrap();
+        let initial_write = db.write_epoch();
+        let initial_pricing = db.pricing_epoch();
+
+        // Unrelated table write bumps write_epoch, not pricing_epoch.
+        db.write(|tx| {
+            tx.execute(
+                "insert into settings (key, value, updated_at) values ('k', 'v', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.write_epoch(), initial_write + 1);
+        assert_eq!(db.pricing_epoch(), initial_pricing);
+
+        // Rolled-back write to a pricing table bumps neither epoch.
+        let err: Result<(), DbError> = db.write(|tx| {
+            tx.execute(
+                "insert into workers (id, adapter_id, label, isolation_root, created_at) values ('w1', 'claude', 'W1', '/tmp/w1', 1)",
+                [],
+            )?;
+            tx.execute(
+                "insert into quota_samples (worker_id, window_id, label, percent, source, sampled_at) values ('w1', '5h', '5h', 10.0, 'poll', 100)",
+                [],
+            )?;
+            Err(DbError::WriterPoisoned)
+        });
+        assert!(err.is_err());
+        assert_eq!(db.write_epoch(), initial_write + 1);
+        assert_eq!(db.pricing_epoch(), initial_pricing);
+
+        // Committed write to workers bumps pricing_epoch.
+        db.write(|tx| {
+            tx.execute(
+                "insert into workers (id, adapter_id, label, isolation_root, created_at) values ('w1', 'claude', 'W1', '/tmp/w1', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.write_epoch(), initial_write + 2);
+        assert_eq!(db.pricing_epoch(), initial_pricing + 1);
+
+        // Committed write to quota_samples bumps pricing_epoch again.
+        db.write(|tx| {
+            tx.execute(
+                "insert into quota_samples (worker_id, window_id, label, percent, source, sampled_at) values ('w1', '5h', '5h', 12.5, 'poll', 200)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.pricing_epoch(), initial_pricing + 2);
+
+        // Another unrelated write leaves pricing_epoch unchanged.
+        db.write(|tx| {
+            tx.execute(
+                "insert or replace into settings (key, value, updated_at) values ('k', 'v2', 2)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.pricing_epoch(), initial_pricing + 2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

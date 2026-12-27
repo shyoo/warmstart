@@ -137,32 +137,26 @@ pub(crate) fn broadcast_task(state: &RpcState, t: &Task) -> Value {
 }
 
 fn dependencies_for(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
-    let dep_ids: Vec<String> = state
+    let tasks: Vec<Task> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select t.id
+                "select t.*
                    from task_deps d
                    join tasks t on t.id = d.depends_on
                   where d.task_id = ?
                   order by t.seq asc",
             )?;
-            let mut rows = stmt.query((task_id,))?;
+            let mut iter = stmt.query_map((task_id,), Task::from_row)?;
             let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(r.get::<_, String>(0)?);
+            for item in &mut iter {
+                out.push(item?);
             }
             Ok(out)
         })
         .map_err(err_str)?;
 
-    let mut out = Vec::with_capacity(dep_ids.len());
-    for id in dep_ids {
-        if let Some(t) = state.db.get_task(&id).map_err(err_str)? {
-            out.push(task_json(state, &t));
-        }
-    }
-    Ok(out)
+    Ok(super::tasks::tasks_to_json(state, &tasks))
 }
 
 fn project_for_task(state: &RpcState, task: &Task) -> Result<Option<Project>, String> {
@@ -838,16 +832,13 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         })
         .collect();
 
-    let price_map = if sort == "price" {
-        Some(crate::pricing::task_usd_map(state))
-    } else {
-        None
-    };
+    let prices = crate::pricing::snapshot(state);
+    let sort_by_price = sort == "price";
 
     filtered.sort_by(|a, b| {
-        if let Some(ref prices) = price_map {
-            let pa = prices.get(&a.id).copied().flatten();
-            let pb = prices.get(&b.id).copied().flatten();
+        if sort_by_price {
+            let pa = prices.task_usd(&a.id);
+            let pb = prices.task_usd(&b.id);
             return match (pa, pb) {
                 (None, None) => {
                     if asc {
@@ -896,12 +887,8 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
     });
 
     let total = filtered.len();
-    let page: Vec<Value> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|t| task_json(state, &t))
-        .collect();
+    let page_tasks: Vec<Task> = filtered.into_iter().skip(offset).take(limit).collect();
+    let page = super::tasks::tasks_to_json_with_prices(state, &page_tasks, &prices);
 
     Ok(json!({
         "tasks": page,

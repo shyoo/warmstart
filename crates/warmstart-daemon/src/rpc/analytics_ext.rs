@@ -3325,6 +3325,7 @@ fn routable_models_for_worker(worker: &Worker) -> (bool, HashSet<String>) {
 
 fn pair_cost_estimate(
     state: &RpcState,
+    prices: &crate::pricing::PricingSnapshot,
     adapter_id: &str,
     model: &str,
 ) -> (Option<f64>, &'static str) {
@@ -3348,25 +3349,26 @@ fn pair_cost_estimate(
             Ok(out)
         })
         .unwrap_or_default();
-    let prices: Vec<f64> = run_ids
-        .into_iter()
-        .filter_map(|id| crate::pricing::price_for_run(state, &id).and_then(|p| p.usd))
+    let price_vals: Vec<f64> = run_ids
+        .iter()
+        .filter_map(|id| prices.price_for_run(id).and_then(|p| p.usd))
         .collect();
-    if prices.is_empty() {
+    if price_vals.is_empty() {
         return (None, "none");
     }
-    let confidence = if prices.len() >= 10 {
+    let confidence = if price_vals.len() >= 10 {
         "high"
-    } else if prices.len() >= 4 {
+    } else if price_vals.len() >= 4 {
         "medium"
     } else {
         "low"
     };
-    (median_f64(&prices), confidence)
+    (median_f64(&price_vals), confidence)
 }
 
 fn rpc_routing_models(state: &RpcState) -> Result<Value, String> {
     let now = now_ms();
+    let prices = crate::pricing::snapshot(state);
     let objective = load_default_objective(&state.db);
     let w = objective_weights(objective);
     let pace = compute_pace_factors(state, now);
@@ -3401,7 +3403,8 @@ fn rpc_routing_models(state: &RpcState) -> Result<Value, String> {
         for model in cm.model_ids() {
             let prior = benchmark_prior(&benchmarks, Some(model));
             let fit = fitness_for(&benchmarks, &quality_keys, &worker.adapter_id, Some(model));
-            let (cost_usd, cost_confidence) = pair_cost_estimate(state, &worker.adapter_id, model);
+            let (cost_usd, cost_confidence) =
+                pair_cost_estimate(state, &prices, &worker.adapter_id, model);
             let paced = pace_for(&pace, &worker.adapter_id, Some(model));
             let pool = cm.model_spec(model).and_then(|s| s.pool);
             let pool_percent = dated_quota.as_ref().and_then(|d| {
@@ -3821,13 +3824,6 @@ struct StatSample {
     active_ms: i64,
 }
 
-fn task_price_for_stats(
-    state: &RpcState,
-    task_id: &str,
-) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
-    crate::pricing::task_price_layers(state, task_id)
-}
-
 fn build_stat_tree<F>(
     state: &RpcState,
     all: &[StatSample],
@@ -3989,12 +3985,13 @@ fn rpc_statistics_report(state: &RpcState, params: Option<&Value>) -> Result<Val
         });
     }
 
+    let prices = crate::pricing::snapshot(state);
     let mut samples = Vec::new();
     for id in &task_ids {
         let Some(credit) = credits.get(id) else {
             continue;
         };
-        let (usd, sub, over, est) = task_price_for_stats(state, id);
+        let (usd, sub, over, est) = prices.task_price_layers(id);
         let session_effort = credit
             .session_id
             .as_deref()

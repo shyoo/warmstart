@@ -229,6 +229,10 @@ fn parse_objective_opt(raw: Option<&str>) -> Option<Objective> {
 
 /// Execute one deterministic, zero-token scheduler tick.
 pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
+    run_tick_once_inner(state, false)
+}
+
+fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOutcome, String> {
     let now = now_ms();
     let timer = state.timings.begin("scheduler.tick");
 
@@ -236,13 +240,23 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
     let admitted_blocked = admit_blocked(&state.db, now).map_err(|e| e.to_string())?;
     let admitted = admitted_sched + admitted_blocked;
 
-    let _ = crate::runtime::auto_land::retry_queued_landings(
-        state,
-        &state.runtime_tracker,
-        &state.check_cache,
-        DEFAULT_CHECK_TIMEOUT_MS,
-        now,
-    );
+    if defer_landings {
+        let _ = crate::runtime::auto_land::spawn_queued_landings(
+            state,
+            &state.runtime_tracker,
+            &state.check_cache,
+            DEFAULT_CHECK_TIMEOUT_MS,
+            now,
+        );
+    } else {
+        let _ = crate::runtime::auto_land::retry_queued_landings(
+            state,
+            &state.runtime_tracker,
+            &state.check_cache,
+            DEFAULT_CHECK_TIMEOUT_MS,
+            now,
+        );
+    }
 
     let ready_ids: Vec<String> = state
         .db
@@ -648,39 +662,6 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                 task_seq,
                 choice,
             } => {
-                let decision_id = format!("rd-{}", Uuid::new_v4().simple());
-                let basis = choice
-                    .routed_by
-                    .map(|b| format!("{b:?}").to_ascii_lowercase())
-                    .unwrap_or_else(|| "score".to_string());
-                let obj_json = serde_json::to_string(&default_objective).unwrap_or_else(|_| "{}".into());
-                let cands_json = serde_json::to_string(&choice.scored).unwrap_or_else(|_| "[]".into());
-                let _ = state.db.write(|tx| {
-                    tx.execute(
-                        "insert into routing_decisions
-                            (id, task_id, task_seq, task_title, chosen_worker_id, chosen_label,
-                             objective_json, weights_json, formulas_json, candidates_json,
-                             epsilon, basis, warm, decided_at)
-                         select ?, id, seq, title, ?, ?, ?, '{}', '{}', ?, 0.1, ?, ?, ?
-                           from tasks where id = ?",
-                        (
-                            &decision_id,
-                            &choice.worker_id,
-                            &choice.worker_label,
-                            &obj_json,
-                            &cands_json,
-                            &basis,
-                            if choice.warm { 1i64 } else { 0i64 },
-                            now,
-                            task_id,
-                        ),
-                    )?;
-                    tx.execute(
-                        "update tasks set hold_reason = null, hold_until = null, updated_at = ? where id = ?",
-                        (now, task_id),
-                    )?;
-                    Ok(())
-                });
                 let opts = state
                     .dispatch_override
                     .lock()
@@ -701,6 +682,41 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
                     opts,
                 ) {
                     Ok(outcome) => {
+                        let decision_id = format!("rd-{}", Uuid::new_v4().simple());
+                        let basis = choice
+                            .routed_by
+                            .map(|b| format!("{b:?}").to_ascii_lowercase())
+                            .unwrap_or_else(|| "score".to_string());
+                        let obj_json =
+                            serde_json::to_string(&default_objective).unwrap_or_else(|_| "{}".into());
+                        let cands_json =
+                            serde_json::to_string(&choice.scored).unwrap_or_else(|_| "[]".into());
+                        let _ = state.db.write(|tx| {
+                            tx.execute(
+                                "insert into routing_decisions
+                                    (id, task_id, task_seq, task_title, chosen_worker_id, chosen_label,
+                                     objective_json, weights_json, formulas_json, candidates_json,
+                                     epsilon, basis, warm, decided_at)
+                                 select ?, id, seq, title, ?, ?, ?, '{}', '{}', ?, 0.1, ?, ?, ?
+                                   from tasks where id = ?",
+                                (
+                                    &decision_id,
+                                    &choice.worker_id,
+                                    &choice.worker_label,
+                                    &obj_json,
+                                    &cands_json,
+                                    &basis,
+                                    if choice.warm { 1i64 } else { 0i64 },
+                                    now,
+                                    task_id,
+                                ),
+                            )?;
+                            tx.execute(
+                                "update tasks set hold_reason = null, hold_until = null, updated_at = ? where id = ?",
+                                (now, task_id),
+                            )?;
+                            Ok(())
+                        });
                         dispatched += 1;
                         notes.push(format!(
                             "t{task_seq} dispatched to {} (run {})",
@@ -791,7 +807,9 @@ impl SchedulerLoop {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at startup so booting does not race tests.
             ticker.tick().await;
-            let mut watchdog_state = crate::runtime::watchdogs::WatchdogState::default();
+            let watchdog_state = Arc::new(std::sync::Mutex::new(
+                crate::runtime::watchdogs::WatchdogState::default(),
+            ));
             let quota_sweep_in_flight = Arc::new(AtomicBool::new(false));
 
             loop {
@@ -808,11 +826,6 @@ impl SchedulerLoop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let _ = crate::runtime::transcript_tailer::poll_all_live(
-                    &state,
-                    &state.transcript_tailer,
-                    now_ms(),
-                );
                 if !quota_sweep_in_flight.swap(true, Ordering::AcqRel) {
                     let sweep_state = state.clone();
                     let in_flight = Arc::clone(&quota_sweep_in_flight);
@@ -825,15 +838,27 @@ impl SchedulerLoop {
                         in_flight.store(false, Ordering::Release);
                     });
                 }
-                let _ = crate::runtime::watchdogs::run_watchdogs_once(
-                    &state,
-                    &state.runtime_tracker,
-                    &mut watchdog_state,
-                    now_ms(),
-                );
-                if let Err(err) = run_tick_once(&state) {
-                    tracing::warn!("scheduler tick failed: {err}");
-                }
+                let tick_state = state.clone();
+                let tick_watchdogs = Arc::clone(&watchdog_state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::runtime::transcript_tailer::poll_all_live(
+                        &tick_state,
+                        &tick_state.transcript_tailer,
+                        now_ms(),
+                    );
+                    if let Ok(mut ws) = tick_watchdogs.lock() {
+                        let _ = crate::runtime::watchdogs::run_watchdogs_once(
+                            &tick_state,
+                            &tick_state.runtime_tracker,
+                            &mut ws,
+                            now_ms(),
+                        );
+                    }
+                    if let Err(err) = run_tick_once_inner(&tick_state, true) {
+                        tracing::warn!("scheduler tick failed: {err}");
+                    }
+                })
+                .await;
             }
         });
         Self { handle }

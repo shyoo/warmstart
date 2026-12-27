@@ -27,7 +27,7 @@ use warmstart_remote::server::{
 };
 use warmstart_remote::state::RemoteStateManager;
 
-use super::{dispatch_rpc, err_str, opt_bool, opt_str, req_str, rpc_handler, RpcState};
+use super::{dispatch_rpc_async, err_str, opt_bool, opt_str, req_str, rpc_handler, RpcState};
 use crate::performance::now_ms;
 
 pub struct RemoteRpcState {
@@ -342,8 +342,12 @@ impl RpcDispatcher for DaemonDispatcher {
             if !self.has_method(&request.method) || *state.shutdown_tx.borrow() {
                 return Err("remote RPC unavailable".into());
             }
-            validate_remote_task_params(&state.db, &request)?;
-            match dispatch_rpc(&state, &request).1 {
+            let validate_db = Arc::clone(&state.db);
+            let validate_req = request.clone();
+            tokio::task::spawn_blocking(move || validate_remote_task_params(&validate_db, &validate_req))
+                .await
+                .map_err(|_| "remote RPC failed".to_owned())??;
+            match dispatch_rpc_async(&state, &request).await.1 {
                 RpcResponse::Ok(response) => Ok(response.result),
                 RpcResponse::Err(_) => Err("remote RPC failed".into()),
             }

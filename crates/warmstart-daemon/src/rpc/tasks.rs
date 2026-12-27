@@ -1,5 +1,6 @@
 //! Task lifecycle, thread, diff, file-read, estimate, and landing RPC handlers (`task.*`).
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -110,7 +111,7 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         })
         .map_err(err_str)?;
 
-    let out: Vec<Value> = tasks.iter().map(|t| task_to_json(state, t)).collect();
+    let out = tasks_to_json(state, &tasks);
     Ok(Value::Array(out))
 }
 
@@ -118,6 +119,34 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
     state
         .db
         .read(|conn| {
+            let mut attachments_by_msg: HashMap<i64, Vec<Value>> = HashMap::new();
+            {
+                let mut att_stmt = conn.prepare(
+                    "select id, message_id, task_id, kind, media_type, file, bytes, width, height, created_at
+                       from attachments
+                      where message_id in (select id from task_messages where task_id = ?)
+                      order by created_at asc",
+                )?;
+                let mut att_rows = att_stmt.query((task_id,))?;
+                while let Some(a) = att_rows.next()? {
+                    let msg_id = a.get::<_, Option<i64>>(1)?;
+                    if let Some(mid) = msg_id {
+                        attachments_by_msg.entry(mid).or_default().push(json!({
+                            "id": a.get::<_, String>(0)?,
+                            "messageId": mid,
+                            "taskId": a.get::<_, Option<String>>(2)?,
+                            "kind": a.get::<_, String>(3)?,
+                            "mediaType": a.get::<_, String>(4)?,
+                            "file": a.get::<_, String>(5)?,
+                            "bytes": a.get::<_, i64>(6)?,
+                            "width": a.get::<_, Option<i64>>(7)?,
+                            "height": a.get::<_, Option<i64>>(8)?,
+                            "createdAt": a.get::<_, i64>(9)?,
+                        }));
+                    }
+                }
+            }
+
             let mut stmt = conn.prepare(
                 "select id, task_id, role, text, run_id, ts, delivered_at, event, detail, queued
                    from task_messages
@@ -128,28 +157,7 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let msg_id = r.get::<_, i64>(0)?;
-                let mut att_stmt = conn.prepare_cached(
-                    "select id, message_id, task_id, kind, media_type, file, bytes, width, height, created_at
-                       from attachments
-                      where message_id = ?
-                      order by created_at asc",
-                )?;
-                let mut att_rows = att_stmt.query((msg_id,))?;
-                let mut attachments = Vec::new();
-                while let Some(a) = att_rows.next()? {
-                    attachments.push(json!({
-                        "id": a.get::<_, String>(0)?,
-                        "messageId": a.get::<_, Option<i64>>(1)?,
-                        "taskId": a.get::<_, Option<String>>(2)?,
-                        "kind": a.get::<_, String>(3)?,
-                        "mediaType": a.get::<_, String>(4)?,
-                        "file": a.get::<_, String>(5)?,
-                        "bytes": a.get::<_, i64>(6)?,
-                        "width": a.get::<_, Option<i64>>(7)?,
-                        "height": a.get::<_, Option<i64>>(8)?,
-                        "createdAt": a.get::<_, i64>(9)?,
-                    }));
-                }
+                let attachments = attachments_by_msg.remove(&msg_id).unwrap_or_default();
                 out.push(json!({
                     "id": msg_id,
                     "taskId": r.get::<_, String>(1)?,
@@ -169,8 +177,40 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
         .map_err(err_str)
 }
 
-pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
-    state
+fn load_task_runs_json_with_prices(
+    state: &RpcState,
+    task_id: &str,
+    prices: &crate::pricing::PricingSnapshot,
+) -> Result<Vec<Value>, String> {
+    struct RawRunRow {
+        id: String,
+        worker_id: String,
+        session_id: Option<String>,
+        adapter_id: Option<String>,
+        model: Option<String>,
+        started_at: i64,
+        ended_at: Option<i64>,
+        outcome: Option<String>,
+        note: Option<String>,
+        kind: String,
+        task_id: Option<String>,
+        prompt: Option<String>,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        quota_unverified: bool,
+        cost_model_id: Option<String>,
+        started_warm: Option<bool>,
+        plan_id: Option<String>,
+        plan_source: Option<String>,
+        list_usd: Option<f64>,
+        quota_before_json: Option<String>,
+        quota_after_json: Option<String>,
+        on_overage: Option<bool>,
+    }
+
+    let raw_runs: Vec<RawRunRow> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
@@ -186,63 +226,102 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
             let mut rows = stmt.query((task_id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                let run_id = r.get::<_, String>(0)?;
-                let quota_before: Value = r
-                    .get::<_, Option<String>>(22)?
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(Value::Null);
-                let quota_after: Value = r
-                    .get::<_, Option<String>>(23)?
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(Value::Null);
-                let on_overage = r.get::<_, Option<i64>>(24)?.map(|v| v != 0);
-                let price_json = crate::pricing::price_for_run(state, &run_id)
-                    .and_then(|p| serde_json::to_value(p).ok())
-                    .unwrap_or(Value::Null);
-                let run_activity = state.sessions.peephole.run_activity_for(&run_id);
-                let mut m = serde_json::Map::with_capacity(29);
-                m.insert("id".to_string(), json!(run_id));
-                m.insert("workerId".to_string(), json!(r.get::<_, String>(1)?));
-                m.insert("sessionId".to_string(), json!(r.get::<_, Option<String>>(2)?));
-                m.insert("adapterId".to_string(), json!(r.get::<_, Option<String>>(3)?));
-                m.insert("model".to_string(), json!(r.get::<_, Option<String>>(4)?));
-                m.insert("startedAt".to_string(), json!(r.get::<_, i64>(5)?));
-                m.insert("endedAt".to_string(), json!(r.get::<_, Option<i64>>(6)?));
-                m.insert("outcome".to_string(), json!(r.get::<_, Option<String>>(7)?));
-                m.insert("note".to_string(), json!(r.get::<_, Option<String>>(8)?));
-                m.insert("kind".to_string(), json!(r.get::<_, String>(9)?));
-                m.insert("taskId".to_string(), json!(r.get::<_, Option<String>>(10)?));
-                m.insert("prompt".to_string(), json!(r.get::<_, Option<String>>(11)?));
-                m.insert("inputTokens".to_string(), json!(r.get::<_, i64>(12)?));
-                m.insert("outputTokens".to_string(), json!(r.get::<_, i64>(13)?));
-                m.insert("cacheReadTokens".to_string(), json!(r.get::<_, i64>(14)?));
-                m.insert("cacheWriteTokens".to_string(), json!(r.get::<_, i64>(15)?));
-                m.insert("quotaUnverified".to_string(), json!(r.get::<_, i64>(16)? != 0));
-                m.insert("costModelId".to_string(), json!(r.get::<_, Option<String>>(17)?));
-                m.insert("startedWarm".to_string(), json!(r.get::<_, Option<i64>>(18)?.map(|v| v != 0)));
-                m.insert("planId".to_string(), json!(r.get::<_, Option<String>>(19)?));
-                m.insert("planSource".to_string(), json!(r.get::<_, Option<String>>(20)?));
-                m.insert("listUsd".to_string(), json!(r.get::<_, Option<f64>>(21)?));
-                m.insert("quotaBefore".to_string(), quota_before);
-                m.insert("quotaAfter".to_string(), quota_after);
-                m.insert("onOverage".to_string(), json!(on_overage));
-                m.insert("price".to_string(), price_json);
-                if !run_activity.is_empty() {
-                    m.insert("activity".to_string(), json!(run_activity));
-                }
-                out.push(Value::Object(m));
+                out.push(RawRunRow {
+                    id: r.get(0)?,
+                    worker_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    adapter_id: r.get(3)?,
+                    model: r.get(4)?,
+                    started_at: r.get(5)?,
+                    ended_at: r.get(6)?,
+                    outcome: r.get(7)?,
+                    note: r.get(8)?,
+                    kind: r.get(9)?,
+                    task_id: r.get(10)?,
+                    prompt: r.get(11)?,
+                    input_tokens: r.get(12)?,
+                    output_tokens: r.get(13)?,
+                    cache_read_tokens: r.get(14)?,
+                    cache_write_tokens: r.get(15)?,
+                    quota_unverified: r.get::<_, i64>(16)? != 0,
+                    cost_model_id: r.get(17)?,
+                    started_warm: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
+                    plan_id: r.get(19)?,
+                    plan_source: r.get(20)?,
+                    list_usd: r.get(21)?,
+                    quota_before_json: r.get(22)?,
+                    quota_after_json: r.get(23)?,
+                    on_overage: r.get::<_, Option<i64>>(24)?.map(|v| v != 0),
+                });
             }
             Ok(out)
         })
-        .map_err(err_str)
+        .map_err(err_str)?;
+
+    let mut runs = Vec::with_capacity(raw_runs.len());
+    for r in raw_runs {
+        let quota_before: Value = r
+            .quota_before_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let quota_after: Value = r
+            .quota_after_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let price_json = prices
+            .price_for_run(&r.id)
+            .and_then(|p| serde_json::to_value(p).ok())
+            .unwrap_or(Value::Null);
+        let run_activity = state.sessions.peephole.run_activity_for(&r.id);
+        let mut m = serde_json::Map::with_capacity(29);
+        m.insert("id".to_string(), json!(r.id));
+        m.insert("workerId".to_string(), json!(r.worker_id));
+        m.insert("sessionId".to_string(), json!(r.session_id));
+        m.insert("adapterId".to_string(), json!(r.adapter_id));
+        m.insert("model".to_string(), json!(r.model));
+        m.insert("startedAt".to_string(), json!(r.started_at));
+        m.insert("endedAt".to_string(), json!(r.ended_at));
+        m.insert("outcome".to_string(), json!(r.outcome));
+        m.insert("note".to_string(), json!(r.note));
+        m.insert("kind".to_string(), json!(r.kind));
+        m.insert("taskId".to_string(), json!(r.task_id));
+        m.insert("prompt".to_string(), json!(r.prompt));
+        m.insert("inputTokens".to_string(), json!(r.input_tokens));
+        m.insert("outputTokens".to_string(), json!(r.output_tokens));
+        m.insert("cacheReadTokens".to_string(), json!(r.cache_read_tokens));
+        m.insert("cacheWriteTokens".to_string(), json!(r.cache_write_tokens));
+        m.insert("quotaUnverified".to_string(), json!(r.quota_unverified));
+        m.insert("costModelId".to_string(), json!(r.cost_model_id));
+        m.insert("startedWarm".to_string(), json!(r.started_warm));
+        m.insert("planId".to_string(), json!(r.plan_id));
+        m.insert("planSource".to_string(), json!(r.plan_source));
+        m.insert("listUsd".to_string(), json!(r.list_usd));
+        m.insert("quotaBefore".to_string(), quota_before);
+        m.insert("quotaAfter".to_string(), quota_after);
+        m.insert("onOverage".to_string(), json!(r.on_overage));
+        m.insert("price".to_string(), price_json);
+        if !run_activity.is_empty() {
+            m.insert("activity".to_string(), json!(run_activity));
+        }
+        runs.push(Value::Object(m));
+    }
+    Ok(runs)
+}
+
+pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
+    let prices = crate::pricing::snapshot(state);
+    load_task_runs_json_with_prices(state, task_id, &prices)
 }
 
 fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
+    let prices = crate::pricing::snapshot(state);
 
     let messages = load_task_messages_json(state, &task.id)?;
-    let runs = load_task_runs_json(state, &task.id)?;
+    let runs = load_task_runs_json_with_prices(state, &task.id, &prices)?;
 
     let deps = state
         .db
@@ -269,7 +348,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         .collect();
     let approvals = open_approvals(&state.db, Some(&task.id)).unwrap_or_default();
 
-    let (dependencies, dependents, blocking, children, parent) = {
+    let (dependencies, dependents, blocking, children, parent, hydration_map) = {
         let (dep_ids, dependent_ids, blocking_count, child_ids) = state
             .db
             .read(|conn| {
@@ -319,28 +398,72 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             })
             .unwrap_or_default();
 
+        let mut related_ids: Vec<String> = Vec::with_capacity(
+            1 + dep_ids.len() + dependent_ids.len() + child_ids.len() + usize::from(task.parent_task_id.is_some()),
+        );
+        let mut seen = HashSet::new();
+        for rid in dep_ids
+            .iter()
+            .chain(dependent_ids.iter())
+            .chain(child_ids.iter())
+            .chain(task.parent_task_id.iter())
+        {
+            if seen.insert(rid.as_str()) {
+                related_ids.push(rid.clone());
+            }
+        }
+        let related_tasks: HashMap<String, Task> = if related_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let ids_json = serde_json::to_string(&related_ids).unwrap_or_else(|_| "[]".to_string());
+            state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select * from tasks where id in (select value from json_each(?1))",
+                    )?;
+                    let mut iter = stmt.query_map((&ids_json,), Task::from_row)?;
+                    let mut out = HashMap::new();
+                    for item in &mut iter {
+                        let t = item?;
+                        out.insert(t.id.clone(), t);
+                    }
+                    Ok(out)
+                })
+                .unwrap_or_default()
+        };
+
+        let mut hydrate_ids: Vec<&str> = Vec::with_capacity(1 + related_tasks.len());
+        hydrate_ids.push(&task.id);
+        for k in related_tasks.keys() {
+            if k != &task.id {
+                hydrate_ids.push(k.as_str());
+            }
+        }
+        let hydration = load_task_hydration(state, &hydrate_ids);
+
         let dependencies: Vec<Value> = dep_ids
-            .into_iter()
-            .filter_map(|did| state.db.get_task(&did).ok().flatten())
-            .map(|t| task_to_json(state, &t))
+            .iter()
+            .filter_map(|did| related_tasks.get(did))
+            .map(|t| task_to_json_with(state, t, &prices, &hydration))
             .collect();
         let dependents: Vec<Value> = dependent_ids
-            .into_iter()
-            .filter_map(|did| state.db.get_task(&did).ok().flatten())
-            .map(|t| task_to_json(state, &t))
+            .iter()
+            .filter_map(|did| related_tasks.get(did))
+            .map(|t| task_to_json_with(state, t, &prices, &hydration))
             .collect();
         let children: Vec<Value> = child_ids
-            .into_iter()
-            .filter_map(|cid| state.db.get_task(&cid).ok().flatten())
-            .map(|t| task_to_json(state, &t))
+            .iter()
+            .filter_map(|cid| related_tasks.get(cid))
+            .map(|t| task_to_json_with(state, t, &prices, &hydration))
             .collect();
         let parent: Value = task
             .parent_task_id
             .as_deref()
-            .and_then(|pid| state.db.get_task(pid).ok().flatten())
-            .map(|t| task_to_json(state, &t))
+            .and_then(|pid| related_tasks.get(pid))
+            .map(|t| task_to_json_with(state, t, &prices, &hydration))
             .unwrap_or(Value::Null);
-        (dependencies, dependents, blocking_count, children, parent)
+        (dependencies, dependents, blocking_count, children, parent, hydration)
     };
 
     let project = task
@@ -552,7 +675,10 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     let activity = state.sessions.peephole.activity_for(&task.id);
 
     let mut out = serde_json::Map::with_capacity(32);
-    out.insert("task".to_string(), task_to_json(state, &task));
+    out.insert(
+        "task".to_string(),
+        task_to_json_with(state, &task, &prices, &hydration_map),
+    );
     out.insert("messages".to_string(), Value::Array(messages));
     out.insert("runs".to_string(), Value::Array(runs));
     out.insert("sessions".to_string(), Value::Array(sessions));
@@ -2217,7 +2343,270 @@ fn bind_attachments_to_message(
     Ok(())
 }
 
+#[derive(Default)]
+struct TaskHydrationRow {
+    depends_on: Vec<String>,
+    ran_on: Option<String>,
+    ran_model: Option<String>,
+    ran_effort: Option<String>,
+    first_run_at: Option<i64>,
+    last_run_ended_at: Option<i64>,
+    quality_manual_count: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskHydration {
+    rows: HashMap<String, TaskHydrationRow>,
+}
+
+const BULK_JSON_EACH_LIMIT: usize = 200;
+
+/// Bulk-load per-task derived fields (`depends_on`, latest run metadata, run bounds, manual review
+/// count) in one reader checkout with 4 queries instead of 4 * N queries.
+pub(crate) fn load_task_hydration(state: &RpcState, task_ids: &[&str]) -> TaskHydration {
+    let mut hydration = TaskHydration::default();
+    if task_ids.is_empty() {
+        return hydration;
+    }
+
+    let use_filter = task_ids.len() <= BULK_JSON_EACH_LIMIT;
+    let id_set: HashSet<&str> = task_ids.iter().copied().collect();
+    let ids_json = if use_filter {
+        serde_json::to_string(task_ids).unwrap_or_else(|_| "[]".to_string())
+    } else {
+        String::new()
+    };
+
+    let _ = state.db.read(|conn| {
+        // 1. Dependencies ordered by `depends_on asc`.
+        if use_filter {
+            let mut stmt = conn.prepare(
+                "select task_id, depends_on
+                   from task_deps
+                  where task_id in (select value from json_each(?1))
+                  order by task_id, depends_on asc",
+            )?;
+            let mut rows = stmt.query((&ids_json,))?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                let dep: String = r.get(1)?;
+                hydration
+                    .rows
+                    .entry(tid.to_owned())
+                    .or_default()
+                    .depends_on
+                    .push(dep);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select task_id, depends_on
+                   from task_deps
+                  order by task_id, depends_on asc",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                if !id_set.contains(tid) {
+                    continue;
+                }
+                let dep: String = r.get(1)?;
+                if let Some(entry) = hydration.rows.get_mut(tid) {
+                    entry.depends_on.push(dep);
+                } else {
+                    let mut entry = TaskHydrationRow::default();
+                    entry.depends_on.push(dep);
+                    hydration.rows.insert(tid.to_owned(), entry);
+                }
+            }
+        }
+
+        // 2. Latest run metadata per task (`ran_on`, `ran_model`, `ran_effort`).
+        // Compute max(started_at) on `runs` first (index `runs_task`) and join `sessions` only for winners.
+        // Ordering by `r.rowid asc` gives deterministic latest-rowid tie-breaking on equal `started_at`.
+        if use_filter {
+            let mut stmt = conn.prepare(
+                "select r.task_id, r.worker_id, r.model, s.effort
+                   from (
+                         select task_id, max(started_at) as max_started_at
+                           from runs
+                          where task_id in (select value from json_each(?1))
+                          group by task_id
+                        ) m
+                   join runs r on r.task_id = m.task_id and r.started_at = m.max_started_at
+              left join sessions s on s.id = r.session_id
+                  order by r.rowid asc",
+            )?;
+            let mut rows = stmt.query((&ids_json,))?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                let ran_model: Option<String> = r.get(2)?;
+                let ran_effort = if warmstart_core::orchestrator::is_orchestrator_model_id(
+                    ran_model.as_deref(),
+                ) {
+                    None
+                } else {
+                    r.get(3)?
+                };
+                entry.ran_on = r.get(1)?;
+                entry.ran_model = ran_model;
+                entry.ran_effort = ran_effort;
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select r.task_id, r.worker_id, r.model, s.effort
+                   from (
+                         select task_id, max(started_at) as max_started_at
+                           from runs
+                          where task_id is not null
+                          group by task_id
+                        ) m
+                   join runs r on r.task_id = m.task_id and r.started_at = m.max_started_at
+              left join sessions s on s.id = r.session_id
+                  order by r.rowid asc",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                if !id_set.contains(tid) {
+                    continue;
+                }
+                let entry = if let Some(e) = hydration.rows.get_mut(tid) {
+                    e
+                } else {
+                    hydration.rows.entry(tid.to_owned()).or_default()
+                };
+                let ran_model: Option<String> = r.get(2)?;
+                let ran_effort = if warmstart_core::orchestrator::is_orchestrator_model_id(
+                    ran_model.as_deref(),
+                ) {
+                    None
+                } else {
+                    r.get(3)?
+                };
+                entry.ran_on = r.get(1)?;
+                entry.ran_model = ran_model;
+                entry.ran_effort = ran_effort;
+            }
+        }
+
+        // 3. First run start and last run end (null if any run is still open).
+        if use_filter {
+            let mut stmt = conn.prepare(
+                "select task_id,
+                        min(started_at),
+                        case when sum(case when ended_at is null then 1 else 0 end) > 0
+                             then null
+                             else max(ended_at)
+                        end
+                   from runs
+                  where task_id in (select value from json_each(?1))
+                  group by task_id",
+            )?;
+            let mut rows = stmt.query((&ids_json,))?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.first_run_at = r.get(1)?;
+                entry.last_run_ended_at = r.get(2)?;
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select task_id,
+                        min(started_at),
+                        case when sum(case when ended_at is null then 1 else 0 end) > 0
+                             then null
+                             else max(ended_at)
+                        end
+                   from runs
+                  where task_id is not null
+                  group by task_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                if !id_set.contains(tid) {
+                    continue;
+                }
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.first_run_at = r.get(1)?;
+                entry.last_run_ended_at = r.get(2)?;
+            }
+        }
+
+        // 4. Manual review counts per task.
+        if use_filter {
+            let mut stmt = conn.prepare(
+                "select task_id, count(*)
+                   from manual_reviews
+                  where task_id in (select value from json_each(?1))
+                  group by task_id",
+            )?;
+            let mut rows = stmt.query((&ids_json,))?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.quality_manual_count = r.get(1)?;
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select task_id, count(*)
+                   from manual_reviews
+                  group by task_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                if !id_set.contains(tid) {
+                    continue;
+                }
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.quality_manual_count = r.get(1)?;
+            }
+        }
+
+        Ok(())
+    });
+
+    hydration
+}
+
+pub(crate) fn tasks_to_json_with_prices(
+    state: &RpcState,
+    tasks: &[Task],
+    prices: &crate::pricing::PricingSnapshot,
+) -> Vec<Value> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let hydration = load_task_hydration(state, &ids);
+    tasks
+        .iter()
+        .map(|t| task_to_json_with(state, t, prices, &hydration))
+        .collect()
+}
+
+pub(crate) fn tasks_to_json(state: &RpcState, tasks: &[Task]) -> Vec<Value> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let prices = crate::pricing::snapshot(state);
+    tasks_to_json_with_prices(state, tasks, &prices)
+}
+
 pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
+    let prices = crate::pricing::snapshot(state);
+    let hydration = load_task_hydration(state, &[t.id.as_str()]);
+    task_to_json_with(state, t, &prices, &hydration)
+}
+
+pub(crate) fn task_to_json_with(
+    state: &RpcState,
+    t: &Task,
+    prices: &crate::pricing::PricingSnapshot,
+    hydration: &TaskHydration,
+) -> Value {
     let created_by: Value =
         serde_json::from_str(&t.created_by_json).unwrap_or_else(|_| json!({ "kind": "human" }));
     let mut mandate: Value =
@@ -2234,7 +2623,7 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
     if let Some(b) = budget.as_object_mut() {
         b.entry("grantedTokens").or_insert_with(|| json!(0));
         b.entry("spentTokens").or_insert_with(|| json!(0));
-        match crate::pricing::price_for_task(state, &t.id) {
+        match prices.price_for_task(&t.id) {
             Some(price) => {
                 b.insert("spentUsd".to_string(), json!(price.usd));
                 b.insert("spentUsdEstimated".to_string(), json!(price.estimated));
@@ -2281,75 +2670,18 @@ pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
         .unwrap_or(Value::Null);
 
     let (depends_on, ran_on, ran_model, ran_effort, first_run_at, last_run_ended_at, quality_manual_count) =
-        state
-            .db
-            .read(|conn| {
-                let mut dep_stmt = conn.prepare(
-                    "select depends_on from task_deps where task_id = ? order by depends_on asc",
-                )?;
-                let mut dep_rows = dep_stmt.query((&t.id,))?;
-                let mut deps = Vec::new();
-                while let Some(r) = dep_rows.next()? {
-                    deps.push(r.get::<_, String>(0)?);
-                }
-
-                let mut last_stmt = conn.prepare(
-                    "select r.worker_id, r.model, s.effort
-                       from runs r
-                  left join sessions s on s.id = r.session_id
-                      where r.task_id = ?
-                      order by r.started_at desc
-                      limit 1",
-                )?;
-                let mut last_rows = last_stmt.query((&t.id,))?;
-                let (ran_on, ran_model, ran_effort) = match last_rows.next()? {
-                    Some(r) => {
-                        let rm = r.get::<_, Option<String>>(1)?;
-                        let re = if warmstart_core::orchestrator::is_orchestrator_model_id(
-                            rm.as_deref(),
-                        ) {
-                            None
-                        } else {
-                            r.get::<_, Option<String>>(2)?
-                        };
-                        (r.get::<_, Option<String>>(0)?, rm, re)
-                    }
-                    None => (None, None, None),
-                };
-
-                let (first_run_at, last_run_ended_at): (Option<i64>, Option<i64>) = conn
-                    .query_row(
-                        "select min(started_at),
-                                case when sum(case when ended_at is null then 1 else 0 end) > 0
-                                     then null
-                                     else max(ended_at)
-                                end
-                           from runs
-                          where task_id = ?",
-                        (&t.id,),
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or((None, None));
-
-                let manual_count: i64 = conn
-                    .query_row(
-                        "select count(*) from manual_reviews where task_id = ?",
-                        (&t.id,),
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-
-                Ok((
-                    deps,
-                    ran_on,
-                    ran_model,
-                    ran_effort,
-                    first_run_at,
-                    last_run_ended_at,
-                    manual_count,
-                ))
-            })
-            .unwrap_or_else(|_| (Vec::new(), None, None, None, None, None, 0));
+        match hydration.rows.get(&t.id) {
+            Some(row) => (
+                row.depends_on.as_slice(),
+                row.ran_on.as_deref(),
+                row.ran_model.as_deref(),
+                row.ran_effort.as_deref(),
+                row.first_run_at,
+                row.last_run_ended_at,
+                row.quality_manual_count,
+            ),
+            None => (&[][..], None, None, None, None, None, 0),
+        };
 
     let status_norm = parse_status(&t.status)
         .map(status_to_str)

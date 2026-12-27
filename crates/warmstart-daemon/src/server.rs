@@ -232,19 +232,35 @@ async fn handle_agent(
         Err(resp) => return resp,
     };
 
-    match state
-        .agent_auth
-        .handle_agent_rpc(&session_id, &request, &state.rpc)
-    {
-        Ok(result) => json_response(
+    let agent_auth = Arc::clone(&state.agent_auth);
+    let rpc = state.rpc.clone();
+    let req_id = request.id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        agent_auth.handle_agent_rpc(&session_id, &request, &rpc)
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(result)) => json_response(
             StatusCode::OK,
-            &json!({ "id": request.id, "ok": true, "result": result }),
+            &json!({ "id": req_id, "ok": true, "result": result }),
         ),
-        Err((code, message)) => {
+        Ok(Err((code, message))) => {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
             json_response(
                 status,
-                &json!({ "id": request.id, "ok": false, "error": { "message": message } }),
+                &json!({ "id": req_id, "ok": false, "error": { "message": message } }),
+            )
+        }
+        Err(join_err) => {
+            tracing::error!("agent RPC worker panicked: {join_err}");
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "id": req_id,
+                    "ok": false,
+                    "error": { "message": "internal error handling agent request" }
+                }),
             )
         }
     }

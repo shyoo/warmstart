@@ -396,27 +396,15 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     );
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    if updated.kind == "work"
-        && updated.project_id.is_some()
-        && updated.branch.is_some()
-        && !state.runtime_tracker.is_task_landing(&updated.id)
-    {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let land_state = state.clone();
-            let land_task_id = updated.id.clone();
-            handle.spawn_blocking(move || {
-                if let Err(err) = crate::runtime::auto_land::land_completed_task(
-                    &land_state,
-                    &land_state.runtime_tracker,
-                    &land_state.check_cache,
-                    &land_task_id,
-                    crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
-                    now_ms(),
-                ) {
-                    tracing::warn!("auto-land failed for {land_task_id}: {err}");
-                }
-            });
-        }
+    if updated.kind == "work" && updated.project_id.is_some() && updated.branch.is_some() {
+        crate::runtime::auto_land::spawn_land_completed_task(
+            state,
+            &state.runtime_tracker,
+            &state.check_cache,
+            updated.id.clone(),
+            crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+            now_ms(),
+        );
     }
     state.nudge_scheduler();
     Ok(json!({

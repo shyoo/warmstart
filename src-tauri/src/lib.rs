@@ -437,6 +437,7 @@ impl ShellState {
             .unwrap_or_default();
         let client = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let sleep = Arc::new(SleepInhibitor::new(Arc::new(OsSleepBlocker::new())));

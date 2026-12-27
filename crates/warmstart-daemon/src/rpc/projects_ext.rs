@@ -2053,6 +2053,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
     let project_id = req_str(params, "projectId")?;
     let _ = require_project(state, project_id)?;
     let limit = opt_u64(params, "limit").unwrap_or(50).clamp(1, 200) as usize;
+    let prices = crate::pricing::snapshot(state);
 
     let mut events: Vec<(i64, Value)> = Vec::new();
 
@@ -2093,7 +2094,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
             }),
         ));
         if status == "completed" {
-            let price_usd = crate::pricing::price_for_task(state, tid).and_then(|p| p.usd);
+            let price_usd = prices.price_for_task(tid).and_then(|p| p.usd);
             events.push((
                 *updated_at,
                 json!({
@@ -2149,7 +2150,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
             }),
         ));
         if let Some(end) = ended_at {
-            let price_usd = crate::pricing::price_for_run(state, &rid).and_then(|p| p.usd);
+            let price_usd = prices.price_for_run(&rid).and_then(|p| p.usd);
             events.push((
                 end,
                 json!({

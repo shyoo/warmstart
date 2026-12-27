@@ -109,19 +109,27 @@ fn no_reading_attribution() -> Attribution {
 }
 
 fn dedupe_readings(readings: &[Reading]) -> Vec<Reading> {
-    let mut by_time: BTreeMap<i64, Reading> = BTreeMap::new();
-    for &r in readings {
-        if !r.value.is_finite() {
-            continue;
-        }
-        match by_time.get(&r.at) {
-            Some(existing) if !existing.stale || r.stale => {}
-            _ => {
-                by_time.insert(r.at, r);
+    let mut out: Vec<Reading> = readings
+        .iter()
+        .copied()
+        .filter(|r| r.value.is_finite())
+        .collect();
+    out.sort_by_key(|r| r.at);
+    let mut write = 0usize;
+    for read in 0..out.len() {
+        let r = out[read];
+        if write > 0 && out[write - 1].at == r.at {
+            // Preserve the existing non-stale winning rule on duplicate timestamps.
+            if out[write - 1].stale && !r.stale {
+                out[write - 1] = r;
             }
+        } else {
+            out[write] = r;
+            write += 1;
         }
     }
-    by_time.into_values().collect()
+    out.truncate(write);
+    out
 }
 
 fn last_at_or_before(series: &[Reading], at: i64) -> Option<Reading> {
