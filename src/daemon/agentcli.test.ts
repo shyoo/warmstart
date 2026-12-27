@@ -410,15 +410,45 @@ describe('the helper is named only where it exists', () => {
 })
 
 describe('the shims', () => {
-  // Force Node shims here even when workspace-built native `warmstart-agent` exists in `target/`.
-  let savedRustBins: string | undefined
+  // Force Node shims here even when workspace-built native `warmstart-agent` exists in `target/`
+  // or a parent Warmstart daemon session injected `WARMSTART_AGENT_*` into the environment.
+  const isolatedKeys = [
+    'WARMSTART_RUST_BINARIES',
+    'WARMSTART_AGENT_BIN',
+    'WARMSTART_MCP_BIN',
+    'WARMSTART_AGENT_TOKEN',
+    'WARMSTART_AGENT_URL'
+  ] as const
+  let savedEnv: Partial<Record<(typeof isolatedKeys)[number], string | undefined>> = {}
   beforeEach(() => {
-    savedRustBins = process.env.WARMSTART_RUST_BINARIES
+    savedEnv = {}
+    for (const key of isolatedKeys) {
+      savedEnv[key] = process.env[key]
+      delete process.env[key]
+    }
     process.env.WARMSTART_RUST_BINARIES = '0'
   })
   afterEach(() => {
-    if (savedRustBins === undefined) delete process.env.WARMSTART_RUST_BINARIES
-    else process.env.WARMSTART_RUST_BINARIES = savedRustBins
+    for (const key of isolatedKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+  })
+
+  it('keeps Node shims when WARMSTART_RUST_BINARIES=0 even if WARMSTART_AGENT_BIN is inherited', () => {
+    const fakeNativeBin = join(dir, 'inherited-warmstart-agent.exe')
+    const script = join(dir, 'inherited-env-agent.js')
+    writeFileSync(fakeNativeBin, '')
+    writeFileSync(script, '')
+    process.env.WARMSTART_AGENT_BIN = fakeNativeBin
+
+    const env = agentcli.agentCliEnv('inherited-env-session', { PATH: '/usr/bin' }, script)
+    if (env === null) throw new Error('no helper environment')
+    expect(env.WARMSTART_AGENT_BIN).toBeUndefined()
+    expect(env.WARMSTART_AGENT_SCRIPT).toBe(script)
+    const ps1 = readFileSync(join(agentcli.agentCliBinDir(), 'warmstart-agent.ps1'), 'utf8')
+    expect(ps1).toContain('ELECTRON_RUN_AS_NODE')
+    expect(ps1).not.toContain('WARMSTART_AGENT_BIN')
   })
 
   it('carry nothing about this machine, so a tampered copy is simply rewritten', () => {
@@ -479,7 +509,7 @@ describe('the shims', () => {
       '\'{"title":"Piped","prompt":"L1\\nL2 이미지"}\' | warmstart-agent task_create --args-file -'
     ].join('\r\n')
 
-    const out = execFileSync(pwsh, ['-NoProfile', '-Command', psCmd], { env, encoding: 'utf8' })
+    const out = execFileSync(pwsh, ['-NoProfile', '-Command', psCmd], { env, encoding: 'utf8', timeout: 30_000 })
     const lines = out.trim().split(/\r?\n/)
     expect(lines[0]?.toLowerCase()).toMatch(/warmstart-agent\.ps1$/)
     expect(lines[1]).toBe('BEFORE=False')
@@ -504,7 +534,7 @@ describe('the shims', () => {
     const errOut = execFileSync(
       pwsh,
       ['-NoProfile', '-Command', 'warmstart-agent; Write-Output ("EXIT=" + $LASTEXITCODE + ";ENV=" + (Test-Path Env:ELECTRON_RUN_AS_NODE))'],
-      { env: errEnv, encoding: 'utf8' }
+      { env: errEnv, encoding: 'utf8', timeout: 30_000 }
     )
     expect(errOut).toContain('bad args')
     expect(errOut).toContain('EXIT=2;ENV=False')
@@ -512,14 +542,27 @@ describe('the shims', () => {
 })
 
 describe('a checkout with no helper bundle', () => {
-  let savedRustBins: string | undefined
+  const isolatedKeys = [
+    'WARMSTART_RUST_BINARIES',
+    'WARMSTART_AGENT_BIN',
+    'WARMSTART_MCP_BIN',
+    'WARMSTART_AGENT_TOKEN',
+    'WARMSTART_AGENT_URL'
+  ] as const
+  let savedEnv: Partial<Record<(typeof isolatedKeys)[number], string | undefined>> = {}
   beforeEach(() => {
-    savedRustBins = process.env.WARMSTART_RUST_BINARIES
+    savedEnv = {}
+    for (const key of isolatedKeys) {
+      savedEnv[key] = process.env[key]
+      delete process.env[key]
+    }
     process.env.WARMSTART_RUST_BINARIES = '0'
   })
   afterEach(() => {
-    if (savedRustBins === undefined) delete process.env.WARMSTART_RUST_BINARIES
-    else process.env.WARMSTART_RUST_BINARIES = savedRustBins
+    for (const key of isolatedKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
   })
 
   it('keeps its text contracts rather than putting a broken command on PATH', () => {

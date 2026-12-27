@@ -302,3 +302,108 @@ async fn pty_session_emits_data_and_exit() {
         "expected PTY output marker, got: {output:?}"
     );
 }
+
+#[tokio::test]
+async fn close_and_wait_kills_grandchild_inheriting_stdout() {
+    let tokens = Arc::new(AgentTokenStore::new());
+    let registry = Arc::new(SessionRegistry::new(tokens, None));
+    let (command, args) = if cfg!(windows) {
+        (
+            std::path::PathBuf::from("cmd.exe"),
+            vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "echo READY & ping -n 60 127.0.0.1".to_string(),
+            ],
+        )
+    } else {
+        (
+            std::path::PathBuf::from("sh"),
+            vec![
+                "-c".to_string(),
+                "sh -c 'echo READY; sleep 60' & wait".to_string(),
+            ],
+        )
+    };
+
+    let mut rx = registry.subscribe();
+    let sid = registry
+        .spawn_stream(StreamSpawnSpec {
+            session_id: Some("sess-tree-kill".to_string()),
+            worker_id: "worker-tree".to_string(),
+            adapter_id: "claude-code".to_string(),
+            command,
+            args,
+            cwd: std::env::temp_dir(),
+            env_overrides: BTreeMap::new(),
+            task_id: None,
+            run_id: None,
+            output_framing: OutputFraming::Message,
+            decoder: Box::new(TestJsonDecoder),
+            agent_url: None,
+        })
+        .expect("spawn nested stream session");
+
+    let root_pid = registry.get(&sid).and_then(|r| r.pid).expect("root pid");
+
+    // Wait until the grandchild prints READY so we know it is running with inherited stdout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(RunnerEvent::SessionData { session_id, data })) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            if session_id == sid && data.contains("READY") {
+                ready = true;
+                break;
+            }
+        }
+    }
+    assert!(ready, "grandchild should emit READY with inherited stdout");
+
+    // Poll briefly for the spawned child/grandchild process to appear in the process snapshot.
+    let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let descendant_pids: Vec<u32> = loop {
+        let before = warmstart_os::stall::sample_process_tree(root_pid).expect("sample before close");
+        let found: Vec<u32> = before
+            .processes
+            .iter()
+            .filter(|p| p.pid != root_pid && !p.name.eq_ignore_ascii_case("conhost.exe"))
+            .map(|p| p.pid)
+            .collect();
+        if !found.is_empty() {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < spawn_deadline,
+            "expected non-conhost descendant under {root_pid}, got {:?}",
+            before.processes
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let closed = registry.close_and_wait(&sid, Duration::from_secs(5)).await;
+    assert!(closed, "close_and_wait must not hang on grandchild stdout pipe");
+    assert!(registry.get(&sid).is_none(), "session should be removed after exit");
+
+    // Wait briefly for OS process table teardown and verify every descendant exited.
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let still_alive: Vec<u32> = descendant_pids
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                warmstart_os::stall::sample_process_tree(pid)
+                    .is_some_and(|s| !s.processes.is_empty())
+            })
+            .collect();
+        if still_alive.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < gone_deadline,
+            "descendant pid(s) survived close_and_wait: {still_alive:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

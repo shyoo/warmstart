@@ -26,8 +26,8 @@ pub use lock::{
     LockVerdict, ProcessProbeResult,
 };
 pub use spawn_env::{
-    configure_command_env, hide_window, is_denied_env_key, scrub_env, spawn_env,
-    spawn_env_with_overrides,
+    configure_command_env, hide_window, is_denied_env_key, kill_process_tree, scrub_env,
+    spawn_env, spawn_env_with_overrides,
 };
 pub use stall::{
     descendants_of, looks_stuck, sample_process_tree, stall_confirmed, tree_cpu_gain,

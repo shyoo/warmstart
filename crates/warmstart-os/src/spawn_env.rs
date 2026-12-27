@@ -90,6 +90,43 @@ pub fn hide_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Kill a Warmstart-owned child process tree by PID (never by image name).
+#[cfg(windows)]
+pub fn kill_process_tree(pid: u32) {
+    use std::process::Stdio;
+    if pid == 0 {
+        return;
+    }
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let _ = cmd.status();
+}
+
+/// Kill a Warmstart-owned child process group (and fallback root PID) on Unix.
+#[cfg(not(windows))]
+pub fn kill_process_tree(pid: u32) {
+    use std::process::Stdio;
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

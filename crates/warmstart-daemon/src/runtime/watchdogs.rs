@@ -107,7 +107,7 @@ where
         let Some(sample) = sample_tree(pid) else {
             continue;
         };
-        wd.last_samples.insert(id.clone(), (now, activity));
+        wd.last_samples.insert(id.clone(), (now.max(sample.at_ms), activity));
         let compacting = state.sessions.compaction.pending(id).is_some()
             && state
                 .db
@@ -161,6 +161,7 @@ where
             let note = format!(
                 "Warmstart closed the stalled session after its process tree used only {cpu_gain_ms} ms of CPU over {gap_ms} ms. Reply to start a fresh session."
             );
+            close_open_runs_for_session(state, &session.session_id, now, &note);
             transition_task(state, task_id, now, TaskTransition::Stalled, &note);
         }
         report.stalled_sessions.push(session.session_id);
@@ -257,6 +258,19 @@ fn watchdog_candidates(state: &RpcState, sql: &str, deadline: Option<i64>) -> Op
     }
 }
 
+fn close_open_runs_for_session(state: &RpcState, session_id: &str, now: i64, note: &str) {
+    if let Err(error) = state.db.write(|tx| {
+        tx.execute(
+            "update runs set ended_at = coalesce(ended_at, ?1), outcome = coalesce(outcome, 'blocked'), note = coalesce(note, ?2)
+             where session_id = ?3 and ended_at is null",
+            (now, note, session_id),
+        )?;
+        Ok(())
+    }) {
+        tracing::warn!(%error, session_id, "could not close stalled session run");
+    }
+}
+
 enum TaskTransition {
     Stalled,
     Runless,
@@ -270,27 +284,29 @@ fn transition_task(
     transition: TaskTransition,
     note: &str,
 ) -> bool {
-    let (status, prev_status, guard) = match transition {
-        TaskTransition::Stalled => ("awaiting_human", "running", ""),
+    let (status, prev_status, guard, hold_reason) = match transition {
+        TaskTransition::Stalled => ("awaiting_human", "running", "", Some(note)),
         TaskTransition::Runless => (
             "awaiting_human",
             "running",
             "and not exists (select 1 from runs where task_id = tasks.id and ended_at is null)",
+            Some(note),
         ),
         TaskTransition::QuotaReset => (
             "ready",
             "paused_quota",
             "and not_before is not null and not_before <= ?2",
+            None,
         ),
     };
     match state.db.write(|tx| {
         let changed = tx.execute(
             &format!(
                 "update tasks set status = ?1, updated_at = ?2, not_before = null,
-                    hold_reason = null, hold_until = null
+                    hold_reason = ?5, hold_until = null
                  where id = ?3 and status = ?4 and deleted_at is null {guard}"
             ),
-            (status, now, task_id, prev_status),
+            (status, now, task_id, prev_status, hold_reason),
         )?;
         if changed == 0 {
             return Ok(false);

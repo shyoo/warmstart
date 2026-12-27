@@ -764,7 +764,9 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   under Electron `resources/bin/`, `bin/`, or `target/{release,debug}/` (or via explicit
   `WARMSTART_DAEMON_BIN` / `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` overrides), and fall back
   transparently to the Node scripts when absent (clean profiles, Node-only CI). Set
-  `WARMSTART_RUST_DAEMON=0` or `WARMSTART_RUST_BINARIES=0` to force the Node path explicitly.
+  `WARMSTART_RUST_DAEMON=0` or `WARMSTART_RUST_BINARIES=0` to force the Node path explicitly
+  (`WARMSTART_RUST_BINARIES=0` overrides inherited `WARMSTART_AGENT_BIN`/`WARMSTART_MCP_BIN` so
+  tests running inside a daemon-spawned session never invoke the host native helper by accident).
   `scripts/pack.mjs` stages available `target/release/` sidecars into `out/rust-bin/` (`resources/bin/`
   via `electron-builder.yml` `extraResources`, alongside `costmodels/` and `benchmarks/`), leaving
   `out/rust-bin/` empty when none are built or `--no-rust` is passed.
@@ -777,6 +779,11 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   Wave 8 (`crates/warmstart-daemon/src/runtime/`) wires live `prompt_dispatch`, `turn_handler`,
   zero-token `watchdogs`, and `auto_land` (with `CheckPassCache` and trunk leases) into
   `scheduler_loop.rs` and `lifecycle.rs`, verified end-to-end by `tests/wave8_e2e.rs`.
+  `StallDetector` ignores early samples (`< MIN_SAMPLE_GAP_MS` after `reported`) instead of
+  resetting the confirmation clock; on confirmed stall `watchdogs` closes any open `runs` row as
+  `blocked`, records `hold_reason` (preventing duplicate `SessionExit` notices), and closes the
+  owned session tree via `warmstart_os::kill_process_tree` with a 2s pipe-drain guard so an
+  orphaned descendant holding stdout/stderr cannot wedge exit.
   Wave 10 adds native `helpers` (per-session MCP config with strict `WARMSTART_TIER` + pure-ASCII
   `warmstart-agent` shims), zero-token `quota_poller` (`.claude.json`, `codex app-server`, `agy`/`muse`
   screen parsers, empty-probe non-wipe guard), and incremental `transcript_tailer` (`claude-code`

@@ -80,12 +80,21 @@ impl StallDetector {
         // If a stall was already reported, compare against the *reported* sample (never newest).
         if let Some(reported) = state.reported.clone() {
             let confirm_gap = sample.at_ms.saturating_sub(reported.at_ms);
-            if turnover || !looks_stuck(Some(&reported), &sample, Some(required_gap), min_cpu_ms) {
+            if confirm_gap < required_gap {
+                return StallVerdict::SuspectedStall {
+                    cpu_gain_ms: tree_cpu_gain(&reported, &sample),
+                    gap_ms: confirm_gap,
+                };
+            }
+            let reported_turnover = tree_process_turnover(&reported, &sample);
+            if reported_turnover
+                || !looks_stuck(Some(&reported), &sample, Some(required_gap), min_cpu_ms)
+            {
                 state.reported = None;
                 state.baseline = Some(sample);
                 return StallVerdict::Working {
                     cpu_gain_ms: gain,
-                    turnover,
+                    turnover: reported_turnover,
                 };
             }
             if stall_confirmed(&reported, &sample, confirm_after_ms, min_cpu_ms) {
@@ -205,6 +214,36 @@ mod tests {
                 None,
                 None,
                 None
+            ),
+            StallVerdict::ConfirmedStall { .. }
+        ));
+    }
+
+    #[test]
+    fn early_sample_after_reported_does_not_reset_stall_confirmation() {
+        let det = StallDetector::new();
+
+        assert_eq!(
+            det.record_sample("s1", snap(0, vec![(1, 0, 10_000)]), false, None, None, None),
+            StallVerdict::InsufficientHistory
+        );
+        assert!(matches!(
+            det.record_sample("s1", snap(60_000, vec![(1, 0, 10_100)]), false, None, None, None),
+            StallVerdict::SuspectedStall { .. }
+        ));
+        // Sampling jitter finishes 10ms early relative to `reported.at_ms` — must NOT reset.
+        assert!(matches!(
+            det.record_sample("s1", snap(119_990, vec![(1, 0, 10_200)]), false, None, None, None),
+            StallVerdict::SuspectedStall { .. }
+        ));
+        assert!(matches!(
+            det.record_sample(
+                "s1",
+                snap(60_000 + STALL_CONFIRM_AFTER_MS, vec![(1, 0, 10_500)]),
+                false,
+                None,
+                None,
+                None,
             ),
             StallVerdict::ConfirmedStall { .. }
         ));

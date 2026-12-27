@@ -254,6 +254,10 @@ impl SessionRegistry {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -363,6 +367,7 @@ impl SessionRegistry {
             });
 
             let mut stdin_opt = stdin;
+            let mut closed_by_control = false;
             let exit_code: Option<i32> = loop {
                 tokio::select! {
                     msg = control_rx.recv() => {
@@ -379,7 +384,14 @@ impl SessionRegistry {
                             }
                             Some(ControlMsg::Resize { .. }) => {}
                             Some(ControlMsg::Close) => {
+                                closed_by_control = true;
                                 stdin_opt.take();
+                                if let Some(pid) = child.id() {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        warmstart_os::kill_process_tree(pid);
+                                    })
+                                    .await;
+                                }
                                 let _ = child.kill().await;
                             }
                             None => {}
@@ -391,8 +403,25 @@ impl SessionRegistry {
                 }
             };
 
-            let _ = out_task.await;
-            let _ = err_task.await;
+            if closed_by_control {
+                let mut out_task = out_task;
+                if tokio::time::timeout(Duration::from_secs(2), &mut out_task)
+                    .await
+                    .is_err()
+                {
+                    out_task.abort();
+                }
+                let mut err_task = err_task;
+                if tokio::time::timeout(Duration::from_secs(2), &mut err_task)
+                    .await
+                    .is_err()
+                {
+                    err_task.abort();
+                }
+            } else {
+                let _ = out_task.await;
+                let _ = err_task.await;
+            }
             registry.finalize_exit(&sid, exit_code);
         });
 
@@ -488,6 +517,16 @@ impl SessionRegistry {
                         }
                     }
                     ControlMsg::Close => {
+                        let pid = ctrl_pty
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|p| p.pid()));
+                        if let Some(pid) = pid {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                warmstart_os::kill_process_tree(pid);
+                            })
+                            .await;
+                        }
                         if let Ok(mut guard) = ctrl_pty.lock() {
                             if let Some(mut p) = guard.take() {
                                 let _ = p.kill();

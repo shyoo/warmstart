@@ -110,6 +110,18 @@ describe('resolveRustBinary', () => {
     expect(resolveRustMcpBin({ env: { WARMSTART_MCP_BIN: directoryPath } })).toBeNull()
   })
 
+  it('returns null when WARMSTART_RUST_BINARIES=0 even if WARMSTART_AGENT_BIN or WARMSTART_MCP_BIN is inherited', () => {
+    const agentBin = touchFile(join(dir, 'override-disabled', 'my-agent.exe'))
+    const mcpBin = touchFile(join(dir, 'override-disabled', 'my-mcp.exe'))
+
+    expect(
+      resolveRustAgentBin({ env: { WARMSTART_RUST_BINARIES: '0', WARMSTART_AGENT_BIN: agentBin } })
+    ).toBeNull()
+    expect(
+      resolveRustMcpBin({ env: { WARMSTART_RUST_BINARIES: '0', WARMSTART_MCP_BIN: mcpBin } })
+    ).toBeNull()
+  })
+
   it('returns null by default when no binary exists', () => {
     const emptyRoot = join(dir, 'empty-app')
     const scriptPath = join(emptyRoot, 'out', 'main', 'agentyard-mcp.js')

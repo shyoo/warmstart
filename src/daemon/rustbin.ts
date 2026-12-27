@@ -51,11 +51,13 @@ export function isRustBinariesEnabled(env: NodeJS.ProcessEnv = process.env): boo
 /**
  * Resolve an optional native Rust helper binary (`warmstart-agent` or `warmstart-mcp`).
  *
- * Honors an explicit `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` override first (returning `null`
- * if it does not point to an existing regular file). Otherwise, unless `WARMSTART_RUST_BINARIES=0`,
- * searches beside the script, under Electron `resourcesPath`, and in `target/{release,debug}/`
- * relative to the app root, returning `null` when no binary is present so clean profiles and
- * Node-only CI runs fall back to the JS helper scripts.
+ * Returns `null` when `WARMSTART_RUST_BINARIES=0` (even if `WARMSTART_AGENT_BIN` /
+ * `WARMSTART_MCP_BIN` is inherited from a parent daemon session). Otherwise honors an explicit
+ * `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` override first (returning `null` if it does not
+ * point to an existing regular file), then searches beside the script, under Electron
+ * `resourcesPath`, and in `target/{release,debug}/` relative to the app root, returning `null`
+ * when no binary is present so clean profiles and Node-only CI runs fall back to the JS helper
+ * scripts.
  */
 export function resolveRustBinary(
   name: RustBinaryName,
@@ -64,14 +66,14 @@ export function resolveRustBinary(
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
 
+  if (!isRustBinariesEnabled(env)) {
+    return null
+  }
+
   const override = env[appEnvName(envSuffixFor(name))]?.trim()
   if (override) {
     const abs = resolve(override)
     return isExistingFile(abs) ? abs : null
-  }
-
-  if (!isRustBinariesEnabled(env)) {
-    return null
   }
 
   const filename = rustBinaryFilename(name, platform)

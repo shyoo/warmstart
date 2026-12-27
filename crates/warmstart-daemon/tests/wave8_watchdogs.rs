@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 use warmstart_adapters::{AdapterRegistry, StreamDecoder, StreamEvent};
 use warmstart_cost::{CostModelCatalog, RunQuotaSnapshot, RunQuotaWindow};
+use warmstart_daemon::runtime::turn_handler::{handle_runner_event, TurnTracker};
 use warmstart_daemon::runtime::watchdogs::{
     record_polled_quota, run_watchdogs_with_sampler, WatchdogState,
 };
@@ -403,4 +404,108 @@ async fn polled_quota_persists_and_broadcasts_a_flat_snapshot() {
     tokio::time::timeout(TIMEOUT, server.shutdown())
         .await
         .expect("server shut down");
+}
+
+#[tokio::test]
+async fn sampling_jitter_and_run_closure_preserve_stall_confirmation_without_duplicate_exit() {
+    let TestState { ref state, .. } = TestState::new();
+    seed_worker(state);
+    seed_task(state, "jitter", TaskStatus::Running, None);
+    let session = spawn_session(state, "jitter");
+    let pid = state.sessions.get(&session).unwrap().pid.unwrap();
+    state
+        .db
+        .insert_run(&NewRun {
+            id: "jitter-run".into(),
+            worker_id: "worker".into(),
+            started_at: 0,
+            task_id: Some("jitter".into()),
+            project_id: None,
+            session_id: Some(session.clone()),
+            adapter_id: Some("claude-code".into()),
+            model: None,
+        })
+        .unwrap();
+    let tracker = RuntimeTracker::new();
+    let mut wd = WatchdogState::default();
+
+    // Baseline at t=0 (sample completes at t=5ms).
+    let r0 = run_watchdogs_with_sampler(state, &tracker, &mut wd, 0, |p| {
+        Some(idle_tree(5, p))
+    });
+    assert!(r0.stalled_sessions.is_empty());
+
+    // First post-gap tick after baseline's sample.at_ms=5; reported sample completes at t_report+20.
+    let t_report = MIN_SAMPLE_GAP_MS + 5;
+    let reported_at = t_report + 20;
+    let r1 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t_report, |p| {
+        Some(idle_tree(reported_at, p))
+    });
+    assert!(r1.stalled_sessions.is_empty());
+
+    // Next eligible tick fires at reported_at + MIN_SAMPLE_GAP_MS, but simulate a sample timestamp
+    // arriving 10ms early relative to `reported_at`: confirmation must NOT reset.
+    let t_jitter = reported_at + MIN_SAMPLE_GAP_MS;
+    let r2 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t_jitter, |p| {
+        Some(idle_tree(reported_at + MIN_SAMPLE_GAP_MS - 10, p))
+    });
+    assert!(r2.stalled_sessions.is_empty());
+
+    // At confirmation deadline relative to the reported sample, the stall is confirmed.
+    let t_confirm = reported_at + STALL_CONFIRM_AFTER_MS;
+    let r3 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t_confirm, |p| {
+        assert_eq!(p, pid);
+        Some(idle_tree(t_confirm, p))
+    });
+    assert_eq!(r3.stalled_sessions, std::slice::from_ref(&session));
+
+    let task = state.db.get_task("jitter").unwrap().unwrap();
+    assert_eq!(task.status, "awaiting_human");
+    assert!(
+        task.hold_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("closed the stalled session")),
+        "expected stall note in hold_reason, got {:?}",
+        task.hold_reason
+    );
+
+    let (ended_at, outcome, note): (Option<i64>, Option<String>, Option<String>) = state
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select ended_at, outcome, note from runs where id = 'jitter-run'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ended_at, Some(t_confirm));
+    assert_eq!(outcome.as_deref(), Some("blocked"));
+    assert!(note
+        .as_deref()
+        .is_some_and(|n| n.contains("closed the stalled session")));
+
+    let before_notes = system_notes(state, "jitter");
+    assert_eq!(before_notes.len(), 1);
+
+    // Subsequent deliberate SessionExit must not duplicate the system note or overwrite hold_reason.
+    let mut turns = TurnTracker::default();
+    let _ = handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: session.clone(),
+            exit_code: Some(1),
+            deliberate_close: true,
+        },
+        t_confirm + 100,
+    );
+    let after_notes = system_notes(state, "jitter");
+    assert_eq!(after_notes, before_notes);
+    let after_task = state.db.get_task("jitter").unwrap().unwrap();
+    assert_eq!(after_task.status, "awaiting_human");
+    assert_eq!(after_task.hold_reason, task.hold_reason);
+
+    assert!(state.sessions.close_and_wait(&session, TIMEOUT).await);
 }
