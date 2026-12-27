@@ -20,7 +20,9 @@ use warmstart_workflow::approvals::{
 use warmstart_workflow::lifecycle::{
     add_dependency, append_task_message, set_status, DependencyRequirement, StatusExtra,
 };
-use warmstart_workflow::questions::{create_question, NewQuestionInput, QuestionRecord};
+use warmstart_workflow::questions::{
+    create_question_with_timing, NewQuestionInput, QuestionRecord,
+};
 
 use super::projects::{detect_vcs, load_project_config, project_to_json};
 use super::tasks::task_to_json;
@@ -653,13 +655,13 @@ fn rpc_agent_request_directory(state: &RpcState, params: Option<&Value>) -> Resu
         { "id": REFUSE_ID, "label": "Refuse" }
     ]);
 
-    let q = create_question(
+    let q = create_question_with_timing(
         &state.db,
         NewQuestionInput {
             id: None,
             session_id: session_id.to_string(),
-            run_id: Some(run_id),
-            task_id: Some(task_id),
+            run_id: Some(run_id.clone()),
+            task_id: Some(task_id.clone()),
             project_id: task.project_id.clone(),
             origin: "request_directory".to_string(),
             kind: "choice".to_string(),
@@ -669,12 +671,41 @@ fn rpc_agent_request_directory(state: &RpcState, params: Option<&Value>) -> Resu
             wait_ms: None,
             action_json: Some(action.to_string()),
         },
+        None,
+        Some(now),
         now,
     )
     .map_err(err_str)?;
 
-    let q_val = serde_json::to_value(&q).map_err(err_str)?;
-    state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
+    let rendered = super::workflow::render_question_ask(
+        q.header.as_deref(),
+        &q.question,
+        options.as_array().map(Vec::as_slice).unwrap_or(&[]),
+    );
+    let _ = append_task_message(&state.db, &task_id, "agent", &rendered, Some(&run_id), None, None, now);
+
+    let q_val = super::workflow::question_record_to_json(&q);
+    state.broadcast(&json!({ "type": "question.opened", "question": q_val.clone() }));
+    state.broadcast(&json!({ "type": "question.parked", "question": q_val }));
+    if task.status == "running" {
+        let short_q = super::workflow::truncate_chars(&q.question, 300);
+        if let Ok(updated) = set_status(
+            &state.db,
+            &task_id,
+            TaskStatus::AwaitingHuman,
+            StatusExtra {
+                assignee: Some(Some("human".to_string())),
+                hold_reason: Some(Some(format!(
+                    "the agent asked and is waiting on you: {short_q}"
+                ))),
+                ..Default::default()
+            },
+            now,
+        ) {
+            let out = task_to_json(state, &updated);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        }
+    }
     Ok(json!({
         "ok": true,
         "path": canonical_str,
@@ -764,13 +795,13 @@ fn rpc_agent_add_directory(state: &RpcState, params: Option<&Value>) -> Result<V
         } else {
             format!("Create and allow access to '{canonical_str}'?\n\nReason: {reason}")
         };
-        let q = create_question(
+        let q = create_question_with_timing(
             &state.db,
             NewQuestionInput {
                 id: None,
                 session_id: session_id.to_string(),
-                run_id: Some(run_id),
-                task_id: Some(task_id),
+                run_id: Some(run_id.clone()),
+                task_id: Some(task_id.clone()),
                 project_id: task.project_id.clone(),
                 origin: "request_directory".to_string(),
                 kind: "choice".to_string(),
@@ -780,12 +811,41 @@ fn rpc_agent_add_directory(state: &RpcState, params: Option<&Value>) -> Result<V
                 wait_ms: None,
                 action_json: Some(action.to_string()),
             },
+            None,
+            Some(now),
             now,
         )
         .map_err(err_str)?;
 
-        let q_val = serde_json::to_value(&q).map_err(err_str)?;
-        state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
+        let rendered = super::workflow::render_question_ask(
+            q.header.as_deref(),
+            &q.question,
+            options.as_array().map(Vec::as_slice).unwrap_or(&[]),
+        );
+        let _ = append_task_message(&state.db, &task_id, "agent", &rendered, Some(&run_id), None, None, now);
+
+        let q_val = super::workflow::question_record_to_json(&q);
+        state.broadcast(&json!({ "type": "question.opened", "question": q_val.clone() }));
+        state.broadcast(&json!({ "type": "question.parked", "question": q_val }));
+        if task.status == "running" {
+            let short_q = super::workflow::truncate_chars(&q.question, 300);
+            if let Ok(updated) = set_status(
+                &state.db,
+                &task_id,
+                TaskStatus::AwaitingHuman,
+                StatusExtra {
+                    assignee: Some(Some("human".to_string())),
+                    hold_reason: Some(Some(format!(
+                        "the agent asked and is waiting on you: {short_q}"
+                    ))),
+                    ..Default::default()
+                },
+                now,
+            ) {
+                let out = task_to_json(state, &updated);
+                state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            }
+        }
         return Ok(json!({
             "ok": true,
             "path": canonical_str,
@@ -1524,7 +1584,7 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
         .map(|(id, label, detail)| json!({ "id": id, "label": label, "detail": detail }))
         .collect();
 
-    let q = create_question(
+    let q = create_question_with_timing(
         &state.db,
         NewQuestionInput {
             id: None,
@@ -1543,12 +1603,34 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
             wait_ms: None,
             action_json: None,
         },
+        None,
+        Some(now),
         now,
     )
     .map_err(err_str)?;
 
-    let q_val = serde_json::to_value(&q).map_err(err_str)?;
-    state.broadcast(&json!({ "type": "question.opened", "question": q_val }));
+    let q_val = super::workflow::question_record_to_json(&q);
+    state.broadcast(&json!({ "type": "question.opened", "question": q_val.clone() }));
+    state.broadcast(&json!({ "type": "question.parked", "question": q_val }));
+    if parent.status == "running" {
+        let short_q = super::workflow::truncate_chars(&q.question, 300);
+        if let Ok(updated) = set_status(
+            &state.db,
+            &parent.id,
+            TaskStatus::AwaitingHuman,
+            StatusExtra {
+                assignee: Some(Some("human".to_string())),
+                hold_reason: Some(Some(format!(
+                    "the agent asked and is waiting on you: {short_q}"
+                ))),
+                ..Default::default()
+            },
+            now,
+        ) {
+            let out = task_to_json(state, &updated);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        }
+    }
     Ok(json!({
         "ok": true,
         "questionId": q.id,
@@ -2326,7 +2408,7 @@ fn rpc_question_for_task(state: &RpcState, params: Option<&Value>) -> Result<Val
                         answered_by, parked_at, action_json
                    from questions
                   where task_id = ?
-                  order by asked_at asc, id asc",
+                  order by asked_at desc, rowid desc",
             )?;
             let mut out = Vec::new();
             let mut rows = stmt.query((task_id,))?;

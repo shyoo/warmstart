@@ -794,6 +794,13 @@ pub fn dispatch_planned_task(
     let session_id = Uuid::new_v4().to_string();
     let now = now_ms();
 
+    crate::rpc::workflow::void_open_questions_for_task(
+        state,
+        &task.id,
+        "task continued on new run",
+        now,
+    );
+
     let adapter = match state.adapters.get(&worker.adapter_id) {
         Ok(ad) => ad,
         Err(err) => {

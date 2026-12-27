@@ -251,7 +251,11 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         })
         .map_err(err_str)?;
 
-    let questions = open_questions(&state.db, Some(&task.id)).unwrap_or_default();
+    let questions: Vec<Value> = open_questions(&state.db, Some(&task.id))
+        .unwrap_or_default()
+        .iter()
+        .map(super::workflow::question_record_to_json)
+        .collect();
     let approvals = open_approvals(&state.db, Some(&task.id)).unwrap_or_default();
 
     let (dependencies, dependents, blocking, children, parent) = {
@@ -1189,13 +1193,16 @@ fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     .map_err(err_str)?;
 
     match res.status {
-        TaskStatus::Cancelled => settle_overtaken_consults(
-            state,
-            &task.id,
-            &["decompose", "route", "gate", "title", "triage"],
-            "the task is cancelled",
-            now,
-        ),
+        TaskStatus::Cancelled => {
+            super::workflow::void_open_questions_for_task(state, &task.id, "task cancelled", now);
+            settle_overtaken_consults(
+                state,
+                &task.id,
+                &["decompose", "route", "gate", "title", "triage"],
+                "the task is cancelled",
+                now,
+            );
+        }
         TaskStatus::PausedUser => settle_overtaken_consults(
             state,
             &task.id,

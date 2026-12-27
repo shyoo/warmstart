@@ -236,6 +236,15 @@ async fn start_daemon_inner(
             tracing::info!("repointed {repointed} worker isolation root(s) after migration");
         }
     }
+    if let Ok((relinked, voided)) =
+        warmstart_workflow::questions::sweep_settled_task_questions(&db, started_at)
+    {
+        if relinked > 0 || voided > 0 {
+            tracing::info!(
+                "swept questions on startup: {relinked} relinked to run/task, {voided} voided"
+            );
+        }
+    }
 
     let mut cost_dirs = vec![(paths.cost_models(), CostModelSource::User)];
     let bundled_dirs = if config.cost_models_dirs.is_empty() {

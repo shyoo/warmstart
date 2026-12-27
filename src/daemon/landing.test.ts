@@ -1724,8 +1724,8 @@ describe('two tasks landing at once', () => {
     expect(git(race.aPath, 'rev-parse', '--verify', 'warmstart/t46-a')).toBeTruthy()
   })
 
-  // ⚠️ Ten seconds of headroom against a thirty-second budget, so that a build which ignored the
-  //    cancel fails on the clock instead of on vitest's default five.
+  // ⚠️ `toBeLessThan(5_000)` enforces the cancel timing against the thirty-second queue budget;
+  //    inherit the 60s suite timeout so Windows `seedRace` git setup under parallel load cannot trip a stale 10s cap.
   it('stops waiting when the task is cancelled underneath it', async () => {
     const race = seedRace('warmstart/t47-a', 'warmstart/t47-b')
     landingQueue.pollMs = 10
@@ -1746,7 +1746,7 @@ describe('two tasks landing at once', () => {
     expect(result.reason).toContain('cancelled')
     // ⛔ It stopped because of the cancel, not because it out-waited a thirty-second budget.
     expect(Date.now() - started).toBeLessThan(5_000)
-  }, 10_000)
+  })
 
   it('lands anyway when the holder is not a task this fleet has', async () => {
     // ⚠️ The *wait* is what serialises the two; the edge only records that it happened. A holder with

@@ -114,6 +114,13 @@ impl RunnerAgentAuth {
         rpc_state: &RpcState,
     ) -> Result<Value, (u16, String)> {
         let sanitized = self.authorize_and_sanitize(session_id, request)?;
+        if sanitized.method == "question.ask" {
+            return crate::rpc::workflow::rpc_question_ask_for_helper(
+                rpc_state,
+                sanitized.params.as_ref(),
+            )
+            .map_err(|msg| (200, msg));
+        }
         let (code, resp) = crate::rpc::dispatch_rpc_async(rpc_state, &sanitized).await;
         unwrap_rpc_response(code, resp)
     }
@@ -133,6 +140,13 @@ impl AgentAuthHandler for RunnerAgentAuth {
         rpc_state: &RpcState,
     ) -> Result<Value, (u16, String)> {
         let sanitized = self.authorize_and_sanitize(session_id, request)?;
+        if sanitized.method == "question.ask" {
+            return crate::rpc::workflow::rpc_question_ask_for_helper(
+                rpc_state,
+                sanitized.params.as_ref(),
+            )
+            .map_err(|msg| (200, msg));
+        }
         let (code, resp) = dispatch_rpc(rpc_state, &sanitized);
         unwrap_rpc_response(code, resp)
     }

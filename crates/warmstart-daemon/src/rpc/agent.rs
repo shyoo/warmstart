@@ -381,6 +381,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     let now = now_ms();
     let updated = complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now)
         .map_err(err_str)?;
+    super::workflow::void_open_questions_for_task(state, &task_id, "task completed", now);
     settle_overtaken_consults(
         state,
         &task_id,
@@ -845,6 +846,14 @@ pub(crate) async fn rpc_agent_split_async(
 
     if !auto {
         let now = now_ms();
+        let split_run_id = open_run_for_session(state, &session_id)?
+            .map(|(rid, _, _)| rid);
+        let split_project_id = state
+            .db
+            .get_task(&task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.project_id);
         let options = json!([
             { "id": "approve", "label": "Approve" },
             { "id": "reject", "label": "Reject" }
@@ -854,9 +863,9 @@ pub(crate) async fn rpc_agent_split_async(
             NewQuestionInput {
                 id: None,
                 session_id: session_id.clone(),
-                run_id: None,
+                run_id: split_run_id,
                 task_id: Some(task_id.clone()),
-                project_id: None,
+                project_id: split_project_id,
                 origin: "task_split".to_string(),
                 kind: "approval".to_string(),
                 question: format!("Approve splitting into {} pieces?", validated.pieces.len()),
@@ -873,7 +882,10 @@ pub(crate) async fn rpc_agent_split_async(
         if let Ok(mut waiters) = state.question_waiters.lock() {
             waiters.insert(question.id.clone(), tx);
         }
-        state.broadcast(&json!({ "type": "question.opened", "question": question }));
+        state.broadcast(&json!({
+            "type": "question.opened",
+            "question": super::workflow::question_record_to_json(&question),
+        }));
 
         let answer = match tokio::time::timeout(SPLIT_APPROVAL_TIMEOUT, rx).await {
             Ok(Ok(val)) => val,

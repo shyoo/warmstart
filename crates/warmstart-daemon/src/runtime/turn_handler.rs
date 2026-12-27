@@ -15,7 +15,9 @@ use warmstart_cost::{CostModelCatalog, PriceVerdict, RunUsage};
 use warmstart_protocol::TaskStatus;
 use warmstart_runner::RunnerEvent;
 use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
-use warmstart_workflow::questions::{open_questions, park_question};
+use warmstart_workflow::questions::{
+    get_question, open_questions, open_questions_for_session, park_question,
+};
 
 use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
@@ -92,6 +94,7 @@ struct RunRow {
     task_id: Option<String>,
     model: Option<String>,
     cost_model_id: Option<String>,
+    ended_at: Option<i64>,
 }
 
 /// Handle one [`RunnerEvent`], accumulating usage/text, enforcing the completion invariant,
@@ -210,6 +213,7 @@ fn handle_session_exit(
     let Some(run) = latest_run_for_session(state, session_id) else {
         return TurnOutcome::Ignored;
     };
+    let run_already_ended = run.ended_at.is_some();
     let Some(task_id) = run.task_id.clone() else {
         return TurnOutcome::Ignored;
     };
@@ -322,8 +326,13 @@ fn handle_session_exit(
     }
 
     // Park open questions belonging to this task/run/session and keep the task awaiting_human.
-    let qs = open_questions(&state.db, Some(&task.id)).unwrap_or_default();
-    let matching_qs: Vec<_> = qs
+    let mut combined_qs = open_questions(&state.db, Some(&task.id)).unwrap_or_default();
+    for q in open_questions_for_session(&state.db, session_id).unwrap_or_default() {
+        if !combined_qs.iter().any(|existing| existing.id == q.id) {
+            combined_qs.push(q);
+        }
+    }
+    let matching_qs: Vec<_> = combined_qs
         .into_iter()
         .filter(|q| {
             q.session_id == session_id
@@ -332,8 +341,32 @@ fn handle_session_exit(
         })
         .collect();
     if !matching_qs.is_empty() {
+        let mut newly_parked = 0usize;
         for q in &matching_qs {
-            let _ = park_question(&state.db, &q.id, now);
+            if q.parked_at.is_none() {
+                let _ = park_question(&state.db, &q.id, now);
+                if let Some(tx) = state
+                    .question_waiters
+                    .lock()
+                    .ok()
+                    .and_then(|mut w| w.remove(&q.id))
+                {
+                    let _ = tx.send(json!({ "_void": true }));
+                }
+                if let Ok(Some(parked)) = get_question(&state.db, &q.id) {
+                    state.broadcast(&json!({
+                        "type": "question.parked",
+                        "question": crate::rpc::workflow::question_record_to_json(&parked),
+                    }));
+                }
+                newly_parked += 1;
+            }
+        }
+        if newly_parked == 0 && task.status == "awaiting_human" {
+            return TurnOutcome::Parked {
+                task_id: task.id,
+                status: "awaiting_human".to_string(),
+            };
         }
         let reason = format!(
             "Turn ended with {} unanswered question(s) waiting for your reply.",
@@ -350,6 +383,18 @@ fn handle_session_exit(
             now,
         );
         return park_task(state, &task.id, TaskStatus::AwaitingHuman, reason, now);
+    }
+
+    // If a helper call (`deferQuestion` / `agent.awaitHuman`) already ended this run, do not
+    // clobber the task status or hold_reason (the operator may even have answered and requeued it).
+    if run_already_ended {
+        if task.status == "awaiting_human" {
+            return TurnOutcome::Parked {
+                task_id: task.id,
+                status: "awaiting_human".to_string(),
+            };
+        }
+        return TurnOutcome::Updated;
     }
 
     // Requeue when the human left queued follow-up messages while the turn was running.
@@ -557,7 +602,7 @@ fn latest_run_for_session(state: &RpcState, session_id: &str) -> Option<RunRow> 
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, task_id, model, cost_model_id
+                "select id, task_id, model, cost_model_id, ended_at
                    from runs
                   where session_id = ?
                   order by (ended_at is null) desc, started_at desc
@@ -570,6 +615,7 @@ fn latest_run_for_session(state: &RpcState, session_id: &str) -> Option<RunRow> 
                     task_id: row.get(1)?,
                     model: row.get(2)?,
                     cost_model_id: row.get(3)?,
+                    ended_at: row.get(4)?,
                 })),
                 None => Ok(None),
             }

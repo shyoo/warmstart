@@ -251,6 +251,43 @@ async fn agent_endpoint_enforces_token_allowlist_origin_rate_limit_and_completio
     )
     .await;
     assert_eq!(good_q["ok"], true);
+    assert_eq!(good_q["result"]["status"], "parked");
+    assert!(good_q["result"]["reply"]
+        .as_str()
+        .unwrap()
+        .contains("STOP HERE"));
+    let q_id = good_q["result"]["id"].as_str().unwrap().to_string();
+
+    let qs_for_task = rpc_ok(
+        &client,
+        port,
+        &dtok,
+        "question.forTask",
+        Some(json!({ "taskId": t1_id })),
+    )
+    .await;
+    assert!(qs_for_task
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["id"] == q_id && q["taskId"] == t1_id));
+
+    let t1_waiting = rpc_ok(&client, port, &dtok, "task.get", Some(json!({ "id": t1_id }))).await;
+    assert_eq!(t1_waiting["task"]["status"], "awaiting_human");
+
+    // Answer the deferred question (returns task to ready), then seed a fresh open run to continue
+    // exercising the remaining `/agent` tools.
+    rpc_ok(
+        &client,
+        port,
+        &dtok,
+        "question.answer",
+        Some(json!({ "id": q_id, "text": "Yes, continue" })),
+    )
+    .await;
+    let t1_resumed = rpc_ok(&client, port, &dtok, "task.get", Some(json!({ "id": t1_id }))).await;
+    assert_eq!(t1_resumed["task"]["status"], "ready");
+    seed_run(&daemon, &t1_id, &worker_id, session_id);
 
     // `agent.projectList`, `agent.handoff`, `agent.createTask`.
     let (_, plist) = agent_post(&client, port, &agent_tok, "agent.projectList", None).await;
