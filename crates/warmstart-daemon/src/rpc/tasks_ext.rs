@@ -719,6 +719,7 @@ fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static st
     } else if lower.contains("check failed")
         || lower.contains("checks failed")
         || lower.contains("verification failed")
+        || lower.contains("timed out")
     {
         Some("checksFailed")
     } else if lower.contains("uncommitted")
@@ -3266,4 +3267,17 @@ fn rpc_task_estimate_preview(state: &RpcState, params: Option<&Value>) -> Result
         "adapterSpread": adapter_spread,
         "serializationNote": Value::Null,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_resolve_retry_cause;
+
+    #[test]
+    fn classify_resolve_retry_cause_treats_timeouts_as_checks_failed() {
+        assert_eq!(
+            classify_resolve_retry_cause(Some("command timed out after 300000ms: npm test")),
+            Some("checksFailed")
+        );
+    }
 }

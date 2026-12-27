@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,13 @@ const MAX_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// Poll interval while waiting for a check command child process to finish or time out.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Maximum time to wait for stdout/stderr pipe reader threads to finish after child exit/kill.
+const POST_KILL_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Machine-wide lock serializing landing check runs across projects within this daemon process.
+/// Mirrors `checksInFlight` in `src/daemon/landing.ts` (`t697`).
+static CHECK_EXECUTION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CheckCacheKey {
@@ -376,14 +383,20 @@ fn run_shell_command_with_timeout(
         .map_err(|e| format!("failed to spawn check command '{command}': {e}"))?;
     let pid = child.id();
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| thread::spawn(move || drain_pipe_tail(s)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|s| thread::spawn(move || drain_pipe_tail(s)));
+    let stdout_rx = child.stdout.take().map(|s| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(drain_pipe_tail(s));
+        });
+        rx
+    });
+    let stderr_rx = child.stderr.take().map(|s| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(drain_pipe_tail(s));
+        });
+        rx
+    });
 
     let start = Instant::now();
     let status = loop {
@@ -404,20 +417,34 @@ fn run_shell_command_with_timeout(
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_deadline = Instant::now() + POST_KILL_PIPE_DRAIN_TIMEOUT;
+    let drain = |rx: Option<mpsc::Receiver<String>>| -> String {
+        let Some(rx) = rx else {
+            return String::new();
+        };
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(remaining).unwrap_or_default()
+    };
+    let stdout = drain(stdout_rx);
+    let stderr = drain(stderr_rx);
 
-    let exit = status?;
+    let combined = format!("{}{}", stdout, stderr);
+    let tail = combined.trim();
+
+    let exit = match status {
+        Ok(st) => st,
+        Err(msg) => {
+            if tail.is_empty() {
+                return Err(msg);
+            }
+            let truncated = truncate_tail(tail, 2000);
+            return Err(format!("{msg}\n{truncated}"));
+        }
+    };
     if exit.success() {
         return Ok(());
     }
 
-    let combined = format!("{}{}", stdout, stderr);
-    let tail = combined.trim();
     let code_label = exit
         .code()
         .map(|c| format!("exit {c}"))
@@ -476,6 +503,24 @@ fn run_check_stages_with_env(
     }
 
     let initial_key = clean_tree_cache_key(project_id, cwd, &normalized, sorted_env_pairs);
+    if let Some(ref key) = initial_key {
+        if let Some(passed) = cache.get(key, now) {
+            return CheckStageResult {
+                passed,
+                failed: None,
+                cache_hit: true,
+                elapsed_ms: 0,
+            };
+        }
+    }
+
+    // Serialize landing checks across projects so concurrent suites do not starve CPU/disk.
+    let _check_lock = CHECK_EXECUTION_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Re-check after acquiring the lock in case an earlier queued landing just warmed the cache.
     if let Some(ref key) = initial_key {
         if let Some(passed) = cache.get(key, now) {
             return CheckStageResult {
@@ -572,20 +617,13 @@ fn read_project_check_stages(project_cfg: &Value) -> Vec<Vec<String>> {
     }
 
     match project_cfg.get("check") {
-        Some(Value::Array(arr)) => {
-            let cmds: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            if cmds.is_empty() {
-                Vec::new()
-            } else {
-                vec![cmds]
-            }
-        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cmd| vec![cmd.to_string()])
+            .collect(),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
@@ -1626,5 +1664,115 @@ mod tests {
             .expect("read task_commits");
         assert_eq!(recorded, vec![sha_b]);
         assert!(!recorded.contains(&sha_a));
+    }
+
+    #[test]
+    fn default_check_timeout_is_thirty_minutes() {
+        assert_eq!(
+            crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+            30 * 60 * 1_000
+        );
+    }
+
+    #[test]
+    fn read_project_check_stages_splits_flat_check_into_sequential_stages() {
+        assert_eq!(
+            read_project_check_stages(&json!({ "check": ["a", "b", "c"] })),
+            vec![
+                vec!["a".to_string()],
+                vec!["b".to_string()],
+                vec!["c".to_string()]
+            ]
+        );
+        assert_eq!(
+            read_project_check_stages(&json!({ "check": "only" })),
+            vec![vec!["only".to_string()]]
+        );
+        assert_eq!(
+            read_project_check_stages(&json!({
+                "check": ["ignored"],
+                "checkGroups": [["a", "b"], ["c"]]
+            })),
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string()]
+            ]
+        );
+    }
+
+    #[test]
+    fn run_check_stages_timeout_includes_output_tail() {
+        let tmp = TempDir::new("timeout-tail");
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+        let cache = CheckPassCache::new();
+
+        #[cfg(windows)]
+        let slow_cmd = "echo diagnostic-before-timeout && ping -n 10 127.0.0.1 >nul".to_string();
+        #[cfg(not(windows))]
+        let slow_cmd = "echo diagnostic-before-timeout && sleep 10".to_string();
+
+        let started = Instant::now();
+        let res = run_check_stages("p-tail", &repo, &[vec![slow_cmd]], 250, &cache, 10_000);
+        let msg = res.failed.expect("expected timeout failure");
+        assert!(msg.contains("timed out"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("diagnostic-before-timeout"),
+            "expected echoed diagnostic line in timeout error: {msg}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_check_stages_serializes_concurrent_calls() {
+        let tmp = TempDir::new("serialize");
+        let repo_a = tmp.0.join("repo-a");
+        let repo_b = tmp.0.join("repo-b");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+        let log_path = tmp.0.join("order.log");
+        let cache = CheckPassCache::new();
+
+        #[cfg(windows)]
+        let make_cmd = |label: &str| {
+            let p = log_path.to_string_lossy();
+            format!("echo enter-{label}>>\"{p}\" && ping -n 2 127.0.0.1 >nul && echo exit-{label}>>\"{p}\"")
+        };
+        #[cfg(not(windows))]
+        let make_cmd = |label: &str| {
+            let p = log_path.to_string_lossy();
+            format!("echo enter-{label} >> '{p}' && sleep 0.25 && echo exit-{label} >> '{p}'")
+        };
+
+        let cmd_a = make_cmd("A");
+        let cmd_b = make_cmd("B");
+        let (res_a, res_b) = thread::scope(|scope| {
+            let h_a = scope.spawn(|| {
+                run_check_stages("p-ser-a", &repo_a, &[vec![cmd_a]], 10_000, &cache, 1_000)
+            });
+            let h_b = scope.spawn(|| {
+                run_check_stages("p-ser-b", &repo_b, &[vec![cmd_b]], 10_000, &cache, 1_000)
+            });
+            (h_a.join().expect("thread A"), h_b.join().expect("thread B"))
+        });
+
+        assert_eq!(res_a.failed, None);
+        assert_eq!(res_b.failed, None);
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read order log")
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(
+            lines == vec!["enter-A", "exit-A", "enter-B", "exit-B"]
+                || lines == vec!["enter-B", "exit-B", "enter-A", "exit-A"],
+            "expected serialized non-overlapping check execution, got {lines:?}"
+        );
     }
 }

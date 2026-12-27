@@ -1230,7 +1230,11 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   `env`, thirty minutes per command). Check and post-landing commands run through
   `runShellCommand` (`src/daemon/spawn.ts`), which terminates the entire descendant process tree via
   `killProcessTree` on timeout or output overflow (with a 2s post-kill close guard so orphaned pipe
-  holders cannot wedge the global `checksInFlight` queue). While a task is inside `landTask`,
+  holders cannot wedge the global `checksInFlight` queue). The Rust daemon
+  (`crates/warmstart-daemon/src/runtime/auto_land.rs`, `scheduler_loop.rs`) enforces the same
+  30-minute per-command timeout (`DEFAULT_CHECK_TIMEOUT_MS`), splits flat `check` arrays into
+  sequential singleton stages, serializes check runs across projects with a process-wide lock, and
+  bounds post-kill pipe draining to 2s while preserving the captured output tail on timeout. While a task is inside `landTask`,
   `landingstate.ts` publishes live in-memory `LandingProgress` (rebasing, queued behind another
   landing's checks with its active project/task/command, running check `k/n`, merging, pushing,
   post-landing), and the stall watchdog stands down so an agent waiting on `checksInFlight` inside

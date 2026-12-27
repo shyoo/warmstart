@@ -41,7 +41,8 @@ use crate::rpc::RpcState;
 pub const DEFAULT_SCHEDULER_INTERVAL_MS: u64 = 10_000;
 
 /// Default timeout per check command when executing post-turn auto-land verification.
-pub const DEFAULT_CHECK_TIMEOUT_MS: u64 = 300_000;
+/// Matches `DEFAULT_CHECK_TIMEOUT_MS` (30 minutes) in `src/daemon/landing.ts`.
+pub const DEFAULT_CHECK_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 
 /// Result of a single scheduler tick.
 #[derive(Debug, Clone, Serialize)]
