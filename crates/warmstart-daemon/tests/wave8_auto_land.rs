@@ -12,7 +12,8 @@ use warmstart_adapters::AdapterRegistry;
 use warmstart_cost::CostModelCatalog;
 use warmstart_daemon::performance::TimingMetrics;
 use warmstart_daemon::runtime::auto_land::{
-    land_completed_task, retry_queued_landings, run_check_stages, AutoLandResult, CheckPassCache,
+    land_completed_task, retry_queued_landings, run_check_stages, spawn_land_completed_task,
+    AutoLandResult, CheckPassCache,
 };
 use warmstart_daemon::runtime::RuntimeTracker;
 use warmstart_daemon::RpcState;
@@ -596,7 +597,7 @@ fn contended_trunk_queues_task_and_retry_lands_after_release() {
 
 #[test]
 fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
-    let env = TestEnv::new("no-checks");
+    let mut env = TestEnv::new("no-checks");
     let repo = env.tmp.0.join("repo");
     init_git_repo(&repo);
 
@@ -618,7 +619,7 @@ fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
     )
     .expect("create task");
 
-    let tracker = RuntimeTracker::new();
+    let tracker = env.state.runtime_tracker.clone();
     let cache = CheckPassCache::new();
     let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
         .expect("land_completed_task");
@@ -640,6 +641,10 @@ fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
     assert!(repo.join("docs.md").is_file());
     let msgs = task_messages(&env, &task.id);
     assert!(
+        !msgs.iter().any(|(_, ev, _)| ev.as_deref() == Some("landing.started")),
+        "auto-land must not emit a duplicate landing.started message, got: {msgs:?}"
+    );
+    assert!(
         msgs.iter().any(|(_, ev, detail)| {
             ev.as_deref() == Some("landing.landed")
                 && detail
@@ -647,5 +652,165 @@ fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
                     .is_some_and(|d| d.contains("Nothing was verified — this project declares no check commands"))
         }),
         "expected explicit unverified message, got: {msgs:?}"
+    );
+
+    let landing_flags: Vec<bool> = env
+        .drain_events()
+        .into_iter()
+        .filter(|ev| ev["type"] == "task.changed" && ev["task"]["id"] == task.id)
+        .filter_map(|ev| ev["task"]["landing"].as_bool())
+        .collect();
+    assert_eq!(
+        landing_flags,
+        vec![true, false],
+        "expected landing=true on enter and landing=false after guard drop"
+    );
+}
+
+#[tokio::test]
+async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_and_completion() {
+    let mut env = TestEnv::new("spawn-slot-guard");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    let project_id = env.insert_git_project("proj-s", "spawn-proj", &repo, json!({}));
+    let tracker = env.state.runtime_tracker.clone();
+    let cache = CheckPassCache::new();
+
+    // 1. Missing branch early exit must clear landing mark before broadcasting task.changed.
+    let no_branch = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "no branch task".to_string(),
+            project_id: Some(project_id.clone()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create no-branch task");
+
+    assert!(spawn_land_completed_task(
+        &env.state,
+        &tracker,
+        &cache,
+        no_branch.id.clone(),
+        10_000,
+        2_000,
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut no_branch_flags = Vec::new();
+    while no_branch_flags.is_empty() && std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == no_branch.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    no_branch_flags.push(flag);
+                }
+            }
+        }
+        if no_branch_flags.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(
+        env.state.db.get_task(&no_branch.id).expect("get").unwrap().status,
+        "awaiting_human"
+    );
+    assert!(!tracker.is_task_landing(&no_branch.id));
+    assert_eq!(
+        no_branch_flags,
+        vec![false],
+        "early missing-branch hold must broadcast landing=false"
+    );
+
+    // 2. Trunk contention early exit must clear landing mark before broadcasting task.changed.
+    git_text(&repo, &["checkout", "-b", "warmstart/t7-contended"]);
+    commit_file(&repo, "contended.txt", "wait\n", "contended work");
+    git_text(&repo, &["checkout", "main"]);
+    let contended = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "contended task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t7-contended".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        2_100,
+    )
+    .expect("create contended task");
+    tracker
+        .try_acquire_trunk(&project_id, "holder-task")
+        .expect("hold trunk");
+
+    assert!(spawn_land_completed_task(
+        &env.state,
+        &tracker,
+        &cache,
+        contended.id.clone(),
+        10_000,
+        2_200,
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut contended_flags = Vec::new();
+    while contended_flags.is_empty() && std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == contended.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    contended_flags.push(flag);
+                }
+            }
+        }
+        if contended_flags.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(
+        env.state.db.get_task(&contended.id).expect("get").unwrap().status,
+        "landing_queued"
+    );
+    assert!(!tracker.is_task_landing(&contended.id));
+    assert_eq!(
+        contended_flags,
+        vec![false],
+        "trunk-contended queue must broadcast landing=false"
+    );
+
+    // 3. Normal completion hands ownership to LandingGuard and emits [true, false].
+    tracker.release_trunk(&project_id, "holder-task");
+    assert!(spawn_land_completed_task(
+        &env.state,
+        &tracker,
+        &cache,
+        contended.id.clone(),
+        10_000,
+        3_000,
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut landed_flags = Vec::new();
+    while landed_flags.len() < 2 && std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == contended.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    landed_flags.push(flag);
+                }
+            }
+        }
+        if landed_flags.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(
+        env.state.db.get_task(&contended.id).expect("get").unwrap().status,
+        "completed"
+    );
+    assert!(!tracker.is_task_landing(&contended.id));
+    assert_eq!(
+        landed_flags,
+        vec![true, false],
+        "normal completion via spawn_land_completed_task must emit landing=[true, false]"
     );
 }

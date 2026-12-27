@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { bubbleSide, buildThreadItems, isPendingQueuedMessage, promptAnchors } from './threadbubble'
+import {
+  bubbleSide,
+  buildThreadItems,
+  dedupeThreadMessages,
+  isDuplicateRunAgentMessage,
+  isPendingQueuedMessage,
+  promptAnchors,
+  runActivityAnchors,
+  suppressedLandingMessageIds
+} from './threadbubble'
 import type { Run, TaskMessage } from '@shared/tasks'
 
 describe('thread bubbles', () => {
@@ -324,6 +333,151 @@ describe('thread bubbles', () => {
           [2, 'r2']
         ])
       )
+    })
+  })
+
+  describe('dedupeThreadMessages & isDuplicateRunAgentMessage (t1690)', () => {
+    const mkMsg = (over: Partial<TaskMessage> & Pick<TaskMessage, 'id' | 'role' | 'text'>): TaskMessage => ({
+      taskId: 't1',
+      runId: 'r1',
+      event: null,
+      detail: null,
+      deliveredAt: null,
+      ts: over.id * 100,
+      attachments: [],
+      ...over
+    })
+
+    it('drops exact, 8KB-truncated, and unstripped contract echoes for the same run', () => {
+      const full = `I applied all fixes across Steps 1-4.\n\n${'Detailed verification note. '.repeat(320)}Root causes complete.`
+      const exactDup = mkMsg({ id: 3, role: 'agent', text: full })
+      const truncatedDup = mkMsg({ id: 4, role: 'agent', text: full.slice(0, 7998) })
+      const contractDup = mkMsg({ id: 5, role: 'agent', text: `${full}\nTASK COMPLETE: Done.` })
+      const decisionDup = mkMsg({ id: 6, role: 'agent', text: `${full}\nNEEDS DECISION: Which branch?` })
+      const first = mkMsg({ id: 2, role: 'agent', text: full })
+
+      expect(isDuplicateRunAgentMessage(first, exactDup)).toBe(true)
+      expect(isDuplicateRunAgentMessage(first, truncatedDup)).toBe(true)
+      expect(isDuplicateRunAgentMessage(first, contractDup)).toBe(true)
+      expect(isDuplicateRunAgentMessage(first, decisionDup)).toBe(true)
+
+      const completeMsg = mkMsg({ id: 7, role: 'agent', text: 'Done.', event: 'task_complete' as TaskMessage['event'] })
+      expect(dedupeThreadMessages([first, completeMsg, truncatedDup, exactDup, contractDup, decisionDup])).toEqual([
+        first,
+        completeMsg
+      ])
+    })
+
+    it('preserves distinct multi-message agent turns, attachments, different runs, and short prefixes', () => {
+      const a = mkMsg({ id: 1, role: 'agent', text: 'Step 1 finished cleanly.' })
+      const b = mkMsg({ id: 2, role: 'agent', text: 'Step 2 finished cleanly.' })
+      const otherRun = mkMsg({ id: 3, role: 'agent', runId: 'r2', text: a.text })
+      const withAttachment = mkMsg({
+        id: 4,
+        role: 'agent',
+        text: a.text,
+        attachments: [{ id: 'att1', messageId: 4, taskId: 't1', kind: 'file', mediaType: 'text/plain', file: 'a.txt', bytes: 1, width: null, height: null, createdAt: 1 }]
+      })
+      const shortPrefix = mkMsg({ id: 5, role: 'agent', text: 'Step 1 finished' })
+      const sysMsg = mkMsg({ id: 6, role: 'system', text: a.text })
+
+      expect(dedupeThreadMessages([a, b, otherRun, withAttachment, shortPrefix, sysMsg])).toEqual([
+        a,
+        b,
+        otherRun,
+        withAttachment,
+        shortPrefix,
+        sysMsg
+      ])
+    })
+  })
+
+  describe('suppressedLandingMessageIds (t1690)', () => {
+    const mkMsg = (id: number, event: TaskMessage['event'] = null, role: TaskMessage['role'] = 'system'): TaskMessage => ({
+      id,
+      taskId: 't1',
+      runId: null,
+      role,
+      text: event ?? 'text',
+      event,
+      detail: null,
+      deliveredAt: null,
+      ts: id * 100,
+      attachments: []
+    })
+
+    it('suppresses only the active landing.started message while landing is true', () => {
+      const msgs = [
+        mkMsg(1, null, 'human'),
+        mkMsg(2, 'landing.started'),
+        mkMsg(3, 'landing.failed'),
+        mkMsg(4, null, 'human'),
+        mkMsg(5, 'landing.started')
+      ]
+      expect(suppressedLandingMessageIds(msgs, false)).toEqual(new Set())
+      expect(suppressedLandingMessageIds(msgs, true)).toEqual(new Set([5]))
+
+      const duringItems = buildThreadItems(msgs, [], false, true)
+      expect(duringItems.map((it) => (it.kind === 'message' ? it.message.id : it.id))).toEqual([1, 2, 3, 4])
+
+      const afterItems = buildThreadItems(msgs, [], false, false)
+      expect(afterItems.map((it) => (it.kind === 'message' ? it.message.id : it.id))).toEqual([1, 2, 3, 4, 5])
+    })
+  })
+
+  describe('runActivityAnchors (t1690)', () => {
+    const mkMsg = (
+      id: number,
+      role: TaskMessage['role'],
+      runId: string | null,
+      event: TaskMessage['event'] = null
+    ): TaskMessage => ({
+      id,
+      taskId: 't1',
+      runId,
+      role,
+      text: `m${id}`,
+      event,
+      detail: null,
+      deliveredAt: null,
+      ts: id * 100,
+      attachments: []
+    })
+
+    const mkRun = (id: string, count: number): Run =>
+      ({
+        id,
+        activity: Array.from({ length: count }, (_, i) => ({ text: `step ${i}`, ts: i }))
+      }) as Run
+
+    it('attaches run activity to only the first prose agent bubble when prose and task_complete exist', () => {
+      const msgs = [
+        mkMsg(1, 'human', null),
+        mkMsg(2, 'agent', 'r1', null),
+        mkMsg(3, 'agent', 'r1', 'task_complete' as TaskMessage['event']),
+        mkMsg(4, 'agent', 'r1', null)
+      ]
+      const anchors = runActivityAnchors(msgs, [mkRun('r1', 3)])
+      expect([...anchors.keys()]).toEqual([2])
+    })
+
+    it('falls back to the first agent event message when no prose agent message exists', () => {
+      const msgs = [
+        mkMsg(1, 'system', 'r1', null),
+        mkMsg(2, 'agent', 'r1', 'task_complete' as TaskMessage['event']),
+        mkMsg(3, 'agent', 'r1', 'handoff' as TaskMessage['event'])
+      ]
+      const anchors = runActivityAnchors(msgs, [mkRun('r1', 2)])
+      expect([...anchors.keys()]).toEqual([2])
+    })
+
+    it('falls back to the last system message when a run has no agent messages', () => {
+      const msgs = [
+        mkMsg(1, 'system', 'r1', 'worker.assigned'),
+        mkMsg(2, 'system', 'r1', null)
+      ]
+      const anchors = runActivityAnchors(msgs, [mkRun('r1', 4)])
+      expect([...anchors.keys()]).toEqual([2])
     })
   })
 })

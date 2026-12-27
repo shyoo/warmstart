@@ -160,3 +160,81 @@ describe('Thread live activity disclosure and last activity age (t1683)', () => 
     expect(html).toContain('Started 10s ago')
   })
 })
+
+describe('Thread duplicate bubble and disclosure prevention (t1690)', () => {
+  it('reproduces the t1685 thread shape without duplicating prose, steps disclosure, or landing bubbles', () => {
+    const prose = `I have applied all fixes across Steps 1–4.\n\n${'Verification line details. '.repeat(310)}Root causes fixed.`
+    const truncatedDup = prose.slice(0, 7998)
+    const runWithActivity: Run = {
+      ...run('r1', 100, 'Fix prompt', 200),
+      activity: [
+        { text: '[Tool: read_file]', ts: 110 },
+        { text: '[run: cargo test]', ts: 120 }
+      ]
+    }
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'human', text: 'Looks like t1684 is stuck.', ts: 100 }),
+          msg({ id: 2, role: 'agent', text: prose, runId: 'r1', ts: 200 }),
+          msg({ id: 3, role: 'agent', text: 'Fixed deadlock and stall watchdog.', runId: 'r1', event: 'task_complete' as TaskMessage['event'], ts: 200 }),
+          msg({ id: 4, role: 'agent', text: truncatedDup, runId: 'r1', ts: 201 }),
+          msg({ id: 5, role: 'system', text: 'Landing `warmstart/t1685` onto `main`…', event: 'landing.started', ts: 202 })
+        ]}
+        runs={[runWithActivity]}
+        activity={[]}
+        live={false}
+        landing={true}
+        working={false}
+      />
+    )
+
+    expect(html.match(/I have applied all fixes across Steps 1–4\./g)?.length).toBe(1)
+    expect(html.match(/Fixed deadlock and stall watchdog\./g)?.length).toBe(1)
+    expect(html.match(/class="msg-chip-disclosure"/g)?.length).toBe(1)
+    expect(html.match(/msg--landing/g)?.length).toBe(1)
+    expect(html).not.toContain('Landing `warmstart/t1685`')
+  })
+
+  it('keeps prior failed attempt landing.started visible while hiding the active duplicate', () => {
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'human', text: 'Ship it', ts: 100 }),
+          msg({ id: 2, role: 'system', text: 'First landing attempt…', event: 'landing.started', ts: 150 }),
+          msg({ id: 3, role: 'system', text: 'Rebase conflict', event: 'landing.failed', ts: 160 }),
+          msg({ id: 4, role: 'system', text: 'Second landing attempt…', event: 'landing.started', ts: 200 })
+        ]}
+        runs={[run('r1', 100, 'Ship it', 140)]}
+        activity={[]}
+        live={false}
+        landing={true}
+        working={false}
+      />
+    )
+
+    expect(html).toContain('First landing attempt…')
+    expect(html).toContain('Rebase conflict')
+    expect(html).not.toContain('Second landing attempt…')
+    expect(html.match(/msg--landing/g)?.length).toBe(1)
+  })
+
+  it('shows the static landing.started message again once landing is false', () => {
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'human', text: 'Ship it', ts: 100 }),
+          msg({ id: 2, role: 'system', text: 'Manual landing attempt…', event: 'landing.started', ts: 150 })
+        ]}
+        runs={[run('r1', 100, 'Ship it', 140)]}
+        activity={[]}
+        live={false}
+        landing={false}
+        working={false}
+      />
+    )
+
+    expect(html).toContain('Manual landing attempt…')
+    expect(html).not.toContain('msg--landing')
+  })
+})

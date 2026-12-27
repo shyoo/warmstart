@@ -62,6 +62,81 @@ function anchorFor(messages: TaskMessage[], run: Run, taken: Set<number>): numbe
   )
 }
 
+const DUPLICATE_PREFIX_MIN_CHARS = 64
+
+/**
+ * Whether `later` is a duplicate echo of `earlier` written for the same run (e.g. an 8 KB-truncated
+ * closing reply or an unstripped `TASK COMPLETE:` / `NEEDS DECISION:` echo emitted on session exit).
+ */
+export function isDuplicateRunAgentMessage(earlier: TaskMessage, later: TaskMessage): boolean {
+  if (earlier.role !== 'agent' || later.role !== 'agent') return false
+  if (earlier.runId === null || earlier.runId !== later.runId) return false
+  if (earlier.event || later.event) return false
+  if (later.attachments.length > 0) return false
+  const a = earlier.text.trim()
+  const b = later.text.trim()
+  if (!a || !b) return false
+  if (a === b) return true
+  if (b.length >= DUPLICATE_PREFIX_MIN_CHARS && a.startsWith(b)) return true
+  if (b.startsWith(a)) {
+    const rest = b.slice(a.length).trim()
+    if (/^[ \t>*-]*(?:TASK COMPLETE:|NEEDS DECISION:)/i.test(rest)) return true
+  }
+  return false
+}
+
+/**
+ * Removes duplicate agent closing-reply echoes within the same run while preserving order and
+ * leaving distinct multi-message agent turns, events, and messages with attachments intact.
+ */
+export function dedupeThreadMessages(messages: TaskMessage[]): TaskMessage[] {
+  const kept: TaskMessage[] = []
+  for (const m of messages) {
+    if (kept.some((prev) => isDuplicateRunAgentMessage(prev, m))) continue
+    kept.push(m)
+  }
+  return kept
+}
+
+const LANDING_SETTLE_EVENTS = new Set(['landing.landed', 'landing.failed', 'landing.kept'])
+
+/**
+ * Returns ids of active `landing.started` messages suppressed while the live landing bubble is shown.
+ * Historical `landing.started` rows preceding a settled landing event remain visible.
+ */
+export function suppressedLandingMessageIds(messages: TaskMessage[], landing: boolean): Set<number> {
+  const suppressed = new Set<number>()
+  if (!landing) return suppressed
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m) continue
+    if (m.event && LANDING_SETTLE_EVENTS.has(m.event)) break
+    if (m.event === 'landing.started') suppressed.add(m.id)
+  }
+  return suppressed
+}
+
+/**
+ * Picks at most one message id per run to carry that run's folded step-activity disclosure:
+ * 1. first `agent` message without `event`, else
+ * 2. first `agent` message, else
+ * 3. last `system` message.
+ */
+export function runActivityAnchors(messages: TaskMessage[], runs: Run[]): Map<number, Run> {
+  const anchors = new Map<number, Run>()
+  for (const run of runs) {
+    if (!run.activity || run.activity.length === 0) continue
+    const forRun = messages.filter((m) => m.runId === run.id)
+    if (forRun.length === 0) continue
+    const target =
+      forRun.find((m) => m.role === 'agent' && !m.event) ??
+      forRun.find((m) => m.role === 'agent') ??
+      forRun.filter((m) => m.role === 'system').at(-1)
+    if (target) anchors.set(target.id, run)
+  }
+  return anchors
+}
+
 export type ThreadItem =
   | { kind: 'message'; message: TaskMessage }
   | {
@@ -87,14 +162,20 @@ export type ThreadItem =
 export function buildThreadItems(
   messages: TaskMessage[],
   activity: ActivityLine[],
-  showLive: boolean
+  showLive: boolean,
+  landing = false
 ): ThreadItem[] {
+  const deduped = dedupeThreadMessages(messages)
+  const hiddenLandingIds = suppressedLandingMessageIds(deduped, landing)
+  const visibleMessages =
+    hiddenLandingIds.size > 0 ? deduped.filter((m) => !hiddenLandingIds.has(m.id)) : deduped
+
   // ⛔ Keep still-queued follow-up prompts (`queued && deliveredAt === null`) at the very bottom —
   // below any completed messages and below the active turn's live activity tail — never interleaved
   // into or ahead of the turn they are waiting to follow (t1464).
   const activeMessages: TaskMessage[] = []
   const queuedMessages: TaskMessage[] = []
-  for (const m of messages) {
+  for (const m of visibleMessages) {
     if (isPendingQueuedMessage(m)) queuedMessages.push(m)
     else activeMessages.push(m)
   }

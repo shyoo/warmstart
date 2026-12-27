@@ -60,9 +60,14 @@ Once a work run has a session `cwd`, the task status pane's `WORKSPACE` row (`.f
 full workspace path and suppresses a duplicate `DIRECTORY` row when equal. Requeuing a task for continuation
 clears the live tail so a resumed turn starts with a clean pane.
 
-Durable thread messages use their database insertion order, not their wall-clock timestamp. A newly
-saved reply remains below the message it answers if the host clock moves backwards; the row id also
-identifies the opening prompt when it is edited.
+Durable thread messages use their database causal order (`sort_order`/insertion order, with pending queued
+follow-ups last), not their wall-clock timestamp. A newly saved reply remains below the message it answers
+if the host clock moves backwards; the row id also identifies the opening prompt when it is edited. Within
+a single run, `lib/threadbubble.ts` anchors each run's folded step-activity disclosure (`runActivityAnchors`)
+to at most one message (first prose agent bubble, else first agent event, else last system message),
+deduplicates historical exact, truncated, or contract-tailed closing-reply echoes for the same run
+(`dedupeThreadMessages`), and suppresses an active `landing.started` row while the live landing bubble is
+shown (`suppressedLandingMessageIds`).
 
 ⛔ **No native modules here.** They live in the daemon so an Electron upgrade cannot break a running
 fleet.

@@ -295,10 +295,17 @@ pub fn append_task_message(
     now_ms: i64,
 ) -> Result<i64> {
     let msg_id = db.write(|tx| {
+        let sort_order: i64 = tx
+            .query_row(
+                "select coalesce(max(coalesce(sort_order, id)), 0) + 1 from task_messages where task_id = ?",
+                (task_id,),
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
         tx.execute(
-            "insert into task_messages (task_id, role, text, run_id, ts, event, detail)
-             values (?, ?, ?, ?, ?, ?, ?)",
-            (task_id, role, text, run_id, now_ms, event, detail),
+            "insert into task_messages (task_id, role, text, run_id, ts, event, detail, sort_order)
+             values (?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, role, text, run_id, now_ms, event, detail, sort_order),
         )?;
         Ok(tx.last_insert_rowid())
     })?;

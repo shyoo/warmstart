@@ -49,7 +49,7 @@ import { isNearPageBottom, shouldJumpToThreadBottom } from '../lib/threadscroll'
 import { effectiveWorkspaceMode } from '../lib/finishlevel'
 import { outcomeHintStale } from '../lib/composeoutcome'
 import { codeSpans } from '../lib/codespans'
-import { bubbleSide, buildThreadItems, promptAnchors } from '../lib/threadbubble'
+import { bubbleSide, buildThreadItems, promptAnchors, runActivityAnchors, type ThreadItem } from '../lib/threadbubble'
 import { activityAge, duration, tokens, when } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
 import { modelLabel } from '../lib/modelname'
@@ -1643,12 +1643,21 @@ export const Thread = memo(function Thread({
   const showLive = live
   const liveRun = showLive ? runs.find((r) => !r.endedAt) : undefined
   const items = useMemo(
-    () => buildThreadItems(messages, activity, showLive),
-    [messages, activity, showLive]
+    () => buildThreadItems(messages, activity, showLive, landing),
+    [messages, activity, showLive, landing]
+  )
+  const visibleMessages = useMemo(
+    () =>
+      items
+        .filter((it): it is Extract<ThreadItem, { kind: 'message' }> => it.kind === 'message')
+        .map((it) => it.message),
+    [items]
   )
   // ⛔ Computed once for the thread, not per bubble: the anchor for one run depends on which
   // messages the runs before it already claimed, so it cannot be decided a message at a time.
-  const anchors = useMemo(() => promptAnchors(messages, runs), [messages, runs])
+  const anchors = useMemo(() => promptAnchors(visibleMessages, runs), [visibleMessages, runs])
+  // One run's folded step disclosure attaches to at most one bubble, never every message with that runId.
+  const activityAnchors = useMemo(() => runActivityAnchors(visibleMessages, runs), [visibleMessages, runs])
 
   return (
     <div className="thread thread--task">
@@ -1658,16 +1667,10 @@ export const Thread = memo(function Thread({
       {items.map((item) => {
         if (item.kind === 'message') {
           const m = item.message
-          const runForMsg = m.runId ? runs.find((r) => r.id === m.runId) : null
           // The run whose prompt hangs under *this* bubble — the request that caused it, which is
           // almost never a message the run itself wrote. See `promptAnchors`.
           const anchoredRun = runs.find((r) => r.id === anchors.get(m.id))
-          const isTargetMsgForRunActivity =
-            runForMsg?.activity &&
-            runForMsg.activity.length > 0 &&
-            (m.role === 'agent' ||
-              (!messages.some((other) => other.runId === runForMsg.id && other.role === 'agent') &&
-                m.role === 'system'))
+          const activityRun = activityAnchors.get(m.id)
           return (
             <div key={m.id} className={`msg msg--${m.role} msg--${bubbleSide(m.role)}`}>
               {/* ⛔ The bubble holds the words and nothing else; its clock, prompt chip and detail
@@ -1676,15 +1679,15 @@ export const Thread = memo(function Thread({
               <div className="msg-body">
                 <div className="msg-bubble">
                   <div className="msg-text">
-                    {isTargetMsgForRunActivity && (
+                    {activityRun?.activity && activityRun.activity.length > 0 && (
                       <details className="msg-chip-disclosure">
                         <summary>
                           <ChevronDownIcon size={11} className="disclosure-chevron" />
                           <SparkleIcon size={12} className="activity-disclosure-sparkle" />
-                          <span>{runForMsg.activity!.length} step{runForMsg.activity!.length === 1 ? '' : 's'}</span>
+                          <span>{activityRun.activity.length} step{activityRun.activity.length === 1 ? '' : 's'}</span>
                         </summary>
                         <ActivityDisclosure
-                          activity={runForMsg.activity!}
+                          activity={activityRun.activity}
                           label="Intermediate activity"
                           defaultOpen
                         />

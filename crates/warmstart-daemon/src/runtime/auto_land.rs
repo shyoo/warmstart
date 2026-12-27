@@ -748,6 +748,7 @@ fn hold_task(
     reason: &str,
     event: &str,
     now: i64,
+    broadcast: bool,
 ) -> Result<AutoLandResult, String> {
     set_status(
         &state.db,
@@ -772,7 +773,9 @@ fn hold_task(
         now,
     )
     .map_err(|e| e.to_string())?;
-    broadcast_task(state, task_id);
+    if broadcast {
+        broadcast_task(state, task_id);
+    }
     Ok(AutoLandResult::Held {
         task_id: task_id.to_string(),
         reason: reason.to_string(),
@@ -1029,6 +1032,18 @@ pub fn land_completed_task(
     check_timeout_ms: u64,
     now: i64,
 ) -> Result<AutoLandResult, String> {
+    land_completed_task_inner(state, tracker, cache, task_id, check_timeout_ms, now, None)
+}
+
+fn land_completed_task_inner(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task_id: &str,
+    check_timeout_ms: u64,
+    now: i64,
+    slot_guard: Option<LandingSlotGuard>,
+) -> Result<AutoLandResult, String> {
     let task = state
         .db
         .get_task(task_id)
@@ -1047,16 +1062,19 @@ pub fn land_completed_task(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
     else {
+        drop(slot_guard);
         return hold_task(
             state,
             task_id,
             "this task has no branch to land",
             "landing.failed",
             now,
+            true,
         );
     };
 
     if strategy == LandingStrategy::LeaveBranch {
+        drop(slot_guard);
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
             branch,
@@ -1066,26 +1084,73 @@ pub fn land_completed_task(
     let requires_trunk = strategy.requires_trunk_lease();
     if requires_trunk {
         if let Err(holder) = tracker.try_acquire_trunk(&project.id, task_id) {
+            drop(slot_guard);
             let reason = format!("waiting for trunk held by {holder}");
             return queue_task(state, task_id, &task.status, &reason, now);
         }
     }
 
-    let _guard = LandingGuard::enter(tracker, &project.id, task_id, requires_trunk);
+    let started = Instant::now();
+    let guard = LandingGuard::enter(tracker, &project.id, task_id, requires_trunk);
+    // Transfer sole ownership of clearing the landing mark from LandingSlotGuard to LandingGuard
+    // so drop(guard) before the final broadcast cannot race with a second clear_landing().
+    if let Some(mut g) = slot_guard {
+        g.disarm();
+    }
+    // Broadcast immediately while the guard is held so live UIs observe `landing: true`.
+    broadcast_task(state, task_id);
+
+    let result = land_completed_task_guarded(
+        state,
+        &project,
+        &project_cfg,
+        task_id,
+        &branch,
+        &target,
+        strategy,
+        requires_trunk,
+        check_timeout_ms,
+        cache,
+        now,
+        started,
+    );
+
+    // Drop the guard BEFORE the final broadcast so listeners always see `landing: false`.
+    drop(guard);
+    broadcast_task(state, task_id);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn land_completed_task_guarded(
+    state: &RpcState,
+    project: &Project,
+    project_cfg: &Value,
+    task_id: &str,
+    branch: &str,
+    target: &str,
+    strategy: LandingStrategy,
+    requires_trunk: bool,
+    check_timeout_ms: u64,
+    cache: &CheckPassCache,
+    now: i64,
+    started: Instant,
+) -> Result<AutoLandResult, String> {
+    let elapsed_now = || now.saturating_add(started.elapsed().as_millis() as i64);
     let root = PathBuf::from(&project.root);
 
     if let Some(action) = strategy.origin_action() {
-        let trust = configured_trust(&project_cfg);
+        let trust = configured_trust(project_cfg);
         if let Some(refusal) =
             origin_refusal(&root, action, |_| trust, None).map_err(|e| e.to_string())?
         {
-            return hold_task(state, task_id, &refusal, "origin_refusal", now);
+            return hold_task(state, task_id, &refusal, "origin_refusal", elapsed_now(), false);
         }
     }
 
     let backend = GitBackend;
     if !backend
-        .branch_exists(&root, &branch)
+        .branch_exists(&root, branch)
         .map_err(|e| e.to_string())?
     {
         return hold_task(
@@ -1093,35 +1158,24 @@ pub fn land_completed_task(
             task_id,
             &format!("branch '{branch}' does not exist in '{}'", project.name),
             "landing.failed",
-            now,
+            elapsed_now(),
+            false,
         );
     }
 
-    let baseline = landed_ref(&backend, &root, &target).map_err(|e| e.to_string())?;
+    let baseline = landed_ref(&backend, &root, target).map_err(|e| e.to_string())?;
     let unique =
-        commits_only_on(&backend, &root, &branch, &target, &[]).map_err(|e| e.to_string())?;
+        commits_only_on(&backend, &root, branch, target, &[]).map_err(|e| e.to_string())?;
     if unique == 0 {
         let reason = format!(
             "empty_commit_guard: branch '{branch}' has no commits ahead of '{baseline}'"
         );
-        return hold_task(state, task_id, &reason, "empty_commit_guard", now);
+        return hold_task(state, task_id, &reason, "empty_commit_guard", elapsed_now(), false);
     }
 
-    let _ = append_task_message(
-        &state.db,
-        task_id,
-        "system",
-        &format!("Landing `{branch}` onto `{target}`…"),
-        None,
-        Some("landing.started"),
-        None,
-        now,
-    );
-    broadcast_task(state, task_id);
-
-    let worktree = match prepare_worktree(&root, &branch, &target, requires_trunk) {
+    let worktree = match prepare_worktree(&root, branch, target, requires_trunk) {
         Ok(wt) => wt,
-        Err(reason) => return hold_task(state, task_id, &reason, "landing.failed", now),
+        Err(reason) => return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false),
     };
     let work_dir = worktree.path(&root).to_path_buf();
 
@@ -1129,21 +1183,21 @@ pub fn land_completed_task(
         strategy,
         LandingStrategy::MergeLocal | LandingStrategy::CommitAndPush | LandingStrategy::PullRequest
     ) {
-        let already_based = git(&work_dir, &["merge-base", "--is-ancestor", &target, &branch])
+        let already_based = git(&work_dir, &["merge-base", "--is-ancestor", target, branch])
             .is_ok();
         if !already_based {
-            if let Err(err) = git(&work_dir, &["rebase", &target]) {
+            if let Err(err) = git(&work_dir, &["rebase", target]) {
                 let _ = git(&work_dir, &["rebase", "--abort"]);
                 let reason = format!(
                     "rebase conflict landing '{branch}' onto '{target}': {err}"
                 );
-                return hold_task(state, task_id, &reason, "landing.failed", now);
+                return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false);
             }
         }
     }
 
-    let stages = read_project_check_stages(&project_cfg);
-    let env_pairs = read_sorted_env_pairs(&project_cfg);
+    let stages = read_project_check_stages(project_cfg);
+    let env_pairs = read_sorted_env_pairs(project_cfg);
     let verified = !normalize_stages(&stages).is_empty();
     let check_res = run_check_stages_with_env(
         &project.id,
@@ -1154,8 +1208,9 @@ pub fn land_completed_task(
         cache,
         now,
     );
+    let finish_now = elapsed_now();
     if let Some(reason) = check_res.failed {
-        return hold_task(state, task_id, &reason, "landing.failed", now);
+        return hold_task(state, task_id, &reason, "landing.failed", finish_now, false);
     }
 
     if strategy == LandingStrategy::CommitAndVerify {
@@ -1168,7 +1223,7 @@ pub fn land_completed_task(
                 hold_until: Some(None),
                 ..Default::default()
             },
-            now,
+            finish_now,
         )
         .map_err(|e| e.to_string())?;
         let headline = if verified {
@@ -1192,13 +1247,12 @@ pub fn land_completed_task(
             None,
             Some("landing.kept"),
             Some(&detail),
-            now,
+            finish_now,
         )
         .map_err(|e| e.to_string())?;
-        broadcast_task(state, task_id);
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
-            branch,
+            branch: branch.to_string(),
         });
     }
 
@@ -1210,7 +1264,8 @@ pub fn land_completed_task(
                 "pull-request landing for '{branch}' onto '{target}' requires operator confirmation or gh CLI"
             ),
             "landing.failed",
-            now,
+            finish_now,
+            false,
         );
     }
 
@@ -1220,22 +1275,22 @@ pub fn land_completed_task(
         .ok_or_else(|| format!("target branch '{target}' does not resolve"))?;
     let branch_tip = try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &branch_ref])
         .ok_or_else(|| format!("branch '{branch}' does not resolve"))?;
-    let branch_commits = collect_branch_commits(&root, &base_sha, &branch);
+    let branch_commits = collect_branch_commits(&root, &base_sha, branch);
 
     if base_sha == branch_tip || branch_commits.is_empty() {
         let reason = format!(
             "empty_commit_guard: branch '{branch}' has no commits ahead of '{target}'"
         );
-        return hold_task(state, task_id, &reason, "empty_commit_guard", now);
+        return hold_task(state, task_id, &reason, "empty_commit_guard", finish_now, false);
     }
 
-    worktree.release_for_trunk_merge(&root, &target)?;
+    worktree.release_for_trunk_merge(&root, target)?;
 
-    if git(&root, &["merge", "--ff-only", &branch]).is_err() {
-        if let Err(err) = git(&root, &["merge", "--no-edit", &branch]) {
+    if git(&root, &["merge", "--ff-only", branch]).is_err() {
+        if let Err(err) = git(&root, &["merge", "--no-edit", branch]) {
             let _ = git(&root, &["merge", "--abort"]);
             let reason = format!("merge conflict landing '{branch}' onto '{target}': {err}");
-            return hold_task(state, task_id, &reason, "landing.failed", now);
+            return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false);
         }
     }
 
@@ -1243,28 +1298,29 @@ pub fn land_completed_task(
         .ok_or_else(|| format!("target branch '{target}' missing after merge"))?;
 
     let pushed = if strategy == LandingStrategy::CommitAndPush {
-        let trust = configured_trust(&project_cfg);
-        if let Err(err) = push_to_target(&root, &target, &target, |_| trust, None) {
+        let trust = configured_trust(project_cfg);
+        if let Err(err) = push_to_target(&root, target, target, |_| trust, None) {
             let reason = format!(
                 "merged locally onto '{target}' as {}, but push failed: {err}",
                 &head_sha[..head_sha.len().min(8)]
             );
-            return hold_task(state, task_id, &reason, "landing.failed", now);
+            return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false);
         }
         true
     } else {
         false
     };
 
-    let branch_deleted = git(&root, &["branch", "-d", &branch]).is_ok();
+    let branch_deleted = git(&root, &["branch", "-d", branch]).is_ok();
+    let finish_now = elapsed_now();
     let commits_recorded = record_landed_commits_and_range(
         state,
         task_id,
-        &target,
+        target,
         &base_sha,
         &head_sha,
         &branch_commits,
-        now,
+        finish_now,
     )?;
 
     set_status(
@@ -1276,7 +1332,7 @@ pub fn land_completed_task(
             hold_until: Some(None),
             ..Default::default()
         },
-        now,
+        finish_now,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1320,15 +1376,13 @@ pub fn land_completed_task(
         None,
         Some("landing.landed"),
         Some(&detail),
-        now,
+        finish_now,
     )
     .map_err(|e| e.to_string())?;
 
-    broadcast_task(state, task_id);
-
     Ok(AutoLandResult::Landed {
         task_id: task_id.to_string(),
-        target,
+        target: target.to_string(),
         base_sha,
         head_sha,
         commits_recorded,
@@ -1394,11 +1448,20 @@ pub fn retry_queued_landings(
 struct LandingSlotGuard {
     tracker: RuntimeTracker,
     task_id: String,
+    armed: bool,
+}
+
+impl LandingSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for LandingSlotGuard {
     fn drop(&mut self) {
-        self.tracker.clear_landing(&self.task_id);
+        if self.armed {
+            self.tracker.clear_landing(&self.task_id);
+        }
     }
 }
 
@@ -1423,17 +1486,19 @@ pub fn spawn_land_completed_task(
     let task_cache = cache.clone();
     let task_id_clone = task_id.clone();
     handle.spawn_blocking(move || {
-        let _guard = LandingSlotGuard {
+        let slot_guard = LandingSlotGuard {
             tracker: task_tracker.clone(),
             task_id: task_id_clone.clone(),
+            armed: true,
         };
-        if let Err(err) = land_completed_task(
+        if let Err(err) = land_completed_task_inner(
             &task_state,
             &task_tracker,
             &task_cache,
             &task_id_clone,
             check_timeout_ms,
             now,
+            Some(slot_guard),
         ) {
             tracing::warn!("auto-land failed for {task_id_clone}: {err}");
         }

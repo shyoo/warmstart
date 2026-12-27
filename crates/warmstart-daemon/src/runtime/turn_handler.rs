@@ -27,7 +27,7 @@ use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
 use crate::runtime::RuntimeTracker;
 
-const MAX_CLOSING_REPLY_BYTES: usize = 8_000;
+const MAX_CLOSING_REPLY_BYTES: usize = 64_000;
 
 /// Per-session stream usage, error status, model, and closing assistant text accumulator.
 #[derive(Debug, Clone, Default)]
@@ -39,6 +39,7 @@ pub struct TurnAccumulator {
     pub is_error: bool,
     pub result_seen: bool,
     pub closing_reply: String,
+    pub settled_run_id: Option<String>,
     pub model: Option<String>,
 }
 
@@ -183,14 +184,13 @@ fn handle_session_stream(
 
     if kind == "result" {
         acc.result_seen = true;
-        let snapshot = acc.clone();
-        persist_stream_result_usage(state, session_id, &snapshot);
+        persist_stream_result_usage(state, session_id, acc);
         return settle_conversation_stream_result(
             state,
             tracker,
             session_id,
             event,
-            &snapshot,
+            acc,
             now,
         );
     }
@@ -203,7 +203,7 @@ fn settle_conversation_stream_result(
     tracker: &RuntimeTracker,
     session_id: &str,
     event: &Value,
-    acc: &TurnAccumulator,
+    acc: &mut TurnAccumulator,
     now: i64,
 ) -> TurnOutcome {
     let Some(session_row) = read_session_row(state, session_id) else {
@@ -217,6 +217,7 @@ fn settle_conversation_stream_result(
         return TurnOutcome::Updated;
     }
 
+    let mcp_less = !info.capabilities.mcp.value;
     let Some(run) = latest_run_for_session(state, session_id) else {
         return TurnOutcome::Updated;
     };
@@ -244,18 +245,24 @@ fn settle_conversation_stream_result(
         .to_string();
 
     if run.ended_at.is_some() {
-        if !acc.is_error && !effective_reply.is_empty() && !run_has_agent_message(state, &run.id, &effective_reply) {
-            let _ = append_task_message(
-                &state.db,
-                &task.id,
-                "agent",
-                &effective_reply,
-                Some(&run.id),
-                None,
-                None,
-                now,
-            );
+        if !acc.is_error {
+            if let Some(prose) = prose_for_reply(mcp_less, &effective_reply) {
+                if !run_has_equivalent_agent_message(state, &run.id, &prose) {
+                    let _ = append_task_message(
+                        &state.db,
+                        &task.id,
+                        "agent",
+                        &prose,
+                        Some(&run.id),
+                        None,
+                        None,
+                        now,
+                    );
+                }
+            }
         }
+        acc.settled_run_id = Some(run.id.clone());
+        acc.closing_reply.clear();
         if matches!(task.status.as_str(), "completed" | "cancelled" | "failed") {
             state.sessions.close_session(session_id);
         }
@@ -266,7 +273,6 @@ fn settle_conversation_stream_result(
         return TurnOutcome::Updated;
     }
 
-    let mcp_less = !info.capabilities.mcp.value;
     let contract_source = if !effective_reply.is_empty() {
         effective_reply.as_str()
     } else {
@@ -276,7 +282,7 @@ fn settle_conversation_stream_result(
     if mcp_less {
         if let Some(asked) = parse_needs_decision(contract_source) {
             if let Some(prose) = prose_above_contract(&asked.prose) {
-                if !run_has_agent_message(state, &run.id, &prose) {
+                if !run_has_equivalent_agent_message(state, &run.id, &prose) {
                     let _ = append_task_message(
                         &state.db,
                         &task.id,
@@ -324,6 +330,8 @@ fn settle_conversation_stream_result(
             stamp_closing_plan_and_quota(state, &run.id, now);
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
             tracker.release_all_trunks_for_task(&task.id);
+            acc.settled_run_id = Some(run.id.clone());
+            acc.closing_reply.clear();
             let short_q: String = asked.question.chars().take(400).collect();
             let reason = format!("The agent stopped to ask you something: \"{short_q}\"");
             let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(reason), now);
@@ -333,7 +341,7 @@ fn settle_conversation_stream_result(
 
         if let Some(done) = parse_task_complete(contract_source) {
             if let Some(prose) = prose_above_contract(&done.prose) {
-                if !run_has_agent_message(state, &run.id, &prose) {
+                if !run_has_equivalent_agent_message(state, &run.id, &prose) {
                     let _ = append_task_message(
                         &state.db,
                         &task.id,
@@ -351,6 +359,8 @@ fn settle_conversation_stream_result(
             stamp_closing_plan_and_quota(state, &run.id, now);
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
             tracker.release_all_trunks_for_task(&task.id);
+            acc.settled_run_id = Some(run.id.clone());
+            acc.closing_reply.clear();
             if let Ok(Some(updated)) = state.db.get_task(&task.id) {
                 broadcast_task_changed(state, &updated);
             }
@@ -382,28 +392,34 @@ fn settle_conversation_stream_result(
         stamp_closing_plan_and_quota(state, &run.id, now);
         release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
         tracker.release_all_trunks_for_task(&task.id);
+        acc.settled_run_id = Some(run.id.clone());
+        acc.closing_reply.clear();
         let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(why), now);
         state.sessions.close_session(session_id);
         return out;
     }
 
-    if !effective_reply.is_empty() && !run_has_agent_message(state, &run.id, &effective_reply) {
-        let _ = append_task_message(
-            &state.db,
-            &task.id,
-            "agent",
-            &effective_reply,
-            Some(&run.id),
-            None,
-            None,
-            now,
-        );
+    if let Some(prose) = prose_for_reply(mcp_less, &effective_reply) {
+        if !run_has_equivalent_agent_message(state, &run.id, &prose) {
+            let _ = append_task_message(
+                &state.db,
+                &task.id,
+                "agent",
+                &prose,
+                Some(&run.id),
+                None,
+                None,
+                now,
+            );
+        }
     }
 
     close_run_row(state, &run.id, "ended", now);
     stamp_closing_plan_and_quota(state, &run.id, now);
     release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
     tracker.release_all_trunks_for_task(&task.id);
+    acc.settled_run_id = Some(run.id.clone());
+    acc.closing_reply.clear();
 
     if count_queued_followups(state, &task.id) > 0 {
         if let Ok(updated) = set_status(
@@ -476,6 +492,22 @@ struct ParsedDecision {
 fn prose_above_contract(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn prose_for_reply(mcp_less: bool, text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if mcp_less {
+        if let Some(decision) = parse_needs_decision(trimmed) {
+            return prose_above_contract(&decision.prose);
+        }
+        if let Some(done) = parse_task_complete(trimmed) {
+            return prose_above_contract(&done.prose);
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 fn parse_task_complete(text: &str) -> Option<ParsedCompletion> {
@@ -657,10 +689,17 @@ fn handle_session_exit(
 
     stamp_closing_plan_and_quota(state, &run.id, now);
 
-    // Post closing assistant reply once for this run when non-empty.
-    let closing = acc.closing_reply.trim();
-    if !closing.is_empty() && !run_has_agent_message(state, &run.id, closing) {
-        let _ = append_task_message(&state.db, &task.id, "agent", closing, Some(&run.id), None, None, now);
+    // Post closing assistant reply once for this run when non-empty and not already settled.
+    let mcp_less = session_row
+        .as_ref()
+        .and_then(|s| state.adapters.get(&s.adapter_id).ok())
+        .is_some_and(|ad| !ad.info().capabilities.mcp.value);
+    if !acc.is_error && acc.settled_run_id.as_deref() != Some(run.id.as_str()) {
+        if let Some(prose) = prose_for_reply(mcp_less, &acc.closing_reply) {
+            if !run_has_equivalent_agent_message(state, &run.id, &prose) {
+                let _ = append_task_message(&state.db, &task.id, "agent", &prose, Some(&run.id), None, None, now);
+            }
+        }
     }
 
     if task_already_completed {
@@ -1057,15 +1096,33 @@ fn release_session_claims(
     });
 }
 
-fn run_has_agent_message(state: &RpcState, run_id: &str, text: &str) -> bool {
+fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, candidate: &str) -> bool {
+    let cand = candidate.trim();
+    if cand.is_empty() {
+        return false;
+    }
     state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select 1 from task_messages where run_id = ? and role = 'agent' and text = ? limit 1",
+                "select text, event from task_messages where run_id = ? and role = 'agent'",
             )?;
-            let mut rows = stmt.query((run_id, text))?;
-            Ok(rows.next()?.is_some())
+            let mut rows = stmt.query((run_id,))?;
+            while let Some(row) = rows.next()? {
+                let existing_raw: String = row.get(0)?;
+                let event: Option<String> = row.get(1)?;
+                let existing = existing_raw.trim();
+                if existing == cand {
+                    return Ok(true);
+                }
+                if event.is_none()
+                    && existing.len().min(cand.len()) >= 64
+                    && (existing.starts_with(cand) || cand.starts_with(existing))
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .unwrap_or(false)
 }

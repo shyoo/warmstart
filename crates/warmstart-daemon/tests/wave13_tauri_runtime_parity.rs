@@ -486,6 +486,8 @@ async fn agent_complete_triggers_auto_land_without_session_exit() {
         })
         .unwrap();
 
+    let mut events_rx = daemon.rpc_state.events_tx.subscribe();
+
     // Call agent.complete WITHOUT emitting SessionExit.
     let res = rpc_ok(
         &client,
@@ -514,6 +516,39 @@ async fn agent_complete_triggers_auto_land_without_session_exit() {
     );
     assert!(repo.join("auto.txt").exists());
 
+    let mut landing_states = Vec::new();
+    let collect_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < collect_deadline {
+        match events_rx.try_recv() {
+            Ok(raw) => {
+                if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if ev["type"] == "task.changed" && ev["task"]["id"] == task.id {
+                        if let Some(flag) = ev["task"]["landing"].as_bool() {
+                            landing_states.push(flag);
+                        }
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                if landing_states.contains(&true) && landing_states.last() == Some(&false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+    assert!(
+        landing_states.contains(&true),
+        "expected a task.changed broadcast with landing=true, got: {landing_states:?}"
+    );
+    assert_eq!(
+        landing_states.last().copied(),
+        Some(false),
+        "final task.changed broadcast must report landing=false after guard drop, got: {landing_states:?}"
+    );
+
     let detail = rpc_ok(
         &client,
         daemon.port,
@@ -528,7 +563,10 @@ async fn agent_complete_triggers_auto_land_without_session_exit() {
         .iter()
         .filter_map(|m| m["event"].as_str())
         .collect();
-    assert!(events.contains(&"landing.started"), "got events: {events:?}");
+    assert!(
+        !events.contains(&"landing.started"),
+        "auto-land must not emit a duplicate landing.started message, got: {events:?}"
+    );
     assert!(events.contains(&"landing.landed"), "got events: {events:?}");
 
     let _ = rpc_ok(&client, daemon.port, &daemon.token, "daemon.stop", None).await;
@@ -663,14 +701,14 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         "exit after settled conversation stream result must not append duplicate system message"
     );
 
-    // Case 2: TASK COMPLETE contract completes task and requests auto-land.
+    // Case 2: TASK COMPLETE contract completes task and requests auto-land; SessionExit appends no duplicate.
     let (tid2, sid2, _rid2) = seed("complete", "work");
     let out2 = handle_runner_event(
         &daemon.rpc_state,
         &tracker,
         &mut turns,
         &RunnerEvent::SessionStream {
-            session_id: sid2,
+            session_id: sid2.clone(),
             event: json!({
                 "kind": "result",
                 "text": "Implemented the fix.\nTASK COMPLETE: Done and verified"
@@ -680,15 +718,43 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
     );
     assert_eq!(out2, TurnOutcome::NeedsAutoLand { task_id: tid2.clone() });
     assert_eq!(daemon.db.get_task(&tid2).unwrap().unwrap().status, "completed");
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: sid2,
+            exit_code: Some(0),
+            deliberate_close: true,
+        },
+        now + 2_100,
+    );
+    let agent_msgs2: Vec<(String, Option<String>)> = daemon
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select text, event from task_messages where task_id = ? and role = 'agent' order by id",
+            )?;
+            let mut rows = stmt.query((&tid2,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get(0)?, r.get(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(agent_msgs2.len(), 2, "expected prose + task_complete only, got: {agent_msgs2:?}");
+    assert_eq!(agent_msgs2[0].1, None);
+    assert_eq!(agent_msgs2[1].1.as_deref(), Some("task_complete"));
 
-    // Case 3: NEEDS DECISION contract creates parked question and parks task awaiting_human.
+    // Case 3: NEEDS DECISION contract creates parked question and parks task awaiting_human; SessionExit appends no duplicate.
     let (tid3, sid3, _rid3) = seed("decision", "work");
     let out3 = handle_runner_event(
         &daemon.rpc_state,
         &tracker,
         &mut turns,
         &RunnerEvent::SessionStream {
-            session_id: sid3,
+            session_id: sid3.clone(),
             event: json!({
                 "kind": "result",
                 "text": "Investigated both options.\nNEEDS DECISION: Which approach?\n- A — fast\n- B — safe"
@@ -703,19 +769,41 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
             status: "awaiting_human".to_string()
         }
     );
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: sid3,
+            exit_code: Some(0),
+            deliberate_close: true,
+        },
+        now + 3_100,
+    );
     let qs = open_questions(&daemon.db, Some(&tid3)).unwrap();
     assert_eq!(qs.len(), 1);
     assert!(qs[0].parked_at.is_some());
     assert!(qs[0].question.contains("Which approach?"));
+    let agent_count3: i64 = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select count(*) from task_messages where task_id = ? and role = 'agent'",
+                (&tid3,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(agent_count3, 1, "expected single prose message on NEEDS DECISION + exit");
 
-    // Case 4: errored result closes run as failed and parks task awaiting_human.
+    // Case 4: errored result closes run as failed and parks task awaiting_human; SessionExit appends no duplicate.
     let (tid4, sid4, rid4) = seed("err", "work");
     let out4 = handle_runner_event(
         &daemon.rpc_state,
         &tracker,
         &mut turns,
         &RunnerEvent::SessionStream {
-            session_id: sid4,
+            session_id: sid4.clone(),
             event: json!({
                 "kind": "result",
                 "is_error": true,
@@ -727,13 +815,232 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
     assert_eq!(
         out4,
         TurnOutcome::Parked {
-            task_id: tid4,
+            task_id: tid4.clone(),
             status: "awaiting_human".to_string()
         }
+    );
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: sid4,
+            exit_code: Some(1),
+            deliberate_close: false,
+        },
+        now + 4_100,
     );
     assert_eq!(
         daemon.db.get_run(&rid4).unwrap().unwrap().outcome.as_deref(),
         Some("failed")
+    );
+    let (agent_count4, sys_count4): (i64, i64) = daemon
+        .db
+        .read(|conn| {
+            Ok((
+                conn.query_row(
+                    "select count(*) from task_messages where task_id = ? and role = 'agent'",
+                    (&tid4,),
+                    |r| r.get(0),
+                )?,
+                conn.query_row(
+                    "select count(*) from task_messages where task_id = ? and role = 'system'",
+                    (&tid4,),
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(agent_count4, 0, "errored result must not append an agent bubble on exit");
+    assert_eq!(sys_count4, 1, "expected single system failure message");
+
+    // Case 5: >8,500-byte reply ending in TASK COMPLETE: + SessionExit produces no truncated duplicate (t1685 regression).
+    let (tid5, sid5, _rid5) = seed("long", "work");
+    let long_prose = format!("Summary header.\n\n{}", "Long diagnostic detail line.\n".repeat(310));
+    assert!(long_prose.len() > 8_500);
+    let full_text5 = format!("{long_prose}\nTASK COMPLETE: Finished long run");
+    let out5 = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: sid5.clone(),
+            event: json!({
+                "kind": "assistant_text",
+                "text": full_text5
+            }),
+        },
+        now + 5_000,
+    );
+    assert_eq!(out5, TurnOutcome::Updated);
+    let res5 = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: sid5.clone(),
+            event: json!({
+                "kind": "result",
+                "text": full_text5
+            }),
+        },
+        now + 5_100,
+    );
+    assert_eq!(res5, TurnOutcome::NeedsAutoLand { task_id: tid5.clone() });
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: sid5,
+            exit_code: Some(0),
+            deliberate_close: true,
+        },
+        now + 5_200,
+    );
+    let agent_msgs5: Vec<(String, Option<String>)> = daemon
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select text, event from task_messages where task_id = ? and role = 'agent' order by id",
+            )?;
+            let mut rows = stmt.query((&tid5,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get(0)?, r.get(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(agent_msgs5.len(), 2, "expected 1 untruncated prose + 1 task_complete, got {} msgs", agent_msgs5.len());
+    assert_eq!(agent_msgs5[0].0, long_prose.trim());
+    assert_eq!(agent_msgs5[0].1, None);
+    assert_eq!(agent_msgs5[1].1.as_deref(), Some("task_complete"));
+
+    // Case 6: agent.complete (ended run) + >8,500-byte SessionStream(result) with TASK COMPLETE: tail + SessionExit (t1689/t1694 regression).
+    let (tid6, sid6, _rid6) = seed("helper", "work");
+    let long_prose6 = format!("Helper reply start.\n\n{}", "Analysis output line.\n".repeat(400));
+    assert!(long_prose6.len() > 8_500);
+    let full_text6 = format!("{long_prose6}\nTASK COMPLETE: Done via helper");
+    let client = reqwest::Client::new();
+    let complete6 = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "agent.complete",
+        Some(json!({ "sessionId": sid6, "summary": "Done via helper" })),
+    )
+    .await;
+    assert_eq!(complete6["ok"], true);
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: sid6.clone(),
+            event: json!({
+                "kind": "assistant_text",
+                "text": full_text6
+            }),
+        },
+        now + 6_050,
+    );
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: sid6.clone(),
+            event: json!({
+                "kind": "result",
+                "text": full_text6
+            }),
+        },
+        now + 6_100,
+    );
+    let _ = handle_runner_event(
+        &daemon.rpc_state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: sid6,
+            exit_code: Some(0),
+            deliberate_close: true,
+        },
+        now + 6_200,
+    );
+    let agent_msgs6: Vec<(String, Option<String>)> = daemon
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select text, event from task_messages where task_id = ? and role = 'agent' order by id",
+            )?;
+            let mut rows = stmt.query((&tid6,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get(0)?, r.get(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(agent_msgs6.len(), 2, "expected task_complete + 1 stripped prose msg, got {} msgs", agent_msgs6.len());
+    assert_eq!(agent_msgs6[0].1.as_deref(), Some("task_complete"));
+    assert_eq!(agent_msgs6[1].1, None);
+    assert_eq!(agent_msgs6[1].0, long_prose6.trim());
+
+    // Case 7: task.get orders messages by causal sort_order/insertion order even when timestamps move backwards,
+    // and keeps pending queued messages last.
+    let (tid7, _sid7, _rid7) = seed("order", "work");
+    warmstart_workflow::lifecycle::append_task_message(
+        &daemon.db,
+        &tid7,
+        "human",
+        "First message",
+        None,
+        None,
+        None,
+        now + 7_500,
+    )
+    .unwrap();
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into task_messages (task_id, role, text, ts, queued, delivered_at, sort_order)
+                 values (?, 'human', 'Queued follow-up', ?, 1, null, 2)",
+                (&tid7, now + 7_100),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    warmstart_workflow::lifecycle::append_task_message(
+        &daemon.db,
+        &tid7,
+        "agent",
+        "Reply before queued",
+        None,
+        None,
+        None,
+        now + 7_000,
+    )
+    .unwrap();
+    let detail7 = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "task.get",
+        Some(json!({ "id": tid7 })),
+    )
+    .await;
+    let texts7: Vec<&str> = detail7["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts7,
+        vec!["First message", "Reply before queued", "Queued follow-up"]
     );
 
     daemon.shutdown().await;

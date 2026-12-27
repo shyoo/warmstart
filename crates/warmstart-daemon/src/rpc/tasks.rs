@@ -151,7 +151,9 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
                 "select id, task_id, role, text, run_id, ts, delivered_at, event, detail, queued
                    from task_messages
                   where task_id = ?
-                  order by ts asc, id asc",
+                  order by case when queued = 1 and delivered_at is null then 1 else 0 end,
+                           coalesce(sort_order, id) asc,
+                           id asc",
             )?;
             let mut rows = stmt.query((task_id,))?;
             let mut out = Vec::new();
