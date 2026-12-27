@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { SessionStreamLine } from '@shared/protocol'
 import { rpc, useDaemonEvents } from '../lib/daemon'
+import { acquireTauriSessionStreamInterest } from '../lib/tauri-bridge'
 import { mergeStreamLines } from '../lib/streamview'
 import { AlertIcon, ChevronDownIcon, CodeIcon, SparkleIcon } from './UiIcons'
 
@@ -28,6 +29,8 @@ export function SessionStream({
   const [backfillFailed, setBackfillFailed] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
+
+  useEffect(() => acquireTauriSessionStreamInterest(), [])
 
   useEffect(() => {
     let current = true

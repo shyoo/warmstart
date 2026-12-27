@@ -47,7 +47,8 @@ try {
   const env = {
     ...process.env,
     WARMSTART_DATA_DIR: dataDir,
-    WARMSTART_HEADLESS: '1'
+    WARMSTART_HEADLESS: '1',
+    WEBVIEW2_USER_DATA_FOLDER: join(dataDir, 'ebwebview')
   }
   delete env.ELECTRON_RUN_AS_NODE
 

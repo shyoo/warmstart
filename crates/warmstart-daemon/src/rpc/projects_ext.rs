@@ -2432,7 +2432,7 @@ fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Valu
             }),
         ));
         if let Some(end) = ended_at {
-            let price_usd = prices.price_for_run(&rid).and_then(|p| p.usd);
+            let price_usd = prices.run_usd(&rid);
             events.push((
                 end,
                 json!({

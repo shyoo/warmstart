@@ -21,6 +21,7 @@ pub mod remoteclient;
 pub mod sleep;
 pub mod uisettings;
 pub mod updates;
+pub mod webview_mem;
 pub mod windowstate;
 
 pub use daemon::{DaemonEndpointRecord, RemoteCredential, SecretToken};
@@ -389,6 +390,7 @@ pub struct ShellState {
     quitting: AtomicBool,
     quit_pending: AtomicBool,
     bounds_tracking_ready: AtomicBool,
+    session_stream_interest: AtomicBool,
     events_stream: Mutex<Option<EventsStreamHandle>>,
     remote_stream: Mutex<Option<EventsStreamHandle>>,
 }
@@ -540,6 +542,7 @@ impl ShellState {
             quitting: AtomicBool::new(false),
             quit_pending: AtomicBool::new(false),
             bounds_tracking_ready: AtomicBool::new(false),
+            session_stream_interest: AtomicBool::new(false),
             events_stream: Mutex::new(None),
             remote_stream: Mutex::new(None),
         }
@@ -569,6 +572,15 @@ impl ShellState {
 
     pub fn set_bounds_tracking_ready(&self, ready: bool) {
         self.bounds_tracking_ready.store(ready, Ordering::SeqCst);
+    }
+
+    pub fn set_session_stream_interest(&self, enabled: bool) {
+        self.session_stream_interest
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn wants_session_streams(&self) -> bool {
+        self.session_stream_interest.load(Ordering::Acquire)
     }
 
     pub fn record_window_geometry(
@@ -1293,9 +1305,18 @@ impl RemoteEventsSink for AppRemoteEventsSink {
 
     fn on_event(&self, event: Value) {
         let state = self.app.state::<ShellState>();
-        if state.active_target_id() == self.target_id {
-            let _ = self.app.emit(events::DAEMON_EVENT_PUSH, event);
+        if state.active_target_id() != self.target_id {
+            return;
         }
+        if !state.wants_session_streams()
+            && matches!(
+                event.get("type").and_then(Value::as_str),
+                Some("session.data" | "session.stream")
+            )
+        {
+            return;
+        }
+        let _ = self.app.emit(events::DAEMON_EVENT_PUSH, event);
     }
 }
 
@@ -1441,6 +1462,7 @@ async fn start_daemon_attempt(app: &AppHandle) -> DaemonUiStatus {
             state.startup_retry.note_connected();
             state.set_local_endpoint(endpoint.clone());
             let app_for_target = app.clone();
+            let app_for_streams = app.clone();
             let sink = Arc::new(AppEventsSink { app: app.clone() });
             let handle = spawn_local_events_loop(EventsStreamConfig {
                 initial_endpoint: endpoint,
@@ -1448,6 +1470,11 @@ async fn start_daemon_attempt(app: &AppHandle) -> DaemonUiStatus {
                 http: state.http.clone(),
                 active_target: Arc::new(move || {
                     app_for_target.state::<ShellState>().active_target_id()
+                }),
+                forward_session_streams: Arc::new(move || {
+                    app_for_streams
+                        .state::<ShellState>()
+                        .wants_session_streams()
                 }),
                 sink,
                 backoff_ms: WS_RECONNECT_BACKOFF_MS.to_vec(),
@@ -1617,6 +1644,10 @@ pub fn resolve_data_dir() -> Option<PathBuf> {
 
 fn focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        if !is_headless() {
+            webview_mem::resume(&window);
+            webview_mem::set_memory_target(&window, webview_mem::MemoryTarget::Normal);
+        }
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -1918,10 +1949,49 @@ fn window_is_maximized(window: tauri::WebviewWindow) -> Result<bool, String> {
     window.is_maximized().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn set_session_stream_interest(state: State<'_, ShellState>, enabled: bool) {
+    state.set_session_stream_interest(enabled);
+}
+
+pub fn isolated_webview_data_dir(
+    data_dir: Option<&Path>,
+    has_override: bool,
+    existing_env: Option<&str>,
+) -> Option<PathBuf> {
+    if !has_override {
+        return None;
+    }
+    if existing_env.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    data_dir.map(|dir| dir.join("ui").join("EBWebView"))
+}
+
 pub fn run() {
     let headless = is_headless();
     let isolated_profile = has_data_dir_override();
     let data_dir = resolve_data_dir();
+    #[cfg(target_os = "windows")]
+    if let Some(wv_dir) = isolated_webview_data_dir(
+        data_dir.as_deref(),
+        isolated_profile,
+        std::env::var("WEBVIEW2_USER_DATA_FOLDER").ok().as_deref(),
+    ) {
+        // Must run before spawning the Tokio runtime so env mutation stays single-threaded.
+        let _ = std::fs::create_dir_all(&wv_dir);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", wv_dir);
+    }
+
+    // Keep the host shell's Tokio pool compact (2 worker threads vs CPU count).
+    let _rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+        .expect("failed to build Warmstart Tauri Tokio runtime");
+    tauri::async_runtime::set(_rt.handle().clone());
+
     let app_version = env!("WARMSTART_APP_VERSION").to_string();
     let shell_state = ShellState::new(app_version, data_dir.clone());
     if let Some(dir) = &data_dir {
@@ -2051,7 +2121,20 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(|window, event| match event {
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Focused(focused) => {
+                if window.label() != "main" || headless {
+                    return;
+                }
+                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                    if *focused {
+                        webview_mem::resume(&wv);
+                        webview_mem::set_memory_target(&wv, webview_mem::MemoryTarget::Normal);
+                    } else {
+                        webview_mem::set_memory_target(&wv, webview_mem::MemoryTarget::Low);
+                    }
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                 if window.label() != "main" {
                     return;
@@ -2061,10 +2144,15 @@ pub fn run() {
                 if !state.bounds_tracking_ready.load(Ordering::SeqCst) || state.is_quitting() {
                     return;
                 }
+                let minimized = window.is_minimized().unwrap_or(false);
+                if minimized && !headless && matches!(event, WindowEvent::Resized(_)) {
+                    if let Some(wv) = app.get_webview_window(window.label()) {
+                        webview_mem::set_memory_target(&wv, webview_mem::MemoryTarget::Low);
+                    }
+                }
                 let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
                     return;
                 };
-                let minimized = window.is_minimized().unwrap_or(false);
                 let maximized = window.is_maximized().unwrap_or(false);
                 if let Some(gen) = state.record_window_geometry(
                     pos.x,
@@ -2093,6 +2181,12 @@ pub fn run() {
                 if state.get_ui_settings_copy().tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    if !headless {
+                        if let Some(wv) = app.get_webview_window(window.label()) {
+                            webview_mem::set_memory_target(&wv, webview_mem::MemoryTarget::Low);
+                            webview_mem::try_suspend(&wv);
+                        }
+                    }
                     return;
                 }
                 if !cfg!(target_os = "macos") {
@@ -2139,6 +2233,7 @@ pub fn run() {
             window_toggle_maximize,
             window_close,
             window_is_maximized,
+            set_session_stream_interest,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Warmstart Tauri shell");
@@ -2457,6 +2552,25 @@ mod tests {
         assert!(!is_headless_value(Some("true")));
         assert!(!is_headless_value(Some("")));
         assert!(!is_headless_value(None));
+    }
+
+    #[test]
+    fn isolated_webview_data_dir_applies_only_for_overridden_profile() {
+        let dir = PathBuf::from("tmp-data");
+        assert_eq!(
+            isolated_webview_data_dir(Some(&dir), true, None),
+            Some(dir.join("ui").join("EBWebView"))
+        );
+        assert_eq!(
+            isolated_webview_data_dir(Some(&dir), true, Some("   ")),
+            Some(dir.join("ui").join("EBWebView"))
+        );
+        assert_eq!(
+            isolated_webview_data_dir(Some(&dir), true, Some("custom-wv")),
+            None
+        );
+        assert_eq!(isolated_webview_data_dir(Some(&dir), false, None), None);
+        assert_eq!(isolated_webview_data_dir(None, true, None), None);
     }
 
     #[test]

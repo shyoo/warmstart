@@ -3,12 +3,14 @@
 //! Invariants:
 //! - Derived on read from `runs`, `quota_samples`, `spend_samples`, and `workers`, never stored on `tasks`.
 //! - Cached against `Db::pricing_epoch()` with singleflight rebuild coordination (no TTL churn).
+//! - Compact permanent cache (`run_usd` + `TaskPrice`, no retained `RunPrice` prose `String`s);
+//!   full per-run `RunPrice` details use a bounded 64-entry `RunDetailCache`.
 //! - Zero inline pricing math: delegates every formula to `warmstart_cost`.
 //! - Layered money: `usd = subscription_usd + overage_usd`; `list_usd` is carried separately and
 //!   never added into `usd`.
 //! - `None` is absent (`n/a`), never `0.0` (`$0.00`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -29,6 +31,9 @@ use crate::performance::now_ms;
 use crate::rpc::system::effective_cost_models;
 use crate::rpc::RpcState;
 
+/// Cap on cached detailed `RunPrice` entries (carrying prose `basis` strings).
+const MAX_RUN_DETAIL_CACHE: usize = 64;
+
 /// Folded money totals for a task across its work runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +51,8 @@ pub struct TaskPrice {
 #[derive(Debug, Clone)]
 struct MemoizedPrices {
     epoch: u64,
-    runs: HashMap<String, RunPrice>,
+    /// Compact numeric per-run USD map (zero heap `String`s in values).
+    run_usd: HashMap<String, Option<f64>>,
     tasks: HashMap<String, TaskPrice>,
 }
 
@@ -57,8 +63,8 @@ struct MemoizedPrices {
 pub struct PricingSnapshot(Arc<MemoizedPrices>);
 
 impl PricingSnapshot {
-    pub fn price_for_run(&self, run_id: &str) -> Option<&RunPrice> {
-        self.0.runs.get(run_id)
+    pub fn run_usd(&self, run_id: &str) -> Option<f64> {
+        self.0.run_usd.get(run_id).copied().flatten()
     }
 
     pub fn price_for_task(&self, task_id: &str) -> Option<&TaskPrice> {
@@ -76,8 +82,41 @@ impl PricingSnapshot {
         }
     }
 
-    pub fn all_run_prices(&self) -> &HashMap<String, RunPrice> {
-        &self.0.runs
+    pub fn all_run_usd(&self) -> &HashMap<String, Option<f64>> {
+        &self.0.run_usd
+    }
+}
+
+#[derive(Debug, Default)]
+struct RunDetailCache {
+    epoch: u64,
+    entries: HashMap<String, RunPrice>,
+    order: VecDeque<String>,
+}
+
+impl RunDetailCache {
+    fn reset(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn insert(&mut self, run_id: String, price: RunPrice) {
+        if !self.entries.contains_key(&run_id) {
+            while self.entries.len() >= MAX_RUN_DETAIL_CACHE {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(run_id.clone());
+        }
+        self.entries.insert(run_id, price);
+    }
+
+    fn is_fresh(&self, epoch: u64) -> bool {
+        self.epoch == epoch
     }
 }
 
@@ -87,6 +126,7 @@ pub struct PricingCache {
     cached: Arc<Mutex<Option<Arc<MemoizedPrices>>>>,
     build_lock: Arc<Mutex<()>>,
     rebuilds: Arc<AtomicU64>,
+    run_detail_cache: Arc<Mutex<RunDetailCache>>,
 }
 
 impl PricingCache {
@@ -107,8 +147,6 @@ struct PricedRunRow {
     plan_id: Option<String>,
     plan_source: Option<String>,
     pricing_override_json: Option<String>,
-    quota_before_json: Option<String>,
-    quota_after_json: Option<String>,
     list_usd: Option<f64>,
     on_overage: Option<i64>,
 }
@@ -178,9 +216,67 @@ pub fn snapshot(state: &RpcState) -> PricingSnapshot {
     PricingSnapshot(built)
 }
 
-/// Look up the derived layered price for a single run.
+/// Look up the derived headline USD for a single run without materializing full `RunPrice` prose.
+pub fn run_usd(state: &RpcState, run_id: &str) -> Option<f64> {
+    snapshot(state).run_usd(run_id)
+}
+
+/// Look up the derived layered price for a single run (bounded detail cache, per-worker compute).
 pub fn price_for_run(state: &RpcState, run_id: &str) -> Option<RunPrice> {
-    snapshot(state).price_for_run(run_id).cloned()
+    let epoch = state.db.pricing_epoch();
+    {
+        let guard = state
+            .pricing_cache
+            .run_detail_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.is_fresh(epoch) {
+            if let Some(found) = guard.entries.get(run_id) {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    let worker_id: String = state
+        .db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("select worker_id from runs where id = ? and kind = 'work'")?;
+            let mut rows = stmt.query((run_id,))?;
+            match rows.next()? {
+                Some(r) => Ok(Some(r.get::<_, String>(0)?)),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()?;
+
+    let worker_prices = compute_worker_run_prices(state, &worker_id, now_ms());
+    let found = worker_prices
+        .iter()
+        .find(|(id, _)| id == run_id)
+        .map(|(_, p)| p.clone());
+
+    let mut guard = state
+        .pricing_cache
+        .run_detail_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !guard.is_fresh(epoch) {
+        guard.reset(epoch);
+    }
+    let peer_limit = MAX_RUN_DETAIL_CACHE.saturating_sub(1);
+    for (rid, price) in worker_prices
+        .into_iter()
+        .filter(|(rid, _)| rid != run_id)
+        .take(peer_limit)
+    {
+        guard.insert(rid, price);
+    }
+    if let Some(ref target) = found {
+        guard.insert(run_id.to_string(), target.clone());
+    }
+    found
 }
 
 /// Look up the folded derived price for a single task across its work runs.
@@ -188,9 +284,9 @@ pub fn price_for_task(state: &RpcState, task_id: &str) -> Option<TaskPrice> {
     snapshot(state).price_for_task(task_id).cloned()
 }
 
-/// Return a snapshot map of all derived run prices.
-pub fn all_run_prices(state: &RpcState) -> HashMap<String, RunPrice> {
-    snapshot(state).all_run_prices().clone()
+/// Return a snapshot map of all derived run headline USD values.
+pub fn all_run_usd(state: &RpcState) -> HashMap<String, Option<f64>> {
+    snapshot(state).all_run_usd().clone()
 }
 
 /// Return `(usd, subscription_usd, overage_usd, estimated)` for a task's work runs.
@@ -211,59 +307,41 @@ pub fn task_usd_map(state: &RpcState) -> HashMap<String, Option<f64>> {
         .collect()
 }
 
-fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
-    let mut run_rows: Vec<PricedRunRow> = Vec::new();
+fn push_quota_reading(
+    series: &mut HashMap<String, BTreeMap<String, Vec<Reading>>>,
+    worker_id: &str,
+    window_id: &str,
+    reading: Reading,
+) {
+    if let Some(by_window) = series.get_mut(worker_id) {
+        if let Some(vec) = by_window.get_mut(window_id) {
+            vec.push(reading);
+        } else {
+            by_window.insert(window_id.to_owned(), vec![reading]);
+        }
+    } else {
+        let mut by_window = BTreeMap::new();
+        by_window.insert(window_id.to_owned(), vec![reading]);
+        series.insert(worker_id.to_owned(), by_window);
+    }
+}
+
+fn load_worker_meta_conn(
+    conn: &warmstart_db::Connection,
+    state: &RpcState,
+) -> (HashMap<String, WorkerMeta>, HashMap<String, Vec<OrchestratorPreset>>) {
     let mut workers: HashMap<String, WorkerMeta> = HashMap::new();
     let mut presets_by_cost_model: HashMap<String, Vec<OrchestratorPreset>> = HashMap::new();
-    let mut series: HashMap<String, BTreeMap<String, Vec<Reading>>> = HashMap::new();
-    let mut meters: HashMap<String, BTreeMap<String, MeterSeries>> = HashMap::new();
-
-    // Load all pricing inputs on a single consistent reader snapshot to avoid connection churn.
-    let _ = state.db.read(|conn| {
-        {
-            let mut stmt = conn.prepare(
-                "select id, task_id, worker_id, started_at, ended_at,
-                        cost_model_id, model, plan_id, plan_source, pricing_override_json,
-                        quota_before_json, quota_after_json, list_usd, on_overage
-                   from runs
-                  where kind = 'work'
-                  order by started_at asc",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                run_rows.push(PricedRunRow {
-                    id: r.get(0)?,
-                    task_id: r.get(1)?,
-                    worker_id: r.get(2)?,
-                    started_at: r.get(3)?,
-                    ended_at: r.get(4)?,
-                    cost_model_id: r.get(5)?,
-                    model: r.get(6)?,
-                    plan_id: r.get(7)?,
-                    plan_source: r.get(8)?,
-                    pricing_override_json: r.get(9)?,
-                    quota_before_json: r.get(10)?,
-                    quota_after_json: r.get(11)?,
-                    list_usd: r.get(12)?,
-                    on_overage: r.get(13)?,
-                });
-            }
-        }
-
-        if run_rows.is_empty() {
-            return Ok(());
-        }
-
-        {
-            let mut stmt = conn.prepare(
-                "select id, adapter_id, identity_json, orchestrator_presets_json from workers",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: String = r.get(0)?;
-                let adapter_id: String = r.get(1)?;
-                let identity_json: Option<String> = r.get(2)?;
-                let presets_json: Option<String> = r.get(3)?;
+    if let Ok(mut stmt) = conn.prepare(
+        "select id, adapter_id, identity_json, orchestrator_presets_json from workers",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let (Ok(id), Ok(adapter_id)) = (r.get::<_, String>(0), r.get::<_, String>(1)) else {
+                    break;
+                };
+                let identity_json: Option<String> = r.get(2).unwrap_or(None);
+                let presets_json: Option<String> = r.get(3).unwrap_or(None);
                 let presets = presets_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -287,203 +365,281 @@ fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
                 );
             }
         }
-
-        // Quota readings per `(worker_id, window_id)` using borrowed lookups to avoid per-row
-        // String allocations across 100k+ samples.
-        {
-            let mut stmt = conn.prepare(
-                "select worker_id, window_id, percent, sampled_at
-                   from quota_samples
-                  where window_id != ''",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let worker_id = warmstart_db::row_str(r, 0)?;
-                let window_id = warmstart_db::row_str(r, 1)?;
-                let percent: f64 = r.get(2)?;
-                let sampled_at: i64 = r.get(3)?;
-                let reading = Reading {
-                    at: sampled_at,
-                    value: percent,
-                    stale: false,
-                };
-                if let Some(by_window) = series.get_mut(worker_id) {
-                    if let Some(vec) = by_window.get_mut(window_id) {
-                        vec.push(reading);
-                    } else {
-                        by_window.insert(window_id.to_owned(), vec![reading]);
-                    }
-                } else {
-                    let mut by_window = BTreeMap::new();
-                    by_window.insert(window_id.to_owned(), vec![reading]);
-                    series.insert(worker_id.to_owned(), by_window);
-                }
-            }
-        }
-
-        // Money / spend meters per worker (borrowed lookup; only update spec when metadata changes).
-        {
-            let mut stmt = conn.prepare(
-                "select worker_id, meter_id, label, unit, balance, direction, usd_per_unit, sampled_at
-                   from spend_samples
-                  where meter_id != '' and balance is not null
-                  order by sampled_at asc",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let worker_id = warmstart_db::row_str(r, 0)?;
-                let meter_id = warmstart_db::row_str(r, 1)?;
-                let label = warmstart_db::row_str(r, 2)?;
-                let unit_raw = warmstart_db::row_str(r, 3)?;
-                let balance: f64 = r.get(4)?;
-                let dir_raw = warmstart_db::row_str(r, 5)?;
-                let usd_per_unit_raw: Option<f64> = r.get(6)?;
-                let sampled_at: i64 = r.get(7)?;
-
-                let unit = if unit_raw == "credits" {
-                    SpendMeterUnit::Credits
-                } else {
-                    SpendMeterUnit::Usd
-                };
-                let direction_spec = if dir_raw == "balance_falls" {
-                    SpendMeterDirection::BalanceFalls
-                } else {
-                    SpendMeterDirection::SpendRises
-                };
-                let usd_per_unit = if unit == SpendMeterUnit::Credits {
-                    usd_per_unit_raw
-                } else {
-                    Some(1.0)
-                };
-                let dir = SeriesDirection::from(direction_spec);
-                let reading = Reading {
-                    at: sampled_at,
-                    value: balance,
-                    stale: false,
-                };
-
-                if let Some(by_meter) = meters.get_mut(worker_id) {
-                    if let Some(existing) = by_meter.get_mut(meter_id) {
-                        if existing.meter.label != label {
-                            existing.meter.label.clear();
-                            existing.meter.label.push_str(label);
-                        }
-                        existing.meter.unit = unit;
-                        existing.meter.direction = direction_spec;
-                        existing.meter.usd_per_unit = usd_per_unit;
-                        existing.direction = dir;
-                        existing.readings.push(reading);
-                        continue;
-                    }
-                    by_meter.insert(
-                        meter_id.to_owned(),
-                        MeterSeries {
-                            meter: SpendMeterSpec {
-                                id: meter_id.to_owned(),
-                                label: label.to_owned(),
-                                unit,
-                                direction: direction_spec,
-                                usd_per_unit,
-                            },
-                            direction: dir,
-                            readings: vec![reading],
-                        },
-                    );
-                } else {
-                    let mut by_meter = BTreeMap::new();
-                    by_meter.insert(
-                        meter_id.to_owned(),
-                        MeterSeries {
-                            meter: SpendMeterSpec {
-                                id: meter_id.to_owned(),
-                                label: label.to_owned(),
-                                unit,
-                                direction: direction_spec,
-                                usd_per_unit,
-                            },
-                            direction: dir,
-                            readings: vec![reading],
-                        },
-                    );
-                    meters.insert(worker_id.to_owned(), by_meter);
-                }
-            }
-        }
-
-        Ok(())
-    });
-
-    if run_rows.is_empty() {
-        return MemoizedPrices {
-            epoch,
-            runs: HashMap::new(),
-            tasks: HashMap::new(),
-        };
     }
+    (workers, presets_by_cost_model)
+}
 
-    // Snapshots carried on runs themselves (covers workers with empty `window_id` history).
-    let mut windows_of_run: HashMap<String, Vec<String>> = HashMap::with_capacity(run_rows.len());
-    for r in &run_rows {
+fn load_worker_quota_series_conn(
+    conn: &warmstart_db::Connection,
+    worker_id: &str,
+    series: &mut HashMap<String, BTreeMap<String, Vec<Reading>>>,
+) {
+    if let Ok(mut stmt) = conn.prepare(
+        "select window_id, percent, sampled_at
+           from quota_samples
+          where worker_id = ? and window_id != ''",
+    ) {
+        if let Ok(mut rows) = stmt.query((worker_id,)) {
+            while let Ok(Some(r)) = rows.next() {
+                let Ok(window_id) = warmstart_db::row_str(r, 0) else {
+                    continue;
+                };
+                let (Ok(percent), Ok(sampled_at)) = (r.get::<_, f64>(1), r.get::<_, i64>(2)) else {
+                    continue;
+                };
+                push_quota_reading(
+                    series,
+                    worker_id,
+                    window_id,
+                    Reading {
+                        at: sampled_at,
+                        value: percent,
+                        stale: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn load_worker_runs_conn(
+    conn: &warmstart_db::Connection,
+    worker_id: &str,
+    series: &mut HashMap<String, BTreeMap<String, Vec<Reading>>>,
+    windows_of_run: &mut HashMap<String, Vec<String>>,
+) -> Vec<PricedRunRow> {
+    let mut out = Vec::new();
+    let Ok(mut stmt) = conn.prepare(
+        "select id, task_id, worker_id, started_at, ended_at,
+                cost_model_id, model, plan_id, plan_source, pricing_override_json,
+                quota_before_json, quota_after_json, list_usd, on_overage
+           from runs
+          where kind = 'work' and worker_id = ?
+          order by started_at asc",
+    ) else {
+        return out;
+    };
+    let Ok(mut rows) = stmt.query((worker_id,)) else {
+        return out;
+    };
+    while let Ok(Some(r)) = rows.next() {
+        let Ok(id) = r.get::<_, String>(0) else {
+            break;
+        };
+        let quota_before_json: Option<String> = r.get(10).unwrap_or(None);
+        let quota_after_json: Option<String> = r.get(11).unwrap_or(None);
         let mut seen = BTreeSet::new();
-        for raw in [&r.quota_before_json, &r.quota_after_json] {
-            if let Some(q) = parse_run_quota(raw.as_deref()) {
+        for raw in [quota_before_json.as_deref(), quota_after_json.as_deref()] {
+            if let Some(q) = parse_run_quota(raw) {
                 for w in q.windows {
                     if !w.id.is_empty() {
-                        let reading = Reading {
-                            at: q.sampled_at,
-                            value: w.percent,
-                            stale: q.stale,
-                        };
-                        if let Some(by_window) = series.get_mut(r.worker_id.as_str()) {
-                            if let Some(vec) = by_window.get_mut(w.id.as_str()) {
-                                vec.push(reading);
-                            } else {
-                                by_window.insert(w.id.clone(), vec![reading]);
-                            }
-                        } else {
-                            let mut by_window = BTreeMap::new();
-                            by_window.insert(w.id.clone(), vec![reading]);
-                            series.insert(r.worker_id.clone(), by_window);
-                        }
+                        push_quota_reading(
+                            series,
+                            worker_id,
+                            &w.id,
+                            Reading {
+                                at: q.sampled_at,
+                                value: w.percent,
+                                stale: q.stale,
+                            },
+                        );
                         seen.insert(w.id);
                     }
                 }
             }
         }
-        windows_of_run.insert(r.id.clone(), seen.into_iter().collect());
+        if !seen.is_empty() {
+            windows_of_run.insert(id.clone(), seen.into_iter().collect());
+        }
+        let (
+            Ok(task_id),
+            Ok(run_worker_id),
+            Ok(started_at),
+            Ok(ended_at),
+            Ok(cost_model_id),
+            Ok(model),
+            Ok(plan_id),
+            Ok(plan_source),
+            Ok(pricing_override_json),
+            Ok(list_usd),
+            Ok(on_overage),
+        ) = (
+            r.get(1),
+            r.get(2),
+            r.get(3),
+            r.get(4),
+            r.get(5),
+            r.get(6),
+            r.get(7),
+            r.get(8),
+            r.get(9),
+            r.get(12),
+            r.get(13),
+        )
+        else {
+            break;
+        };
+        out.push(PricedRunRow {
+            id,
+            task_id,
+            worker_id: run_worker_id,
+            started_at,
+            ended_at,
+            cost_model_id,
+            model,
+            plan_id,
+            plan_source,
+            pricing_override_json,
+            list_usd,
+            on_overage,
+        });
+    }
+    out
+}
+
+fn load_worker_spend_meters_conn(
+    conn: &warmstart_db::Connection,
+    worker_id: &str,
+) -> HashMap<String, BTreeMap<String, MeterSeries>> {
+    let mut meters: HashMap<String, BTreeMap<String, MeterSeries>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "select meter_id, label, unit, balance, direction, usd_per_unit, sampled_at
+           from spend_samples
+          where worker_id = ? and meter_id != '' and balance is not null
+          order by sampled_at asc",
+    ) else {
+        return meters;
+    };
+    let Ok(mut rows) = stmt.query((worker_id,)) else {
+        return meters;
+    };
+    while let Ok(Some(r)) = rows.next() {
+        let (Ok(meter_id), Ok(label), Ok(unit_raw), Ok(balance), Ok(dir_raw), Ok(usd_per_unit_raw), Ok(sampled_at)) = (
+            warmstart_db::row_str(r, 0),
+            warmstart_db::row_str(r, 1),
+            warmstart_db::row_str(r, 2),
+            r.get::<_, f64>(3),
+            warmstart_db::row_str(r, 4),
+            r.get::<_, Option<f64>>(5),
+            r.get::<_, i64>(6),
+        ) else {
+            continue;
+        };
+
+        let unit = if unit_raw == "credits" {
+            SpendMeterUnit::Credits
+        } else {
+            SpendMeterUnit::Usd
+        };
+        let direction_spec = if dir_raw == "balance_falls" {
+            SpendMeterDirection::BalanceFalls
+        } else {
+            SpendMeterDirection::SpendRises
+        };
+        let usd_per_unit = if unit == SpendMeterUnit::Credits {
+            usd_per_unit_raw
+        } else {
+            Some(1.0)
+        };
+        let dir = SeriesDirection::from(direction_spec);
+        let reading = Reading {
+            at: sampled_at,
+            value: balance,
+            stale: false,
+        };
+
+        if let Some(by_meter) = meters.get_mut(worker_id) {
+            if let Some(existing) = by_meter.get_mut(meter_id) {
+                if existing.meter.label != label {
+                    existing.meter.label.clear();
+                    existing.meter.label.push_str(label);
+                }
+                existing.meter.unit = unit;
+                existing.meter.direction = direction_spec;
+                existing.meter.usd_per_unit = usd_per_unit;
+                existing.direction = dir;
+                existing.readings.push(reading);
+                continue;
+            }
+            by_meter.insert(
+                meter_id.to_owned(),
+                MeterSeries {
+                    meter: SpendMeterSpec {
+                        id: meter_id.to_owned(),
+                        label: label.to_owned(),
+                        unit,
+                        direction: direction_spec,
+                        usd_per_unit,
+                    },
+                    direction: dir,
+                    readings: vec![reading],
+                },
+            );
+        } else {
+            let mut by_meter = BTreeMap::new();
+            by_meter.insert(
+                meter_id.to_owned(),
+                MeterSeries {
+                    meter: SpendMeterSpec {
+                        id: meter_id.to_owned(),
+                        label: label.to_owned(),
+                        unit,
+                        direction: direction_spec,
+                        usd_per_unit,
+                    },
+                    direction: dir,
+                    readings: vec![reading],
+                },
+            );
+            meters.insert(worker_id.to_owned(), by_meter);
+        }
+    }
+    meters
+}
+
+fn process_worker_prices_conn(
+    conn: &warmstart_db::Connection,
+    worker_id: &str,
+    catalog: &warmstart_cost::CostModelCatalog,
+    workers: &HashMap<String, WorkerMeta>,
+    presets_by_cost_model: &HashMap<String, Vec<OrchestratorPreset>>,
+    now: i64,
+    mut on_price: impl FnMut(&PricedRunRow, RunPrice),
+) {
+    let mut series: HashMap<String, BTreeMap<String, Vec<Reading>>> = HashMap::with_capacity(1);
+    let mut windows_of_run: HashMap<String, Vec<String>> = HashMap::new();
+    load_worker_quota_series_conn(conn, worker_id, &mut series);
+    let run_rows = load_worker_runs_conn(conn, worker_id, &mut series, &mut windows_of_run);
+    if run_rows.is_empty() {
+        return;
     }
 
-    // Worker window index for runs carrying no snapshot of their own.
     let mut worker_windows: HashMap<String, Vec<String>> = HashMap::with_capacity(series.len());
     for (wid, by_window) in &series {
         worker_windows.insert(wid.clone(), by_window.keys().cloned().collect());
     }
-
-    // Group runs by worker for interval-sweep attribution.
-    let mut runs_by_worker: HashMap<String, Vec<AttributionRun>> = HashMap::new();
-    for r in &run_rows {
-        runs_by_worker
-            .entry(r.worker_id.clone())
-            .or_default()
-            .push(AttributionRun {
+    let meters = load_worker_spend_meters_conn(conn, worker_id);
+    let mut runs_by_worker: HashMap<String, Vec<AttributionRun>> = HashMap::with_capacity(1);
+    runs_by_worker.insert(
+        worker_id.to_string(),
+        run_rows
+            .iter()
+            .map(|r| AttributionRun {
                 id: r.id.clone(),
                 started_at: r.started_at,
                 ended_at: r.ended_at,
-            });
-    }
+            })
+            .collect(),
+    );
 
-    let catalog = effective_cost_models(state);
     let mut window_attributions: HashMap<(String, String), BTreeMap<String, Attribution>> =
         HashMap::new();
     let mut meter_attributions: HashMap<(String, String), BTreeMap<String, Attribution>> =
         HashMap::new();
-
-    let mut run_prices: HashMap<String, RunPrice> = HashMap::with_capacity(run_rows.len());
-    let mut task_prices: HashMap<String, TaskPrice> = HashMap::new();
+    let worker_meta = workers.get(worker_id);
 
     for r in &run_rows {
         let cm = r.cost_model_id.as_deref().and_then(|id| catalog.get(id));
-        let worker_meta = workers.get(&r.worker_id);
         let fallback_presets = r
             .cost_model_id
             .as_deref()
@@ -513,44 +669,108 @@ fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
         );
         let on_overage = r.on_overage.map(|v| v != 0);
         let price = combine_run_price(sub, overage, r.list_usd, on_overage);
+        on_price(r, price);
+    }
+}
 
-        if let Some(ref task_id) = r.task_id {
-            let entry = task_prices.entry(task_id.clone()).or_insert(TaskPrice {
-                usd: None,
-                sub_usd: None,
-                estimated: false,
-                partial: false,
-                overage_usd: None,
-                overage_partial: false,
-                list_usd: None,
-                list_partial: false,
-            });
-            match price.usd {
-                None => entry.partial = true,
-                Some(usd) => {
-                    entry.usd = Some(entry.usd.unwrap_or(0.0) + usd);
-                    entry.estimated = entry.estimated || price.estimated;
-                }
+fn compute_worker_run_prices(
+    state: &RpcState,
+    worker_id: &str,
+    now: i64,
+) -> Vec<(String, RunPrice)> {
+    let catalog = effective_cost_models(state);
+    let mut out = Vec::new();
+    let _ = state.db.read(|conn| {
+        let (workers, presets_by_cost_model) = load_worker_meta_conn(conn, state);
+        process_worker_prices_conn(
+            conn,
+            worker_id,
+            catalog,
+            &workers,
+            &presets_by_cost_model,
+            now,
+            |r, price| {
+                out.push((r.id.clone(), price));
+            },
+        );
+        Ok(())
+    });
+    // Keep newest runs first so the bounded detail cache favors recently opened tasks.
+    out.reverse();
+    out
+}
+
+fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
+    let catalog = effective_cost_models(state);
+    let mut run_usd: HashMap<String, Option<f64>> = HashMap::new();
+    let mut task_prices: HashMap<String, TaskPrice> = HashMap::new();
+
+    // Stream one worker at a time on a single consistent reader snapshot so quota/spend
+    // series are dropped between workers and no full RunPrice prose map is retained.
+    let _ = state.db.read(|conn| {
+        let worker_ids: Vec<String> = {
+            let mut stmt = conn.prepare("select distinct worker_id from runs where kind = 'work'")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
             }
-            if let Some(sub_usd) = price.subscription_usd {
-                entry.sub_usd = Some(entry.sub_usd.unwrap_or(0.0) + sub_usd);
-            }
-            match price.overage_usd {
-                None => entry.overage_partial = true,
-                Some(ov) => entry.overage_usd = Some(entry.overage_usd.unwrap_or(0.0) + ov),
-            }
-            match price.list_usd {
-                None => entry.list_partial = true,
-                Some(list) => entry.list_usd = Some(entry.list_usd.unwrap_or(0.0) + list),
-            }
+            out
+        };
+        if worker_ids.is_empty() {
+            return Ok(());
         }
 
-        run_prices.insert(r.id.clone(), price);
-    }
+        let (workers, presets_by_cost_model) = load_worker_meta_conn(conn, state);
+        for worker_id in worker_ids {
+            process_worker_prices_conn(
+                conn,
+                &worker_id,
+                catalog,
+                &workers,
+                &presets_by_cost_model,
+                now,
+                |r, price| {
+                    if let Some(ref task_id) = r.task_id {
+                        let entry = task_prices.entry(task_id.clone()).or_insert(TaskPrice {
+                            usd: None,
+                            sub_usd: None,
+                            estimated: false,
+                            partial: false,
+                            overage_usd: None,
+                            overage_partial: false,
+                            list_usd: None,
+                            list_partial: false,
+                        });
+                        match price.usd {
+                            None => entry.partial = true,
+                            Some(usd) => {
+                                entry.usd = Some(entry.usd.unwrap_or(0.0) + usd);
+                                entry.estimated = entry.estimated || price.estimated;
+                            }
+                        }
+                        if let Some(sub_usd) = price.subscription_usd {
+                            entry.sub_usd = Some(entry.sub_usd.unwrap_or(0.0) + sub_usd);
+                        }
+                        match price.overage_usd {
+                            None => entry.overage_partial = true,
+                            Some(ov) => entry.overage_usd = Some(entry.overage_usd.unwrap_or(0.0) + ov),
+                        }
+                        match price.list_usd {
+                            None => entry.list_partial = true,
+                            Some(list) => entry.list_usd = Some(entry.list_usd.unwrap_or(0.0) + list),
+                        }
+                    }
+                    run_usd.insert(r.id.clone(), price.usd);
+                },
+            );
+        }
+        Ok(())
+    });
 
     MemoizedPrices {
         epoch,
-        runs: run_prices,
+        run_usd,
         tasks: task_prices,
     }
 }
@@ -1116,7 +1336,7 @@ fn quota_window_to_run_window(w: &QuotaWindow) -> Value {
 
 /// Helper for computing per-run `cost_factors` used by `cost.report`.
 pub fn compute_cost_factors(state: &RpcState) -> Value {
-    let run_prices = all_run_prices(state);
+    let prices = snapshot(state);
     let catalog = effective_cost_models(state);
 
     struct Sample {
@@ -1201,7 +1421,7 @@ pub fn compute_cost_factors(state: &RpcState) -> Value {
                 + warmstart_cost::ASSUMED_CACHE_WRITE * usage.cache_write_tokens as f64;
             (fallback.round(), true)
         };
-        let usd = run_prices.get(&id).and_then(|p| p.usd);
+        let usd = prices.run_usd(&id);
         samples.push(Sample {
             adapter_id,
             model,

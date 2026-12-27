@@ -70,22 +70,51 @@ export function createTauriAgentyardApi(transport: TauriTransport = nativeTransp
     console.warn(`Tauri bridge failed to ${operation}`)
   }
 
+  interface ChannelEntry {
+    listeners: Set<(payload: unknown) => void>
+    registration: Promise<Unlisten | void>
+    disposed: boolean
+  }
+  const channels = new Map<string, ChannelEntry>()
+
   function subscribe<T>(event: string, handler: (payload: T) => void, ready?: () => Promise<void>): () => void {
-    let disposed = false
-    const registration = transport.listen<T>(event, (payload) => {
-      if (!disposed) handler(payload)
-    }).catch(() => reportFailure(`listen for ${event}`))
+    const listener = handler as (payload: unknown) => void
+    let entry = channels.get(event)
+    if (!entry) {
+      const created: ChannelEntry = {
+        listeners: new Set(),
+        registration: Promise.resolve(),
+        disposed: false
+      }
+      created.registration = transport.listen<unknown>(event, (payload) => {
+        if (created.disposed) return
+        for (const fn of [...created.listeners]) fn(payload)
+      }).catch(() => {
+        if (channels.get(event) === created) channels.delete(event)
+        reportFailure(`listen for ${event}`)
+      })
+      channels.set(event, created)
+      entry = created
+    }
+    const active = entry
+    active.listeners.add(listener)
+    let removed = false
 
     if (ready) {
-      registration.then((unlisten) => {
-        if (unlisten && !disposed) return ready()
+      active.registration.then((unlisten) => {
+        if (unlisten && !removed && !active.disposed) return ready()
       }).catch(() => reportFailure(`signal readiness for ${event}`))
     }
 
     return () => {
-      if (disposed) return
-      disposed = true
-      registration.then((unlisten) => unlisten?.()).catch(() => reportFailure(`unlisten from ${event}`))
+      if (removed) return
+      removed = true
+      active.listeners.delete(listener)
+      if (active.listeners.size === 0 && !active.disposed) {
+        active.disposed = true
+        if (channels.get(event) === active) channels.delete(event)
+        active.registration.then((unlisten) => unlisten?.()).catch(() => reportFailure(`unlisten from ${event}`))
+      }
     }
   }
 
@@ -167,5 +196,29 @@ export function tauriWindowControls(win = currentWindow()): {
     toggleMaximize: () => invoke<boolean>('window_toggle_maximize'),
     close: () => invoke<void>('window_close'),
     isMaximized: () => invoke<boolean>('window_is_maximized')
+  }
+}
+
+let sessionStreamInterestCount = 0
+
+/**
+ * Ref-counted signal telling the Tauri host whether a pane displaying live
+ * `session.data` or `session.stream` events is mounted. No-op outside Tauri.
+ */
+export function acquireTauriSessionStreamInterest(win = currentWindow()): () => void {
+  if (!isTauriRuntime(win)) return () => {}
+  const invoke = win.__TAURI_INTERNALS__.invoke
+  sessionStreamInterestCount += 1
+  if (sessionStreamInterestCount === 1) {
+    invoke<void>('set_session_stream_interest', { enabled: true }).catch(() => {})
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    sessionStreamInterestCount = Math.max(0, sessionStreamInterestCount - 1)
+    if (sessionStreamInterestCount === 0) {
+      invoke<void>('set_session_stream_interest', { enabled: false }).catch(() => {})
+    }
   }
 }

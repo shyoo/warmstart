@@ -757,7 +757,15 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   (token types omit `Serialize` and redact `Debug`). Before React mounts, `src/renderer/src/main.tsx`
   calls `installTauriAgentyardBridge()` from `src/renderer/src/lib/tauri-bridge.ts`, which installs
   the Tauri invoke bridge only under `__TAURI_INTERNALS__` and leaves Electron's preload API
-  untouched.
+  untouched. `tauri-bridge.ts` multiplexes Tauri event listeners per channel and ref-counts
+  `set_session_stream_interest` (from `Terminal.tsx`/`SessionStream.tsx`) so `src-tauri` drops
+  high-volume `session.data`/`session.stream` payloads with a zero-alloc type peek whenever no
+  pane needs them (avoiding WebView2 `ExecuteScript` V8 compilation churn). On Windows, `src-tauri`
+  passes trimmed `additionalBrowserArgs` (in-process software rendering, background networking
+  disabled, preserving wry's `msWebOOUI,msPdfOOUI,msSmartScreenProtection` disables), manages
+  WebView2 `SetMemoryUsageTargetLevel`/`TrySuspend`/`Resume` on focus/minimize/tray hide (skipped
+  under `WARMSTART_HEADLESS=1`), isolates `WEBVIEW2_USER_DATA_FOLDER` under `<dataDir>/ui/EBWebView`
+  whenever `WARMSTART_DATA_DIR` is overridden, and runs a 2-thread Tokio pool (daemon: `2..=4`).
 - **Default-on native binary resolution & Node fallback (Wave 9)**: `src/main/daemon.ts`
   (`resolveRustDaemonBinary`) and `src/daemon/rustbin.ts` (`resolveRustBinary`) prefer native
   `warmstart-daemon`, `warmstart-agent`, and `warmstart-mcp` binaries by default whenever present

@@ -701,6 +701,7 @@ fn handle_session_exit(
             }
         }
     }
+    state.sessions.peephole.forget_reply(&run.id);
 
     if task_already_completed {
         if task.kind == "work"

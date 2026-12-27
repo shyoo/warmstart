@@ -179,11 +179,7 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
         .map_err(err_str)
 }
 
-fn load_task_runs_json_with_prices(
-    state: &RpcState,
-    task_id: &str,
-    prices: &crate::pricing::PricingSnapshot,
-) -> Result<Vec<Value>, String> {
+pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
     struct RawRunRow {
         id: String,
         worker_id: String,
@@ -272,8 +268,7 @@ fn load_task_runs_json_with_prices(
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
-        let price_json = prices
-            .price_for_run(&r.id)
+        let price_json = crate::pricing::price_for_run(state, &r.id)
             .and_then(|p| serde_json::to_value(p).ok())
             .unwrap_or(Value::Null);
         let run_activity = state.sessions.peephole.run_activity_for(&r.id);
@@ -312,18 +307,13 @@ fn load_task_runs_json_with_prices(
     Ok(runs)
 }
 
-pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
-    let prices = crate::pricing::snapshot(state);
-    load_task_runs_json_with_prices(state, task_id, &prices)
-}
-
 fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
     let prices = crate::pricing::snapshot(state);
 
     let messages = load_task_messages_json(state, &task.id)?;
-    let runs = load_task_runs_json_with_prices(state, &task.id, &prices)?;
+    let runs = load_task_runs_json(state, &task.id)?;
 
     let deps = state
         .db

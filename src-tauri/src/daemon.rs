@@ -376,6 +376,21 @@ pub enum RoutedEvent {
     Drop,
 }
 
+/// Return `true` when `raw` is a high-volume `session.data` or `session.stream` event payload.
+///
+/// Uses a borrowed struct peek so dropped chunks avoid allocating a full `serde_json::Value` tree.
+pub fn is_high_volume_session_event_json(raw: &str) -> bool {
+    #[derive(Deserialize)]
+    struct EventTypePeek<'a> {
+        #[serde(rename = "type")]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_str::<EventTypePeek<'_>>(raw)
+        .ok()
+        .and_then(|p| p.kind)
+        .is_some_and(|k| matches!(k.as_ref(), "session.data" | "session.stream"))
+}
+
 /// Mirror `TargetManager` local event routing in `src/main/targets.ts`:
 /// - When viewing `local`, forward every local event to `daemon:event-push`.
 /// - When viewing a remote target, forward only local `task.changed` events to
@@ -462,6 +477,7 @@ pub struct EventsStreamConfig {
     pub data_dir: Option<PathBuf>,
     pub http: reqwest::Client,
     pub active_target: Arc<dyn Fn() -> String + Send + Sync>,
+    pub forward_session_streams: Arc<dyn Fn() -> bool + Send + Sync>,
     pub sink: Arc<dyn EventsSink>,
     pub backoff_ms: Vec<u64>,
     pub health_timeout: Duration,
@@ -507,6 +523,11 @@ pub fn spawn_local_events_loop(cfg: EventsStreamConfig) -> EventsStreamHandle {
                                 incoming = ws_stream.next() => {
                                     match incoming {
                                         Some(Ok(Message::Text(text))) => {
+                                            if !(cfg.forward_session_streams)()
+                                                && is_high_volume_session_event_json(&text)
+                                            {
+                                                continue;
+                                            }
                                             if let Ok(val) = serde_json::from_str::<Value>(&text) {
                                                 let routed = route_local_daemon_event(&(cfg.active_target)(), val);
                                                 if !matches!(routed, RoutedEvent::Drop) {
@@ -516,6 +537,11 @@ pub fn spawn_local_events_loop(cfg: EventsStreamConfig) -> EventsStreamHandle {
                                         }
                                         Some(Ok(Message::Binary(bin))) => {
                                             if let Ok(text) = std::str::from_utf8(&bin) {
+                                                if !(cfg.forward_session_streams)()
+                                                    && is_high_volume_session_event_json(text)
+                                                {
+                                                    continue;
+                                                }
                                                 if let Ok(val) = serde_json::from_str::<Value>(text) {
                                                     let routed = route_local_daemon_event(&(cfg.active_target)(), val);
                                                     if !matches!(routed, RoutedEvent::Drop) {
@@ -1111,6 +1137,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             http,
             active_target: Arc::new(move || active_target_cb.lock().unwrap().clone()),
+            forward_session_streams: Arc::new(|| true),
             sink: Arc::clone(&sink) as Arc<dyn EventsSink>,
             backoff_ms: vec![20, 40],
             health_timeout: Duration::from_secs(2),
@@ -1159,5 +1186,141 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_volume_session_event_peek_matches_only_data_and_stream() {
+        assert!(is_high_volume_session_event_json(
+            r#"{"type":"session.data","sessionId":"s1","data":"hello"}"#
+        ));
+        assert!(is_high_volume_session_event_json(
+            r#" { "sessionId": "s1", "type" : "session.stream", "line": {} } "#
+        ));
+        assert!(!is_high_volume_session_event_json(
+            r#"{"type":"task.changed","id":"t1"}"#
+        ));
+        assert!(!is_high_volume_session_event_json(
+            r#"{"type":"task.activity","taskId":"t1"}"#
+        ));
+        assert!(!is_high_volume_session_event_json(
+            r#"{"type":"session.changed","sessionId":"s1"}"#
+        ));
+        assert!(!is_high_volume_session_event_json(
+            r#"{"type":"session.exit","sessionId":"s1"}"#
+        ));
+        assert!(!is_high_volume_session_event_json(
+            r#"{"type":"quota.changed","quota":{}}"#
+        ));
+        assert!(!is_high_volume_session_event_json("{not valid json"));
+    }
+
+    #[tokio::test]
+    async fn ws_events_loop_gates_high_volume_session_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (phase2_tx, phase2_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let mut rx = phase2_rx;
+            let _ = ws
+                .send(Message::Text(
+                    r#"{"type":"session.data","sessionId":"s1","data":"drop-1"}"#.into(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    r#"{"type":"session.stream","sessionId":"s1","line":{}}"#.into(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    r#"{"type":"task.changed","id":"keep-1"}"#.into(),
+                ))
+                .await;
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            let _ = ws
+                .send(Message::Text(
+                    r#"{"type":"session.data","sessionId":"s1","data":"keep-2"}"#.into(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    r#"{"type":"session.stream","sessionId":"s1","line":{"seq":1}}"#.into(),
+                ))
+                .await;
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let forward = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forward_cb = Arc::clone(&forward);
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ep = DaemonEndpointRecord {
+            pid: 1,
+            port,
+            token: SecretToken::new("tok"),
+            version: "0.3.18".to_string(),
+            started_at: 1,
+        };
+
+        let handle = spawn_local_events_loop(EventsStreamConfig {
+            initial_endpoint: ep,
+            data_dir: None,
+            http,
+            active_target: Arc::new(|| LOCAL_TARGET.to_string()),
+            forward_session_streams: Arc::new(move || forward_cb.load(Ordering::Acquire)),
+            sink: Arc::clone(&sink) as Arc<dyn EventsSink>,
+            backoff_ms: vec![20],
+            health_timeout: Duration::from_secs(1),
+        });
+
+        let start = Instant::now();
+        while sink.events.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.events.lock().unwrap().len(), 1);
+
+        forward.store(true, Ordering::Release);
+        let _ = phase2_tx.send(true);
+        let start2 = Instant::now();
+        while sink.events.lock().unwrap().len() < 3 && start2.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+            .await
+            .expect("WS events loop must stop promptly");
+
+        let received = sink.events.lock().unwrap().clone();
+        assert_eq!(
+            received,
+            vec![
+                RoutedEvent::ActiveDaemonEvent(json!({"type": "task.changed", "id": "keep-1"})),
+                RoutedEvent::ActiveDaemonEvent(
+                    json!({"type": "session.data", "sessionId": "s1", "data": "keep-2"})
+                ),
+                RoutedEvent::ActiveDaemonEvent(
+                    json!({"type": "session.stream", "sessionId": "s1", "line": {"seq": 1}})
+                ),
+            ]
+        );
+        server_task.abort();
     }
 }

@@ -238,13 +238,36 @@ export function App({
   const projectCompletions = useRef(new ProjectCompletions())
   const completionSnapshotLoaded = useRef(false)
   const [completedProjects, setCompletedProjects] = useState<Set<string>>(new Set())
-  const orphanTasks = tasks.filter((t) => t.projectId === null).length
+  const { tasksByProject, unassignedTasks } = useMemo(() => {
+    const byProject = new Map<string, Task[]>()
+    const unassigned: Task[] = []
+    for (const task of tasks) {
+      if (task.projectId === null) {
+        unassigned.push(task)
+      } else {
+        const list = byProject.get(task.projectId)
+        if (list) list.push(task)
+        else byProject.set(task.projectId, [task])
+      }
+    }
+    return { tasksByProject: byProject, unassignedTasks: unassigned }
+  }, [tasks])
+  const orphanTasks = unassignedTasks.length
   const snapshotGate = useRef(refreshGate())
   const metadataGate = useRef(refreshGate())
   const snapshotRunning = useRef(false)
   const taskPatches = useRef(new Map<string, Task>())
   const resourcePatches = useRef(new Map<string, ResourceAvailability>())
   const [pendingDeliveries, setPendingDeliveries] = useState<PullRequestDelivery[]>([])
+  const deliveriesByProject = useMemo(() => {
+    const byProject = new Map<string, PullRequestDelivery[]>()
+    for (const d of pendingDeliveries) {
+      const list = byProject.get(d.projectId)
+      if (list) list.push(d)
+      else byProject.set(d.projectId, [d])
+    }
+    return byProject
+  }, [pendingDeliveries])
   const [activePrBadgeProjectId, setActivePrBadgeProjectId] = useState<string | null>(null)
   /**
    * Projects whose task list is folded away (t479, t901). ⚠️ Read once; written on every toggle.
@@ -480,10 +503,14 @@ export function App({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [zoomIn, zoomOut, resetZoom])
 
-  const liveSessions = fleet.flatMap((f) =>
-    f.sessions.filter((s) => !sessionEnded(s.state))
+  const liveSessions = useMemo(
+    () => fleet.flatMap((f) => f.sessions.filter((s) => !sessionEnded(s.state))),
+    [fleet]
   )
-  const listedProjects = sidebarProjects(projects, archivedProjects, projectFilter)
+  const listedProjects = useMemo(
+    () => sidebarProjects(projects, archivedProjects, projectFilter),
+    [projects, archivedProjects, projectFilter]
+  )
   const menuProject = projectMenu
     ? [...projects, ...archivedProjects].find((p) => p.id === projectMenu.id) ?? null
     : null
@@ -497,7 +524,7 @@ export function App({
           key={`${projectMenu.id}:${projectMenu.x}:${projectMenu.y}`}
           project={menuProject}
           at={projectMenu}
-          openTasks={tasks.filter((t) => t.projectId === menuProject.id && holdsProjectOpen(t)).length}
+          openTasks={(tasksByProject.get(menuProject.id) ?? []).filter((t) => holdsProjectOpen(t)).length}
           onClose={() => setProjectMenu(null)}
           onDone={refreshProjects}
           onDeleted={() => {
@@ -681,8 +708,8 @@ export function App({
           ) : (
             listedProjects.map((project) => {
               const archived = project.archivedAt !== null
-              const projectTasks = tasks.filter((t) => t.projectId === project.id)
-              const projectPendingPrs = pendingDeliveries.filter((d) => d.projectId === project.id)
+              const projectTasks = tasksByProject.get(project.id) ?? []
+              const projectPendingPrs = deliveriesByProject.get(project.id) ?? []
               const hasPendingPr = projectPendingPrs.length > 0
               const state = projectWorkState(projectTasks, hasPendingPr, completedProjects.has(project.id))
               const counts = projectTaskCounts(projectTasks)
@@ -847,7 +874,7 @@ export function App({
               active={route.kind === 'unassigned'}
               onClick={() => setRoute({ kind: 'unassigned' })}
             >
-              <ProjectDot state={projectWorkState(tasks.filter((t) => t.projectId === null))} />
+              <ProjectDot state={projectWorkState(unassignedTasks)} />
               <span>Unassigned</span>
               <span className="nav-count num">{orphanTasks}</span>
             </NavItem>

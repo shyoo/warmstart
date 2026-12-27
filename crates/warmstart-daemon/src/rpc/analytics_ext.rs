@@ -3351,7 +3351,7 @@ fn pair_cost_estimate(
         .unwrap_or_default();
     let price_vals: Vec<f64> = run_ids
         .iter()
-        .filter_map(|id| prices.price_for_run(id).and_then(|p| p.usd))
+        .filter_map(|id| prices.run_usd(id))
         .collect();
     if price_vals.is_empty() {
         return (None, "none");

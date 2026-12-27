@@ -3,6 +3,7 @@ import { Terminal as Xterm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { rpc, useDaemonEvents } from '../lib/daemon'
+import { acquireTauriSessionStreamInterest } from '../lib/tauri-bridge'
 
 /**
  * The real agent TUI, not a reconstruction.
@@ -27,6 +28,8 @@ export function TerminalPane({
   useEffect(() => {
     interactiveRef.current = interactive
   })
+
+  useEffect(() => acquireTauriSessionStreamInterest(), [])
 
   useEffect(() => {
     const host = hostRef.current

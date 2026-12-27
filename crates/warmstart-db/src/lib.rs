@@ -6,7 +6,7 @@ mod repositories;
 pub use repositories::{
     NewProject, NewRun, NewSession, NewTask, NewWorker, Project, Run, Session, Task, Worker,
 };
-pub use rusqlite::Row;
+pub use rusqlite::{Connection, Row};
 pub use warmstart_protocol::SCHEMA_BASELINE_VERSION;
 
 /// Borrow a UTF-8 `TEXT` column from a SQLite row without allocating a `String`.
@@ -25,10 +25,10 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{OpenFlags, Transaction, TransactionBehavior};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-const MAX_IDLE_READERS: usize = 16;
+const MAX_IDLE_READERS: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -75,6 +75,7 @@ impl Db {
         let path = std::path::absolute(path)?;
         let mut writer = Connection::open(&path)?;
         configure_connection(&writer)?;
+        writer.execute_batch("pragma wal_autocheckpoint = 1000;")?;
         migrations::migrate(&mut writer)?;
         let mode: String = writer.query_row("pragma journal_mode = wal", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -226,7 +227,9 @@ fn path_suffix<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
 
 fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.execute_batch("pragma foreign_keys = on; pragma synchronous = normal;")
+    connection.execute_batch(
+        "pragma foreign_keys = on; pragma synchronous = normal; pragma cache_size = -1024;",
+    )
 }
 
 struct ReadPool {

@@ -16,6 +16,10 @@ pub const DEFAULT_TASK_KEEP: usize = 40;
 pub const DEFAULT_RUN_KEEP: usize = 200;
 pub const MAX_LINE_CHARS: usize = 400;
 pub const REPLY_KEEP_CHARS: usize = 64_000;
+pub const MAX_TRACKED_TASKS: usize = 64;
+pub const MAX_TRACKED_RUNS: usize = 64;
+pub const MAX_TRACKED_REPLIES: usize = 32;
+pub const MAX_MESSAGE_ANCHORS: usize = 256;
 
 /// How an adapter frames its emitted `assistant_text` events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,9 +91,47 @@ struct Inner {
     task_keep: usize,
     run_keep: usize,
     tails: BTreeMap<String, Tail>,
+    tail_order: VecDeque<String>,
     run_tails: BTreeMap<String, Tail>,
+    run_tail_order: VecDeque<String>,
     message_anchors: BTreeMap<String, i64>,
+    anchor_order: VecDeque<String>,
     replies: BTreeMap<String, ReplyState>,
+    reply_order: VecDeque<String>,
+}
+
+fn ensure_bounded<'a, V: Default>(
+    map: &'a mut BTreeMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: &str,
+    limit: usize,
+) -> &'a mut V {
+    if !map.contains_key(key) {
+        while map.len() >= limit {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        order.push_back(key.to_string());
+        map.insert(key.to_string(), V::default());
+    }
+    map.get_mut(key).expect("entry inserted")
+}
+
+fn remove_ordered<V>(
+    map: &mut BTreeMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: &str,
+) -> Option<V> {
+    let removed = map.remove(key);
+    if removed.is_some() {
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+    }
+    removed
 }
 
 /// Thread-safe peephole ring buffer keeping recent untrusted agent output in memory only.
@@ -111,9 +153,13 @@ impl PeepholeBuffer {
                 task_keep: task_keep.max(1),
                 run_keep: run_keep.max(1),
                 tails: BTreeMap::new(),
+                tail_order: VecDeque::new(),
                 run_tails: BTreeMap::new(),
+                run_tail_order: VecDeque::new(),
                 message_anchors: BTreeMap::new(),
+                anchor_order: VecDeque::new(),
                 replies: BTreeMap::new(),
+                reply_order: VecDeque::new(),
             }),
         }
     }
@@ -127,14 +173,15 @@ impl PeepholeBuffer {
         framing: OutputFraming,
         now_ms: i64,
     ) -> Vec<TaskActivityEvent> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
         let task_keep = inner.task_keep;
         let run_keep = inner.run_keep;
         let anchor = inner.message_anchors.get(task_id).copied();
         let mut events = Vec::new();
 
         if framing == OutputFraming::Message {
-            close_open_inner(&mut inner, task_id, run_id, task_keep, run_keep, &mut events);
+            close_open_inner(inner, task_id, run_id, task_keep, run_keep, &mut events);
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             for raw in normalized.split('\n') {
                 let line = collapse_ws(raw);
@@ -147,11 +194,13 @@ impl PeepholeBuffer {
                     ts: now_ms,
                     after_message_id: anchor,
                 };
-                inner
-                    .tails
-                    .entry(task_id.to_string())
-                    .or_default()
-                    .push_settled(entry.clone(), task_keep);
+                ensure_bounded(
+                    &mut inner.tails,
+                    &mut inner.tail_order,
+                    task_id,
+                    MAX_TRACKED_TASKS,
+                )
+                .push_settled(entry.clone(), task_keep);
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: entry.text.clone(),
@@ -161,18 +210,20 @@ impl PeepholeBuffer {
                     reset: false,
                 });
                 if let Some(rid) = run_id {
-                    inner
-                        .run_tails
-                        .entry(rid.to_string())
-                        .or_default()
-                        .push_settled(
-                            ActivityEntry {
-                                text: entry.text,
-                                ts: now_ms,
-                                after_message_id: None,
-                            },
-                            run_keep,
-                        );
+                    ensure_bounded(
+                        &mut inner.run_tails,
+                        &mut inner.run_tail_order,
+                        rid,
+                        MAX_TRACKED_RUNS,
+                    )
+                    .push_settled(
+                        ActivityEntry {
+                            text: entry.text,
+                            ts: now_ms,
+                            after_message_id: None,
+                        },
+                        run_keep,
+                    );
                 }
             }
             return events;
@@ -203,7 +254,12 @@ impl PeepholeBuffer {
                 return events;
             }
             let piece = collapsed.trim_end();
-            let task_tail = inner.tails.entry(task_id.to_string()).or_default();
+            let task_tail = ensure_bounded(
+                &mut inner.tails,
+                &mut inner.tail_order,
+                task_id,
+                MAX_TRACKED_TASKS,
+            );
             if let Some(mut open) = task_tail.open.take() {
                 let added = join_piece(&open.text, piece);
                 open.text = cap_chars(&format!("{}{added}", open.text));
@@ -235,7 +291,12 @@ impl PeepholeBuffer {
                 });
             }
             if let Some(rid) = run_id {
-                let run_tail = inner.run_tails.entry(rid.to_string()).or_default();
+                let run_tail = ensure_bounded(
+                    &mut inner.run_tails,
+                    &mut inner.run_tail_order,
+                    rid,
+                    MAX_TRACKED_RUNS,
+                );
                 if let Some(mut open) = run_tail.open.take() {
                     let added = join_piece(&open.text, piece);
                     open.text = cap_chars(&format!("{}{added}", open.text));
@@ -262,7 +323,12 @@ impl PeepholeBuffer {
             &collapsed
         };
 
-        let task_tail = inner.tails.entry(task_id.to_string()).or_default();
+        let task_tail = ensure_bounded(
+            &mut inner.tails,
+            &mut inner.tail_order,
+            task_id,
+            MAX_TRACKED_TASKS,
+        );
         if let Some(open) = task_tail.open.as_mut() {
             if !open.text.ends_with('…') {
                 let added = join_piece(&open.text, piece);
@@ -302,7 +368,12 @@ impl PeepholeBuffer {
         }
 
         if let Some(rid) = run_id {
-            let run_tail = inner.run_tails.entry(rid.to_string()).or_default();
+            let run_tail = ensure_bounded(
+                &mut inner.run_tails,
+                &mut inner.run_tail_order,
+                rid,
+                MAX_TRACKED_RUNS,
+            );
             if let Some(open) = run_tail.open.as_mut() {
                 if !open.text.ends_with('…') {
                     let added = join_piece(&open.text, piece);
@@ -328,14 +399,21 @@ impl PeepholeBuffer {
 
     /// Anchor subsequent activity lines after a saved thread message id (monotonic, never regresses).
     pub fn mark_thread_message(&self, task_id: &str, message_id: i64) -> Vec<TaskActivityEvent> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
         let task_keep = inner.task_keep;
         let run_keep = inner.run_keep;
         let mut events = Vec::new();
-        close_open_inner(&mut inner, task_id, None, task_keep, run_keep, &mut events);
+        close_open_inner(inner, task_id, None, task_keep, run_keep, &mut events);
         let prev = inner.message_anchors.get(task_id).copied().unwrap_or(0);
         if message_id >= prev {
-            inner.message_anchors.insert(task_id.to_string(), message_id);
+            let slot = ensure_bounded(
+                &mut inner.message_anchors,
+                &mut inner.anchor_order,
+                task_id,
+                MAX_MESSAGE_ANCHORS,
+            );
+            *slot = message_id;
         }
         events
     }
@@ -359,8 +437,14 @@ impl PeepholeBuffer {
     }
 
     pub fn note_reply_text(&self, run_id: &str, text: &str, framing: OutputFraming) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let state = inner.replies.entry(run_id.to_string()).or_default();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let state = ensure_bounded(
+            &mut inner.replies,
+            &mut inner.reply_order,
+            run_id,
+            MAX_TRACKED_REPLIES,
+        );
         let piece = text.replace("\r\n", "\n").replace('\r', "\n");
         let joined = if framing == OutputFraming::Message
             && !state.current.trim().is_empty()
@@ -374,9 +458,21 @@ impl PeepholeBuffer {
     }
 
     pub fn note_reply_boundary(&self, run_id: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let state = inner.replies.entry(run_id.to_string()).or_default();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let state = ensure_bounded(
+            &mut inner.replies,
+            &mut inner.reply_order,
+            run_id,
+            MAX_TRACKED_REPLIES,
+        );
         state.closed = std::mem::take(&mut state.current);
+    }
+
+    pub fn forget_reply(&self, run_id: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        remove_ordered(&mut inner.replies, &mut inner.reply_order, run_id);
     }
 
     pub fn closing_reply(&self, run_id: &str) -> String {
@@ -393,18 +489,18 @@ impl PeepholeBuffer {
     }
 
     pub fn consume_run_activity(&self, run_id: &str) -> Vec<ActivityEntry> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.replies.remove(run_id);
-        inner
-            .run_tails
-            .remove(run_id)
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        remove_ordered(&mut inner.replies, &mut inner.reply_order, run_id);
+        remove_ordered(&mut inner.run_tails, &mut inner.run_tail_order, run_id)
             .map(|t| t.snapshot())
             .unwrap_or_default()
     }
 
     pub fn clear_activity(&self, task_id: &str, now_ms: i64) -> TaskActivityEvent {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.tails.remove(task_id);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        remove_ordered(&mut inner.tails, &mut inner.tail_order, task_id);
         TaskActivityEvent {
             task_id: task_id.to_string(),
             text: String::new(),
@@ -579,5 +675,38 @@ mod tests {
         let reset = buf.clear_activity("t1", 99);
         assert!(reset.reset);
         assert!(buf.activity_for("t1").is_empty());
+    }
+
+    #[test]
+    fn evicts_oldest_tracked_tasks_runs_replies_and_anchors() {
+        let buf = PeepholeBuffer::new(2, 2);
+        for i in 0..(MAX_TRACKED_TASKS + 4) {
+            let tid = format!("task-{i}");
+            let rid = format!("run-{i}");
+            buf.note_activity(&tid, "hello", Some(&rid), OutputFraming::Message, i as i64);
+        }
+        assert!(buf.activity_for("task-0").is_empty());
+        assert!(!buf.activity_for(&format!("task-{}", MAX_TRACKED_TASKS + 3)).is_empty());
+        assert!(buf.run_activity_for("run-0").is_empty());
+        assert!(!buf.run_activity_for(&format!("run-{}", MAX_TRACKED_RUNS + 3)).is_empty());
+
+        for i in 0..(MAX_TRACKED_REPLIES + 4) {
+            buf.note_reply_text(&format!("rep-{i}"), "body", OutputFraming::Message);
+        }
+        assert!(buf.closing_reply("rep-0").is_empty());
+        assert_eq!(buf.closing_reply(&format!("rep-{}", MAX_TRACKED_REPLIES + 3)), "body");
+        buf.forget_reply(&format!("rep-{}", MAX_TRACKED_REPLIES + 3));
+        assert!(buf.closing_reply(&format!("rep-{}", MAX_TRACKED_REPLIES + 3)).is_empty());
+
+        for i in 0..(MAX_MESSAGE_ANCHORS + 4) {
+            buf.mark_thread_message(&format!("anc-{i}"), i as i64 + 1);
+        }
+        let inner = buf.inner.lock().unwrap();
+        assert_eq!(inner.message_anchors.len(), MAX_MESSAGE_ANCHORS);
+        assert!(!inner.message_anchors.contains_key("anc-0"));
+        assert_eq!(
+            inner.message_anchors.get(&format!("anc-{}", MAX_MESSAGE_ANCHORS + 3)),
+            Some(&((MAX_MESSAGE_ANCHORS + 4) as i64))
+        );
     }
 }

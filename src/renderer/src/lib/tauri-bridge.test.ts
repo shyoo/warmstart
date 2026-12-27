@@ -11,6 +11,7 @@ import {
 } from '@shared/ipc'
 import type { DaemonEvent } from '@shared/protocol'
 import {
+  acquireTauriSessionStreamInterest,
   createTauriAgentyardApi,
   installTauriAgentyardBridge,
   isTauriRuntime,
@@ -320,5 +321,47 @@ describe('Tauri bridge installation', () => {
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1))
     expect(unregisterCallback).toHaveBeenCalledExactlyOnceWith(21)
     expect(unregisterListener).not.toHaveBeenCalled()
+  })
+
+  it('multiplexes multiple subscribers on one Tauri event channel', async () => {
+    const { transport, listen, unlisten } = fakeTransport()
+    const api = createTauriAgentyardApi(transport)
+    const first = vi.fn()
+    const second = vi.fn()
+    const disposeFirst = api.onDaemonEvent(first)
+    const disposeSecond = api.onDaemonEvent(second)
+    expect(listen).toHaveBeenCalledTimes(1)
+    const deliver = listen.mock.calls[0]?.[1]
+    if (!deliver) throw new Error('Expected a registered listener')
+    await Promise.resolve()
+    deliver(daemonEvent)
+    expect(first).toHaveBeenCalledExactlyOnceWith(daemonEvent)
+    expect(second).toHaveBeenCalledExactlyOnceWith(daemonEvent)
+
+    disposeFirst()
+    await Promise.resolve()
+    expect(unlisten).not.toHaveBeenCalled()
+    deliver(daemonEvent)
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(2)
+
+    disposeSecond()
+    await vi.waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1))
+  })
+
+  it('ref-counts session stream interest only on Tauri runtimes', () => {
+    const noop = acquireTauriSessionStreamInterest({})
+    noop()
+
+    const { win, invoke } = nativeWindow()
+    const relA = acquireTauriSessionStreamInterest(win)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('set_session_stream_interest', { enabled: true })
+    const relB = acquireTauriSessionStreamInterest(win)
+    expect(invoke).toHaveBeenCalledTimes(1)
+    relA()
+    relA()
+    expect(invoke).toHaveBeenCalledTimes(1)
+    relB()
+    expect(invoke).toHaveBeenLastCalledWith('set_session_stream_interest', { enabled: false })
   })
 })
