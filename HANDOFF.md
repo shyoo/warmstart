@@ -6,6 +6,18 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Session TUI stream rendering (t1741)** fixes `Cannot read properties of undefined (reading 'seq')`
+in `SessionStream`: `crates/warmstart-runner/src/streamlog.rs` now formats decoded `StreamEvent`s
+into bounded wire `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) with monotonic `seq` and
+post-exit retention; `RunnerEvent::SessionStream` is renamed to `"session.stream.raw"` for internal
+consumers while `RunnerEvent::SessionStreamLine` broadcasts `{ type: "session.stream", sessionId,
+line }` over `/events`; `session.streamlog` serves the matching structured buffer (returning `[]`
+for unknown sessions); and `streamview.ts` / `SessionStream.tsx` validate incoming lines and merge
+backfill without dropping live events. On Windows (2026-12-28): `typecheck`, `lint`, `npm test`
+(1,438 passed, 1 skipped), `npm run build`, and `cargo test --workspace` (529 passed across 78
+binaries, including `streamlog::tests::*`, `runner_integration`, and `t1741_session_stream`) all
+passed.
+
 **Debate start & unborn-HEAD `jj` workspaces (t1740)** fixes LoomFS debate tasks failing with
 `HEAD does not resolve to a commit` on colocated `jj` repos whose files live in `@` before the first
 Git commit: `VcsBackend::resolve_revision` now lets `JjBackend` fall back from unborn `HEAD`/`@` to

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::peephole::TaskActivityEvent;
+use crate::streamlog::SessionStreamLine;
 
 /// Lifecycle state of a live session process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,11 +36,17 @@ pub enum RunnerEvent {
         session_id: String,
         data: String,
     },
-    #[serde(rename = "session.stream")]
+    #[serde(rename = "session.stream.raw")]
     SessionStream {
         #[serde(rename = "sessionId")]
         session_id: String,
         event: Value,
+    },
+    #[serde(rename = "session.stream")]
+    SessionStreamLine {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        line: SessionStreamLine,
     },
     #[serde(rename = "session.exit")]
     SessionExit {

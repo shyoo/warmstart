@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,9 @@ use crate::compaction::CompactionGuard;
 use crate::events::{RunnerEvent, SessionState};
 use crate::peephole::{OutputFraming, PeepholeBuffer};
 use crate::stall::StallDetector;
+use crate::streamlog::{
+    describe_stream, SessionStreamLine, SpawnAsked, StreamLineDraft, STREAM_LOG_LINES,
+};
 use crate::RunnerError;
 
 /// Bounded scrollback retained per session (256 KB, matching `sessions.ts`).
@@ -120,6 +124,7 @@ struct LiveSession {
     control_tx: mpsc::UnboundedSender<ControlMsg>,
     scrollback: String,
     diagnostics: VecDeque<String>,
+    stream_log: VecDeque<SessionStreamLine>,
     closing: bool,
     end_waiters: Vec<oneshot::Sender<Option<i32>>>,
 }
@@ -129,12 +134,14 @@ struct RegistryInner {
     live: HashMap<String, LiveSession>,
     finished_scrollback: VecDeque<(String, String)>,
     finished_diagnostics: VecDeque<(String, VecDeque<String>)>,
+    finished_stream_logs: VecDeque<(String, VecDeque<SessionStreamLine>)>,
 }
 
 /// Central live session executor & registry.
 pub struct SessionRegistry {
     inner: Mutex<RegistryInner>,
     events_tx: broadcast::Sender<RunnerEvent>,
+    stream_seq: AtomicU64,
     pub agent_tokens: Arc<AgentTokenStore>,
     pub peephole: Arc<PeepholeBuffer>,
     pub compaction: Arc<CompactionGuard>,
@@ -154,6 +161,7 @@ impl SessionRegistry {
         Self {
             inner: Mutex::new(RegistryInner::default()),
             events_tx,
+            stream_seq: AtomicU64::new(0),
             agent_tokens,
             peephole: Arc::new(PeepholeBuffer::default()),
             compaction: Arc::new(CompactionGuard::new()),
@@ -231,6 +239,20 @@ impl SessionRegistry {
         }
     }
 
+    pub fn stream_log(&self, session_id: &str) -> Vec<SessionStreamLine> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = inner.live.get(session_id) {
+            return s.stream_log.iter().cloned().collect();
+        }
+        inner
+            .finished_stream_logs
+            .iter()
+            .rev()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, lines)| lines.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Spawn a piped stream session using `warmstart_adapters::StreamParser`.
     pub fn spawn_stream(self: &Arc<Self>, spec: StreamSpawnSpec) -> Result<String, RunnerError> {
         let session_id = spec
@@ -305,6 +327,7 @@ impl SessionRegistry {
                     control_tx,
                     scrollback: String::new(),
                     diagnostics: VecDeque::new(),
+                    stream_log: VecDeque::new(),
                     closing: false,
                     end_waiters: Vec::new(),
                 },
@@ -491,6 +514,7 @@ impl SessionRegistry {
                     control_tx,
                     scrollback: String::new(),
                     diagnostics: VecDeque::new(),
+                    stream_log: VecDeque::new(),
                     closing: false,
                     end_waiters: Vec::new(),
                 },
@@ -689,12 +713,51 @@ impl SessionRegistry {
             }
         }
 
+        let asked = if matches!(event, StreamEvent::Init { .. }) {
+            self.db
+                .as_ref()
+                .and_then(|db| db.get_session(session_id).ok().flatten())
+                .filter(|row| row.model.is_some() || row.effort.is_some())
+                .map(|row| SpawnAsked {
+                    model: row.model,
+                    effort: row.effort,
+                    permission_mode: None,
+                })
+        } else {
+            None
+        };
+        if let Some(draft) = describe_stream(&event, asked.as_ref()) {
+            let line = self.note_stream_line(session_id, draft, now_ms());
+            let _ = self.events_tx.send(RunnerEvent::SessionStreamLine {
+                session_id: session_id.to_string(),
+                line,
+            });
+        }
+
         if let Ok(value) = serde_json::to_value(&event) {
             let _ = self.events_tx.send(RunnerEvent::SessionStream {
                 session_id: session_id.to_string(),
                 event: value,
             });
         }
+    }
+
+    fn note_stream_line(
+        &self,
+        session_id: &str,
+        draft: StreamLineDraft,
+        ts: i64,
+    ) -> SessionStreamLine {
+        let seq = self.stream_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let line = draft.into_line(seq, ts);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = inner.live.get_mut(session_id) {
+            s.stream_log.push_back(line.clone());
+            while s.stream_log.len() > STREAM_LOG_LINES {
+                s.stream_log.pop_front();
+            }
+        }
+        line
     }
 
     fn mark_prompted(&self, session_id: &str) {
@@ -779,6 +842,14 @@ impl SessionRegistry {
                     .push_back((session_id.to_string(), live.diagnostics));
                 while inner.finished_diagnostics.len() > FINISHED_SESSIONS_LIMIT {
                     inner.finished_diagnostics.pop_front();
+                }
+            }
+            if !live.stream_log.is_empty() {
+                inner
+                    .finished_stream_logs
+                    .push_back((session_id.to_string(), live.stream_log));
+                while inner.finished_stream_logs.len() > FINISHED_SESSIONS_LIMIT {
+                    inner.finished_stream_logs.pop_front();
                 }
             }
 

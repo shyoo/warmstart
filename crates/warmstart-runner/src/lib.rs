@@ -14,6 +14,7 @@ pub mod events;
 pub mod peephole;
 pub mod session;
 pub mod stall;
+pub mod streamlog;
 
 pub use agent_auth::{
     constant_time_eq, is_agent_method, is_allowed_ask_origin, AgentGateVerdict, AgentTokenStore,
@@ -34,6 +35,10 @@ pub use session::{
     DIAGNOSTIC_CHARS, DIAGNOSTIC_LINES, FINISHED_SESSIONS_LIMIT, SCROLLBACK_BYTES,
 };
 pub use stall::{StallDetector, StallVerdict};
+pub use streamlog::{
+    describe_stream, init_line, SessionStreamLine, SpawnAsked, StreamLineDraft, StreamLineKind,
+    StreamLineTone, STREAM_LOG_LINES,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {

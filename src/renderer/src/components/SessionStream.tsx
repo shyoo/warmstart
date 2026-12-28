@@ -1,9 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { SessionStreamLine } from '@shared/protocol'
+import type { DaemonEvent, SessionStreamLine } from '@shared/protocol'
 import { rpc, useDaemonEvents } from '../lib/daemon'
 import { acquireTauriSessionStreamInterest } from '../lib/tauri-bridge'
-import { mergeStreamLines } from '../lib/streamview'
+import { isSessionStreamLine, mergeStreamBackfill, mergeStreamLines } from '../lib/streamview'
 import { AlertIcon, ChevronDownIcon, CodeIcon, SparkleIcon } from './UiIcons'
+
+/** Fold a daemon event into `prev` when it is a valid `session.stream` line for `sessionId`. */
+export function applySessionStreamEvent(
+  prev: SessionStreamLine[],
+  event: DaemonEvent,
+  sessionId: string
+): SessionStreamLine[] {
+  if (event.type !== 'session.stream' || event.sessionId !== sessionId) return prev
+  if (!isSessionStreamLine(event.line)) return prev
+  return mergeStreamLines(prev, event.line)
+}
 
 /**
  * What a dispatched agent is doing, drawn from the records it publishes.
@@ -41,8 +52,8 @@ export function SessionStream({
     // method reaches a daemon with no `session.streamlog`, and the live feed below still works. A
     // missing backfill is a shorter history, not a broken pane.
     void rpc('session.streamlog', { id: sessionId })
-      .then(({ lines: got }) => {
-        if (current) setLines(got)
+      .then((res) => {
+        if (current) setLines((prev) => mergeStreamBackfill(prev, res?.lines))
       })
       .catch(() => {
         if (current) setBackfillFailed(true)
@@ -53,8 +64,7 @@ export function SessionStream({
   }, [sessionId])
 
   useDaemonEvents((event) => {
-    if (event.type !== 'session.stream' || event.sessionId !== sessionId) return
-    setLines((prev) => mergeStreamLines(prev, event.line))
+    setLines((prev) => applySessionStreamEvent(prev, event, sessionId))
   })
 
   // ⛔ Only while the reader is already at the bottom. A pane that scrolled on every line would drag
@@ -118,7 +128,7 @@ export function SessionStream({
  * all (see `StreamEvent.thinking`). Saying `Thinking · ~1.2k tokens` is the whole of what is known,
  * and writing anything more confident would be inventing it.
  */
-function StreamRow({
+export function StreamRow({
   line,
   open,
   toggle
@@ -127,7 +137,7 @@ function StreamRow({
   open: boolean
   toggle: () => void
 }): React.JSX.Element {
-  const detail = line.detail?.trim() ? line.detail.trim() : null
+  const detail = typeof line.detail === 'string' && line.detail.trim() ? line.detail.trim() : null
   const tone = line.tone ?? 'normal'
   const body = (
     <>
@@ -175,6 +185,7 @@ function rowIcon(kind: SessionStreamLine['kind']): React.ReactNode {
     case 'note':
       return '—'
     case 'text':
+    default:
       return null
   }
 }

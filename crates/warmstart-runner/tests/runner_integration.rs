@@ -6,7 +6,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use warmstart_adapters::{StreamDecoder, StreamEvent};
 use warmstart_runner::{
-    AgentTokenStore, OutputFraming, PtySpawnSpec, RunnerEvent, SessionRegistry, StreamSpawnSpec,
+    AgentTokenStore, OutputFraming, PtySpawnSpec, RunnerEvent, SessionRegistry, StreamLineKind,
+    StreamSpawnSpec, STREAM_LOG_LINES,
 };
 
 struct TestJsonDecoder;
@@ -589,4 +590,103 @@ process.stdin.on('end', () => {
         .collect();
     assert_eq!(got_argv, expected_args);
     assert_eq!(payload["prompt"], "Hello codex EOF prompt");
+}
+
+#[tokio::test]
+async fn stream_log_emits_structured_lines_retains_post_exit_and_caps_buffer() {
+    struct BurstDecoder;
+    impl StreamDecoder for BurstDecoder {
+        fn decode(&mut self, record: &Map<String, Value>) -> Vec<StreamEvent> {
+            match record.get("type").and_then(Value::as_str) {
+                Some("burst") => {
+                    let count = record.get("n").and_then(Value::as_u64).unwrap_or(0);
+                    (1..=count)
+                        .map(|i| StreamEvent::text(format!("msg-{i}")))
+                        .collect()
+                }
+                _ => vec![],
+            }
+        }
+    }
+
+    let tokens = Arc::new(AgentTokenStore::with_daemon_token("tok"));
+    let registry = Arc::new(SessionRegistry::new(tokens, None));
+    assert!(registry.stream_log("unknown-session").is_empty());
+
+    let mut rx = registry.subscribe();
+    let burst_count = (STREAM_LOG_LINES + 25) as u64;
+    let payload = format!(r#"{{"type":"burst","n":{burst_count}}}"#);
+    let mut script_guard: Option<PathBuf> = None;
+    let (command, args) = if cfg!(windows) {
+        let script = std::env::temp_dir().join(format!(
+            "warmstart-streamlog-cap-{}-{}.cmd",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let contents = format!("@echo off\r\necho {payload}\r\n");
+        std::fs::write(&script, contents).expect("write burst cmd script");
+        let path_str = script.to_string_lossy().into_owned();
+        script_guard = Some(script);
+        (
+            PathBuf::from("cmd.exe"),
+            vec!["/d".to_string(), "/c".to_string(), path_str],
+        )
+    } else {
+        (
+            PathBuf::from("sh"),
+            vec!["-c".to_string(), format!("printf '%s\\n' '{payload}'")],
+        )
+    };
+
+    let sid = registry
+        .spawn_stream(StreamSpawnSpec {
+            session_id: Some("sess-streamlog-cap".to_string()),
+            worker_id: "worker-s".to_string(),
+            adapter_id: "claude-code".to_string(),
+            command,
+            args,
+            cwd: std::env::temp_dir(),
+            env_overrides: BTreeMap::new(),
+            task_id: None,
+            run_id: None,
+            output_framing: OutputFraming::Message,
+            decoder: Box::new(BurstDecoder),
+            agent_url: None,
+        })
+        .expect("spawn burst stream");
+
+    let mut emitted_seqs = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await else {
+            continue;
+        };
+        match ev {
+            RunnerEvent::SessionStreamLine { session_id, line } if session_id == sid => {
+                assert_eq!(line.kind, StreamLineKind::Text);
+                emitted_seqs.push(line.seq);
+            }
+            RunnerEvent::SessionExit { session_id, .. } if session_id == sid => break,
+            _ => {}
+        }
+    }
+    if let Some(p) = script_guard {
+        let _ = std::fs::remove_file(p);
+    }
+
+    assert_eq!(emitted_seqs.len() as u64, burst_count);
+    assert!(emitted_seqs.windows(2).all(|w| w[0] < w[1]));
+
+    // Post-exit stream_log stays retained and capped to the newest STREAM_LOG_LINES entries.
+    let retained = registry.stream_log(&sid);
+    assert_eq!(retained.len(), STREAM_LOG_LINES);
+    assert_eq!(retained.first().unwrap().text, "msg-26");
+    assert_eq!(
+        retained.last().unwrap().text,
+        format!("msg-{burst_count}")
+    );
+    assert_eq!(
+        retained.last().unwrap().seq,
+        *emitted_seqs.last().unwrap()
+    );
 }

@@ -1119,27 +1119,40 @@ fn process_runner_event(
     turns: &mut crate::runtime::turn_handler::TurnTracker,
     event: &warmstart_runner::RunnerEvent,
 ) -> crate::runtime::turn_handler::TurnOutcome {
-    if let warmstart_runner::RunnerEvent::SessionChanged {
-        session_id,
-        worker_id,
-        state: session_state,
-        pid,
-    } = event
-    {
-        let session = crate::rpc::sessions::session_json_by_id(state, session_id);
-        let mut payload = serde_json::json!({
-            "type": "session.changed",
-            "sessionId": session_id,
-            "workerId": worker_id,
-            "state": session_state,
-            "pid": pid,
-        });
-        if let Some(sess) = session {
-            payload["session"] = sess;
+    match event {
+        warmstart_runner::RunnerEvent::SessionChanged {
+            session_id,
+            worker_id,
+            state: session_state,
+            pid,
+        } => {
+            let session = crate::rpc::sessions::session_json_by_id(state, session_id);
+            let mut payload = serde_json::json!({
+                "type": "session.changed",
+                "sessionId": session_id,
+                "workerId": worker_id,
+                "state": session_state,
+                "pid": pid,
+            });
+            if let Some(sess) = session {
+                payload["session"] = sess;
+            }
+            state.broadcast(&payload);
         }
-        state.broadcast(&payload);
-    } else if let Ok(value) = serde_json::to_value(event) {
-        state.broadcast(&value);
+        // Internal raw adapter stream event; never broadcast on the wire `session.stream` channel.
+        warmstart_runner::RunnerEvent::SessionStream { .. } => {}
+        warmstart_runner::RunnerEvent::SessionStreamLine { session_id, line } => {
+            state.broadcast(&serde_json::json!({
+                "type": "session.stream",
+                "sessionId": session_id,
+                "line": line,
+            }));
+        }
+        other => {
+            if let Ok(value) = serde_json::to_value(other) {
+                state.broadcast(&value);
+            }
+        }
     }
 
     // Ensure transcript-metered context_tokens & compactions are up to date before turn-end
