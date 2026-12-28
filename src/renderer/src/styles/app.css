@@ -250,7 +250,7 @@ body {
   border: 1px solid var(--color-border);
   border-radius: 6px;
   background: var(--color-surface);
-  box-shadow: 0 8px 22px #0008;
+  box-shadow: var(--shadow-menu);
 }
 .titlebar-power-menu button {
   border: 0;
@@ -346,6 +346,7 @@ body {
 
 .sidebar {
   background: var(--color-surface);
+  color: var(--color-text);
   border-right: 1px solid var(--color-border);
   display: flex;
   flex-direction: column;
@@ -432,7 +433,7 @@ body {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
-  padding: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2) 6px;
 }
 
 .sidebar-footer-btn {
@@ -470,6 +471,72 @@ body {
   height: 6px;
   border-radius: 50%;
   background: var(--state-running);
+}
+
+.sidebar-theme {
+  padding: 0 var(--sp-2) var(--sp-2);
+}
+
+.sidebar-theme-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-bg);
+}
+
+.sidebar-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 2px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-dim);
+  font: inherit;
+  font-size: var(--text-meta);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease);
+}
+
+.sidebar-theme-btn:hover:not(:disabled) {
+  background: var(--color-surface-2);
+  color: var(--color-text);
+}
+
+.sidebar-theme-btn--active {
+  background: var(--color-surface-2);
+  border-color: var(--color-border-strong);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.sidebar-theme-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -1px;
+}
+
+.sidebar-theme-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sidebar-theme-icon {
+  flex: none;
+}
+
+.sidebar-theme-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nav-group h2 {
@@ -800,7 +867,7 @@ body {
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
   background: var(--color-surface);
-  box-shadow: 0 12px 36px rgb(0 0 0 / 0.55);
+  box-shadow: var(--shadow-modal);
 }
 
 .welcome-tour h2 { margin: var(--sp-1) 0 var(--sp-2); font-size: var(--text-title); }
@@ -3354,7 +3421,7 @@ body {
   background: var(--color-surface);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
-  box-shadow: 0 4px 14px rgb(0 0 0 / 0.4);
+  box-shadow: var(--shadow-menu);
   padding: var(--sp-1);
   display: flex;
   flex-direction: column;
@@ -3367,13 +3434,6 @@ body {
   bottom: calc(100% + 4px);
   left: 0;
   right: auto;
-}
-
-:root[data-theme="light"] .action-menu,
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .action-menu {
-    box-shadow: 0 4px 14px rgb(16 20 28 / 0.12);
-  }
 }
 
 .action-menu-item {
@@ -3447,7 +3507,7 @@ body {
   display: grid;
   place-items: center;
   padding: var(--sp-4);
-  background: rgb(0 0 0 / 0.58);
+  background: var(--color-backdrop);
 }
 
 /* Confirmations remain above the composer and its portalled menus. */
@@ -3468,7 +3528,7 @@ body {
   background: var(--color-bg);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal);
   padding: var(--sp-3);
 }
 
@@ -3526,7 +3586,7 @@ body {
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
   background: var(--color-surface);
-  box-shadow: 0 12px 36px rgb(0 0 0 / 0.48);
+  box-shadow: var(--shadow-modal);
 }
 
 .confirm-dialog h3 {
@@ -3560,7 +3620,7 @@ body {
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
   background: var(--color-surface);
-  box-shadow: 0 12px 36px rgb(0 0 0 / 0.48);
+  box-shadow: var(--shadow-modal);
 }
 
 .wizard-head {
@@ -4154,7 +4214,7 @@ body {
 .btn--primary {
   background: var(--color-accent);
   border-color: var(--color-accent);
-  color: #0b0f17;
+  color: var(--color-on-accent);
   font-weight: 600;
 }
 
@@ -4166,7 +4226,7 @@ body {
 .btn--ok {
   background: var(--state-ok);
   border-color: var(--state-ok);
-  color: #0b0f17;
+  color: var(--color-on-accent);
   font-weight: 600;
 }
 
@@ -4178,7 +4238,7 @@ body {
 .btn--danger {
   background: var(--state-danger);
   border-color: var(--state-danger);
-  color: #0b0f17;
+  color: var(--color-on-accent);
   font-weight: 600;
 }
 
@@ -4193,7 +4253,7 @@ body {
 .btn--warn {
   background: var(--state-warn);
   border-color: var(--state-warn);
-  color: #0b0f17;
+  color: var(--color-on-accent);
   font-weight: 600;
 }
 
@@ -4225,33 +4285,6 @@ body {
   background: var(--color-surface-2);
   color: var(--state-danger);
   filter: none;
-}
-
-/* ⚠️ `--warn` is in this list too: light theme's warn is a dark amber (#a86b12), and near-black
-   text on it is the one solid button that would be unreadable. */
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .btn--primary,
-  :root:not([data-theme="dark"]) .btn--ok,
-  :root:not([data-theme="dark"]) .btn--warn,
-  :root:not([data-theme="dark"]) .btn--danger {
-    color: #ffffff;
-  }
-
-  /* The ▼ half is not a `.btn`, so it takes the same answer through its own variable. */
-  :root:not([data-theme="dark"]) .split-btn {
-    --split-btn-fg: #ffffff;
-  }
-}
-
-:root[data-theme="light"] .btn--primary,
-:root[data-theme="light"] .btn--ok,
-:root[data-theme="light"] .btn--warn,
-:root[data-theme="light"] .btn--danger {
-  color: #ffffff;
-}
-
-:root[data-theme="light"] .split-btn {
-  --split-btn-fg: #ffffff;
 }
 
 .check {
@@ -6218,7 +6251,7 @@ select:focus-visible,
   /* ⚠️ A variable rather than a colour repeated in four rules: the arrow half has a hover, an open
      and a focus state, and a light theme that had to win a specificity race against each of them is
      the kind of fight one of them always loses. */
-  --split-btn-fg: #0b0f17;
+  --split-btn-fg: var(--color-on-accent);
 }
 
 .split-btn--warn {
@@ -7572,7 +7605,7 @@ select:focus-visible,
 
 .switch--on .switch-knob {
   transform: translateX(18px);
-  background: #0b0f17;
+  background: var(--color-on-accent);
 }
 
 .switch:focus-visible {
@@ -7848,7 +7881,7 @@ select:focus-visible,
 }
 
 .setting-btn-select:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.4);
+  background: var(--color-surface-2);
   border-color: var(--color-border-strong);
 }
 
@@ -7897,7 +7930,7 @@ select:focus-visible,
   background: var(--color-surface-2);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-menu);
   padding: 4px;
   display: flex;
   flex-direction: column;

@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { rpc, useDaemonEvents } from '../lib/daemon'
 import { acquireTauriSessionStreamInterest } from '../lib/tauri-bridge'
+import { useUiSettings } from '../lib/uisettings'
 
 /**
  * The real agent TUI, not a reconstruction.
@@ -25,6 +26,7 @@ export function TerminalPane({
   const termRef = useRef<Xterm | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const interactiveRef = useRef(interactive)
+  const { settings: uiSettings } = useUiSettings()
   useEffect(() => {
     interactiveRef.current = interactive
   })
@@ -90,6 +92,26 @@ export function TerminalPane({
       fitRef.current = null
     }
   }, [sessionId])
+
+  useEffect(() => {
+    const syncTheme = () => {
+      const term = termRef.current
+      if (!term) return
+      const style = getComputedStyle(document.body)
+      term.options.theme = {
+        background: style.getPropertyValue('--color-bg').trim() || '#0e1013',
+        foreground: style.getPropertyValue('--color-text').trim() || '#e6e8ec'
+      }
+    }
+    syncTheme()
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const media = window.matchMedia('(prefers-color-scheme: light)')
+    const onChange = () => syncTheme()
+    media.addEventListener?.('change', onChange)
+    return () => {
+      media.removeEventListener?.('change', onChange)
+    }
+  }, [uiSettings.theme, sessionId])
 
   useDaemonEvents((event) => {
     if (event.type === 'session.data' && event.sessionId === sessionId) {

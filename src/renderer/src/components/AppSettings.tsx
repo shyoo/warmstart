@@ -55,7 +55,7 @@ export function AppSettings(): React.JSX.Element {
       <div className="setting-list">
         <SettingRow
           title="Appearance"
-          description={theme === 'system' ? 'Follows this system’s light or dark appearance, including changes while Warmstart is open.' : theme === 'light' ? 'Uses the light appearance in this window.' : 'Uses the dark appearance in this window.'}
+          description={theme === 'system' ? 'Follows this system’s light or dark appearance, including changes while Warmstart is open.' : theme === 'light' ? 'Uses the two-tone light appearance (dark sidebar, light workspace) in this window.' : 'Uses the dark appearance in this window.'}
           control={<SettingButtonSelect value={theme} aria-label="Appearance" disabled={saving} onChange={(value) => void save({ theme: value as ThemePreference })} options={[{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }]} />}
         />
         <SettingRow

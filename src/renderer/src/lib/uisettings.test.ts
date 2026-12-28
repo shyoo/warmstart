@@ -1,5 +1,34 @@
-import { describe, expect, it } from 'vitest'
-import { isSubmitKey } from './uisettings.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { applyThemePreference, isSubmitKey } from './uisettings.js'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('applyThemePreference', () => {
+  it('sets data-theme for light and dark and removes it for system', () => {
+    const dataset: Record<string, string> = {}
+    const removeAttribute = vi.fn((name: string) => {
+      if (name === 'data-theme') delete dataset.theme
+    })
+    vi.stubGlobal('document', {
+      documentElement: {
+        dataset,
+        removeAttribute
+      }
+    })
+
+    applyThemePreference('light')
+    expect(dataset.theme).toBe('light')
+
+    applyThemePreference('dark')
+    expect(dataset.theme).toBe('dark')
+
+    applyThemePreference('system')
+    expect(removeAttribute).toHaveBeenCalledWith('data-theme')
+    expect(dataset.theme).toBeUndefined()
+  })
+})
 
 describe('isSubmitKey', () => {
   describe('enterBehavior = send', () => {

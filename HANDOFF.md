@@ -7,14 +7,18 @@ documented in [Data model](docs/data-model.md).
 
 Auto Model now filters by saved tier and available model/effort pairs before scoring (t1726),
 and `inherit`/explicit pins ignore stale tags, keep compatible effort defaults, fold legacy route
-columns, and pair each composer pill label with its own effort (t1727). The left-bottom sidebar
-utility controls (`Analytics`, `History`, `Settings`) now open unified tabbed pages directly
-instead of popover menus (t1724): `Settings` holds seven flat tabs (`Workers`, `Auto model`,
-`Fleet settings`, `App behavior`, `Remote connection`, `Notice`, `Status`), `Analytics` nests
-`Statistics`, `Routing Model`, and `Quality Review`, and `History` holds `Conversations` and `Logs`.
-On Windows 11 (2026-12-28, t1724), `npm run typecheck`, `npm run lint`, `npm test` (1,411 passed,
-1 skipped, 11.18s), and `npm run build` passed. The earlier t1727 run passed `cargo test --workspace`
-(484 tests, 1 ignored).
+columns, and pair each composer pill label with its own effort (t1727). The left-bottom sidebar utility controls (`Analytics`, `History`, `Settings`) now open unified
+tabbed pages directly instead of popover menus (t1724): `Settings` holds seven flat tabs
+(`Workers`, `Auto model`, `Fleet settings`, `App behavior`, `Remote connection`, `Notice`,
+`Status`), `Analytics` nests `Statistics`, `Routing Model`, and `Quality Review`, and `History`
+holds `Conversations` and `Logs`. Light mode (explicit or `system` in OS light mode) is now
+two-tone—keeping `.sidebar` dark while the workspace, chrome, modals and popovers use the light
+palette—with one-click `Light` / `Dark` / `System` buttons (`SidebarThemeSwitcher`) below
+`SidebarFooter`, live `TerminalPane` theme sync, fixed light-mode CSS overrides/tokens, and Tauri
+`set_theme` syncing (t1725). On Windows 11 (2026-12-28, t1725), `npm run typecheck`, `npm run lint`,
+`npm test` (1,417 passed, 1 skipped, 11.50s), `npm run build`, and
+`cargo test --manifest-path src-tauri/Cargo.toml` (56 passed) passed. The earlier t1727 run passed
+`cargo test --workspace` (484 tests, 1 ignored).
 
 The earlier `npm run test:all` baseline (2026-12-28, Windows 11) passed 55 Tauri host tests,
 57 daemon integration checks,

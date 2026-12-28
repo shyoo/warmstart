@@ -85,6 +85,7 @@ import { PowerActionControl } from './components/PowerActionControl'
 import { Scratchpad } from './components/Scratchpad'
 import { PillSelect } from './components/Pill'
 import { SidebarFooter, defaultUtilityRoute, type UtilityGroup } from './components/SidebarFooter'
+import { SidebarThemeSwitcher } from './components/SidebarThemeSwitcher'
 
 /**
  * The shell.
@@ -181,7 +182,7 @@ export function App({
   openTask: OpenTaskRequest | null
   onOpenTaskHandled: () => void
 }): React.JSX.Element {
-  useUiSettings()
+  const { settings: uiSettings, updateUiSettings } = useUiSettings()
   const { active: target } = useTarget()
   const info = useAppInfo()
   const update = useUpdateStatus()
@@ -951,6 +952,10 @@ export function App({
             counts={counts}
             qualityBatchRunning={qualityBatchRunning}
             onSelect={selectUtilityGroup}
+          />
+          <SidebarThemeSwitcher
+            theme={uiSettings.theme}
+            onSelect={(theme) => void updateUiSettings({ theme }).catch(() => undefined)}
           />
         </div>
       </aside>

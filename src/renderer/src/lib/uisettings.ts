@@ -2,10 +2,11 @@ import { useCallback, useEffect, useState } from 'react'
 import { DEFAULT_UI_SETTINGS, type EnterBehavior, type ThemePreference, type UiSettings } from '@shared/ipc.js'
 
 let cachedUiSettings: UiSettings | null = null
+let initialFetch: Promise<UiSettings> | null = null
 const listeners = new Set<(settings: UiSettings) => void>()
 
 export function applyThemePreference(theme: ThemePreference): void {
-  if (typeof document === 'undefined') return
+  if (typeof document === 'undefined' || !document.documentElement) return
   if (theme === 'system') document.documentElement.removeAttribute('data-theme')
   else document.documentElement.dataset.theme = theme
 }
@@ -21,10 +22,22 @@ export function useUiSettings(): {
 
   useEffect(() => {
     if (!cachedUiSettings && typeof window !== 'undefined' && window.agentyard?.getUiSettings) {
-      void window.agentyard.getUiSettings().then((s) => {
-        cachedUiSettings = s
-        setSettings(s)
-      })
+      if (!initialFetch) {
+        initialFetch = window.agentyard
+          .getUiSettings()
+          .then((s) => {
+            if (cachedUiSettings === null) {
+              cachedUiSettings = s
+              applyThemePreference(s.theme)
+              for (const l of listeners) l(s)
+            }
+            return cachedUiSettings
+          })
+          .finally(() => {
+            initialFetch = null
+          })
+      }
+      void initialFetch
     }
     const listener = (next: UiSettings) => setSettings(next)
     listeners.add(listener)
@@ -41,11 +54,13 @@ export function useUiSettings(): {
     if (typeof window !== 'undefined' && window.agentyard?.setUiSettings) {
       const next = await window.agentyard.setUiSettings(patch)
       cachedUiSettings = next
+      applyThemePreference(next.theme)
       for (const l of listeners) l(next)
       return next
     }
     const next = { ...(cachedUiSettings ?? DEFAULT_UI_SETTINGS), ...patch }
     cachedUiSettings = next
+    applyThemePreference(next.theme)
     for (const l of listeners) l(next)
     return next
   }, [])

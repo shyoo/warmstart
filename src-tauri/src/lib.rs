@@ -1753,10 +1753,25 @@ fn get_ui_settings(state: State<'_, ShellState>) -> UiSettings {
     state.get_ui_settings_copy()
 }
 
+fn tauri_window_theme(pref: ThemePreference) -> Option<tauri::Theme> {
+    match pref {
+        ThemePreference::System => None,
+        ThemePreference::Light => Some(tauri::Theme::Light),
+        ThemePreference::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+fn sync_window_theme(app: &AppHandle, pref: ThemePreference) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_theme(tauri_window_theme(pref));
+    }
+}
+
 #[tauri::command]
 fn set_ui_settings(app: AppHandle, state: State<'_, ShellState>, patch: UiSettingsPatch) -> UiSettings {
     let updated = state.set_ui_settings_patch(patch);
     sync_tray(&app, updated.tray);
+    sync_window_theme(&app, updated.theme);
     state.sleep.set_desired(updated.prevent_sleep);
     updated
 }
@@ -2066,6 +2081,7 @@ pub fn run() {
                         }
                     }
                     state.set_bounds_tracking_ready(true);
+                    sync_window_theme(&handle, initial_settings.theme);
                     let _ = win.show();
                 }
                 sync_tray(&handle, initial_settings.tray);
@@ -2464,6 +2480,13 @@ mod tests {
         assert_eq!(entries, vec!["ui-settings.json".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tauri_window_theme_maps_all_preferences() {
+        assert_eq!(tauri_window_theme(ThemePreference::System), None);
+        assert_eq!(tauri_window_theme(ThemePreference::Light), Some(tauri::Theme::Light));
+        assert_eq!(tauri_window_theme(ThemePreference::Dark), Some(tauri::Theme::Dark));
     }
 
     #[test]

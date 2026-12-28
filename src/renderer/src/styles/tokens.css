@@ -64,6 +64,7 @@
   --color-bg: #0e1013;
   --color-surface: #16191e;
   --color-surface-2: #1d2127;
+  --color-surface-hover: rgba(255, 255, 255, 0.08);
   --color-border: #272c34;
   --color-border-strong: #363c46;
 
@@ -77,6 +78,7 @@
 
   --color-accent: #7aa2f7;
   --color-accent-dim: #3d5a94;
+  --color-on-accent: #0b0f17;
   --color-bubble-human: #263b67;
   --color-bubble-agent: #1d2833;
   --color-bubble-system: #15191f;
@@ -90,8 +92,10 @@
   --state-pr: #c8a2f0;
   --state-idle: #6b7280;
 
+  --color-backdrop: rgb(0 0 0 / 0.58);
   --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
   --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
+  --shadow-modal: 0 12px 36px rgb(0 0 0 / 0.55);
 
   --motion-fast: 120ms;
   --motion: 150ms;
@@ -104,6 +108,7 @@
     --color-bg: #ffffff;
     --color-surface: #f7f8fa;
     --color-surface-2: #eef0f4;
+    --color-surface-hover: rgba(16, 20, 28, 0.06);
     --color-border: #e0e3e9;
     --color-border-strong: #c8cdd6;
 
@@ -113,6 +118,8 @@
     --color-paper-ink: #171a1f;
 
     --color-accent: #3b6ee0;
+    --color-accent-dim: #cfe0ff;
+    --color-on-accent: #ffffff;
     --color-bubble-human: #dce8ff;
     --color-bubble-agent: #f0f3f7;
     --color-bubble-system: #e5e8ed;
@@ -125,8 +132,37 @@
     --state-pr: #7b4fc0;
     --state-idle: #8b929d;
 
+    --color-backdrop: rgb(16 20 28 / 0.32);
     --shadow-panel: 0 1px 2px rgb(16 20 28 / 0.06);
     --shadow-menu: 0 8px 24px rgb(16 20 28 / 0.12), 0 1px 3px rgb(16 20 28 / 0.06);
+    --shadow-modal: 0 12px 36px rgb(16 20 28 / 0.18), 0 2px 6px rgb(16 20 28 / 0.08);
+  }
+
+  /* Two-tone light theme: keep the left sidebar dark while the workspace uses the light palette. */
+  :root:not([data-theme="dark"]) .sidebar {
+    color-scheme: dark;
+    --color-bg: #0e1013;
+    --color-surface: #16191e;
+    --color-surface-2: #1d2127;
+    --color-surface-hover: rgba(255, 255, 255, 0.08);
+    --color-border: #272c34;
+    --color-border-strong: #363c46;
+    --color-text: #e6e8ec;
+    --color-text-dim: #9aa1ad;
+    --color-text-faint: #6b7280;
+    --color-paper-ink: #cfd3da;
+    --color-accent: #7aa2f7;
+    --color-accent-dim: #3d5a94;
+    --color-on-accent: #0b0f17;
+    --state-running: #7aa2f7;
+    --state-ok: #6cc98a;
+    --state-warn: #e0af68;
+    --state-danger: #f07178;
+    --state-human: #c8a2f0;
+    --state-pr: #c8a2f0;
+    --state-idle: #6b7280;
+    --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
   }
 }
 
@@ -135,6 +171,7 @@
   --color-bg: #ffffff;
   --color-surface: #f7f8fa;
   --color-surface-2: #eef0f4;
+  --color-surface-hover: rgba(16, 20, 28, 0.06);
   --color-border: #e0e3e9;
   --color-border-strong: #c8cdd6;
   --color-text: #171a1f;
@@ -142,6 +179,8 @@
   --color-text-faint: #8b929d;
   --color-paper-ink: #171a1f;
   --color-accent: #3b6ee0;
+  --color-accent-dim: #cfe0ff;
+  --color-on-accent: #ffffff;
   --color-bubble-human: #dce8ff;
   --color-bubble-agent: #f0f3f7;
   --color-bubble-system: #e5e8ed;
@@ -152,8 +191,37 @@
   --state-human: #7b4fc0;
   --state-pr: #7b4fc0;
   --state-idle: #8b929d;
+  --color-backdrop: rgb(16 20 28 / 0.32);
   --shadow-panel: 0 1px 2px rgb(16 20 28 / 0.06);
   --shadow-menu: 0 8px 24px rgb(16 20 28 / 0.12), 0 1px 3px rgb(16 20 28 / 0.06);
+  --shadow-modal: 0 12px 36px rgb(16 20 28 / 0.18), 0 2px 6px rgb(16 20 28 / 0.08);
+}
+
+/* Two-tone light theme: keep the left sidebar dark while the workspace uses the light palette. */
+:root[data-theme="light"] .sidebar {
+  color-scheme: dark;
+  --color-bg: #0e1013;
+  --color-surface: #16191e;
+  --color-surface-2: #1d2127;
+  --color-surface-hover: rgba(255, 255, 255, 0.08);
+  --color-border: #272c34;
+  --color-border-strong: #363c46;
+  --color-text: #e6e8ec;
+  --color-text-dim: #9aa1ad;
+  --color-text-faint: #6b7280;
+  --color-paper-ink: #cfd3da;
+  --color-accent: #7aa2f7;
+  --color-accent-dim: #3d5a94;
+  --color-on-accent: #0b0f17;
+  --state-running: #7aa2f7;
+  --state-ok: #6cc98a;
+  --state-warn: #e0af68;
+  --state-danger: #f07178;
+  --state-human: #c8a2f0;
+  --state-pr: #c8a2f0;
+  --state-idle: #6b7280;
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
 }
 
 @media (prefers-reduced-motion: reduce) {
