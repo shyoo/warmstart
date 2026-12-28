@@ -591,6 +591,13 @@ fn remove_dir_all_writable(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not remove '{}': {e}", path.display()))
 }
 
+fn is_empty_dir(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut rd) => rd.next().is_none(),
+        Err(_) => false,
+    }
+}
+
 fn collect_pool_slots(pool_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut slots = Vec::new();
     let Ok(entries) = std::fs::read_dir(pool_dir) else {
@@ -608,7 +615,7 @@ fn collect_pool_slots(pool_dir: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    slots.sort_by(|a, b| a.0.cmp(&b.0));
+    slots.sort_by_key(|(_, p)| WorktreePool::slot_index(p).unwrap_or(usize::MAX));
     slots
 }
 
@@ -1372,7 +1379,7 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
     }
     let existing_slots = collect_pool_slots(&pool_dir);
     for (_name, ws_path) in &existing_slots {
-        if from_vcs == "git" && ws_path.join(".git").exists() {
+        if GitBackend.is_valid_workspace(ws_path) {
             if let Ok(p) = git_text(ws_path, &["status", "--porcelain"]) {
                 let dirty_count = p.lines().filter(|l| !l.trim().is_empty()).count();
                 if dirty_count > 0 {
@@ -1384,7 +1391,7 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
                     ));
                 }
             }
-        } else if from_vcs == "jj" && ws_path.join(".jj").exists() {
+        } else if root.join(".jj").exists() && JjBackend.is_valid_workspace(ws_path) {
             if let Ok(changes) = JjBackend.changes(ws_path) {
                 let dirty_count = changes.dirty_files.len() + changes.untracked_files.len();
                 if dirty_count > 0 {
@@ -1423,6 +1430,7 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
                 warnings.push("Left pre-existing .jj directory untouched on rollback.".to_string());
             }
             restore_git_dir_snapshot(&git_dir, &git_snapshot);
+            let _ = git(&root, &["worktree", "prune"]);
             let mut detail = json!({
                 "reason": reason,
                 "warnings": warnings,
@@ -1515,38 +1523,75 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
         }
 
         // Rebuild workspace pool as colocated jj workspaces.
+        let root_str = root.to_string_lossy().into_owned();
         let jj_backend = JjBackend;
+        let pool_lock = state.runtime_tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (name, ws_path) in &existing_slots {
-            let ws_str = ws_path.to_string_lossy().into_owned();
-            let _ = git(&root, &["worktree", "remove", "--force", &ws_str]);
-            let _ = run_jj(&root, &["workspace", "forget", name]);
-            if let Err(err) = remove_dir_all_writable(ws_path) {
-                warnings.push(format!("could not remove old slot {name}: {err}"));
+            let is_git_ws = GitBackend.is_valid_workspace(ws_path);
+            let is_jj_ws = jj_backend.is_valid_workspace(ws_path);
+            if is_git_ws || is_jj_ws {
+                if is_git_ws {
+                    let ws_str = ws_path.to_string_lossy().into_owned();
+                    let _ = git(&root, &["worktree", "remove", "--force", &ws_str]);
+                }
+                let _ = run_jj(&root, &["-R", &root_str, "workspace", "forget", name]);
+                if ws_path.exists() {
+                    if let Err(err) = remove_dir_all_writable(ws_path) {
+                        warnings.push(format!("could not remove old slot {name}: {err}"));
+                    }
+                }
+            } else {
+                let _ = run_jj(&root, &["-R", &root_str, "workspace", "forget", name]);
+                if !is_empty_dir(ws_path) {
+                    if pool_size > 0 {
+                        warnings.push(format!(
+                            "Skipped unregistered non-empty workspace slot {name} ({}); allocated next available slot(s).",
+                            ws_path.display()
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "Skipped unregistered non-empty workspace slot {name} ({}).",
+                            ws_path.display()
+                        ));
+                    }
+                }
             }
         }
         let _ = git(&root, &["worktree", "prune"]);
 
+        let mut ensured_slots: Option<Vec<PathBuf>> = None;
         if pool_size > 0 && !branch_snapshot.is_empty() {
-            std::fs::create_dir_all(&pool_dir)
-                .map_err(|e| format!("could not create workspace pool dir: {e}"))?;
-            for i in 1..=pool_size {
-                let name = format!("ws{i}");
-                let ws_path = pool_dir.join(&name);
-                let _ = run_jj(&root, &["workspace", "forget", &name]);
-                if ws_path.exists() {
-                    let _ = remove_dir_all_writable(&ws_path);
+            let rebuild_result: Result<Vec<PathBuf>, String> = (|| {
+                let mut pool = WorktreePool::new(&jj_backend, &root, &pool_dir).map_err(err_str)?;
+                pool.ensure(pool_size, &target).map_err(err_str)
+            })();
+            match rebuild_result {
+                Ok(slots) => {
+                    rebuilt_workspaces = slots.len();
+                    ensured_slots = Some(slots);
                 }
-                jj_backend
-                    .add_workspace(&root, &ws_path, &target)
-                    .map_err(|e| format_migration_error(&e.to_string(), "jj"))?;
-                rebuilt_workspaces += 1;
+                Err(reason) => {
+                    drop(_pool_guard);
+                    return Err(rollback(&mut warnings, reason, None));
+                }
             }
         } else if pool_size > 0 && branch_snapshot.is_empty() {
             warnings.push(
                 "Skipped workspace creation because repository has no commits yet.".to_string(),
             );
         }
-        update_workspace_resource(state, &project, &pool_dir, rebuilt_workspaces, "jj", None)?;
+        drop(_pool_guard);
+        update_workspace_resource(
+            state,
+            &project,
+            &pool_dir,
+            rebuilt_workspaces,
+            "jj",
+            ensured_slots.as_deref(),
+        )?;
         kept_jj_dir = true;
     } else if from_vcs == "jj" && to_vcs == "git" {
         let root_str = root.to_string_lossy().into_owned();
@@ -1634,12 +1679,43 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
             ));
         }
 
+        let pool_lock = state.runtime_tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (name, ws_path) in &existing_slots {
-            if root.join(".jj").exists() {
-                let _ = run_jj(&root, &["-R", &root_str, "workspace", "forget", name]);
-            }
-            if let Err(err) = remove_dir_all_writable(ws_path) {
-                warnings.push(format!("could not remove old jj slot {name}: {err}"));
+            let is_git_ws = GitBackend.is_valid_workspace(ws_path);
+            let is_jj_ws = JjBackend.is_valid_workspace(ws_path);
+            if is_git_ws || is_jj_ws {
+                if is_git_ws {
+                    let ws_str = ws_path.to_string_lossy().into_owned();
+                    let _ = git(&root, &["worktree", "remove", "--force", &ws_str]);
+                }
+                if root.join(".jj").exists() {
+                    let _ = run_jj(&root, &["-R", &root_str, "workspace", "forget", name]);
+                }
+                if ws_path.exists() {
+                    if let Err(err) = remove_dir_all_writable(ws_path) {
+                        warnings.push(format!("could not remove old jj slot {name}: {err}"));
+                    }
+                }
+            } else {
+                if root.join(".jj").exists() {
+                    let _ = run_jj(&root, &["-R", &root_str, "workspace", "forget", name]);
+                }
+                if !is_empty_dir(ws_path) {
+                    if pool_size > 0 {
+                        warnings.push(format!(
+                            "Skipped unregistered non-empty workspace slot {name} ({}); allocated next available slot(s).",
+                            ws_path.display()
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "Skipped unregistered non-empty workspace slot {name} ({}).",
+                            ws_path.display()
+                        ));
+                    }
+                }
             }
         }
         let _ = git(&root, &["worktree", "prune"]);
@@ -1690,15 +1766,49 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
         let mut ensured_slots: Option<Vec<PathBuf>> = None;
         if pool_size > 0 && !git_branches.is_empty() {
             let backend = GitBackend;
-            let mut pool = WorktreePool::new(&backend, &root, &pool_dir).map_err(err_str)?;
-            let slots = pool.ensure(pool_size, &target).map_err(err_str)?;
-            rebuilt_workspaces = slots.len();
-            ensured_slots = Some(slots);
+            let rebuild_result: Result<Vec<PathBuf>, String> = (|| {
+                let mut pool = WorktreePool::new(&backend, &root, &pool_dir).map_err(err_str)?;
+                pool.ensure(pool_size, &target).map_err(err_str)
+            })();
+            match rebuild_result {
+                Ok(slots) => {
+                    rebuilt_workspaces = slots.len();
+                    ensured_slots = Some(slots);
+                }
+                Err(reason) => {
+                    drop(_pool_guard);
+                    let detail = json!({
+                        "reason": reason,
+                        "warnings": warnings,
+                        "jjVersion": jj_version,
+                        "bookmarkCount": bookmark_snapshot.len(),
+                        "bookmarkSnapshot": branch_snapshot_val,
+                    });
+                    let detail_str =
+                        serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into());
+                    let mig_id = format!("mig-{}", Uuid::new_v4().simple());
+                    let _ = insert_migration_row(
+                        state,
+                        MigrationRow {
+                            id: &mig_id,
+                            project_id: &project.id,
+                            from_vcs: &from_vcs,
+                            to_vcs,
+                            status: "rolled_back",
+                            started_at: now,
+                            finished_at: now_ms(),
+                            detail_json: &detail_str,
+                        },
+                    );
+                    return Err(format_migration_error(&reason, to_vcs));
+                }
+            }
         } else if pool_size > 0 && git_branches.is_empty() {
             warnings.push(
                 "Skipped workspace creation because repository has no commits yet.".to_string(),
             );
         }
+        drop(_pool_guard);
         update_workspace_resource(
             state,
             &project,

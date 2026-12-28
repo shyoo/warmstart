@@ -101,10 +101,10 @@ impl<'a> WorktreePool<'a> {
                     }
                     let is_empty_dir = !meta.file_type().is_symlink()
                         && meta.is_dir()
-                        && fs::read_dir(&slot)
-                            .ok()
-                            .and_then(|mut rd| rd.next())
-                            .is_none();
+                        && match fs::read_dir(&slot) {
+                            Ok(mut rd) => rd.next().is_none(),
+                            Err(_) => false,
+                        };
                     if is_empty_dir && fs::remove_dir(&slot).is_ok() {
                         let _ = self.backend.prune_stale_workspace(&self.root, &slot);
                         self.backend.add_workspace(&self.root, &slot, &base)?;

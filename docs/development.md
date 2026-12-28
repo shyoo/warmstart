@@ -275,7 +275,10 @@ read `git reflog` in the trunk before believing the agent did nothing.
   stale registrations via `prune_stale_workspace`, recovers empty unregistered directories, and
   skips non-empty unregistered or corrupted slots (never deleting them) by allocating higher `wsN`
   indices while keeping `resources.members_json`, `project.poolStorage`, and `project.pruneWorktrees`
-  aligned with the active registered slots. Reducing pool size is graceful:
+  aligned with the active registered slots. `project.migrateVcs` (both `git -> jj` and `jj -> git`)
+  likewise acquires the per-project pool lock, preserves unregistered non-empty slots with a warning,
+  rebuilds pools through `WorktreePool::ensure`, persists the returned slot list, and rolls back on
+  `git -> jj` rebuild failure. Reducing pool size is graceful:
   idle extra slots are parked, while occupied slots run to completion. Volume CoW probing (`cow.ts`) avoids
   `fsutil` (Error 5 unprivileged) and `COPYFILE_FICLONE_FORCE` (`ENOSYS` on Windows), using unprivileged
   PowerShell `GetVolumeInformationW` on Windows (`robocopy` for cloning) and `cp -c` / `cp --reflink=always`

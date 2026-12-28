@@ -6,6 +6,20 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**VCS migration skips broken pool slots (t1745)** fixes `project.migrateVcs` failing on repos like
+`awardtracker` where an unregistered non-empty `ws1` (ACL-denied `.pytest-tmp*`) had already caused
+t1743 to shift the pool to `[ws2, ws3]`. In `crates/warmstart-daemon/src/rpc/projects.rs`, both
+`git -> jj` and `jj -> git` now acquire the per-project pool lock, sort `collect_pool_slots`
+numerically, check cleanliness via `is_valid_workspace` (plus any valid `.jj` slot when `.jj`
+exists), preserve unregistered non-empty slot directories with a warning while forgetting stale
+registrations, rebuild through `WorktreePool::ensure`, persist the actual returned slot list in
+`resources.members_json`, prune dangling worktrees on rollback, and record `rolled_back` in
+`vcs_migrations` on rebuild failure (`git -> jj` also rolls back `.jj`). `WorktreePool::ensure` now
+uses an explicit `match fs::read_dir` so unreadable directories are never treated as empty. On
+Windows (2026-12-28): `warmstart-vcs` (3+17), `t1699_vcs_migration` (5/5, adding bidirectional
+skipped-slot and pool-rebuild rollback tests), `wave4_integration` (3/3), `wave8_dispatch` (6/6),
+and `cargo test --workspace` (544 passed, 1 ignored across 79 targets) all passed.
+
 **Debate arbitration, `warmstart-agent` prompts & seat position extraction (t1744 ← t1737)** fixes six
 defects that prevented non-MCP debate organizers (like `t1737` on `antigravity-cli`) from
 arbitrating: adds shared `crates/warmstart-daemon/src/runtime/debate.rs` as the single source of
@@ -103,55 +117,18 @@ deadline first, TTL fallbacks, tool-less `agent_url: None` stream sessions using
 `ModelEffortPicker` writing both fields together (no DB migration), and `Controller.tsx` shows the
 resolved model in **Who can be asked**.
 
-**Fleet settings epoch layout (t1733)** moved `Epoch brief generation`, `Roll out after vendor
-auto-compact`, and `Default epoch rollout instructions` out of the `Auto rollout (Epochs)`
-`SettingRow` children (`.setting-row-extra`, capped at `360px` for compact sliders) so they render
-as full-width flat siblings in `.setting-list` matching every other row, with a scoped top border
-and padding on `.setting-list > .epoch-settings-instructions`. Added `FleetSettings.test.tsx` to
-guard against nested `.setting-row` elements and `.epoch-settings-instructions` inside
-`.setting-row-extra`. On Windows (2026-12-28), `npm run typecheck`, `npm run lint`, and `npm test`
-(1,428 passed, 1 skipped) passed.
-
-**Per-pool default efforts (t1732)** now persist independently in `workers.default_efforts_json`
-(matching `default_models_json`) across DB, `worker.create`/`worker.update`, `resolve_model_choice`
-(Rust & TS), `scheduler_loop`, `modeltable.ts`, and `ModelTable.tsx`. Changing one quota pool's
-effort (e.g. Gemini `med → high`) no longer leaks onto another pool (e.g. Claude/GPT `Opus 5.5`),
-and legacy scalar `defaultEffort` values only apply to the matching `defaultModel` pool.
-
-**Window bounds restore (t1731)** now restores persisted `window-state.json` bounds synchronously
-across mixed-DPI monitors via `windowstate::restore_window_bounds` and Win32 `SetWindowPos` (no
-`SWP_ASYNCWINDOWPOS`), preventing `WM_DPICHANGED` from rescaling the window on restart and keeping
-`rcNormalPosition` accurate when restoring maximized windows. On Windows 11 (2026-12-28),
-`cargo test --manifest-path src-tauri/Cargo.toml` passed 62 checks (including 6 new cross-DPI /
-maximized / retry / drift tests), and a live 6-case probe across 150% primary and 100% secondary
-monitors restored every window pixel-for-pixel.
-
-**Conversation history (t1730)** now returns work sessions and their run timelines through
-`conversation.list`, fixing the render crash in both History and the project Conversations tab.
-On Windows (2026-12-28), `npm test` passed 1,422 checks with 1 skipped, and
-`cargo test -p warmstart-daemon --test wave6_ops --test wave12_tauri_routing_bugs` passed 9 checks.
-
-**Aggressive Early Quota Pacing (t1729)** is now implemented across Rust, SQLite, and React:
-per-worker `quotaPacing` (`steady` default / `NULL`, `front_loaded` `α = 0.50` `√t`, `aggressive`
-`α = 0.35`) applies concave `targetPct = 100 × (elapsedPct / 100)^α` to long windows (`≥ 24h`)
-only (`5h` strictly linear) in shared `quotapace.rs` / `quotapace.ts` locked by golden fixtures;
-raises `quotaRisk`'s soft floor on front-loaded long windows to `min(85%, max(50%, targetPct))`
-without changing hard `92%` / `97%` gates or mid-run preemption; adds `quota.resetSummary`
-(90-day early vs scheduled resets from `quota_samples`, excluding 0% sliding clocks, glitches, and
-large gaps); moves desktop/mobile pace ticks to `targetPct` with `early target` tooltips; and adds
-the **Quota pacing** selector + observed reset summary to Settings → Workers.
-
-**Auto Rollout / Epochs (t1728)** covers same-epoch resume, `epoch.rs` three-tier policy resolution
-(`500k` / `65%` cap, enabled by default for `conversation` tasks), zero-token Live Orchestration
-Snapshot, hybrid warm graceful wrap-up, capability-driven `autocompactCeiling` flags, and UI
-controls. Earlier highlights: Auto Model tier/availability filtering (t1726–t1727), unified tabbed
-sidebar utility pages (t1724), and two-tone Light/Dark/System theme switcher (t1725). On Windows 11
-(2026-12-28, t1729), `npm run typecheck`, `npm run lint`, `npm test` (1,422 passed, 1 skipped),
-`npm run build`, `cargo test --workspace` (including `golden_quotapace`,
-`migration_103_worker_quota_pacing_is_replay_safe`, `scoring` & `scheduler_engine` front-loaded
-tests, and `t1729_quota_pacing` 3/3), `npm run build:rust`, `node test/rust-rpc-coverage.test.mjs`
-(191 RPCs), `cargo test --manifest-path src-tauri/Cargo.toml` (56 passed), and `npm run test:daemon`
-(57 checks) all passed.
+**Fleet settings epoch layout (t1733)** moved epoch brief/auto-compact/instructions rows out of
+`.setting-row-extra` into flat full-width `.setting-list` siblings, guarded by
+`FleetSettings.test.tsx`. **Conversation history (t1730)** restored `conversation.list` work
+sessions and run timelines. **Per-pool default efforts (t1732)** persist independently in
+`workers.default_efforts_json` across DB, RPC, scheduler, and `ModelTable.tsx`. **Window bounds
+restore (t1731)** restores `window-state.json` synchronously across mixed-DPI monitors via Win32
+`SetWindowPos`. **Aggressive Early Quota Pacing (t1729)** adds per-worker `quotaPacing`
+(`steady`/`front_loaded`/`aggressive`) on long windows (`≥ 24h`) in `quotapace.rs`/`quotapace.ts`,
+`quota.resetSummary`, and pace ticks/UI. **Auto Rollout / Epochs (t1728)** covers same-epoch
+resume, `epoch.rs` policy resolution (`500k`/`65%` cap), Live Orchestration Snapshot, hybrid
+wrap-up, and `autocompactCeiling` flags. Earlier highlights: Auto Model tier/availability filtering
+(t1726–t1727), unified tabbed utility pages (t1724), and Light/Dark/System theme switcher (t1725).
 
 ## Remaining work — ordered by payoff
 
