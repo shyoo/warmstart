@@ -797,6 +797,15 @@ function TaskDetail({
               modelOptions={modelOptions}
               now={now}
               choice={choice}
+              canSwitchToTrunk={
+                !detail.runs.some((r) => r.kind === 'work') &&
+                effectiveWorkspaceMode(task.workspaceMode, detail.inheritedWorkspaceMode) !== 'trunk' &&
+                (task.kind === 'conversation' ||
+                  (task.finishPolicy !== 'inherit'
+                    ? task.finishPolicy
+                    : detail.inheritedFinish?.policy) !== 'pull-request') &&
+                !/trunk of .* is currently held/i.test(task.holdReason ?? '')
+              }
               onStop={cancel}
               onRefresh={refresh}
             />

@@ -267,10 +267,15 @@ branch, so the finish logs `nothing-to-land` and every gate that runs *before a 
 skipped. Nothing detects this. If a task finishes `nothing-to-land` and the work plainly happened,
 read `git reflog` in the trunk before believing the agent did nothing.
 
-- **Concurrent pool expansion, stale lock handling, and Disk track probes.** `git worktree add` on large checkouts holds
+- **Concurrent pool expansion, stale lock handling, broken slots, and Disk track probes.** `git worktree add` on large checkouts holds
   `index.lock` for tens of seconds while creating `.git` early. `ensurePool(project)` is
   serialized per project so concurrent dispatches wait for checkout completion, and `cleanStaleGitLocks`
-  clears orphaned `.lock` files before preparing or switching a worktree. Reducing pool size is graceful:
+  clears orphaned `.lock` files before preparing or switching a worktree. `WorktreePool::ensure`
+  validates slots via `VcsBackend::is_valid_workspace` (`.git` pointer / `.jj` directory), forgets
+  stale registrations via `prune_stale_workspace`, recovers empty unregistered directories, and
+  skips non-empty unregistered or corrupted slots (never deleting them) by allocating higher `wsN`
+  indices while keeping `resources.members_json`, `project.poolStorage`, and `project.pruneWorktrees`
+  aligned with the active registered slots. Reducing pool size is graceful:
   idle extra slots are parked, while occupied slots run to completion. Volume CoW probing (`cow.ts`) avoids
   `fsutil` (Error 5 unprivileged) and `COPYFILE_FICLONE_FORCE` (`ENOSYS` on Windows), using unprivileged
   PowerShell `GetVolumeInformationW` on Windows (`robocopy` for cloning) and `cp -c` / `cp --reflink=always`

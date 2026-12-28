@@ -620,3 +620,108 @@ fn git_worktree_pool_errors_on_unborn_head() {
 
     let _ = fs::remove_dir_all(&sandbox);
 }
+
+#[test]
+fn skips_unregistered_non_empty_slot_without_deleting_it_and_allocates_next_slots() {
+    let fixture = Fixture::new();
+    let orphan = fixture.pool.join("ws1");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("leftover.txt"), "keep me\n").unwrap();
+
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    let slots = pool.ensure(2, "main").unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(WorktreePool::slot_index(&slots[0]), Some(2));
+    assert_eq!(WorktreePool::slot_index(&slots[1]), Some(3));
+    assert_eq!(
+        fs::read_to_string(orphan.join("leftover.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    pool.prepare(2, "warmstart/t1743-a", "main").unwrap();
+    fs::write(slots[0].join("kept.txt"), "from ws2\n").unwrap();
+    assert!(matches!(
+        pool.park(2, "main").unwrap(),
+        Some(Rescue::Commit {
+            branch: Some(_),
+            files: 1,
+            ..
+        })
+    ));
+    pool.prepare(3, "warmstart/t1743-a", "main").unwrap();
+    assert_eq!(
+        fs::read_to_string(slots[1].join("kept.txt")).unwrap(),
+        "from ws2\n"
+    );
+}
+
+#[test]
+fn recovers_empty_unregistered_slot_directory() {
+    let fixture = Fixture::new();
+    let empty_slot = fixture.pool.join("ws1");
+    fs::create_dir_all(&empty_slot).unwrap();
+
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    let slots = pool.ensure(1, "main").unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(WorktreePool::slot_index(&slots[0]), Some(1));
+    assert!(GitBackend.is_valid_workspace(&slots[0]));
+    pool.prepare(1, "warmstart/t1743-empty", "main").unwrap();
+}
+
+#[test]
+fn skips_corrupted_registered_git_worktree_missing_git_pointer() {
+    let fixture = Fixture::new();
+    let mut pool = WorktreePool::new(&GitBackend, &fixture.repo, &fixture.pool).unwrap();
+    let initial = pool.ensure(1, "main").unwrap();
+    let ws1 = &initial[0];
+    assert!(ws1.join(".git").exists());
+
+    // Simulate a half-removed worktree where `.git` was deleted while admin metadata remains.
+    fs::remove_file(ws1.join(".git")).unwrap();
+    fs::write(ws1.join("sentinel.txt"), "do not delete\n").unwrap();
+    assert!(!GitBackend.is_valid_workspace(ws1));
+
+    let slots = pool.ensure(1, "main").unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(WorktreePool::slot_index(&slots[0]), Some(2));
+    assert_eq!(
+        fs::read_to_string(ws1.join("sentinel.txt")).unwrap(),
+        "do not delete\n"
+    );
+    pool.prepare(2, "warmstart/t1743-corrupt", "main").unwrap();
+}
+
+#[test]
+fn jj_skips_unregistered_slot_and_recovers_deleted_slot_registration() {
+    let exe = if cfg!(windows) { "jj.exe" } else { "jj" };
+    if warmstart_os::which(exe).is_none() {
+        eprintln!("skipping live jj test: jj 0.46+ is required");
+        return;
+    }
+    let fixture = Fixture::new();
+    let backend = JjBackend;
+    backend.init_colocated(&fixture.repo, "main").unwrap();
+
+    // 1. Delete an existing registered jj slot directory and ensure ensure() forgets stale state.
+    let mut pool = WorktreePool::new(&backend, &fixture.repo, &fixture.pool).unwrap();
+    let slots = pool.ensure(1, "main").unwrap();
+    assert_eq!(WorktreePool::slot_index(&slots[0]), Some(1));
+    fs::remove_dir_all(&slots[0]).unwrap();
+    let recovered = pool.ensure(1, "main").unwrap();
+    assert_eq!(WorktreePool::slot_index(&recovered[0]), Some(1));
+    assert!(backend.is_valid_workspace(&recovered[0]));
+
+    // 2. Replace ws2 with a non-empty unregistered directory and ensure ensure() skips it safely.
+    let orphan = fixture.pool.join("ws2");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("orphan.txt"), "untouched\n").unwrap();
+    let expanded = pool.ensure(2, "main").unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(WorktreePool::slot_index(&expanded[0]), Some(1));
+    assert_eq!(WorktreePool::slot_index(&expanded[1]), Some(3));
+    assert_eq!(
+        fs::read_to_string(orphan.join("orphan.txt")).unwrap(),
+        "untouched\n"
+    );
+}

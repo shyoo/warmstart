@@ -2201,8 +2201,20 @@ pub(crate) fn rpc_task_set_workspace_mode(state: &RpcState, params: Option<&Valu
         }
     }
     task.workspace_mode = mode.to_string();
+    let cleared_hold = task.status == "ready"
+        && task
+            .hold_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("workspace held:"));
+    if cleared_hold {
+        task.hold_reason = None;
+        task.hold_until = None;
+    }
     task.updated_at = now_ms();
     state.db.update_task(&task).map_err(err_str)?;
+    if cleared_hold {
+        state.nudge_scheduler();
+    }
     Ok(broadcast_task(state, &task))
 }
 

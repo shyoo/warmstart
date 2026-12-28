@@ -6,6 +6,21 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Workspace-held deadlock & recovery (t1743)** fixes permanent `workspace held` stalls when a
+pool slot directory is left unregistered or corrupted (e.g., half-removed Git worktree missing
+`.git` after an ACL-restricted leftover directory): `VcsBackend` adds `is_valid_workspace` and
+`prune_stale_workspace` (`GitBackend` checks `.git` and runs `git worktree prune`; `JjBackend`
+checks `.jj` and runs `jj workspace forget`), `WorktreePool` adds `slot_index`, validates
+membership with `is_valid_workspace`, recovers empty unregistered dirs, and skips non-empty
+unregistered or corrupted `wsN` slots (never deleting them) up to `size + 32`. Dispatch parses
+real `wsN` indices, prefers free slots already holding the task branch, and falls back across
+free slots on non-branch-contention `prepare` errors. `ensure_workspace_pool`,
+`update_workspace_resource`, `project.poolStorage`, and `project.pruneWorktrees` track active
+registered slots so shifted slots (e.g., `ws2`/`ws3`) are never pruned as `extraMembers`, and
+`task.setWorkspaceMode` clears `workspace held:` holds and nudges the scheduler. `QuotaDecide`
+and `Tasks` now show **Retry now**, **Run in trunk** (when eligible), and **Stop** for workspace
+holds without agent-reassignment prose.
+
 **Session TUI stream rendering (t1741)** fixes `Cannot read properties of undefined (reading 'seq')`
 in `SessionStream`: `crates/warmstart-runner/src/streamlog.rs` now formats decoded `StreamEvent`s
 into bounded wire `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) with monotonic `seq` and

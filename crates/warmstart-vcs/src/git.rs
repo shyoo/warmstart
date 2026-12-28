@@ -186,6 +186,15 @@ impl GitBackend {
 }
 
 impl VcsBackend for GitBackend {
+    fn is_valid_workspace(&self, path: &Path) -> bool {
+        path.join(".git").try_exists().unwrap_or(false)
+    }
+
+    fn prune_stale_workspace(&self, root: &Path, _path: &Path) -> Result<()> {
+        let _ = git(root, &["worktree", "prune"]);
+        Ok(())
+    }
+
     fn add_workspace(&self, root: &Path, path: &Path, base: &str) -> Result<()> {
         let path = std::path::absolute(path)?;
         let sha = require_revision(root, base)?;

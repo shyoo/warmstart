@@ -46,6 +46,7 @@ import {
   resolveRetryCauses,
   type ResolveRetryCause
 } from '../../lib/taskview'
+import { errorMessage } from '@shared/errors.js'
 import { Fact } from './Facts'
 import type { ReassignChoice } from './Reassign'
 
@@ -61,6 +62,7 @@ export function QuotaDecide({
   modelOptions,
   now,
   choice,
+  canSwitchToTrunk = false,
   onStop,
   onRefresh
 }: {
@@ -70,10 +72,15 @@ export function QuotaDecide({
   now: number
   /** The composer's own pick for the next run: reassigning is done there, not in this card. */
   choice: ReassignChoice
+  canSwitchToTrunk?: boolean
   onStop?: () => Promise<void>
   onRefresh: () => Promise<void>
 }): React.JSX.Element | null {
   const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  useEffect(() => {
+    setActionError(null)
+  }, [task.id, task.holdReason])
 
   const warning = task.status === 'running' ? task.quotaPreemptWarning : null
   const [needDestination, setNeedDestination] = useState(false)
@@ -105,6 +112,7 @@ export function QuotaDecide({
   const isPaused = task.status === 'paused_quota'
   const isQuotaHeld = task.status === 'ready' && /% of its .* window/i.test(task.holdReason ?? '')
   const isOtherHeld = task.status === 'ready' && !isQuotaHeld && Boolean(task.holdReason)
+  const isWorkspaceHeld = isOtherHeld && /^workspace held:/i.test(task.holdReason ?? '')
   const isReadyHeld = isQuotaHeld || isOtherHeld
   const heldWorkerId = task.constraints.workerId || task.assignee
   const heldWorker = heldWorkerId ? (fleet.find((e) => e.worker.id === heldWorkerId) ?? null) : null
@@ -199,9 +207,36 @@ export function QuotaDecide({
 
   const handleProbeWorker = async (workerId: string) => {
     setBusy(true)
+    setActionError(null)
     try {
       await rpc('worker.probe', { id: workerId })
       await onRefresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRetryWorkspace = async () => {
+    setBusy(true)
+    setActionError(null)
+    try {
+      await rpc('scheduler.tick')
+      await onRefresh()
+    } catch (err) {
+      setActionError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSwitchToTrunk = async () => {
+    setBusy(true)
+    setActionError(null)
+    try {
+      await rpc('task.setWorkspaceMode', { id: task.id, workspaceMode: 'trunk' })
+      await onRefresh()
+    } catch (err) {
+      setActionError(errorMessage(err))
     } finally {
       setBusy(false)
     }
@@ -229,7 +264,7 @@ export function QuotaDecide({
     }
   }
 
-  const canReassign = isPaused || isReadyHeld
+  const canReassign = isPaused || (isReadyHeld && !isWorkspaceHeld)
 
   return (
     <div className="decide decide--quota">
@@ -241,9 +276,11 @@ export function QuotaDecide({
               ? 'quota gate — preempted'
               : warning
                 ? 'quota gate — preemption warning'
-                : isOtherHeld
-                  ? 'task held'
-                  : 'quota gate — held'}
+                : isWorkspaceHeld
+                  ? 'workspace held'
+                  : isOtherHeld
+                    ? 'task held'
+                    : 'quota gate — held'}
         </span>
         <span className="decide-why">
           {live
@@ -355,6 +392,62 @@ export function QuotaDecide({
                 ⚠️ A turn the vendor actually refuses will still stop it.
               </span>
             </div>
+          )}
+
+          {isWorkspaceHeld && (
+            <>
+              <div className="decide-option">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={busy}
+                  title="Run a scheduler tick to try claiming a usable workspace slot again."
+                  onClick={() => void handleRetryWorkspace()}
+                >
+                  Retry now
+                </button>
+                <span className="decide-what">
+                  <strong>Retry claiming a workspace.</strong> Warmstart will check for a healthy pool slot and dispatch if one is available.
+                </span>
+              </div>
+              {canSwitchToTrunk && (
+                <div className="decide-option">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    title="Run this task directly in the project checkout instead of a pooled worktree."
+                    onClick={() => void handleSwitchToTrunk()}
+                  >
+                    Run in trunk
+                  </button>
+                  <span className="decide-what">
+                    <strong>Switch to trunk.</strong> Runs directly in the project checkout without waiting on the worktree pool.
+                  </span>
+                </div>
+              )}
+              {onStop && (
+                <div className="decide-option">
+                  <button
+                    type="button"
+                    className="btn btn--danger"
+                    disabled={busy}
+                    title="Pause this task and return it to a resting state. Destroys nothing."
+                    onClick={() => void onStop()}
+                  >
+                    Stop
+                  </button>
+                  <span className="decide-what">
+                    <strong>Stop waiting.</strong> Parks the task in a resting state without deleting anything.
+                  </span>
+                </div>
+              )}
+              {actionError && (
+                <p className="decide-note" role="alert">
+                  {actionError}
+                </p>
+              )}
+            </>
           )}
 
           {isWorkerHeld && heldWorker && (

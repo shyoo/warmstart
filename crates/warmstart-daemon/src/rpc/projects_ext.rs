@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_db::{NewProject, Project, Task};
 use warmstart_os::{canonical_path, probe_cow_support, same_path, which, within_path};
-use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend, VcsBackend};
+use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend, JjBackend, VcsBackend};
 use warmstart_workflow::landing::{
     dismiss_loose_end, filter_undismissed_loose_ends, loose_end_id, LooseEnd, LooseEndKind,
 };
@@ -2255,12 +2255,77 @@ fn rpc_project_pool_sizes(state: &RpcState, params: Option<&Value>) -> Result<Va
     Ok(Value::Array(sizes))
 }
 
+fn active_registered_pool_slots(
+    project: &Project,
+    ws_root: &Path,
+    pool_size: usize,
+) -> Option<Vec<PathBuf>> {
+    let root = Path::new(&project.root);
+    let jj = JjBackend;
+    let git_backend = GitBackend;
+    let backend: &dyn VcsBackend = if project.vcs == "jj" {
+        &jj
+    } else if project.vcs == "git" {
+        &git_backend
+    } else {
+        return None;
+    };
+    let entries = backend.list_workspaces(root).ok()?;
+    let ws_root_canon = real_canonical_path(ws_root);
+    let mut registered: Vec<(usize, PathBuf)> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let parent = entry.path.parent()?;
+            if !same_path(real_canonical_path(parent), &ws_root_canon) {
+                return None;
+            }
+            let name = entry.path.file_name()?.to_str()?;
+            let idx = parse_slot_index(name)?;
+            if !backend.is_valid_workspace(&entry.path) {
+                return None;
+            }
+            Some((idx, real_canonical_path(&entry.path)))
+        })
+        .collect();
+    registered.sort_by_key(|(idx, _)| *idx);
+    registered.dedup_by(|a, b| a.0 == b.0);
+    Some(
+        registered
+            .into_iter()
+            .take(pool_size)
+            .map(|(_, path)| path)
+            .collect(),
+    )
+}
+
 fn rpc_project_pool_storage(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id").or_else(|_| req_str(params, "projectId"))?;
     let project = require_project(state, id)?;
     let ws_root = project_workspace_root(&project);
     let pool_size = project_pool_size(&project);
     let measured_at = now_ms();
+    let active_slots = active_registered_pool_slots(&project, &ws_root, pool_size);
+    let registered_paths: Option<Vec<PathBuf>> = {
+        let root = Path::new(&project.root);
+        let jj = JjBackend;
+        let git_backend = GitBackend;
+        let backend: Option<&dyn VcsBackend> = if project.vcs == "jj" {
+            Some(&jj)
+        } else if project.vcs == "git" {
+            Some(&git_backend)
+        } else {
+            None
+        };
+        backend.and_then(|b| {
+            b.list_workspaces(root).ok().map(|entries| {
+                entries
+                    .into_iter()
+                    .filter(|e| b.is_valid_workspace(&e.path))
+                    .map(|e| real_canonical_path(&e.path))
+                    .collect()
+            })
+        })
+    };
 
     let mut members = Vec::new();
     let mut extra_members = Vec::new();
@@ -2283,9 +2348,19 @@ fn rpc_project_pool_storage(state: &RpcState, params: Option<&Value>) -> Result<
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                match parse_slot_index(&name) {
-                    Some(idx) if idx > pool_size => extra_members.push(item),
-                    _ => members.push(item),
+                let is_extra = match (&active_slots, &registered_paths) {
+                    (Some(active), Some(reg)) => {
+                        let p_canon = real_canonical_path(&p);
+                        parse_slot_index(&name).is_some()
+                            && reg.iter().any(|rp| same_path(rp, &p_canon))
+                            && !active.iter().any(|ap| same_path(ap, &p_canon))
+                    }
+                    _ => matches!(parse_slot_index(&name), Some(idx) if idx > pool_size),
+                };
+                if is_extra {
+                    extra_members.push(item);
+                } else {
+                    members.push(item);
                 }
             }
         }
@@ -2558,6 +2633,7 @@ fn rpc_project_prune_worktrees(state: &RpcState, params: Option<&Value>) -> Resu
         .map_err(err_str)?;
 
     let worktrees = parse_git_worktree_list(root);
+    let active_slots = active_registered_pool_slots(&project, &ws_root, pool_size);
     let mut removed: Vec<String> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
 
@@ -2582,12 +2658,16 @@ fn rpc_project_prune_worktrees(state: &RpcState, params: Option<&Value>) -> Resu
             .unwrap_or_default();
 
         if extras_only {
-            match parse_slot_index(&name) {
-                Some(idx) if idx > pool_size => {}
-                _ => {
-                    kept.push(json!({ "path": entry_str, "reason": "within configured pool size" }));
-                    continue;
+            let is_extra = match &active_slots {
+                Some(active) => {
+                    parse_slot_index(&name).is_some()
+                        && !active.iter().any(|ap| same_path(ap, &entry_canon))
                 }
+                None => matches!(parse_slot_index(&name), Some(idx) if idx > pool_size),
+            };
+            if !is_extra {
+                kept.push(json!({ "path": entry_str, "reason": "within configured pool size" }));
+                continue;
             }
         }
 
@@ -2617,7 +2697,10 @@ fn rpc_project_prune_worktrees(state: &RpcState, params: Option<&Value>) -> Resu
 
         match git(root, &["worktree", "remove", &entry_str]) {
             Ok(_) => removed.push(entry_str),
-            Err(e) => kept.push(json!({ "path": entry_str, "reason": format!("git worktree remove failed: {e}") })),
+            Err(e) => {
+                let _ = git(root, &["worktree", "prune"]);
+                kept.push(json!({ "path": entry_str, "reason": format!("git worktree remove failed: {e}") }));
+            }
         }
     }
 

@@ -425,16 +425,7 @@ pub(crate) fn project_pool_dir(project: &Project) -> PathBuf {
 fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Result<(), String> {
     let root = PathBuf::from(&project.root);
     let pool_dir = project_pool_dir(project);
-    let members: Vec<String> = (1..=size)
-        .map(|i| pool_dir.join(format!("ws{i}")).to_string_lossy().into_owned())
-        .collect();
-    let members_json = serde_json::to_string(&members).unwrap_or_else(|_| "[]".into());
-    let meta_json = serde_json::to_string(&json!({
-        "vcs": project.vcs,
-        "root": pool_dir.to_string_lossy(),
-    }))
-    .unwrap_or_else(|_| "{}".into());
-    let resource_id = format!("workspace:{}", project.id);
+    let mut ensured_slots: Option<Vec<PathBuf>> = None;
 
     if project.vcs == "jj" && root.join(".jj").exists() {
         let backend = JjBackend;
@@ -443,8 +434,11 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
-            if let Err(err) = pool.ensure(size, "HEAD") {
-                tracing::warn!("could not materialize jj workspaces for {}: {err}", project.name);
+            match pool.ensure(size, "HEAD") {
+                Ok(slots) => ensured_slots = Some(slots),
+                Err(err) => {
+                    tracing::warn!("could not materialize jj workspaces for {}: {err}", project.name);
+                }
             }
         }
     } else if project.vcs == "git" && root.join(".git").exists() {
@@ -454,11 +448,31 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
-            if let Err(err) = pool.ensure(size, "HEAD") {
-                tracing::warn!("could not materialize git worktrees for {}: {err}", project.name);
+            match pool.ensure(size, "HEAD") {
+                Ok(slots) => ensured_slots = Some(slots),
+                Err(err) => {
+                    tracing::warn!("could not materialize git worktrees for {}: {err}", project.name);
+                }
             }
         }
     }
+
+    let members: Vec<String> = match ensured_slots {
+        Some(slots) => slots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        None => (1..=size)
+            .map(|i| pool_dir.join(format!("ws{i}")).to_string_lossy().into_owned())
+            .collect(),
+    };
+    let members_json = serde_json::to_string(&members).unwrap_or_else(|_| "[]".into());
+    let meta_json = serde_json::to_string(&json!({
+        "vcs": project.vcs,
+        "root": pool_dir.to_string_lossy(),
+    }))
+    .unwrap_or_else(|_| "{}".into());
+    let resource_id = format!("workspace:{}", project.id);
 
     let label = format!("{} workspaces", project.name);
     state
@@ -638,10 +652,17 @@ fn update_workspace_resource(
     pool_dir: &Path,
     size: usize,
     vcs: &str,
+    slots: Option<&[PathBuf]>,
 ) -> Result<(), String> {
-    let members: Vec<String> = (1..=size)
-        .map(|i| pool_dir.join(format!("ws{i}")).to_string_lossy().into_owned())
-        .collect();
+    let members: Vec<String> = match slots {
+        Some(paths) => paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        None => (1..=size)
+            .map(|i| pool_dir.join(format!("ws{i}")).to_string_lossy().into_owned())
+            .collect(),
+    };
     let members_json = serde_json::to_string(&members).unwrap_or_else(|_| "[]".into());
     let meta_json = serde_json::to_string(&json!({
         "vcs": vcs,
@@ -1525,7 +1546,7 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
                 "Skipped workspace creation because repository has no commits yet.".to_string(),
             );
         }
-        update_workspace_resource(state, &project, &pool_dir, rebuilt_workspaces, "jj")?;
+        update_workspace_resource(state, &project, &pool_dir, rebuilt_workspaces, "jj", None)?;
         kept_jj_dir = true;
     } else if from_vcs == "jj" && to_vcs == "git" {
         let root_str = root.to_string_lossy().into_owned();
@@ -1666,17 +1687,26 @@ fn rpc_project_migrate_vcs(state: &RpcState, params: Option<&Value>) -> Result<V
         }
 
         let git_branches = snapshot_git_branches(&root)?;
+        let mut ensured_slots: Option<Vec<PathBuf>> = None;
         if pool_size > 0 && !git_branches.is_empty() {
             let backend = GitBackend;
             let mut pool = WorktreePool::new(&backend, &root, &pool_dir).map_err(err_str)?;
-            pool.ensure(pool_size, &target).map_err(err_str)?;
-            rebuilt_workspaces = pool_size;
+            let slots = pool.ensure(pool_size, &target).map_err(err_str)?;
+            rebuilt_workspaces = slots.len();
+            ensured_slots = Some(slots);
         } else if pool_size > 0 && git_branches.is_empty() {
             warnings.push(
                 "Skipped workspace creation because repository has no commits yet.".to_string(),
             );
         }
-        update_workspace_resource(state, &project, &pool_dir, rebuilt_workspaces, "git")?;
+        update_workspace_resource(
+            state,
+            &project,
+            &pool_dir,
+            rebuilt_workspaces,
+            "git",
+            ensured_slots.as_deref(),
+        )?;
 
         if remove_jj_dir {
             let jj_dir = root.join(".jj");

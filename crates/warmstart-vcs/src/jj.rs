@@ -340,6 +340,23 @@ impl VcsBackend for JjBackend {
         Err(VcsError::Message(format!("{rev} does not resolve to a commit")))
     }
 
+    fn is_valid_workspace(&self, path: &Path) -> bool {
+        path.join(".jj").is_dir()
+    }
+
+    fn prune_stale_workspace(&self, root: &Path, path: &Path) -> Result<()> {
+        if let Some(name) = path.file_name() {
+            let _ = jj(
+                root,
+                false,
+                &[OsStr::new("workspace"), OsStr::new("forget"), name],
+            );
+        }
+        // Colocated jj workspaces also register a Git worktree under `.git/worktrees`.
+        let _ = crate::git::git(root, &["worktree", "prune"]);
+        Ok(())
+    }
+
     fn add_workspace(&self, root: &Path, path: &Path, base: &str) -> Result<()> {
         let sha = self.resolve_revision(root, base)?;
         let path = std::path::absolute(path)?;

@@ -259,3 +259,55 @@ describe('settle strip disables actions while task.landing is true (t1453)', () 
     expect(landMain).toContain('Queued for checks behind 2 other landings (koland t1597: cargo test --locked --workspace)')
   })
 })
+
+describe('workspace held recovery actions', () => {
+  const heldTask = (): Task => ({
+    id: 'ws-held',
+    status: 'ready',
+    assignee: null,
+    constraints: {},
+    quotaOverrideUntil: null,
+    holdReason: 'workspace held: could not ensure workspace pool for awardtracker: ws1 is not a registered pool workspace',
+    holdUntil: null,
+    quotaPreemptWarning: null
+  }) as Task
+
+  it('shows Retry now, Run in trunk, and Stop without agent reassignment prose', () => {
+    const markup = renderToStaticMarkup(
+      <QuotaDecide
+        task={heldTask()}
+        fleet={fleet}
+        modelOptions={[]}
+        now={Date.now()}
+        choice={choice()}
+        canSwitchToTrunk
+        onStop={async () => {}}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('workspace held')
+    expect(markup).toContain('Retry now')
+    expect(markup).toContain('Run in trunk')
+    expect(markup).toContain('>Stop</button>')
+    expect(markup).not.toContain('To move it to another agent')
+    expect(markup).not.toContain('Run now anyway')
+  })
+
+  it('omits Run in trunk when canSwitchToTrunk is false or omitted', () => {
+    const markup = renderToStaticMarkup(
+      <QuotaDecide
+        task={heldTask()}
+        fleet={fleet}
+        modelOptions={[]}
+        now={Date.now()}
+        choice={choice()}
+        onStop={async () => {}}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('Retry now')
+    expect(markup).not.toContain('Run in trunk')
+    expect(markup).toContain('>Stop</button>')
+    expect(markup).not.toContain('To move it to another agent')
+  })
+})

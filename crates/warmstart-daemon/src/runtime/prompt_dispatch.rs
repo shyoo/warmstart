@@ -807,7 +807,10 @@ fn claim_worktree_workspace_with_guard(
     let ws_entries = backend.list_workspaces(&root).unwrap_or_default();
 
     let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
-    for (idx, slot_path) in slots.iter().enumerate() {
+    for slot_path in &slots {
+        let Some(slot_idx) = WorktreePool::slot_index(slot_path) else {
+            continue;
+        };
         let busy = live_cwds.iter().any(|cwd| same_path(cwd, slot_path))
             || tracker.is_workspace_leased(slot_path);
         if busy {
@@ -817,27 +820,49 @@ fn claim_worktree_workspace_with_guard(
             .iter()
             .find(|entry| same_path(&entry.path, slot_path))
             .and_then(|entry| entry.branch.clone());
-        free_slots.push((idx + 1, slot_path.clone(), slot_branch));
+        free_slots.push((slot_idx, slot_path.clone(), slot_branch));
     }
 
-    // Prefer the previous session's worktree slot (so cwd-bound resumes stay on the same path),
-    // then a free slot already checked out on this task's branch.
+    // Prefer a free slot already checked out on this task's branch (avoiding "branch is already
+    // held by ..." when preferred_slot is on another branch), then the previous session's slot so
+    // cwd-bound resumes stay on the same path.
     free_slots.sort_by_key(|(_, slot_path, b)| {
-        let wrong_pref = preferred_slot.is_some_and(|p| !same_path(slot_path, p));
         let wrong_branch = b.as_deref() != Some(branch.as_str());
-        (wrong_pref, wrong_branch)
+        let wrong_pref = preferred_slot.is_some_and(|p| !same_path(slot_path, p));
+        (wrong_branch, wrong_pref)
     });
 
     let holder = format!("dispatch:{}", task.id);
     let mut chosen: Option<(usize, PathBuf, WorkspaceLeaseGuard)> = None;
+    let mut last_prepare_err: Option<(usize, String)> = None;
     for (slot_idx, slot_path, _) in free_slots {
-        if let Ok(guard) = tracker.try_acquire_workspace_guard(slot_path.clone(), holder.clone()) {
-            chosen = Some((slot_idx, slot_path, guard));
-            break;
+        let Ok(guard) = tracker.try_acquire_workspace_guard(slot_path.clone(), holder.clone())
+        else {
+            continue;
+        };
+        match pool.prepare(slot_idx, &branch, &base) {
+            Ok(_) => {
+                chosen = Some((slot_idx, slot_path, guard));
+                break;
+            }
+            Err(e) => {
+                drop(guard);
+                let msg = e.to_string();
+                let branch_held_elsewhere = msg.contains("is already held by");
+                last_prepare_err = Some((slot_idx, msg));
+                if branch_held_elsewhere {
+                    break;
+                }
+            }
         }
     }
 
-    let Some((slot_idx, slot_path, ws_guard)) = chosen else {
+    let Some((_slot_idx, slot_path, ws_guard)) = chosen else {
+        if let Some((slot_idx, err)) = last_prepare_err {
+            return Err(WorkspaceHold {
+                reason: format!("could not prepare workspace slot ws{slot_idx}: {err}"),
+            });
+        }
         return Err(WorkspaceHold {
             reason: format!(
                 "all {pool_size} workspace slot(s) for '{}' are currently in use",
@@ -845,11 +870,6 @@ fn claim_worktree_workspace_with_guard(
             ),
         });
     };
-
-    pool.prepare(slot_idx, &branch, &base)
-        .map_err(|e| WorkspaceHold {
-            reason: format!("could not prepare workspace slot ws{slot_idx}: {e}"),
-        })?;
 
     if task.branch.is_none() {
         if let Ok(Some(mut stored)) = state.db.get_task(&task.id) {

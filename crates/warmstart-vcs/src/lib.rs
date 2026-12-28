@@ -80,6 +80,12 @@ pub trait VcsBackend {
     fn resolve_revision(&self, root: &Path, rev: &str) -> Result<String> {
         crate::git::require_revision(root, rev)
     }
+    fn is_valid_workspace(&self, _path: &Path) -> bool {
+        true
+    }
+    fn prune_stale_workspace(&self, _root: &Path, _path: &Path) -> Result<()> {
+        Ok(())
+    }
     fn add_workspace(&self, root: &Path, path: &Path, base: &str) -> Result<()>;
     fn list_workspaces(&self, root: &Path) -> Result<Vec<WorkspaceEntry>>;
     fn current_branch(&self, path: &Path) -> Result<Option<String>>;

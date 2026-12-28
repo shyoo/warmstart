@@ -508,3 +508,134 @@ async fn build_task_prompt_handles_warm_resume_and_cold_successor() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn broken_ws1_is_skipped_on_claim_kept_out_of_extra_members_and_protected_from_prune() {
+    let tmp = TempDir::new("broken-ws1");
+    let daemon = start_test_daemon(&tmp).await;
+    let (project, _worker) = seed_project_and_worker(&daemon, &tmp, "repo-broken-ws1", None);
+    let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
+    let orphan = pool_dir.join("ws1");
+    std::fs::create_dir_all(&orphan).expect("create orphan ws1");
+    std::fs::write(orphan.join("leftover.txt"), "operator-keep\n").expect("write orphan file");
+
+    let call_rpc = |method: &str, params: serde_json::Value| {
+        let req = warmstart_protocol::RpcRequest {
+            id: warmstart_protocol::RpcId::Number(1),
+            method: method.to_string(),
+            params: Some(params),
+        };
+        let (status, resp) = warmstart_daemon::rpc::dispatch_rpc(&daemon.rpc_state, &req);
+        assert_eq!(status, 200, "{method} failed: {resp:?}");
+        match resp {
+            warmstart_protocol::RpcResponse::Ok(ok) => ok.result,
+            warmstart_protocol::RpcResponse::Err(err) => {
+                panic!("{method} returned error: {err:?}")
+            }
+        }
+    };
+
+    call_rpc(
+        "project.setPolicy",
+        serde_json::json!({ "id": project.id, "poolSize": 2 }),
+    );
+    let project = daemon.db.get_project(&project.id).unwrap().unwrap();
+
+    let task = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Task after broken ws1".to_string(),
+            project_id: Some(project.id.clone()),
+            ..Default::default()
+        },
+        now_ms(),
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let claimed = claim_task_workspace(&daemon.rpc_state, &tracker, &task, &project)
+        .expect("claim should skip broken ws1 and allocate ws2/ws3");
+    assert_eq!(
+        claimed.path.file_name().and_then(|n| n.to_str()),
+        Some("ws2")
+    );
+    assert_eq!(claimed.pool_slots.len(), 2);
+    assert!(claimed.pool_slots[0].ends_with("ws2"));
+    assert!(claimed.pool_slots[1].ends_with("ws3"));
+    assert_eq!(
+        std::fs::read_to_string(orphan.join("leftover.txt")).expect("read orphan"),
+        "operator-keep\n"
+    );
+
+    let storage = call_rpc("project.poolStorage", serde_json::json!({ "id": project.id }));
+    let extra_members = storage["extraMembers"].as_array().expect("extraMembers");
+    assert!(
+        extra_members.is_empty(),
+        "shifted active slots ws2/ws3 must not be classified as extraMembers: {storage}"
+    );
+
+    let pruned = call_rpc(
+        "project.pruneWorktrees",
+        serde_json::json!({ "id": project.id, "extrasOnly": true }),
+    );
+    assert!(
+        pruned["removed"].as_array().expect("removed").is_empty(),
+        "pruneWorktrees(extrasOnly) must keep active shifted slots ws2/ws3: {pruned}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_workspace_mode_to_trunk_clears_workspace_held_reason() {
+    let tmp = TempDir::new("mode-clears-hold");
+    let daemon = start_test_daemon(&tmp).await;
+    let (mut project, _worker) = seed_project_and_worker(&daemon, &tmp, "repo-mode-hold", None);
+    project.config_json = serde_json::json!({
+        "schema_version": 1,
+        "name": project.name,
+        "vcs": "git",
+        "landing": { "finish": "commit-and-push", "target": "main" }
+    })
+    .to_string();
+    daemon.db.update_project(&project).expect("update project");
+
+    let mut task = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Held worktree task".to_string(),
+            project_id: Some(project.id.clone()),
+            ..Default::default()
+        },
+        now_ms(),
+    )
+    .expect("create task");
+    task.hold_reason =
+        Some("workspace held: could not ensure workspace pool: ws1 broken".to_string());
+    task.hold_until = Some(now_ms() + 60_000);
+    daemon.db.update_task(&task).expect("set hold_reason");
+
+    let req = warmstart_protocol::RpcRequest {
+        id: warmstart_protocol::RpcId::Number(1),
+        method: "task.setWorkspaceMode".to_string(),
+        params: Some(serde_json::json!({ "id": task.id, "workspaceMode": "trunk" })),
+    };
+    let (status, resp) = warmstart_daemon::rpc::dispatch_rpc(&daemon.rpc_state, &req);
+    assert_eq!(status, 200, "task.setWorkspaceMode failed: {resp:?}");
+    let updated = match resp {
+        warmstart_protocol::RpcResponse::Ok(ok) => ok.result,
+        warmstart_protocol::RpcResponse::Err(err) => {
+            panic!("task.setWorkspaceMode returned error: {err:?}")
+        }
+    };
+    assert_eq!(updated["workspaceMode"], "trunk");
+    assert!(updated["holdReason"].is_null());
+    assert!(updated["holdUntil"].is_null());
+
+    let stored = daemon.db.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(stored.workspace_mode, "trunk");
+    assert!(stored.hold_reason.is_none());
+    assert!(stored.hold_until.is_none());
+
+    daemon.shutdown().await;
+}

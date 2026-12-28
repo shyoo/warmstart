@@ -944,6 +944,9 @@ export function Tasks({
                 (heldWorker.health?.state === 'suspect' || /held out|press probe/i.test(task.holdReason ?? ''))
               )
 
+              const isWorkspaceHeld =
+                task.status === 'ready' && /^workspace held:/i.test(task.holdReason ?? '')
+
               const hasPriorActions =
                 CANCELLABLE.has(task.status) ||
                 task.status === 'paused_user' ||
@@ -952,7 +955,8 @@ export function Tasks({
                 task.status === 'awaiting_human' ||
                 hasPendingSchedule(task) ||
                 (task.status === 'ready' && /% of its .* window/.test(task.holdReason ?? '')) ||
-                isWorkerHeld
+                isWorkerHeld ||
+                isWorkspaceHeld
 
               const taskPr = deliveryByTaskId.get(task.id)
 
@@ -1149,6 +1153,20 @@ export function Tasks({
                                 }}
                               >
                                 Run now anyway
+                              </button>
+                            )}
+                            {isWorkspaceHeld && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="action-menu-item"
+                                title="Run a scheduler tick to retry claiming a usable workspace slot."
+                                onClick={() => {
+                                  setMenuTaskId(null)
+                                  void act(() => rpc('scheduler.tick'))
+                                }}
+                              >
+                                Retry now
                               </button>
                             )}
                             {isWorkerHeld && heldWorker && (
