@@ -73,7 +73,10 @@ describe('ScratchCard header actions', () => {
     const btn = completeButtonTag(html)
     expect(btn).toBeTruthy()
     expect(btn).not.toContain('disabled')
-    expect(html).toContain('New ▾')
+    expect(html).not.toContain('New ▾')
+    expect(html).not.toContain('Prompt status')
+    expect(html).not.toContain('scratch-status')
+    expect(html).not.toContain('scratch-tag')
   })
 
   it('enables Complete for untagged prompts too', () => {
@@ -81,19 +84,35 @@ describe('ScratchCard header actions', () => {
     const btn = completeButtonTag(html)
     expect(btn).toBeTruthy()
     expect(btn).not.toContain('disabled')
+    expect(html).not.toContain('No status')
+    expect(html).not.toContain('Prompt status')
+    expect(html).not.toContain('scratch-status')
+    expect(html).not.toContain('scratch-tag')
   })
 
   it('disables Complete on cards already marked Completed, Filed, or Sent', () => {
-    for (const body of [
-      '* Completed\n\nAlready done.',
-      '* Filed t42\n\nAlready filed.',
-      '* Sent t99\n\nAlready sent.'
-    ]) {
+    for (const [body, expectedTag] of [
+      ['* Completed\n\nAlready done.', '<span class="scratch-tag scratch-tag--done">Completed</span>'],
+      ['* Filed t42\n\nAlready filed.', '<span class="scratch-tag scratch-tag--filed" title="Not a task in this project">Filed t42</span>'],
+      ['* Sent t99\n\nAlready sent.', '<span class="scratch-tag scratch-tag--sent" title="Not a task in this project">Sent t99</span>']
+    ] as const) {
       const html = renderCard(body)
       const btn = completeButtonTag(html)
       expect(btn).toBeTruthy()
       expect(btn).toContain('disabled=""')
+      expect(html).not.toContain('Completed ▾')
+      expect(html).not.toContain('Prompt status')
+      expect(html).not.toContain('scratch-status')
+      expect(html).toContain(expectedTag)
     }
+
+    const linkedTask = {
+      id: 'task-42',
+      seq: 42,
+      title: 'Linked task'
+    } as Task
+    const linkedHtml = renderCard('* Filed t42\n\nAlready filed.', { tasks: [linkedTask] })
+    expect(linkedHtml).toMatch(/<button[^>]*class="scratch-tag scratch-tag--filed"[^>]*>Filed t42<\/button>/)
   })
 
   it('still draws markdown preview without adding a card-level Edit/Preview button when global preview is active', () => {

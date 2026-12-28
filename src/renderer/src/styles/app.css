@@ -10552,13 +10552,6 @@ select:focus-visible,
   flex-shrink: 0;
   margin-left: auto;
 }
-/* The status dropdown keeps the colour the tag pill had: amber while open, green once settled. */
-.scratch-status--new .pill {
-  color: var(--state-warn);
-}
-.scratch-status--done .pill {
-  color: var(--state-ok);
-}
 .scratch-tag {
   font: inherit;
   font-size: var(--text-meta);
@@ -10568,6 +10561,7 @@ select:focus-visible,
   background: none;
   white-space: nowrap;
 }
+.scratch-tag--done,
 .scratch-tag--filed,
 .scratch-tag--sent {
   color: var(--state-ok);

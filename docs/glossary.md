@@ -268,8 +268,8 @@ that answers it.
 its `---` lines. ⛔ **Not the composer's scratch.** The composer's scratch is the half-typed text one
 form remembers. A scratchpad card is separate until it is *filed* (it becomes a task, and its `* New`
 line becomes `* Filed t###`) or *sent* (it goes into a conversation's thread, `* Sent t###`); a person
-can also mark one *Completed* by hand. The page shows that status as a dropdown, not as a line of the
-card. The file is the record: nothing about a card lives anywhere but in its text. Global notes have
+can also mark one *Completed* by hand. The page hides the marker line from the card editor, uses an
+explicit Complete action, and shows a settled card's Completed, Filed, or Sent tag. The file is the record: nothing about a card lives anywhere but in its text. Global notes have
 no associated project; a card can later be moved into a project's scratchpad.
 
 **Continuation** — *another run on a task that had stopped*, started by somebody replying to it. ⛔ A

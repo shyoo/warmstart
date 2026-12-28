@@ -60,9 +60,11 @@ const NEW_CARD = '* New\n\n'
  * marker to `* Filed t###` / `* Sent t###`, then the card folds after a short confirmation period
  * and moves up with the earlier prompts, so the open ones stay together at the bottom (t1025).
  *
- * ⭐ **The status is the dropdown, not a line of the card (t1025).** A card's editor shows its text
- * without the marker line; *New* / *Completed* in the head writes it. The file, and *View original file*,
- * still carry the marker.
+ * ⭐ **The status marker stays out of the card editor (t1025, t1713).** Open (`* New`) and untagged
+ * cards show no left-hand status dropdown — the explicit **Complete** button on the right (or `⋯` →
+ * **Mark completed**) handles closing them. Settled cards show a static `Completed` tag or their
+ * `Filed t###` / `Sent t###` task link, and `⋯` offers **Mark as new** to reopen them. The file, and
+ * *View original file*, still carry the marker.
  */
 export function Scratchpad({
   project,
@@ -752,6 +754,7 @@ export const ScratchCard = memo(function ScratchCard({
   ]
   const moreOptions: PillOption[] = [
     { value: 'complete', label: 'Mark completed', disabled: completed },
+    ...(tag?.kind !== 'new' ? [{ value: 'new', label: 'Mark as new' }] : []),
     { value: 'copy', label: 'Copy prompt' },
     { value: 'below', label: 'New prompt below' },
     { value: 'split', label: 'Split at cursor', hint: 'Cuts this prompt in two where the cursor was last' },
@@ -762,6 +765,7 @@ export const ScratchCard = memo(function ScratchCard({
   ]
   const onMore = (value: string): void => {
     if (value === 'complete') actions.tag(key, { kind: 'done' })
+    else if (value === 'new') actions.tag(key, { kind: 'new' })
     else if (value === 'copy') actions.copy(key)
     else if (value === 'below') actions.insertBelow(key)
     else if (value === 'split') actions.split(key)
@@ -805,7 +809,7 @@ export const ScratchCard = memo(function ScratchCard({
         >
           ⋮⋮
         </span>
-        <StatusPill tag={tag} linked={linked} onPick={(next) => actions.tag(key, next)} onOpenTask={actions.openTask} />
+        <CardStatusTag tag={tag} linked={linked} onOpenTask={actions.openTask} />
         <div className="scratch-card-actions">
           {moveProjects.length > 0 && <PillSelect
             ariaLabel="Move prompt to project" label="Move to project…" value=""
@@ -889,58 +893,37 @@ function dropSide(card: HTMLElement, clientY: number): 'before' | 'after' {
   return clientY < box.top + box.height / 2 ? 'before' : 'after'
 }
 
-const STATUS_OPTIONS: PillOption[] = [
-  { value: 'new', label: 'New', hint: 'Open: shown by default, counted on the tab' },
-  { value: 'done', label: 'Completed', hint: 'Moves up with the earlier prompts' }
-]
-
 /**
- * A card's status as a dropdown (t1025) — the one place it is shown or changed; the marker line itself
- * is not part of the card's text. A filed or sent card reads *Completed* and names its task beside it.
+ * Settled card status badge beside the drag grip (t1713): open (`* New`) and untagged cards show
+ * no status pill or dropdown (the explicit **Complete** button is enough). Completed cards show a
+ * static `Completed` tag; filed and sent cards show their `Filed t###` / `Sent t###` task link.
  */
-function StatusPill({
+function CardStatusTag({
   tag,
   linked,
-  onPick,
   onOpenTask
 }: {
   tag: ScratchTag | null
   linked: Task | undefined
-  onPick: (tag: ScratchTag) => void
   onOpenTask: (taskId: string) => void
-}): React.JSX.Element {
-  const status = tag ? (tag.kind === 'new' ? 'new' : 'done') : ''
-  const label = status === 'new' ? 'New' : status === 'done' ? 'Completed' : 'No status'
-  const ref = tag && (tag.kind === 'filed' || tag.kind === 'sent') ? tag : null
-  return (
-    <>
-      <PillSelect
-        ariaLabel="Prompt status"
-        title="New prompts stay open; Completed ones move up with the earlier prompts"
-        className={`scratch-status scratch-status--${status || 'none'}`}
-        label={`${label} ▾`}
-        value={status}
-        options={STATUS_OPTIONS}
-        muted={status === ''}
-        onChange={(next) => {
-          if (next !== status) onPick(next === 'new' ? { kind: 'new' } : { kind: 'done' })
-        }}
-      />
-      {ref &&
-        (linked ? (
-          <button
-            className={`scratch-tag scratch-tag--${ref.kind}`}
-            title={`Open t${linked.seq} · ${taskLabelShort(linked, 80)}`}
-            onClick={() => onOpenTask(linked.id)}
-          >
-            {ref.kind === 'filed' ? 'Filed' : 'Sent'} {ref.ref}
-          </button>
-        ) : (
-          <span className={`scratch-tag scratch-tag--${ref.kind}`} title="Not a task in this project">
-            {ref.kind === 'filed' ? 'Filed' : 'Sent'} {ref.ref}
-          </span>
-        ))}
-    </>
+}): React.JSX.Element | null {
+  if (!tag || tag.kind === 'new') return null
+  if (tag.kind === 'done') {
+    return <span className="scratch-tag scratch-tag--done">Completed</span>
+  }
+  const label = `${tag.kind === 'filed' ? 'Filed' : 'Sent'} ${tag.ref}`
+  return linked ? (
+    <button
+      className={`scratch-tag scratch-tag--${tag.kind}`}
+      title={`Open t${linked.seq} · ${taskLabelShort(linked, 80)}`}
+      onClick={() => onOpenTask(linked.id)}
+    >
+      {label}
+    </button>
+  ) : (
+    <span className={`scratch-tag scratch-tag--${tag.kind}`} title="Not a task in this project">
+      {label}
+    </span>
   )
 }
 

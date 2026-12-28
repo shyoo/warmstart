@@ -5482,15 +5482,16 @@ try {
     const card = document.querySelector('.scratch-card')
     const actions = card ? [...card.querySelectorAll('.scratch-card-actions button')].map(b => b.innerText.trim()) : []
     return card ? {
-      status: card.querySelector('.scratch-status .pill')?.innerText.trim(),
+      statusDropdown: !!card.querySelector('.scratch-status, [aria-label="Prompt status"]'),
+      tag: card.querySelector('.scratch-tag')?.innerText.trim() ?? null,
       title: !!card.querySelector('.scratch-card-title'),
       editor: card.querySelector('.hl-input')?.value,
       actions
     } : null
   })()`)
   check(
-    'a card shows its status as a dropdown, no title and no * New line in its text',
-    cardHead?.status === 'New ▾' && cardHead.title === false && cardHead.editor === 'Ship the **scratchpad** check.',
+    'an open card shows no status dropdown, no tag, no title and no * New line in its text',
+    cardHead?.statusDropdown === false && cardHead.tag === null && cardHead.title === false && cardHead.editor === 'Ship the **scratchpad** check.',
     JSON.stringify(cardHead)
   )
   const completeAt = cardHead?.actions?.indexOf('Complete') ?? -1
@@ -5536,7 +5537,7 @@ try {
   )
   await evaluate(`document.querySelector('.pill-menu [data-value="complete"]')?.click()`)
   await waitFor(
-    async () => await evaluate(`document.querySelector('.scratch-card .scratch-status .pill')?.innerText.trim() === 'Completed ▾'`),
+    async () => await evaluate(`document.querySelector('.scratch-card .scratch-tag--done')?.innerText.trim() === 'Completed'`),
     'the prompt status to become Completed'
   )
   await waitFor(
@@ -5564,7 +5565,7 @@ try {
     async () => await evaluate(`(() => {
       const card = [...document.querySelectorAll('.scratch-card')].find(c => c.querySelector('.hl-input')?.value === 'Close me with the Complete button.')
       const complete = card && [...card.querySelectorAll('.scratch-card-actions button')].find(b => b.innerText.trim() === 'Complete')
-      return card?.querySelector('.scratch-status .pill')?.innerText.trim() === 'Completed ▾' && !!complete?.disabled
+      return card?.querySelector('.scratch-tag--done')?.innerText.trim() === 'Completed' && !!complete?.disabled && !card?.querySelector('.scratch-status')
     })()`),
     'the explicit Complete button to mark Completed and disable itself'
   )
