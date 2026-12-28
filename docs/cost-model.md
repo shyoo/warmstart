@@ -167,7 +167,7 @@ cache at gaps under a minute) being thrown away by the bookkeeping above it.
 ⚠️ **The fix is to treat a mid-turn record as evidence of a request**, which is what §1c listed as
 the way out. Every stream record except `init` and the terminal `usage`/`result` pair exists only
 because a model answered, and a model answering means the prefix was read. `sessions.ts` stamps that
-moment; `touchCacheClock` in `src/daemon/transcript.ts` pushes the row's clock forward from it while
+moment; `touchCacheClock` in the original transcript reader pushes the row's clock forward from it while
 the turn runs, and `newestRequestStart` anchors the finished turn on it instead of on the prompt.
 
 ⛔ Three limits worth keeping in view. The anchor is still a *response* observed rather than the
@@ -1164,7 +1164,7 @@ twice more on turn 3. A session's recorded spend grew with the square of its tur
 across model calls, so a session that made three calls at 500k/700k/800k reported 2.0M and the fleet
 strip drew `2.0M/1.0M`. What the window holds is the prompt at the **last** call.
 
-⭐ [`src/daemon/streamusage.ts`](../src/daemon/streamusage.ts) settles both, and the rule is stated
+⭐ [`crates/warmstart-adapters/src/stream.rs`](../crates/warmstart-adapters/src/stream.rs) settles both, and the rule is stated
 over the records rather than over a vendor name (AGENTS.md forbids the latter): **a run that emitted
 per-call usage is billed the sum of those calls and holds the last of them; a run that emitted none
 is billed its terminal record and says nothing about its window.** Codex and local-llm emit one
@@ -1390,7 +1390,7 @@ quadratically — while output, the thing the agent actually produced, stays in 
 A run is therefore called a runaway for being *long*, not for being *wasteful*, and cache reads are
 billed at a fraction of input (§1).
 
-⚠️ **And the estimate cannot correct itself.** `loadSamples()` in `src/daemon/estimator.ts` filters
+⚠️ **And the estimate cannot correct itself.** `loadSamples()` in the original estimator filters
 `outcome = 'completed'`, so a preempted run contributes nothing. The median above stayed at **1,557,974** — the middle of the
 four completed runs — while the two runs that were actually stopped were 3–4× it. Stop enough long
 runs and the estimator's picture of "work like this" gets *shorter*, not more accurate.
@@ -1575,7 +1575,7 @@ meaning is now the wider *the baseline moved*.
   is found, so both money layers are derived on read (migration 36's reasoning, applied twice).
   Every successful or failed probe writes a sample. An unparseable or failed probe records `error` with a null balance.
 
-- **Contract (`src/shared/protocol.ts`, `src/daemon/spend.ts`):**
+- **Contract (`src/shared/protocol.ts`, the daemon):**
   - `SpendMeter`: `{ id, label, unit: 'usd' | 'credits', balance: number | null, direction: 'balance_falls' | 'spend_rises', usdPerUnit: number | null }`.
   - `SpendSnapshot`: `{ workerId, meters: SpendMeter[], sampledAt: number, source: 'cli' | 'config-cache' | 'stream' | 'unknown', error?: string }`.
   - `SpendReading`: `{ balance: number, at: number }` used when `attribute()` walks meter histories.
@@ -1708,7 +1708,7 @@ against* does not change, and is the only part worth freezing in a column.
 `attribute()` walks reading segments with an interval sweep and binary-search anchors (t1046),
 preserving the original span order for identical sums and peer ordering. It retains reset,
 correction, partial-evidence and in-flight semantics; pricing invalidation remains unchanged.
-The pre-optimization algorithm is a test-only reference in `src/daemon/fixtures/pricing-reference.ts`.
+These measurements compared against the earlier full-span pricing algorithm.
 
 ⛔ **A malformed quota rendering is removed from both inputs to that timeline.** t163's 2026-09-03
 Antigravity probe misread clipped `Quota ava…` text as 0% Gemini utilisation; its false sample and

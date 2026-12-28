@@ -33,7 +33,7 @@ person is using it by hand. Keeps the budget arithmetic honest without taking th
 **identity** (*who is signed in*) and answered by different evidence. Identity is free and local and
 cannot tell a live subscription from a lapsed one; health comes from a dispatch that produced **no
 metered turn**, which is charged to the account rather than to the task. A `suspect` worker is a hard
-gate on **work and judgment alike** - both read the same list in `src/daemon/eligibility.ts` - but it
+gate on **work and judgment alike** - both read the same list in `crates/warmstart-scheduler/src/eligibility.rs` - but it
 does **not** stop the background usage probe, and that asymmetry is deliberate (t309): a probe is one
 PTY, a dispatch is a workspace claim and a process and somebody's task appearing to fail, so the
 fleet keeps the cheap way of asking. Lifted by a usage reading that publishes real windows, by one
@@ -192,14 +192,14 @@ something did.
 seat names is tested against the debate's own workspace and listed beside that seat's name in the
 organizer's prompt and on the board. ⛔ **A report, never a penalty**: it does not score the seat, does
 not exclude it and does not edit its words. It is one of the few things about an argument this tool
-can establish rather than believe — the same reasoning [`docs.test.ts`](../src/daemon/docs.test.ts)
+can establish rather than believe — the same reasoning [`docs.test.ts`](../test/tooling/docs.test.ts)
 applies to a doc naming a file.
 
 **Flip report** — *whether a seat's latest round cites any path no earlier round of its cited.*
 Published work on sycophancy in debate finds the damage at the *flip* — a position adopted because
 a peer sounded confident, not because evidence arrived — and finds expressed disagreement decaying
 round by round for that reason. Whether a seat changed its mind is not readable from prose; whether
-it cited anything new **is**, and `flipReport` in [`src/daemon/debate.ts`](../src/daemon/debate.ts)
+it cited anything new **is**, and `flipReport` in the original debate workflow
 says so beside the citation report from round 2 on, with the seat's own **stated confidence** as it
 stated it (text, never a number). ⛔ **A report, never a penalty**, like the citation check. The
 seat's half of the same answer is the **change ledger** the round brief asks for: per peer,
@@ -611,7 +611,7 @@ back unparseable never answered, and its adapter is asked again.
 **Grading** is a display overlay while that read-only run is pending, not a task status: completed
 work remains completed and the review owns no pooled workspace.
 ⛔ **A review is given up on for going silent, never for taking long** (`reviewStall` in
-`src/daemon/reviewer.ts`): 15 minutes for the first output, 5 minutes of silence after it has started
+the original review workflow): 15 minutes for the first output, 5 minutes of silence after it has started
 talking, 45 minutes in total. A fixed wall clock was a claim about inference speed and it failed on
 the first local model — t217, 2026-09-04, killed at 300.2s of a 300s budget at ~3.5 tok/s, before it
 had finished reading an 8.3k-token prompt. The picker shows each reviewer's **median completed
@@ -622,7 +622,7 @@ means the same thing twice. Requirement fidelity and correctness carry 40% betwe
 carries 15% and never more. ⛔ The headline **composite** is a weighted mean the daemon computes from
 the stored dimensions using the review's stored rubric version — never a holistic number the judge
 is asked for. Weights and labels in `src/shared/review.ts` and prompt anchors in
-`src/daemon/review.ts` are append-only (`1.0`, `1.1`, …), so a later rubric change cannot reinterpret
+`crates/warmstart-workflow/src/review.rs` are append-only (`1.0`, `1.1`, …), so a later rubric change cannot reinterpret
 history. A task's displayed quality is the arithmetic mean of all
 its completed, scored reviews; failed/refused reviews do not enter it. ⚠️ A dimension that does not apply scores `null`, not 0, and the mean
 renormalises over what was scored.
@@ -645,7 +645,7 @@ repository: 37 of the last 60 commits carry an agent trailer and 20 name an agen
 > matter is coding agents that is true of nearly every diff. Measured over this fleet's 32 completed
 > reviews: **30** flagged — and since `statistics.ts` averages *clean* reviews only, Quality per Task
 > read `ungraded` for every key but one while the grades sat in the table. `namesAnAuthor`
-> (`src/daemon/blinding.ts`) now looks for the shape of an attribution instead: a `…-by:` trailer, a
+> (the original blinding logic) now looks for the shape of an attribution instead: a `…-by:` trailer, a
 > *generated with/by*, an `agent`/`worker`/`model`/`author` label pointing at a vendor, or a vendor as
 > the subject of a writing verb. ⚠️ Measured on the same 32 prompts: **0**. That is a weaker
 > guarantee stated honestly, not a stronger one — migration 50 re-decided the stored flag from

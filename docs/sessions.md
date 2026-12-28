@@ -352,7 +352,7 @@ dispatched into the conversation seat 1 had just finished, read everything seat 
 blind first round would silently not be blind — with no error anywhere, and a cheaper bill that looks
 like a win. That is the whole failure: it produces a *wrong answer* rather than an error.
 
-So `openDebate` ([`src/daemon/debate.ts`](../src/daemon/debate.ts)) files every seat with
+So `openDebate` (the original debate workflow) files every seat with
 `sessionSharing: 'off'`, unconditionally, and there is no control that changes it. ⚠️ Sharing is
 `on` at the fleet tier by default (2026-09-19), so this override is what keeps a homogeneous debate blind.
 

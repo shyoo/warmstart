@@ -1,23 +1,16 @@
 # The MCP server
 
-`src/mcp` — the server the **agent CLI** spawns, not the daemon. Two tiers, chosen by the daemon.
+The agent CLI spawns `warmstart-mcp`. Two tiers, chosen by the daemon.
 
 > **Audience:** anyone adding, changing or removing an agent-facing tool.
 > **Authority for:** the tier contract and the tool inventory.
 > The RPC surface it calls is in [`architecture.md`](architecture.md).
 
-⚠️ **The worker tier is defined in `workertools.ts`, not `index.ts`** (t1137): one table of names,
-descriptions, schemas and RPC calls, registered by the MCP server and served unchanged by the
-`warmstart-agent` shell helper (§6). A worker tool is added there, once.
-
-⚠️ **Two files, and the split is what makes any of it testable.** `index.ts` is the wiring and ends by
-connecting a stdio transport at the top level — so importing it *starts a server*, and nothing in it
-could ever be loaded by a check. `payload.ts` is the pure half: what a tool result looks like, and how
-the vendor's permission-hook payload is read (`questionsFrom`, which accepts four spellings of
-*multi-select* and two each of *label* and *detail*, every one of them written from a payload somebody
-watched arrive). ⛔ It must **degrade rather than throw** — this runs inside
-`--permission-prompt-tool`, where a parse error is not a wrong answer on screen but an agent that
-cannot act, with the reason buried in a CLI's stderr. `payload.test.ts` pins that with 21 L1 checks.
+The Rust `warmstart-mcp` crate serves tools over stdio. Its tool schemas and calls live in
+[tools.rs](../crates/warmstart-mcp/src/tools.rs). The [native shell helper](../crates/warmstart-agent/src/tools.rs)
+exposes worker commands for adapters that invoke tools through the shell. Check both entry
+points when changing a worker tool. [payload.rs](../crates/warmstart-mcp/src/payload.rs) handles
+permission payloads and tool results.
 
 ---
 
@@ -33,7 +26,7 @@ token in `<dataDir>/orchestratord.json`. orchestratord owns the policy, the queu
 clock.
 
 ⚠️ It is a standalone bundle and deliberately shares no daemon module. `MCP_SERVER_NAME` is
-duplicated as a literal in both `mcpconfig.ts` and `src/mcp/index.ts`; the daemon registers the server
+duplicated as a literal in both the daemon's helper configuration and `crates/warmstart-mcp/src/lib.rs`; the daemon registers the server
 under that key and tells the CLI to call `mcp__<key>__approve` (`APPROVE_TOOL`). The two must match.
 
 ## 2. The tier contract
@@ -296,20 +289,12 @@ check the age before reasoning about it ([`cost-model.md`](cost-model.md) §5).
 
 An adapter with `mcp: false` and `capabilities.agentCli` gets the same worker tools as a **shell
 command**. `agentcli.ts` (daemon) mints a per-session token at spawn and puts four variables in the
-CLI's environment — `WARMSTART_AGENT_TOKEN`, `_URL`, `_NODE`, `_SCRIPT` — and the `<dataDir>/agent-bin`
-shims (`warmstart-agent.ps1`, `warmstart-agent.cmd`, and an `sh` one for Git Bash) at the front of its PATH. The shim runs
-`out/main/warmstart-agent.js` (`src/agentcli`) under the app's own binary with
-`ELECTRON_RUN_AS_NODE` set **inside the shim only** — inherited, it would turn every Electron launch in
-the agent's shell into bare Node. ⭐ **Why `.ps1` exists (`t1610` ← `t1607`, 2026-12-25):** when `pwsh`
-resolved `warmstart-agent` to `warmstart-agent.cmd`, `cmd.exe` silently truncated `%*` at the first
-newline, stripped double quotes, and expanded `%VAR%` — leaving `t1607` with only its first line (`100`
-chars) and zero error. PowerShell resolves `.ps1` ahead of `.cmd`, passes multi-line arguments verbatim
-via CreateProcess, forwards piped stdin via `$MyInvocation.ExpectingInput`, and restores
-`ELECTRON_RUN_AS_NODE` in `finally` before exiting so it never leaks into the caller's shell.
-`warmstart-agent.cmd` remains for `cmd.exe` callers, and per-tool help (`args.ts`) documents
-`--args-file <path>` / `-` for large (>30 KB) or `cmd.exe` payloads. Measured 2026-10-17, agy 1.4.0,
-Windows 11: agy's shell ran a shim from a parent-prepended PATH entry, saw a parent-set variable, kept
-quoted arguments whole, and reached 127.0.0.1. Only agy declares it; muse is unmeasured and stays `false`.
+CLI's environment and puts `<dataDir>/bin` at the front of its PATH.
+The shims invoke the native `warmstart-agent` binary named by `WARMSTART_AGENT_BIN`.
+PowerShell uses a `.ps1` shim to preserve multiline arguments that cmd truncates.
+Use `--args-file <path>` or `--args-file -` for large payloads or when calling from cmd.
+[Runtime setup](../crates/warmstart-daemon/src/runtime/helpers.rs) writes the shims and the
+per-session credentials.
 
 ⛔ **The token is not the daemon's and opens one door.** `POST /agent` takes only agent tokens (the
 daemon's is refused there, and an agent token is refused on `/rpc`), only `AGENT_METHODS`, only

@@ -171,7 +171,7 @@ export async function deleteProject(project: Pick<Project, 'id' | 'name' | 'root
 /**
  * One line of text, renamed in place: Enter saves, Esc abandons (t906).
  *
- * ⚠️ Inside the menu rather than a `prompt()`: Electron does not implement `window.prompt`, and a
+ * ⚠️ Inside the menu rather than a `prompt()`: a
  * modal for one word would be heavier than the thing it edits.
  */
 function RenameField({

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 
-// ⛔ Real screenshots of the real UI over an invented fleet, not drawings of it. Regenerate with
-// `node scripts/generate-tour-assets.mjs` after a change to the wizard, the Workers card or the composer.
+// Screenshots use a fictional fleet.
 import projectShot from '../assets/welcome/project.png'
 import workerShot from '../assets/welcome/worker.png'
 import taskShot from '../assets/welcome/task.png'

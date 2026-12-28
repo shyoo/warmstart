@@ -382,7 +382,7 @@ export function Scratchpad({
       remove: (key) => {
         const found = find(key)
         if (!found) return
-        // ⚠️ Not window.confirm: the native dialog leaves the Electron window without keyboard focus,
+        // ⚠️ Not window.confirm: the native dialog leaves the window without keyboard focus,
         // so no field could be typed in until the window was clicked away and back.
         setPendingRemove({ key, title: titleOf(found.item.body, 60) })
       },

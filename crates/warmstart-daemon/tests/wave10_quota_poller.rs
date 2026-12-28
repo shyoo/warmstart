@@ -382,15 +382,12 @@ rl.on('line', (line) => {{
 
 #[test]
 fn parse_agy_usage_screen_parses_1_5_18_fixture_compound_resets_and_muse_screen() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../src/daemon/adapters/__fixtures__/agy-usage-screen-1.5.18.txt");
-    let fixture = std::fs::read_to_string(&fixture_path)
-        .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", fixture_path.display()));
+    let fixture = include_str!("fixtures/agy-usage-screen-1.5.18.txt");
     let now = 1_766_700_000_000_i64;
 
-    assert!(detect_agy_usage_unavailable(&fixture).is_none());
+    assert!(detect_agy_usage_unavailable(fixture).is_none());
 
-    let windows = parse_agy_usage_screen(&fixture, now).expect("parse agy 1.5.18 fixture");
+    let windows = parse_agy_usage_screen(fixture, now).expect("parse agy 1.5.18 fixture");
     assert_eq!(windows.len(), 4, "expected 4 windows, got {windows:?}");
 
     // Gemini weekly: 80.36% remaining -> 19.64% used, compound reset 6d 9h 0m.
@@ -471,9 +468,7 @@ fn parse_agy_usage_screen_parses_1_5_18_fixture_compound_resets_and_muse_screen(
 
 #[test]
 fn drive_screen_probe_retries_until_parsed_and_exits_early_on_unavailable() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../src/daemon/adapters/__fixtures__/agy-usage-screen-1.5.18.txt");
-    let fixture = std::fs::read_to_string(&fixture_path).expect("read agy fixture");
+    let fixture = include_str!("fixtures/agy-usage-screen-1.5.18.txt");
     let now = 1_766_700_000_000_i64;
 
     // Succeeds on attempt 2 and verifies submit_delay_ms splits command + "\r".
@@ -489,7 +484,7 @@ fn drive_screen_probe_retries_until_parsed_and_exits_early_on_unavailable() {
             if read_idx == 1 {
                 "loading...".to_string()
             } else {
-                fixture.clone()
+                fixture.to_owned()
             }
         },
         |screen| parse_agy_usage_screen(screen, now),

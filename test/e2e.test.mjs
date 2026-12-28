@@ -108,7 +108,7 @@ try {
 } catch (err) {
   check('the suite ran to completion', false, err instanceof Error ? err.stack : String(err))
 } finally {
-  daemon.cleanup()
+  await daemon.cleanup()
   destroyProject(root)
 }
 

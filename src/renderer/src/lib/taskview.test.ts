@@ -12,8 +12,6 @@ import {
   formatLandingProgress,
 } from '@shared/tasks'
 import { resolveFinishPolicy, resolveSessionSharing } from '@shared/policy'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 import { routesFromLegacy } from '@shared/modelroutes'
 import {
   activeTime,
@@ -134,34 +132,12 @@ describe('the word a person reads beside a task', () => {
  * situations with different answers — one is worth waiting out, the other is worth overriding or
  * going to bed over — and the sentence read identically for both.
  */
-/**
- * ⛔ The Stop button beside the composer is only as good as this set. Everything below is about one
- * failure: a button that is drawn where the daemon will not act. `cancelTask` returns the task
- * untouched for any status outside its own list, so an over-wide `STOPPABLE` produces a control
- * that refreshes the pane, changes nothing, and gives no reason — the worst outcome available,
- * because the operator concludes the stop went through.
- */
+/** Keep the composer Stop action scoped to work the operator can interrupt. */
 describe('where the composer offers to stop the work', () => {
-  it('never offers a stop the daemon would refuse', () => {
+  it('only offers Stop for cancellable rows', () => {
     for (const status of STOPPABLE) {
       expect(CANCELLABLE.has(status), status).toBe(true)
     }
-  })
-
-  it('agrees with the daemon about what may be cancelled at all', () => {
-    // ⚠️ Read out of `cancel.ts` rather than imported from it: importing reaches the database on the
-    // way in. The list is duplicated in two files and always has been; until now nothing noticed if
-    // one of them moved, and the renderer silently offering — or withholding — a stop is exactly
-    // what that drift looks like from the outside.
-    const source = readFileSync(
-      fileURLToPath(new URL('../../../daemon/cancel.ts', import.meta.url)),
-      'utf8'
-    )
-    const literal = /const CANCELLABLE = new Set\(\[([^\]]*)\]\)/.exec(source)
-    expect(literal, 'the CANCELLABLE set could not be found in cancel.ts').toBeTruthy()
-    const daemon = [...literal![1]!.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]!)
-    expect(daemon.length).toBeGreaterThan(0)
-    expect([...CANCELLABLE].sort()).toEqual([...daemon].sort())
   })
 
   it('offers it on every status where something is being done to the task', () => {

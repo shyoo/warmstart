@@ -66,8 +66,8 @@ procedure — never improvise it from memory:
 
 1. Confirm you are standing on the trunk `main` (`git rev-parse --git-dir --git-common-dir --abbrev-ref HEAD`) and `0` behind `origin/main` (`git fetch origin && git rev-list --left-right --count origin/main...HEAD`).
 2. Survey `origin/main..HEAD` (`git status --short`, `git log --oneline origin/main..HEAD`), refresh `HANDOFF.md` (≤ 200 lines; update `Baseline` with the counts actually measured in step 3 and the latest-release line), and update any `docs/` page invalidated by the change.
-3. Run `node scripts/ensure-electron.mjs`, then `npm run typecheck && npm run lint && npm test`, `npm run build`, `npm run test:daemon`, and `npm run test:ui` (never `npm run test:e2e`).
-4. Build and verify the packaged app: `npm run pack && npm run test:pack` (plus `npm run pack:electron && npm run test:pack:electron` when verifying the Electron backup).
+3. Run `npm run lint && npm run test:all`. Keep the token-spending `test:e2e` outside release verification.
+4. Verify the release-profile app with `npm run pack` then `node test/tauri-smoke.test.mjs --require-bin --release`.
 5. If docs/baseline or requested edits changed, stage only those files (never sweep unrelated edits or gitignored artifacts) and commit on `main`; then `git push` to `origin/main` and watch CI (`gh run list --limit 3` → `gh run watch <id> --exit-status`) to green.
 6. Re-run `node scripts/check-release-base.mjs` (must print `release base ok`) and `node scripts/release-tag.mjs plan rc` so steps 1–2 target the newly pushed `origin/main` SHA.
 

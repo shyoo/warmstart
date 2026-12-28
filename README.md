@@ -19,7 +19,7 @@ Give Warmstart the Claude Code, Codex, and Antigravity accounts you already use.
 
 [![A one-minute demo: a task is filed, assigned to the account with quota to spare, runs beside two others in its own worktree, lands, and is peer-graded](docs/images/demo.gif)](docs/images/demo.mp4)
 
-<sub>**Illustrative.** The accounts, projects and this run are invented and staged; the app is real. Recorded by <code>scripts/record-demo.mjs</code> · <a href="docs/images/demo.mp4">MP4, 1920 px</a>.</sub>
+<sub>**Illustrative.** The accounts, projects and this run are invented and staged; the app is real. <a href="docs/images/demo.mp4">MP4, 1920 px</a>.</sub>
 
 ## Why Warmstart
 
@@ -114,7 +114,6 @@ Installers are on the [Releases page](https://github.com/shyoo/warmstart/release
 - **macOS** — `warmstart-<version>-mac-arm64.dmg` (Apple Silicon) or `-mac-x64.dmg` (Intel). Signed with a Developer ID and notarised, so Gatekeeper opens it without ceremony.
 - **Windows** — `warmstart-<version>-win-x64.exe` (or `-win-arm64.exe`). Per-user install, no administrator prompt. The build is **unsigned**, so SmartScreen shows *Windows protected your PC* on first run: click *More info* → *Run anyway*, and verify against `SHA256SUMS.txt` if you prefer.
 
-Standard installers ship the default **Tauri 2** desktop app; matching `warmstart-<version>-electron-<os>-<arch>.*` artifacts are provided as a backup Electron build.
 
 Warmstart never installs an update on its own. It notifies you when a newer release is available and downloads the verified installer; launching it is always your choice.
 
@@ -125,12 +124,11 @@ Requires **Rust** (`rustc`/`cargo`, `cargo-tauri`, and platform WebView prerequi
 ```bash
 git clone https://github.com/shyoo/warmstart.git
 cd warmstart
-npm install
-npm run dev              # Tauri 2 + Rust daemon (default)
-# npm run dev:electron   # Electron backup (run `node scripts/ensure-electron.mjs` first)
+npm ci
+npm run dev
 ```
 
-`npm run dist` builds the default Tauri installer for the current platform (`npm run dist:electron` builds the Electron backup). Then follow [Getting started](docs/getting-started.md): add an account, add a project, and file a task. Muse and the local-LLM bridge are also available; see [the adapter reference](docs/adapters.md).
+`npm run dist` builds the Tauri installer for the current platform. Then follow [Getting started](docs/getting-started.md): add an account, add a project, and file a task. Muse and the local-LLM bridge are also available; see [the adapter reference](docs/adapters.md).
 
 ## Providers are not interchangeable
 
@@ -195,16 +193,13 @@ npm run build
 npm run test
 ```
 
-After `npm run build`, `node scripts/generate-readme-assets.mjs [scene …]` captures a five-account fictional fleet and composites each shot onto a backdrop.
 
 ## Repository layout
 
 | Path | What it holds |
 |---|---|
-| `src-tauri`, `crates` | Default Tauri 2 desktop shell and Rust daemon, CLI, and MCP crates. |
-| `src/main`, `src/preload` | Electron backup shell. |
+| `src-tauri`, `crates` | Tauri 2 desktop shell and Rust daemon, CLI, and MCP crates. |
 | `src/renderer` | React UI. |
-| `src/daemon` | Node daemon backup and L1–L3 test oracle. |
 | `src/shared` | Types crossing a process boundary. |
 | `costmodels/` | Versioned pricing data. |
 | `docs/` | Maintained reference. |

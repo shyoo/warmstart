@@ -165,7 +165,7 @@ function extractRegisteredRustRpcs(rpcDir) {
   return registered
 }
 
-const daemon = new Daemon({ rust: true })
+const daemon = new Daemon()
 const budget = startDeadline(120_000, 'rust-rpc-coverage', () => daemon.cleanup())
 
 try {
@@ -234,8 +234,7 @@ try {
   )
 } finally {
   budget.clear()
-  await daemon.shutdown().catch(() => {})
-  daemon.cleanup()
+  await daemon.cleanup()
 }
 
 if (summary('rust-rpc-coverage') > 0) process.exit(1)

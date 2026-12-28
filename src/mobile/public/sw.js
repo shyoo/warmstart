@@ -118,7 +118,7 @@ self.addEventListener('fetch', (event) => {
 })
 
 /* ⛔ The payload is already decrypted by the browser and carries only a title, a sentence and a
- * task id — never a prompt, a path or a credential. See `src/daemon/remote/push.ts`. */
+ * task id — never a prompt, a path or a credential. See `the Rust remote daemon`. */
 self.addEventListener('push', (event) => {
   let alert = { title: 'Warmstart', body: 'Something needs you.', taskId: null }
   try {

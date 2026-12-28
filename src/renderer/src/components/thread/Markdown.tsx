@@ -11,10 +11,7 @@ import { markdownBlocks, type Block, type Inline, type TableAlign } from '../../
  * `dangerouslySetInnerHTML` on this path and there must never be one — agent output is untrusted
  * text (AGENTS.md), and `lib/markdown.ts` is the only thing that decides what any of it means.
  *
- * ⛔ **Links open in the real browser, never in the shell.** `target="_blank"` is caught by
- * `setWindowOpenHandler` in `src/main/index.ts`, which denies the navigation and hands the URL to
- * `shell.openExternal`. An in-window navigation would replace the app with a web page and there
- * would be no way back to it.
+ * The Tauri opener handles links with a `_blank` target using the system browser.
  */
 export function Markdown({
   text,

@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Sync `node_modules` with `package-lock.json` before building or packaging when dependencies change.
  *
@@ -89,8 +88,7 @@ function npmInvocation(env) {
 
 /**
  * Ensure `node_modules` matches `package.json` + `package-lock.json` for `repoDir`.
- * Runs `npm install --no-audit --no-fund` followed by `scripts/ensure-electron.mjs` when stale
- * locally, or refuses without mutating when `checkOnly` or `CI` is active.
+ * Runs npm install when stale locally, or refuses to mutate in check-only and CI runs.
  */
 export function ensureDeps(opts = {}) {
   const repoDir = opts.repoDir ?? REPO
@@ -131,17 +129,6 @@ export function ensureDeps(opts = {}) {
     const reason = `dependencies still out of date after npm install: ${formatStaleDependencies(remaining)}`
     errorLog(reason)
     return { ok: false, installed: true, stale: remaining, reason }
-  }
-
-  const ensureElectron = join(repoDir, 'scripts', 'ensure-electron.mjs')
-  if (existsSync(ensureElectron)) {
-    const electronRes = run(process.execPath, [ensureElectron], { cwd: repoDir, env, shell: false })
-    if (electronRes.status !== 0) {
-      const detail = electronRes.error ? `: ${electronRes.error.message}` : ` (exit ${electronRes.status})`
-      const reason = `ensure-electron failed after syncing dependencies${detail}`
-      errorLog(reason)
-      return { ok: false, installed: true, stale, reason }
-    }
   }
 
   return { ok: true, installed: true, stale }

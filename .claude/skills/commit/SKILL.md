@@ -150,7 +150,7 @@ the sibling repo and no next agent could read it.
   loads into every session's context. **Also delete any pitfall this session made impossible** — the
   code path is gone, or a guard now catches it. The rule stays; the story of the bug goes to
   `changes_history.md`.
-- ⭐ **`npm test` (step 3) carries the guard**, `src/daemon/docs.test.ts`: it fails on a page missing
+- ⭐ **`npm test` (step 3) carries the guard**, `test/tooling/docs.test.ts`: it fails on a page missing
   from the index, a relative link resolving to nothing, a `src/…` path a doc cites that has moved,
   and `AGENTS.md` / `HANDOFF.md` past 200 lines. ⚠️ It checks the mechanical half only — it cannot
   tell whether a sentence is still *true*, which is what this step is for.
@@ -162,61 +162,34 @@ the sibling repo and no next agent could read it.
 - ⛔ **`internal_docs/` is the owner's private notes.** Gitignored. Do not commit it, do not cite it,
   do not edit it.
 
-## 3. Run the suites — do not commit broken code
+## 3. Run the suites
 
 ```bash
-node scripts/ensure-electron.mjs
+npm run lint
+npm run test:all
+npm run test:rust:phase1
+node test/rust-rpc-coverage.test.mjs
+npm run test:tauri:pack
 ```
 
-That first line is not optional: Electron 44 ships no postinstall, so `node_modules/electron/dist`
-can be empty and every suite below needs it. The failure looks like a broken build, not a missing
-download.
+The full test command builds the frontend and debug sidecars, runs the native and frontend suites,
+and smoke-tests the desktop app. Never run `npm run test:e2e` without separate authorization.
+It spends real quota. Report the counts in the handoff.
+
+## 4. Verify the release-profile app
 
 ```bash
-npm run typecheck && npm run lint && npm test
-npm run test:daemon
-npm run test:ui
+npm run pack
+node test/tauri-smoke.test.mjs --require-bin --release
 ```
 
-- **Run all of them, not only the ones you think you touched.** `test:daemon` and `test:ui` drive the
-  real app over a real daemon and catch what typechecks perfectly.
-- ⛔ **Never run `npm run test:e2e`.** It is the only suite that spends tokens, it is gated behind
-  `WARMSTART_E2E=1`, and CI deliberately never invokes it. If the change genuinely needs
-  it, **ask first** and say what it will cost.
-- ⚠️ **Report the numbers, not "tests pass".** They become the `Baseline` line in step 2.
-- A failure is a stop condition. Fix it, or say plainly what is broken and stop.
-
-## 4. Build the release artifact
-
-```bash
-npm run pack        # build + Tauri --no-bundle → src-tauri/target/release/warmstart-tauri(.exe)
-npm run test:pack   # headless Tauri smoke check (--require-bin)
-# Electron backup: npm run pack:electron && npm run test:pack:electron
-```
-
-⛔ **`test:pack` is not optional and nothing above covers it.** It is the only thing that catches a
-native module left inside the asar, an app that cannot start its own daemon, or a PTY that will not
-open — every one of which passes `test:ui` and fails on a user's machine.
-
-⛔ **It rewrites `release/win-unpacked/`, so nothing may be running out of it.** ⚠️ There was a
-second copy under `release/suite/` for exactly one day (2026-08-27) so that packaging could not
-collide with an app run from the repo; it is gone, because the app to *use* is the one the
-installer installs. If `pack` fails with `EPERM`/`EBUSY`, something is executing out of
-`release/` — **find out whose it is before reaching for a kill**, and expect it to be the
-operator's own app rather than a stranded test. Their answer decides; do not assume.
-
-⚠️ orchestratord is detached by design and outlives its window, so closing the app is not always
-enough — but with the tray switched off, quitting now asks the daemon to stop itself.
-
-⚠️ **Every suite below L1 drives a build product and none of them builds one.** `test:daemon` and
-`test:ui` start the app out of `out/`; `test:pack` drives the package. Each now refuses when the
-artefact predates `src/` — but the order above is still the order: build, then drive.
+The smoke test starts the sidecar, opens a PTY, reads the probe output and requests graceful
+shutdown. Keep running instances out of the output directories before rebuilding.
 
 Then the installer, when the user wants an artifact rather than a check:
 
 ```bash
-npm run dist:win    # → release/warmstart-<version>-win-{x64}.exe (Tauri default)
-# Electron backup: npm run dist:electron:win
+npm run dist:win    # → release/warmstart-<version>-win-x64.exe
 ```
 
 - `release/` is **gitignored**. The artifact is a build product; it is never committed and step 6

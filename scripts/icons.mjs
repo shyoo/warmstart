@@ -13,12 +13,8 @@
  * mud. Feeding one master to every size is what makes an icon look right in the About box and like a
  * grey smudge in the taskbar - and separate layers per size is exactly what the .ico format is for.
  *
- * What electron-builder does with the results (`buildResources: resources`):
- *  - `icon.ico`  - Windows, every target. Read directly.
- *  - `icon.png`  - Linux, and the source electron-builder generates the macOS `.icns` from, which is
- *    why it is 1024 square. ⛔ Do not hand-roll an `.icns`: the generator is better at it than
- *    ImageMagick is, and one fewer committed binary is one fewer thing to get out of sync.
- *  - `src/renderer/public/favicon.svg` is the browser-tab icon under `electron-vite dev`.
+ * Tauri uses the ICO for Windows and the PNG for bundle and tray icons.
+ * The renderer and phone also get their public icons from these masters.
  */
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -70,14 +66,13 @@ try {
     magick('-background', 'none', master, '-resize', `${size}x${size}`, '-depth', '8', '-strip', out)
     return out
   })
-  magick(...layers, 'resources/icon.ico')
+  magick(...layers, 'src-tauri/icons/icon.ico')
 
   magick('-background', 'none', BIG, '-resize', '1024x1024', '-depth', '8', '-strip',
          'resources/icon.png')
 
   const tauriIcons = join(repo, 'src-tauri', 'icons')
   mkdirSync(tauriIcons, { recursive: true })
-  copyFileSync(join(repo, 'resources', 'icon.ico'), join(tauriIcons, 'icon.ico'))
   copyFileSync(join(repo, 'resources', 'icon.png'), join(tauriIcons, 'icon.png'))
 
   // Vite copies `public/` to the renderer root verbatim.
@@ -91,7 +86,7 @@ try {
   copyFileSync(join(repo, BIG), join(mobile, 'favicon.svg'))
   copyFileSync(join(repo, 'resources', 'icon.png'), join(mobile, 'icon-1024.png'))
 
-  console.log(`resources/icon.ico             ${ICO_SIZES.join(', ')}`)
+  console.log(`src-tauri/icons/icon.ico       ${ICO_SIZES.join(', ')}`)
   console.log('resources/icon.png             1024x1024')
   console.log('src-tauri/icons/icon.{ico,png}')
   console.log('src/renderer/public/favicon.svg')

@@ -23,7 +23,7 @@ export const MAX_EDGE = 1568
 /** Target ceiling for re-encoded pasted/dropped images (~3.3 MB in base64 JSON, well under 4 MB). */
 export const MAX_UPLOAD_IMAGE_BYTES = 2_500_000
 
-/** Raw non-image file ceiling, matching `MAX_BYTES` in `src/daemon/attachments.ts`. */
+/** Raw non-image file ceiling, matching the Rust attachment limit. */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
 
 /** Per message, matching the daemon's own limit so the refusal happens where somebody can read it. */
@@ -315,7 +315,7 @@ export function usePastedImages(
     onPaste,
     onDrop,
     // ⛔ Without this the browser never fires `drop` at all — it treats the textarea as a
-    // non-target and opens the file instead, which in Electron replaces the whole window.
+    // non-target and opens the file instead, which can navigate the WebView away from Warmstart.
     onDragOver: (e) => {
       if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === 'file')) e.preventDefault()
     },

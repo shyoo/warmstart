@@ -8,10 +8,7 @@ import { ConfirmationHost } from './components/ConfirmationHost'
 import { installTauriAgentyardBridge } from './lib/tauri-bridge'
 import './styles/app.css'
 
-/**
- * Install the Tauri `window.agentyard` bridge when running under Tauri (no-op in Electron/web)
- * and mount the React root.
- */
+/** Install the desktop bridge before mounting React. */
 export function bootstrapRenderer(
   root: HTMLElement | null =
     typeof document === 'undefined' ? null : document.getElementById('root')

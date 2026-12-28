@@ -15,8 +15,6 @@ build/
 /target/
 src-tauri/target/
 
-# Electron / native
-.electron-builder-cache/
 # ⛔ Anchored. Unanchored `release/` also swallowed `.claude/skills/release/`, and the /release
 # skill went uncommitted for a day while its commit message said otherwise (2026-09-15).
 /release/
@@ -42,7 +40,7 @@ src-tauri/target/
 # to what the file means anywhere else.
 #
 # ⛔ The pre-rename directory stays listed as well. `readProjectConfig` still *reads* it for other
-# people's repositories — see projects.ts — but nothing of ours belongs in one again.
+# people's repositories — see the Rust project RPCs — but nothing of ours belongs in one again.
 .warmstart/
 .multi_agent_controller/
 
@@ -77,8 +75,6 @@ logs/
 coverage/
 .nyc_output/
 
-# The Electron runtime download, shared by @electron/get and electron-builder in CI.
-.electron-cache/
 
 # Scratch from scripts/icons.mjs, cleaned up on success
 .icons-*/

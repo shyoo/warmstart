@@ -49,6 +49,6 @@ export function applyZoomFactor(factor: number): void {
       window.agentyard.setZoomFactor(factor)
     }
   } catch {
-    // Ignore when running outside Electron
+    // Ignore when running outside the desktop app
   }
 }

@@ -132,10 +132,10 @@ const gitignoreLines = readFileSync(TAURI_GITIGNORE, 'utf8')
   .map((line) => line.trim())
 check('src-tauri/.gitignore ignores binaries/', gitignoreLines.includes('binaries/'))
 
-// 5. package.json makes Tauri the default runtime and keeps Electron scripts as backup.
+// 5. package.json wires the Tauri build and smoke test entry points.
 const pkg = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8'))
 check(
-  'package.json defaults dev, pack, dist, and test:pack to Tauri',
+  'package.json routes dev, pack, dist, and test:pack through Tauri',
   pkg?.scripts?.dev === 'node scripts/dev-tauri.mjs' &&
     pkg?.scripts?.pack === 'npm run build && node scripts/pack-tauri.mjs --no-bundle' &&
     pkg?.scripts?.dist === 'npm run build && node scripts/pack-tauri.mjs' &&
@@ -150,13 +150,6 @@ check(
     dist: pkg?.scripts?.dist,
     testPack: pkg?.scripts?.['test:pack']
   })
-)
-check(
-  'package.json keeps Electron backup scripts',
-  pkg?.scripts?.['dev:electron'] === 'electron-vite dev' &&
-    pkg?.scripts?.['pack:electron'] === 'npm run build && node scripts/pack.mjs --dir' &&
-    pkg?.scripts?.['dist:electron'] === 'npm run build && node scripts/pack.mjs' &&
-    pkg?.scripts?.['test:pack:electron'] === 'node test/pack.test.mjs'
 )
 check(
   'package.json defines pack:tauri script',

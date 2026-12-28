@@ -65,7 +65,7 @@ this replaced was wrong on every grade a second server answered.
 Measured 2026-09-04 on a 27B model at ~3.5 tok/s: an 8.3k-token review prompt is minutes of reading
 before the first token of the answer exists, and answers arrive over tens of minutes. Nothing here
 waits on a wall clock for that reason — the review deadline watches for *silence* (`reviewStall`,
-`src/daemon/reviewer.ts`), which is the same question at any speed.
+the original review workflow), which is the same question at any speed.
 
 **Read the ⛔ column-by-column, not row-by-row.** Two of these three CLIs have no classifier and no
 approval callback, and yet only one of them can hold a fleet. That difference is invisible in a
@@ -107,7 +107,7 @@ Written from documentation, then run. Each of these was wrong:
 | `claude-code` | a turn that ends is a turn that finished | ⛔ **The terminal record cannot tell the two apart.** Measured 2026-08-30 on **2.1.251** (R14.c): an agent that asked a question and stopped emits `{"type":"system","subtype":"post_turn_summary","status_category":"blocked","needs_action":"…"}` — and then a `result` reading `stop_reason: end_turn`, `terminal_reason: completed`, `is_error: false`, i.e. byte-for-byte the shape of success. The reason was on the wire the whole time and was decoded as `other`. Now `StreamEvent.turn_status`, and a run that ends this way is `blocked` rather than `failed` |
 | `claude-code` | `AskUserQuestion` is interactive-only, so headless work never sees it | ⛔ **It is in the headless tool list and it routes to `--permission-prompt-tool`,** carrying the whole question: `questions[]`, each with `question`, `header`, `options[{label, description}]` and `multiSelect`. Measured 2026-08-30 on 2.1.251. Until then our hook flattened all of it to Allow/Always/Deny — the operator was shown a yes/no where the agent had asked a three-way design question |
 | `claude-code` | the permission hook could answer such a question by allowing it | ⛔ **Allow is not an answer.** Returning `{behavior:'allow', updatedInput}` yields the tool result **`The user did not answer the questions.`** — the hook gates *asking*, not *answering*. ⭐ `{behavior:'deny', message}` **does** reach the model as the tool result and is acted on (*"Got it — server-side session cookies it is."*), so that is the answer channel. ⚠️ It arrives with `is_error: true` and lands in the result's `permission_denials`; nothing reads that field today |
-| `claude-code` | an MCP tool call may block as long as the server holds it | ⛔ **A silent stdio call is aborted after 1,800,000 ms** (*"sent no response or progress for 1800s; aborting"*), and the CLI does not cancel the call on the server's side when it does. Measured 2026-09-26 on 2.1.283 — read off its bundle, then spiked with `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=40000`: a silent 100s call was aborted at 60s, the same call sending `notifications/progress` every 20s returned. It sends a `progressToken`. `ask_human` holds for up to an hour, so the MCP server beats every 60s (`keepAlive`, `src/mcp/payload.ts`); on t708 it did not, and the answer 51s after the abort went nowhere. ⚠️ Not a per-server `timeout`: that is also the hard wall-clock cap for every tool on the server (default `1e8` ms) |
+| `claude-code` | an MCP tool call may block as long as the server holds it | ⛔ **A silent stdio call is aborted after 1,800,000 ms** (*"sent no response or progress for 1800s; aborting"*), and the CLI does not cancel the call on the server's side when it does. Measured 2026-09-26 on 2.1.283 — read off its bundle, then spiked with `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=40000`: a silent 100s call was aborted at 60s, the same call sending `notifications/progress` every 20s returned. It sends a `progressToken`. `ask_human` holds for up to an hour, so the MCP server beats every 60s (`keepAlive`, `crates/warmstart-mcp/src/payload.rs`); on t708 it did not, and the answer 51s after the abort went nowhere. ⚠️ Not a per-server `timeout`: that is also the hard wall-clock cap for every tool on the server (default `1e8` ms) |
 | `claude-code` | usage is not in the stream — it comes from the transcript | ⚠️ **It is in the stream on 2.1.251**, correcting the 2026-08-25 reading on 2.1.223: both captures of 2026-08-30 carry a full `usage` block with `iterations` on the `result` record (`cache_read_input_tokens` 45,446 and 80,541), and on `assistant` records too. ⛔ **We still meter from the transcript, deliberately** — it is exact and sees the compaction sampling iteration (`cost-model.md` §6), and decoding both would double-count every turn, because the daemon credits each final `usage` event it is handed. The row records what the CLI emits; the choice of instrument is separate and unchanged |
 | *(shared)* | an isolation root is enough to isolate a worker | ⛔ **Not while the environment is copied whole.** Measured 2026-08-30: a Claude Code session's environment carries ~20 `CLAUDE*` variables including `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN` and `CLAUDE_CODE_BRIDGE_SESSION_ID`, and all three adapters built their env by copying `process.env` and deleting three or four API keys. A daemon started from inside such a session would hand every worker the operator's session handle and messaging socket - and an inherited `CLAUDE_CONFIG_DIR` would point it at the operator's credentials. `spawnEnv()` now denies the namespace by prefix |
 | `claude-code` | the quota probe is free because it spends no tokens | ⚠️ **Free of tokens, not of sessions.** Each `/usage` refresh opens a real interactive PTY that registers a session with the vendor's bridge, and those accumulate in the desktop app until archived by hand. Measured 2026-08-30: **150 probe sessions against 14 that did any work** in four days. The two-hour clock was retired 2026-08-31 (`ensureFreshQuota()` refreshes at the dispatch gate and when a run ends), and **that over-corrected**: an idle worker kept its last reading for as long as it sat unused, so cards read hours old under a 20-minute setting (t577, 2026-09-20). The idle refresh is back, bounded by the operator's own `idleProbeIntervalMinutes` — one terminal per account per interval, run last and one at a time — so the 150-versus-14 problem is capped by a number they chose rather than by neglect |
@@ -178,7 +178,7 @@ through the stream; `--image` answered on NTFS; and `/usage` read over ConPTY. T
 | Believed | Measured on the Windows build, 2026-09-19 |
 |---|---|
 | run `muse`, the command the installer puts on `PATH` | ⛔ **That is `muse.cmd`**, which runs `powershell.exe -File .muse-launcher.ps1`, which runs `muse-bin-<version>.exe` as `.muse-version` names it. A `.cmd` goes through `cmd /d /s /c` (splits a path with a space), and started from PowerShell 7 the launcher fails outright — Windows PowerShell inherits pwsh's module path and `Get-FileHash` is not found (the installer died that way on this machine). `museBinary` reads the launcher's own layout under `MUSE_INSTALL_DIR` or `%LOCALAPPDATA%\Programs\muse` and starts the `.exe` |
-| Windows has some stdin prompt channel | ⛔ **None.** `--prompt-file -` is *The system cannot find the file specified*; `\\.\CONIN$` is *Incorrect function*; no prompt is `missing prompt`. So the drain stays, as `WINDOWS_DRAIN`: the daemon's own runtime under `ELECTRON_RUN_AS_NODE` copies stdin to the file and spawns muse with `stdio: 'inherit'` — byte-exact, arguments as an array — having removed `ELECTRON_RUN_AS_NODE` so no shell the agent opens inherits it. PowerShell was rejected because it re-encodes a native command's stdout through the OEM code page |
+| Windows has some stdin prompt channel | ⛔ **None.** `--prompt-file -` is *The system cannot find the file specified*; `\\.\CONIN$` is *Incorrect function*; no prompt is `missing prompt`. The original Windows stdin drain preserved argument and output bytes. PowerShell was rejected because it re-encodes a native command's stdout through the OEM code page |
 | a `trust.json` key is the folder's path | ⛔ **On Windows it is `\\?\` + the fully resolved path** — the dialog prints it as *Trust target*. Pre-trusting four fresh folders under four spellings, only that one opened straight to the prompt; the path as given (an 8.3 temp path) and `realpathSync.native` without the prefix both drew the dialog, and a probe's `/usage ` keystrokes then answer it. `trustKey` spells it |
 
 | Documented | Measured |
@@ -230,7 +230,7 @@ useless: the CLI had named the file on stderr, and the stream parser skipped it 
 chatter non-JSON lines usually are. Two things changed: the link is
 [made locally and never committed](development.md#the-codex-link) (`scripts/link-agent-skills.mjs`),
 and a `stream` session now keeps a bounded tail of what its CLI said outside the protocol
-(`sessionDiagnostics` in [`../src/daemon/sessions.ts`](../src/daemon/sessions.ts)) so a session that
+(`sessionDiagnostics` in [`../crates/warmstart-daemon/src/rpc/sessions.rs`](../crates/warmstart-daemon/src/rpc/sessions.rs)) so a session that
 dies without answering quotes the reason instead of reporting a bare exit code.
 
 ### A resumed conversation is bound to the directory it was opened in (t364, 2026-09-11)
@@ -360,7 +360,7 @@ The rules it is bound by, each of which is an invariant rather than a preference
 ⛔ **Nothing free can tell a lapsed subscription from a live one.** MuseFirst's lapsed on 2026-10-06:
 `auth.json` stayed valid, the `/usage` panel read the same *Currently unavailable* an untouched window
 does, and the worker read healthy for a day. An adapter may declare `info.accountCheck` — a prompt,
-a timeout, an effort — and `checkAccount` (`src/daemon/accountcheck.ts`) spends it as **one headless
+a timeout, an effort — and `checkAccount` (the original account check) spends it as **one headless
 `stream` turn**, so the verdict is the vendor's terminal record read by the adapter's own
 `subscriptionExpired` / `needsReauth` / `overloaded`, never the screen. Measured 2026-10-07 on
 MuseFirst: `muse exec --json` failed in 2.0 s, exit 1, `run.terminal.failed` → `402 … (billing_error)`;
@@ -722,7 +722,7 @@ Live reading, 2026-08-27, agy 1.1.22, Google AI Pro: Gemini weekly 5.48% used ·
   weekly reset: it is unavailable, and a five-hour-only scheduler gate must not dispatch into it.
 - ⛔ **Rows placed by cursor address arrive glued.** t1120, 2026-10-14: `agy.EXE` was rewritten in
   place at 16:43 local and still reported `1.3.5`. Every probe before it read (last 23:27Z) and
-  every one after read *did not appear*. In a node-pty capture the new build ends some panel rows
+  every one after read *did not appear*. In a captured terminal trace the new build ends some panel rows
   with `ESC[<row>;<col>H` instead of `\r\n`, `stripAnsi` leaves nothing in its place, and the
   stripped text read `…Remaining[███] 99.97%Refreshes in 156h 8m  Five Hour…12mCLAUDE AND GPT
   MODELS`. `splitPanelRows` breaks the lines again at the panel's own fixed phrases, and only where
@@ -894,7 +894,7 @@ of its turn count — 4.7M in one session's `tokens_since_compact` against its o
 1.38M. ⛔ It is also **not a context level**: even within one run it is a sum of prompt sizes across
 model calls, which is what drew `1.1M/1.0M` and `2.0M/1.0M` on the session gauge.
 
-⭐ Both are fixed in [`src/daemon/streamusage.ts`](../src/daemon/streamusage.ts), and the rule is a
+⭐ Both are fixed in [`crates/warmstart-adapters/src/stream.rs`](../crates/warmstart-adapters/src/stream.rs), and the rule is a
 fact about the *records*, not about this vendor: **a run that emitted per-call usage is billed the
 sum of those calls and holds the last of them in its window; a run that emitted none is billed its
 terminal record.** Codex and local-llm emit one terminal record each and take the second path

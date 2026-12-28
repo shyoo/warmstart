@@ -15,11 +15,7 @@ function canonicalDir(dir: string): string {
 const root = canonicalDir(process.cwd())
 const shared = resolve(root, 'src/shared')
 
-/**
- * The phone-facing web app the daemon serves out of `out/mobile` when remote access is on
- * (`src/daemon/remote/server.ts`). Separate from `electron.vite.config.ts`, which handles main,
- * preload and renderer only — this is a plain static web build with no Electron in it.
- */
+// The Rust daemon serves this static bundle when remote access is enabled.
 export default defineConfig({
   root: resolve(root, 'src/mobile'),
   base: './',

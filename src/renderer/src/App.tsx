@@ -219,7 +219,7 @@ export function App({
   /**
    * Where you have been, and where you came back from.
    *
-   * ⚠️ Kept here rather than in the URL because there is no URL: this is an Electron window with a
+   * ⚠️ Kept here rather than in the URL because there is no URL: the desktop window has a
    * single renderer, so Back has to mean "the last thing this pane showed" or it means nothing. Tab
    * changes inside a project push too - a person who opened Cost from Tasks expects Back to return
    * to Tasks, not to leave the project entirely.

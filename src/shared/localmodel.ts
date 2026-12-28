@@ -13,8 +13,7 @@
  * multi-model server (llama-swap, LM Studio) keys on it exactly; shortening a path to its basename
  * would make a stored choice unroutable. Shortening is for labels only (`localModelLabel`).
  *
- * ⚠️ `src/daemon/adapters/local-llm-bridge.ts` runs without the `@shared` alias and carries its own
- * copy of `LOCAL_MODEL_PREFIX`; keep the two equal.
+ * Keep the prefix in sync with the Rust local model adapter.
  */
 export const LOCAL_MODEL_PREFIX = 'local-llm:'
 

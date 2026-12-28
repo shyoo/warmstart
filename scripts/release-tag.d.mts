@@ -1,4 +1,4 @@
-/** Typings for `release-tag.mjs`, so `src/daemon/releaseplan.test.ts` can import it typed. */
+/** Typings for `release-tag.mjs`, so `test/tooling/releaseplan.test.ts` can import it typed. */
 export interface VersionTag {
   /** Normalised, `v`-prefixed: `v0.2.0-rc.1`. */
   name: string

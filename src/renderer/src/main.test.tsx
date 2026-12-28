@@ -63,20 +63,20 @@ describe('renderer bootstrap', () => {
     expect(invoke).toHaveBeenCalledWith('get_zoom_factor', undefined)
   })
 
-  it('leaves Electron preload window.agentyard untouched even if Tauri internals exist', async () => {
+  it('keeps the existing bridge if bootstrap runs again', async () => {
     const invoke = vi.fn()
-    const preloadApi = { getAppInfo: vi.fn() } as unknown as AgentyardApi
-    const electronWindow = {
-      agentyard: preloadApi,
+    const existingApi = { getAppInfo: vi.fn() } as unknown as AgentyardApi
+    const tauriWindow = {
+      agentyard: existingApi,
       __TAURI_INTERNALS__: { invoke }
     }
-    vi.stubGlobal('window', electronWindow)
+    vi.stubGlobal('window', tauriWindow)
 
     const { bootstrapRenderer } = await import('./main')
     const rootEl = fakeElement()
     bootstrapRenderer(rootEl)
 
-    expect(electronWindow.agentyard).toBe(preloadApi)
+    expect(tauriWindow.agentyard).toBe(existingApi)
     expect(invoke).not.toHaveBeenCalled()
     expect(createRootMock).toHaveBeenCalledExactlyOnceWith(rootEl)
     expect(renderMock).toHaveBeenCalledTimes(1)

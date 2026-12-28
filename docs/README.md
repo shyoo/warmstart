@@ -22,7 +22,7 @@ correction below the wrong sentence. `AGENTS.md` is the short entry point that p
 | add a column, a status or a migration | [`data-model.md`](data-model.md) |
 | inspect or debug a task from outside Warmstart | [`external-task-debugging.md`](external-task-debugging.md) — find the live database and trace a `t<number>` safely |
 | add or change an MCP tool | [`mcp.md`](mcp.md) |
-| write or change a test | [`testing.md`](testing.md) — the four tiers, and the ways a suite here has reported a confident false pass |
+| write or change a test | [`testing.md`](testing.md) — test commands, fixture design and binary prerequisites |
 | build, package, or hit a platform-specific failure | [`development.md`](development.md) |
 | cut a release or change its notes | [`development.md`](development.md) § *Cutting a release* — `/release rc` tags, `/release promote` retags; the tag is the version and its message is the notes |
 | change the renderer | [`ui.md`](ui.md) |
@@ -46,7 +46,7 @@ correction below the wrong sentence. `AGENTS.md` is the short entry point that p
 | [`data-model.md`](data-model.md) | The SQLite schema, the migration contract, and every load-bearing enum |
 | [`external-task-debugging.md`](external-task-debugging.md) | Read-only SQLite queries for tracing a task, its runs, sessions, workspace, and logs from outside the app |
 | [`mcp.md`](mcp.md) | The two MCP tiers, every tool in each, and how a session is given one |
-| [`testing.md`](testing.md) | The four test tiers, what each can and cannot prove, and the suite pitfalls |
+| [`testing.md`](testing.md) | Test commands, coverage, and the suite pitfalls |
 | [`development.md`](development.md) | Setup, build, packaging, platform pitfalls, and the commit workflow |
 | [`ui.md`](ui.md) | Renderer structure, routes, styling tokens and the UI's own conventions |
 | [`remote.md`](remote.md) | Phone and remote-desktop access, pairing, protocol versions, Tailscale setup and notifications |
@@ -71,7 +71,7 @@ net-neutral or net-shorter unless it documents something genuinely new.
 
 ## The guard
 
-`src/daemon/docs.test.ts` runs in `npm test` and fails the build when documentation drifts: a page
+`test/tooling/docs.test.ts` runs in `npm test` and fails the build when documentation drifts: a page
 missing from this index, a relative link that resolves to nothing, a `src/…` path cited by a doc that
 no longer exists, or `AGENTS.md` / `HANDOFF.md` over their line budgets. It is not a substitute for
 reading — it catches the mechanical half only.

@@ -13,7 +13,7 @@
 //     and `.dirty` when the tree has uncommitted changes;
 //   - without git, or before any tag, it is `0.0.0` plus whatever sha can be read.
 //
-// ⭐ Build metadata orders nothing (`isNewerVersion`, `src/main/updates.ts` compares the triple and
+// ⭐ Build metadata orders nothing (`isNewerVersion`, `src-tauri/src/updates.rs` compares the triple and
 // the pre-release flag only), so a trunk-built app between releases sees `/releases/latest` as its
 // own version and is not nagged; the first *newer* triple is the first thing it is offered.
 //
@@ -26,7 +26,7 @@ export const PLACEHOLDER_VERSION = '0.0.0'
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/
 
-/** Is this a version electron-builder, GitHub and `parseVersion` will all accept? */
+/** Is this a version the frontend and updater can parse? */
 export function isSemver(value) {
   return typeof value === 'string' && SEMVER.test(value)
 }

@@ -3,7 +3,7 @@
  *
  * ⛔ **One spelling, because there were 91.** The ternary this replaces — test for `Error`, take
  * `.message`, else `String()` — was written out by hand at 91 call sites across the daemon, the
- * renderer, the MCP server and the Electron main process. Ninety-one copies is not a style problem:
+ * renderer, the MCP server and the desktop host. Ninety-one copies is not a style problem:
  * it is 91 chances to put the wrong branch first, and no single place to change what this app does
  * when a thrown value is not an `Error` at all.
  *

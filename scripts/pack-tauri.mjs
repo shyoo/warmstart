@@ -109,7 +109,7 @@ export function platformTokenFromTriple(triple) {
   return null
 }
 
-/** Build the canonical installer filename matching `src/main/updates.ts` and `src-tauri/src/updates.rs`. */
+/** Build the canonical installer filename used by the Tauri updater. */
 export function canonicalInstallerName({ rawVersion, platformToken, arch, ext }) {
   const version = String(rawVersion ?? '').trim().replace(/^v/, '')
   const cleanExt = String(ext ?? '').replace(/^\./, '')

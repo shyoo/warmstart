@@ -5,7 +5,7 @@ How to work in this codebase: the rules you must not break, and where the detail
 ⚠️ **This file is loaded into every session's context, so its length is a real and recurring cost.**
 It is a map, not a manual. A fact belongs here only if an agent needs it *before* knowing which page
 to open. Everything else belongs in [`docs/`](docs/README.md), and
-[`src/daemon/docs.test.ts`](src/daemon/docs.test.ts) fails the build if this file passes 200 lines.
+[`test/tooling/docs.test.ts`](test/tooling/docs.test.ts) fails the build if this file passes 200 lines.
 
 ## Start here
 
@@ -17,7 +17,7 @@ to open. Everything else belongs in [`docs/`](docs/README.md), and
 
 The three pages most work touches: [`docs/architecture.md`](docs/architecture.md) (processes, loops,
 invariants), [`docs/glossary.md`](docs/glossary.md) (the domain words, which are load-bearing), and
-[`docs/testing.md`](docs/testing.md) (the four tiers and the ways a suite here has lied).
+[`docs/testing.md`](docs/testing.md) (test commands and fixture rules).
 
 ## How to work here
 
@@ -32,9 +32,9 @@ invariants), [`docs/glossary.md`](docs/glossary.md) (the domain words, which are
   bodies, prompt text, `productName`, the MCP server name. **`agentyard`** is internal and stays
   that way: source comments, `window.agentyard`, test fixtures, `LEGACY_APP_DIR`. ⛔ On-disk
   identifiers were *migrated*, not left alone — `.warmstart/project.json`, the data
-  directory, `WARMSTART_*`, `warmstart/t<seq>` branches. `adoptLegacyDataDir`
-  in [`src/daemon/paths.ts`](src/daemon/paths.ts) and `repointIsolationRoots` in `db.ts` are both
-  required halves; `paths.test.ts` fails if either goes.
+  directory, `WARMSTART_*`, `warmstart/t<seq>` branches. Preserve `adopt_legacy_data_dir` in
+  [daemon paths](crates/warmstart-daemon/src/paths.rs) and `Db::repoint_isolation_roots` in
+  [the store](crates/warmstart-db/src/lib.rs). `npm run test:daemon` exercises data adoption.
 
 ### Docs, and why they shrink as often as they grow
 
@@ -61,11 +61,9 @@ mapping each kind of change to the page it invalidates, and `HANDOFF.md` is owed
 ## Layout
 
 ```
-src-tauri/, crates/     Default Tauri 2 shell and Rust daemon/CLI/MCP binaries.
-src/main, src/preload   Electron backup shell. A window host and nothing more.
-src/renderer            React UI. Tokens in src/renderer/src/styles/tokens.css.
-src/daemon              Node orchestratord backup & L1–L3 test oracle.
-src/shared              types crossing a process boundary
+src-tauri/, crates/     Tauri 2 shell and Rust daemon, CLI and MCP binaries.
+src/renderer, src/mobile  React desktop UI and remote PWA. Tokens in src/renderer/src/styles/tokens.css.
+src/shared              cross-process TypeScript types
 costmodels/, docs/      versioned pricing data, and maintained reference (docs/README.md)
 .claude/skills/         /commit, /push, /release (.codex → .claude local only, link-agent-skills.mjs)
 ```
@@ -86,7 +84,7 @@ measurement behind it, in [`docs/architecture.md`](docs/architecture.md) §4. Th
   components learned this separately; one sent `/compact` thirteen times in two minutes.
 - **Never branch on an adapter or mode name.** Adapters declare `capabilities` and `policy`;
   objectives are a weight vector consumed in exactly two places
-  ([`src/daemon/objective.ts`](src/daemon/objective.ts)). A missing feature is a missing capability,
+  ([the Rust objectives](crates/warmstart-scheduler/src/objective.rs)). A missing feature is a missing capability,
   never an `if`.
 - **Nothing about one machine may be hard-coded** — no absolute path from your disk, no assumption
   any CLI is installed. The app must open on a clean profile and say so.
@@ -104,19 +102,18 @@ measurement behind it, in [`docs/architecture.md`](docs/architecture.md) §4. Th
 - **Process lifecycle.** The daemon is *asked* to stop, never killed. ⛔ Never kill a process by
   image name — not in code, not in a shell, not once in a test. ⛔ Never kill a bare pid; read the
   command line and confirm it is yours, and if you cannot read it the answer is no.
-- **A contended resource is a hold, never a failure**, and every held status needs something that
-  ends the hold. `admit()` in [`src/daemon/tasks.ts`](src/daemon/tasks.ts) is the only thing that
-  re-admits a `blocked` task — never reimplement it. ⛔ **A task that settles admits its dependents
-  from inside `setStatus`, not from the call site**: seven paths settle a task and remembering was
-  not a mechanism (t192 → t193, 2026-09-04). `admitBlocked()` on the tick is the backstop.
+- **A contended resource is a hold, never a failure**, and every hold needs a release trigger.
+  Task settlement admits dependents through [the workflow lifecycle](crates/warmstart-workflow/src/lifecycle.rs),
+  with the scheduler as a backstop.
+
 - **Work is visible, gated and billed only as a *run*.** A reply to a stopped task is a new run on
   the same thread, never a note pushed into a warm session. `task_complete` is the only signal an
   agent finished; a clean exit says nothing.
 - **Every gate on whether an account may be handed a turn lives in
-  [`src/daemon/eligibility.ts`](src/daemon/eligibility.ts), in one list**, read by work and judgment
+  [the Rust eligibility gates](crates/warmstart-scheduler/src/eligibility.rs), in one list**, read by work and judgment
   alike. Two copies drifted once and cost tokens in the one loop that spends them.
-- **Landing is measured against `origin/<target>`** by `landedRef()` in
-  [`src/daemon/worktrees.ts`](src/daemon/worktrees.ts), and a landing that landed nothing must not
+- **Landing is measured against `origin/<target>`** through
+  [the VCS crate](crates/warmstart-vcs/src/git.rs), and a landing that landed nothing must not
   say it landed — a branch carries only what *only* it holds (`commitsOnlyOn`, t731). The tool never
   writes a commit or destroys work on its own; declined work surfaces under **Loose ends**, whose
   **Delete it** discards real commits only on a confirmed click. ⛔ Nothing is pushed to or opened on
@@ -124,7 +121,7 @@ measurement behind it, in [`docs/architecture.md`](docs/architecture.md) §4. Th
 - **A quality review never grades its own author, and no path writes a score that could not name its
   reviewer.** Excluded by *adapter*, not by account — one Claude grading another Claude is Claude
   grading Claude. No eligible peer means no review; there is no self-graded variant. ⛔ The score
-  feeds one preference term among twelve (`fitness`, `objective.ts`) and can never exclude a candidate.
+  feeds one preference term among twelve (`fitness` in the scheduler objective) and can never exclude a candidate.
 - **Cancel is not delete.** Cancel winds down into a resting state and destroys nothing. Delete is
   human-only, soft by default, and never removes runs.
 - **Agents work in a pooled worktree, never the trunk — unless the task's workspace mode is
@@ -137,31 +134,14 @@ measurement behind it, in [`docs/architecture.md`](docs/architecture.md) §4. Th
 ## Things that will bite
 
 Read the linked page before working in each area.
-**Tests** — [`docs/testing.md`](docs/testing.md) §§3-4. `npm run coverage` reports L1 only (50% of
-statements, 2026-09-07); a file at 0% there may still be proven at L2 or L3. Every suite below L1
-drives a build product and none of them builds one. A suite that cannot run twice at once is a bug in the suite (hard-coded
-port, 2026-08-29). Bound the wait nearest the resource. The UI worker has no credentials, so any
-check against runs, sessions or tokens **passes against an empty list** — assert non-empty as half
-the claim. [`test/ui.test.mjs`](test/ui.test.mjs) never opens a project, so project-tab changes run
-green untested: mutate the code and watch it go red first. A test may not assert a host capability.
-Anything calling `plan()` needs the CLI on PATH and CI has none. A Windows path through a shell
-heredoc silently loses a backslash — write those literals with the Edit tool.
+**Tests** — [Testing](docs/testing.md). Build the binaries before driving them. A suite must run
+twice at once, use isolated profiles and ports, and time out at the resource. Assert fixture
+data exists before checking state. The only token-spending suite is the opt-in live-agent test.
 
-**Build and platform** — [`docs/development.md`](docs/development.md) §§1–4. Electron 44 has no
-postinstall and does not download itself: run
-[`scripts/ensure-electron.mjs`](scripts/ensure-electron.mjs) or every suite fails as if the build
-broke. ⛔ Never compare two paths with `===`; use `samePath` from
-[`src/daemon/fspath.ts`](src/daemon/fspath.ts). node-pty does not search PATH — everything spawnable
-goes through [`src/daemon/which.ts`](src/daemon/which.ts); every `git` call through
-[`src/daemon/git.ts`](src/daemon/git.ts); every promise-based `execFile` through
-[`src/daemon/spawn.ts`](src/daemon/spawn.ts); and every median through
-[`src/daemon/stats.ts`](src/daemon/stats.ts). Private copies do not come back — `git status --porcelain`
-uses leading whitespace as data. `cmd /d /s /c` splits any path with a space;
-`node --experimental-strip-types` resolves no `@shared` alias, so `adapters/local-llm-bridge.ts`
-shares nothing and copies instead. The preload must be CommonJS, and native modules cannot load from inside an asar.
-`ready-to-show` may never fire, so no window may be shown only from it. `node:sqlite`, not
-better-sqlite3. ⛔ An agent inside the Claude desktop app has `%APPDATA%` redirected to that package's
-own copy — what it reads or writes under `AppData\Roaming` is not what the user's app sees (§4 Paths).
+**Build and platform** — [Development](docs/development.md). Keep the desktop credential in
+the host. Route process spawning, paths and version-control commands through the corresponding
+Rust crates. Windows paths and shell quoting need platform fixtures. Agents inside the Claude
+desktop app can see a redirected `APPDATA`.
 
 **Adapters and CLIs** — [`docs/adapters.md`](docs/adapters.md). ⛔ Read it before writing a
 capability from a vendor doc; several documented claims would have failed on the first spawn. A
@@ -182,7 +162,7 @@ definitions invalidates the whole prompt cache prefix.
 
 **Schema** — [`docs/data-model.md`](docs/data-model.md); external `t<number>` investigation —
 [`docs/external-task-debugging.md`](docs/external-task-debugging.md). Migrations are numbered,
-append-only and replay-safe; `versionBefore` matches text, not number. **MCP** —
+append-only and replay-safe. **MCP** —
 [`docs/mcp.md`](docs/mcp.md): two tiers, and only the daemon writes `WARMSTART_TIER`.
 **Renderer** — [`docs/ui.md`](docs/ui.md): size controls to their content, never stretch standalone
 actions/pickers across desktop cards. Model + effort is one shared submenu picker. Agent output is untrusted **text**. A thread message is

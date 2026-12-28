@@ -12,9 +12,7 @@ import { realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import react from '@vitejs/plugin-react'
 import { createServer } from 'vite'
-import { resolveVersion } from './version.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO = canonicalDir(resolve(SCRIPT_DIR, '..'))
@@ -61,25 +59,9 @@ async function main() {
 
   runCargoBuildSidecars()
 
-  const shared = resolve(REPO, 'src/shared')
   const server = await createServer({
-    configFile: false,
-    root: resolve(REPO, 'src/renderer'),
-    resolve: {
-      alias: {
-        '@shared': shared,
-        '@renderer': resolve(REPO, 'src/renderer/src')
-      }
-    },
-    define: {
-      __APP_VERSION__: JSON.stringify(resolveVersion({ cwd: REPO }))
-    },
-    plugins: [react()],
-    server: {
-      host: '127.0.0.1',
-      port: 0,
-      strictPort: false
-    }
+    configFile: resolve(REPO, 'vite.config.ts'),
+    server: { host: '127.0.0.1', port: 0 }
   })
 
   await server.listen()

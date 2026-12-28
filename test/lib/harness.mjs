@@ -3,91 +3,26 @@ import { execFileSync } from 'node:child_process'
 import {
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   existsSync,
   mkdirSync,
-  statSync,
   writeFileSync
 } from 'node:fs'
-import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
-/**
- * Shared test harness.
- *
- * ⛔ Four fixture rules, and the first two exist because breaking them damages the developer's own
- * machine (plan §19.3):
- *
- *  1. `WARMSTART_DATA_DIR` always points at a fresh temp directory. No test touches the real fleet.
- *  2. **Never kill by image name.** `stop()` kills the pid it started, and nothing else. A
- *     `taskkill /IM electron.exe` also takes out the developer's editor and any agent window they had
- *     open - that happened for real during M2.
- *  3. Git tests use a throwaway repo with a local bare origin, created and destroyed here.
- *  4. Adopting a real credential root is read-only: prove identity detection, never log in or out.
- */
-
 export const REPO = process.cwd()
-const ELECTRON_DIR = join(REPO, 'node_modules', 'electron')
 
-/**
- * The Electron executable, wherever this platform puts it.
- *
- * ⛔ Ask `path.txt` rather than guessing. The installer writes the platform's own relative path
- * there - `electron.exe`, `electron`, or `Electron.app/Contents/MacOS/Electron` - and the guess this
- * replaced knew only the first two. Every macOS job in CI died here, on a machine where the binary
- * was present and correctly installed, reporting it missing.
- */
-export function electronBinary() {
-  const dist = join(ELECTRON_DIR, 'dist')
-  const candidates = []
-  try {
-    candidates.push(join(dist, readFileSync(join(ELECTRON_DIR, 'path.txt'), 'utf8').trim()))
-  } catch {
-    // Not installed yet; the guesses below still give a useful answer on two of the three platforms.
-  }
-  candidates.push(
-    join(dist, 'electron.exe'),
-    join(dist, 'electron'),
-    join(dist, 'Electron.app', 'Contents', 'MacOS', 'Electron')
-  )
-  for (const candidate of candidates) if (existsSync(candidate)) return candidate
-
-  // ⚠️ Not "npm blocked the postinstall". Electron 44 has no postinstall to block, so that
-  // advice sent people looking for an npm setting that does not exist.
-  throw new Error(
-    'Electron binary is missing. Electron does not download itself; run:\n' +
-      '  node scripts/ensure-electron.mjs'
-  )
-}
-
-/**
- * A hard ceiling on a whole suite, because the bound has to sit nearest the thing that can hang.
- *
- * ⛔ **Measured 2026-08-29.** Two `test:ui` runs blocked for forty-five minutes at 0.09 seconds of
- * CPU each. Every wait *above* the blocking call was bounded — 45s for the app to appear, 30s in
- * `until` and `waitFor` — and the DevTools request underneath them was not, so none of those budgets
- * could ever be reached. A suite is run by agents and by people, and neither can tell a slow test
- * from a dead one by watching it, so the suite states how long it may take and stops itself.
- *
- * ⚠️ **A ceiling, not an expectation.** Set at several times the observed runtime: a deadline that
- * fails a merely slow machine teaches everyone to ignore it. The suite's own PASS lines say where it
- * got to, so this prints the budget and not a second copy of that.
- *
- * ⛔ **`onExpire` must stop what the suite started.** `process.exit` does not run `finally`, so a
- * deadline without it turns a hang into a leaked Electron tree or a leaked daemon — which is the
- * failure this file's other rules exist to prevent.
- */
+/** Bound a suite even if a resource-level timeout is missing. */
 export function startDeadline(ms, label, onExpire) {
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     console.log(
       `\nFAIL  ${label} exceeded its ${ms >= 60_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 1000)}s`} ` +
         'budget and was stopped. The last ' +
         'PASS above is where it got to; whatever it was waiting on there is not going to arrive.'
     )
     try {
-      onExpire?.()
+      await onExpire?.()
     } catch {
       // Cleanup that throws must not stop the exit, or the leak outlives the failure.
     }
@@ -96,45 +31,7 @@ export function startDeadline(ms, label, onExpire) {
   return { clear: () => clearTimeout(timer) }
 }
 
-/**
- * A port nothing is listening on, asked of the OS rather than chosen.
- *
- * ⛔ **Measured 2026-08-29.** `test/ui.test.mjs` hard-coded 9444. Two agents running the suite in
- * their own worktrees started four runs inside three and a half minutes; one bound the port and the
- * rest did not, and because the suite asked *the port* for a page rather than asking *its own app*,
- * a losing run silently attached to somebody else's application. When the winner finished and killed
- * its app, the debugging server went with it and the other runs blocked forever.
- *
- * ⚠️ There is a gap between closing this listener and the app opening its own, so a port can still be
- * taken in between. That failure is loud and instant — the app never appears and the suite says so
- * within 45s — where a fixed port failed silently and cost half an hour.
- */
-export async function freePort() {
-  const server = createServer()
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', resolve)
-    })
-    return server.address().port
-  } finally {
-    server.close()
-  }
-}
-
-/**
- * Stop a process **and its children**, by pid.
- *
- * ⚠️ `child.kill()` on Windows kills only the process you started. Electron's renderer and GPU
- * children survive it, and one of them keeps holding the remote-debugging port - so the next run of
- * this suite fails with "the app did not expose a debugging target", which looks like a product bug
- * and is not one.
- *
- * ⛔ `/PID <pid> /T` walks that one tree. Never `/IM`, which walks every process sharing the binary -
- * the developer's editor included.
- *
- * ⚠️ And never a bare pid either: pids are recycled, so identity is checked first. See below.
- */
+/** Stop a test app after confirming its process identity. */
 export function killTree(pid, expect) {
   if (!pid) return
   // ⛔ No default. A wrong-but-plausible default silently declines to kill and leaks a process; being
@@ -142,16 +39,7 @@ export function killTree(pid, expect) {
   const expected = (Array.isArray(expect) ? expect : [expect]).filter((token) => typeof token === 'string' && token.length > 0)
   if (expected.length === 0) throw new Error('killTree needs a string that must appear in the target command line')
 
-  // ⛔ Identity before force, and the harness is held to the same rule as the product.
-  //
-  // `ownsProcess()` in sessions.ts refuses to kill a pid it cannot prove is agentyard's, because
-  // **pids are recycled**: a process we spawned can exit, Windows can hand its number to something
-  // else, and a `finally` block firing seconds later then kills a stranger. The product has guarded
-  // against that since M2. This harness did not - it killed a number it wrote down earlier - and it
-  // is the harness that has actually damaged this machine before.
-  //
-  // If the command line cannot be read, the answer is **no**. A leaked test process costs a stale
-  // port; killing the wrong one costs somebody their work.
+  // A reused PID or an unreadable command line must leave the process alone.
   const line = commandLineOf(pid)
   if (line === null) {
     console.log(`SKIP  not stopping pid ${pid}: its command line could not be read`)
@@ -164,31 +52,10 @@ export function killTree(pid, expect) {
 
   try {
     if (process.platform === 'win32') {
-      // /T for the tree: Electron's renderer and GPU children outlive a kill of the parent, and one
-      // of them keeps holding the debug port.
       execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
     } else {
-      try {
-        const out = execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-        for (const cpid of out.trim().split(/\s+/).filter(Boolean)) {
-          try {
-            process.kill(Number(cpid), 'SIGKILL')
-          } catch {
-            // Child already exited
-          }
-        }
-      } catch {
-        // No children or pgrep exited 1
-      }
-      try {
-        process.kill(-pid, 'SIGKILL')
-      } catch {
-        try {
-          process.kill(pid, 'SIGKILL')
-        } catch {
-          // Process already exited
-        }
-      }
+      // The app was spawned as the leader of a new process group.
+      process.kill(-pid, 'SIGKILL')
     }
   } catch {
     // Already gone. Nothing to stop.
@@ -256,41 +123,6 @@ export function skip(name, why) {
   console.log(`SKIP  ${name}  -- ${why}`)
 }
 
-/**
- * Which agent CLIs this machine actually has.
- *
- * A bare CI runner has none, and that is a normal machine rather than a broken one: scheduling,
- * tasks, cancellation, approvals, the controller and every piece of cost arithmetic are testable
- * without one. Only *spawning a real agent* needs a real binary.
- */
-export async function detectClis(daemon) {
-  const all = await daemon.rpc('adapter.detect')
-  const byId = new Map(all.map((d) => [d.adapterId, d]))
-  return {
-    all,
-    has: (id) => byId.get(id)?.found === true,
-    any: all.some((d) => d.found)
-  }
-}
-
-/**
- * Is `out/` the build of the source that is here now?
- *
- * ⛔ **Every suite below L1 drives a build product and none of them builds.** `test:daemon` and
- * `test:ui` start the app out of `out/`, `test:pack` drives `release/` — so running any of them
- * without a fresh `npm run build` silently tests code that is no longer in the tree, and reports a
- * confident pass for it. That happened three times on 2026-08-27: twice on `release/` after
- * `npm run pack` died with EBUSY, and once on `out/` after a one-line daemon fix. Each time the
- * suite was green and wrong, which is worse than red.
- *
- * ⚠️ Compared against `src/`, never `out/` against itself. And "cannot tell" is kept separate from
- * "stale": a missing `out/` is a different problem with a different fix, and accusing a good build of
- * being old is how a guard gets switched off.
- */
-export function isRustDaemonEnabled() {
-  return process.env.WARMSTART_TEST_RUST_DAEMON === '1'
-}
-
 export function rustDaemonBinary() {
   const override = process.env.WARMSTART_DAEMON_BIN?.trim()
   if (override) {
@@ -307,65 +139,6 @@ export function rustDaemonBinary() {
   throw new Error(
     `Rust daemon binary is missing at ${bin}; run:\n` +
       '  cargo build -p warmstart-daemon'
-  )
-}
-
-export function checkBuildIsCurrent() {
-  const newest = (dir, skipDirs = new Set()) => {
-    if (!existsSync(dir)) return null
-    let found = 0
-    const walk = (d, depth) => {
-      if (depth > 8) return
-      for (const name of readdirSync(d)) {
-        if (skipDirs.has(name)) continue
-        const full = join(d, name)
-        let stat
-        try {
-          stat = statSync(full)
-        } catch {
-          continue
-        }
-        if (stat.isDirectory()) walk(full, depth + 1)
-        else found = Math.max(found, stat.mtimeMs)
-      }
-    }
-    walk(dir, 0)
-    return found
-  }
-
-  if (isRustDaemonEnabled()) {
-    let bin
-    try {
-      bin = rustDaemonBinary()
-    } catch (err) {
-      return check('the build under test is current', false, err instanceof Error ? err.message : String(err))
-    }
-    const built = statSync(bin).mtimeMs
-    const source = newest(join(REPO, 'crates'), new Set(['target', '.git']))
-    return check(
-      'the build under test is current',
-      source === null || built >= source,
-      source === null || built >= source
-        ? `built ${new Date(built).toISOString()}`
-        : `⛔ STALE: ${bin} was built ${new Date(built).toISOString()} but crates/ changed ` +
-          `${new Date(source).toISOString()} — run \`cargo build -p warmstart-daemon\`. Everything below would be ` +
-          'testing code that is no longer in the tree.'
-    )
-  }
-
-  const built = newest(join(REPO, 'out'))
-  const source = newest(join(REPO, 'src'))
-  if (built === null) {
-    return check('the build under test is current', false, 'no out/ — run: npm run build')
-  }
-  return check(
-    'the build under test is current',
-    built >= source,
-    built >= source
-      ? `built ${new Date(built).toISOString()}`
-      : `⛔ STALE: out/ was built ${new Date(built).toISOString()} but src/ changed ` +
-        `${new Date(source).toISOString()} — run \`npm run build\`. Everything below would be ` +
-        'testing code that is no longer in the tree.'
   )
 }
 
@@ -396,46 +169,28 @@ export const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 // ---------------------------------------------------------------------------- the daemon
 
 export class Daemon {
-  constructor(options = {}) {
+  constructor() {
     this.dataDir = mkdtempSync(join(tmpdir(), 'agentyard-test-'))
     this.child = null
     this.endpoint = null
-    this.rust = options.rust ?? isRustDaemonEnabled()
-    this.processMarker = this.rust ? 'warmstart-daemon' : 'orchestratord'
   }
 
   async start() {
-    let bin
-    let args
-    let env
-    let label
-    if (this.rust) {
-      bin = rustDaemonBinary()
-      args = []
-      env = { ...process.env, WARMSTART_DATA_DIR: this.dataDir }
-      this.processMarker = 'warmstart-daemon'
-      label = 'warmstart-daemon'
-    } else {
-      const script = join(REPO, 'out', 'main', 'orchestratord.js')
-      if (!existsSync(script)) throw new Error(`${script} is missing - run npm run build first`)
-      bin = electronBinary()
-      args = [script]
-      env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', WARMSTART_DATA_DIR: this.dataDir }
-      this.processMarker = 'orchestratord'
-      label = 'orchestratord'
-    }
-
-    this.child = spawn(bin, args, {
-      env,
+    this.child = spawn(rustDaemonBinary(), [], {
+      env: { ...process.env, WARMSTART_DATA_DIR: this.dataDir },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     })
+    let spawnError
+    this.child.on('error', (error) => { spawnError = error })
     this.child.stdout.on('data', (d) => process.env.WARMSTART_TEST_VERBOSE && process.stdout.write(`[d] ${d}`))
     this.child.stderr.on('data', (d) => process.stderr.write(`[daemon] ${d}`))
 
     const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
-      await wait(250)
+      await wait(100)
+      if (spawnError) throw spawnError
+      if (this.child.exitCode !== null) throw new Error('warmstart-daemon exited with code ' + this.child.exitCode)
       try {
         this.endpoint = JSON.parse(readFileSync(join(this.dataDir, 'orchestratord.json'), 'utf8'))
         if (await this.healthy()) return this
@@ -443,7 +198,7 @@ export class Daemon {
         // Not up yet.
       }
     }
-    throw new Error(`${label} did not start within 30s`)
+    throw new Error('warmstart-daemon did not start within 30s')
   }
 
   async healthy() {
@@ -465,7 +220,8 @@ export class Daemon {
         'content-type': 'application/json',
         authorization: `Bearer ${this.endpoint.token}`
       },
-      body: JSON.stringify({ id: Date.now(), method, params })
+      body: JSON.stringify({ id: Date.now(), method, params }),
+      signal: AbortSignal.timeout(10_000)
     })
     const body = await res.json()
     return { status: res.status, body }
@@ -486,41 +242,29 @@ export class Daemon {
     }
   }
 
-  stop() {
-    // ⛔ By pid, never by image name. See the rule at the top of this file.
-    // ⚠️ `orchestratord` for Electron/Node or `warmstart-daemon` for the Rust binary — the marker
-    // identifies the spawned command line so `killTree` never touches unrelated processes.
-    killTree(this.child?.pid, this.processMarker)
-    this.child = null
-  }
-
   async shutdown(timeoutMs = 10_000) {
     const child = this.child
-    if (!child) return
-    if (child.exitCode === null && this.endpoint) {
-      try {
-        await this.rpc('daemon.shutdown')
-      } catch {
-        // Fall through to exit polling / pid-verified killTree below.
-      }
+    if (!child?.pid) return
+    if (child.exitCode === null && child.signalCode === null) {
+      this.endpoint ??= JSON.parse(readFileSync(join(this.dataDir, 'orchestratord.json'), 'utf8'))
+      await this.rpc('daemon.shutdown')
       const deadline = Date.now() + timeoutMs
-      while (child.exitCode === null && Date.now() < deadline) {
+      while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
         await wait(50)
       }
     }
-    if (child.exitCode === null) {
-      this.stop()
-    } else {
-      this.child = null
+    if (child.exitCode === null && child.signalCode === null) {
+      throw new Error('warmstart-daemon did not shut down')
     }
+    this.child = null
   }
 
-  cleanup() {
-    this.stop()
+  async cleanup() {
     try {
+      await this.shutdown()
       rmSync(this.dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-    } catch {
-      // A locked sqlite file on Windows is not worth failing a passing test over.
+    } catch (error) {
+      check('isolated daemon cleanup', false, String(error))
     }
   }
 }

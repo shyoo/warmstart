@@ -28,7 +28,7 @@ export type Vcs = 'git' | 'jj' | 'none'
 /**
  * Whether this project supports branches/bookmarks, workspace pools, and landing paths.
  *
- * Returns `true` for `'git'` and colocated `'jj'` projects (`VcsDriver` in `src/daemon/vcs/`).
+ * Returns `true` for `'git'` and colocated `'jj'` projects (`VcsDriver` in `crates/warmstart-vcs/`).
  */
 export function projectUsesGitBranches(project: Pick<Project, 'vcs'> | null | undefined): boolean {
   return project?.vcs === 'git' || project?.vcs === 'jj'

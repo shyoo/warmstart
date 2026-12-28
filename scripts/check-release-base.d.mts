@@ -1,4 +1,4 @@
-/** Typings for the release-base gate, so `src/daemon/releasebase.test.ts` can import it typed. */
+/** Typings for the release-base gate, so `test/tooling/releasebase.test.ts` can import it typed. */
 export interface ReleaseBaseFacts {
   /** The trunk checkout the common `.git` directory belongs to. */
   trunk: string

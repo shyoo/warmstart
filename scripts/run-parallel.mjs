@@ -13,7 +13,6 @@ function canonicalDir(dir) {
 const root = canonicalDir(resolve(import.meta.dirname, '..'))
 const BINS = {
   tsc: resolve(root, 'node_modules', 'typescript', 'bin', 'tsc'),
-  'electron-vite': resolve(root, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js'),
   vite: resolve(root, 'node_modules', 'vite', 'bin', 'vite.js'),
   eslint: resolve(root, 'node_modules', 'eslint', 'bin', 'eslint.js')
 }

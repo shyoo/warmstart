@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  PROBE_ARGV,
+  PROBE_ID,
   REPO,
   check,
   killTree,
@@ -17,16 +19,12 @@ import {
 const requireBin = process.argv.includes('--require-bin')
 const EXT = process.platform === 'win32' ? '.exe' : ''
 const BIN_NAME = `warmstart-tauri${EXT}`
-const CANDIDATE_BINS = [
-  join(REPO, 'src-tauri', 'target', 'release', BIN_NAME),
-  join(REPO, 'src-tauri', 'target', 'debug', BIN_NAME),
-  ...(process.platform === 'darwin'
-    ? [
-        join(REPO, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'Warmstart.app', 'Contents', 'MacOS', 'warmstart-tauri'),
-        join(REPO, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'Warmstart.app', 'Contents', 'MacOS', 'Warmstart')
-      ]
-    : [])
-]
+const targetDir = join(REPO, 'src-tauri', 'target')
+const bundleDir = join(targetDir, 'release', 'bundle', 'macos', 'Warmstart.app', 'Contents', 'MacOS')
+const profiles = process.argv.includes('--release') ? ['release'] : ['release', 'debug']
+const CANDIDATE_BINS = process.argv.includes('--app')
+  ? ['warmstart-tauri', 'Warmstart'].map((name) => join(bundleDir, name))
+  : profiles.map((profile) => join(targetDir, profile, BIN_NAME))
 const existingBins = CANDIDATE_BINS.filter((p) => existsSync(p))
   .map((p) => ({ path: p, mtimeMs: statSync(p).mtimeMs }))
   .sort((a, b) => b.mtimeMs - a.mtimeMs)
@@ -46,15 +44,48 @@ const dataDir = mkdtempSync(join(tmpdir(), 'warmstart-tauri-smoke-'))
 let app = null
 let endpoint = null
 
-const budget = startDeadline(120_000, 'tauri-smoke', () => {
-  killTree(app?.pid, 'warmstart-tauri')
-  try {
-    const ep = endpoint ?? JSON.parse(readFileSync(join(dataDir, 'orchestratord.json'), 'utf8'))
-    killTree(ep?.pid, 'warmstart-daemon')
-  } catch {
-    // Endpoint file absent or daemon already exited.
+async function shutdown() {
+  if (!endpoint) {
+    try {
+      endpoint = JSON.parse(readFileSync(join(dataDir, 'orchestratord.json'), 'utf8'))
+    } catch {
+      return
+    }
   }
-})
+  await rpc('daemon.shutdown', {}, 3_000)
+  const stopBy = Date.now() + 3_000
+  while (Date.now() < stopBy && existsSync(join(dataDir, 'orchestratord.json'))) {
+    await wait(100)
+  }
+  check('the sidecar shuts down and removes its endpoint', !existsSync(join(dataDir, 'orchestratord.json')))
+}
+
+async function rpc(method, params, timeout = 5_000) {
+  const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${endpoint.token}`
+    },
+    body: JSON.stringify({ id: 1, method, params }),
+    signal: AbortSignal.timeout(timeout)
+  })
+  const body = await res.json()
+  if (!body.ok) throw new Error(`${method}: ${body.error?.message ?? res.status}`)
+  return body.result
+}
+
+async function stopApp() {
+  try {
+    await shutdown()
+  } catch (error) {
+    check('the sidecar accepts a graceful shutdown', false, String(error))
+  } finally {
+    if (app?.exitCode === null && app.signalCode === null) killTree(app.pid, BIN)
+  }
+}
+
+const budget = startDeadline(120_000, 'tauri-smoke', stopApp)
 
 try {
   section('tauri headless smoke')
@@ -66,8 +97,6 @@ try {
     WARMSTART_HEADLESS: '1',
     WEBVIEW2_USER_DATA_FOLDER: join(dataDir, 'ebwebview')
   }
-  delete env.ELECTRON_RUN_AS_NODE
-
   const appOutput = []
   app = spawn(BIN, [], {
     env,
@@ -104,28 +133,15 @@ try {
     const health = await healthRes.json()
     check('GET /health returns ok: true', health.ok === true, `v${health.version ?? '?'}`)
 
-    const rpc = async (method, params) => {
-      const r = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${endpoint.token}`
-        },
-        body: JSON.stringify({ id: 1, method, params }),
-        signal: AbortSignal.timeout(10_000)
-      })
-      return r.json()
-    }
-
     const models = await rpc('costmodel.list')
     check(
       'costmodel.list returns bundled cost models',
-      Array.isArray(models.result) && models.result.length >= 4,
-      (models.result ?? []).map((m) => m.id).join(', ')
+      Array.isArray(models) && models.length >= 4,
+      (models ?? []).map((m) => m.id).join(', ')
     )
 
     const adapters = await rpc('adapter.list')
-    const ids = (adapters.result ?? []).map((a) => a.id)
+    const ids = (adapters ?? []).map((a) => a.id)
     const expectedBuiltins = [
       'claude-code',
       'antigravity-cli',
@@ -142,41 +158,30 @@ try {
     const doctor = await rpc('doctor.run')
     check(
       'doctor.run points at isolated temp WARMSTART_DATA_DIR',
-      typeof doctor.result?.daemon?.dbPath === 'string' &&
-        doctor.result.daemon.dbPath.startsWith(dataDir),
-      doctor.result?.daemon?.dbPath ?? '(missing)'
+      typeof doctor.daemon?.dbPath === 'string' && doctor.daemon.dbPath.startsWith(dataDir),
+      doctor.daemon?.dbPath ?? '(missing)'
     )
+
+    const worker = await rpc('worker.create', { adapterId: PROBE_ID, label: 'Pack smoke', enabled: false })
+    const session = await rpc('session.spawn', {
+      workerId: worker.id, cwd: dataDir, transport: 'pty', purpose: 'login', argv: PROBE_ARGV,
+      cols: 80, rows: 24
+    })
+    check('a bundled sidecar starts a PTY', session.pid > 0, `pid=${session.pid}`)
+    let output = ''
+    const outputBy = Date.now() + 10_000
+    while (Date.now() < outputBy) {
+      const backscroll = await rpc('session.backscroll', { id: session.id })
+      output = backscroll.data ?? ''
+      if (output.includes('agentyard-pty-probe')) break
+      await wait(100)
+    }
+    check('the PTY returns the probe output', output.includes('agentyard-pty-probe'))
   }
 } catch (err) {
   check('tauri smoke suite ran to completion', false, err instanceof Error ? err.stack : String(err))
 } finally {
-  if (endpoint) {
-    await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(3_000),
-      headers: {
-        authorization: `Bearer ${endpoint.token}`,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({ id: 1, method: 'daemon.shutdown' })
-    }).catch(() => {})
-    const stopBy = Date.now() + 3_000
-    while (Date.now() < stopBy) {
-      try {
-        process.kill(endpoint.pid, 0)
-        await wait(150)
-      } catch {
-        break
-      }
-    }
-    try {
-      process.kill(endpoint.pid, 0)
-      killTree(endpoint.pid, 'warmstart-daemon')
-    } catch {
-      // Daemon exited cleanly after daemon.shutdown.
-    }
-  }
-  killTree(app?.pid, 'warmstart-tauri')
+  await stopApp()
   await wait(500)
   try {
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })

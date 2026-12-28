@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { PendingWork, Task } from '@shared/tasks'
 import { settleControls } from '@renderer/lib/finishlevel'
-import { REMOTE_METHODS } from '../../../daemon/remote/policy.js'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { commitLevelFor, decisionsFor, type TaskDecision } from './question.js'
 
 /**
@@ -72,10 +73,10 @@ const DECISION_RPCS: Record<TaskDecision, string[]> = {
 }
 
 describe('phone decisions stay inside the remote allowlist', () => {
+  const policy = readFileSync(resolve('crates/warmstart-remote/src/policy.rs'), 'utf8')
   it.each(Object.entries(DECISION_RPCS))('%s calls only permitted methods', (_decision, methods) => {
     for (const method of methods) {
-      expect(REMOTE_METHODS[method as keyof typeof REMOTE_METHODS], method).not.toBe('deny')
-      expect(REMOTE_METHODS[method as keyof typeof REMOTE_METHODS], method).toBeDefined()
+      expect(policy, method).toContain('("' + method + '", RemoteAccess::Write)')
     }
   })
 })

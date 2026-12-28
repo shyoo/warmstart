@@ -374,7 +374,7 @@ export function RoutingOverview(): React.JSX.Element {
           data. There is no historical record of &ldquo;this was the correct dispatch&rdquo; to
           regress against, and no two fleets look enough alike for one fitted set to travel between
           them. Every number is a design judgement, authored once in <code>weights()</code>{' '}
-          (<code>src/daemon/objective.ts</code>) and published unchanged as the string in Table 1 —
+          (<code>crates/warmstart-scheduler/src/objective.rs</code>) and published unchanged as the string in Table 1 —
           the same string <code>cost.test.ts</code> evaluates and every stored decision carries, so
           it cannot drift from the code that computed it.
         </p>

@@ -8,7 +8,7 @@ smaller front door than the daemon's own, and it is off until you turn it on.
 The daemon's loopback endpoint stays local. Its bearer token authorises spawning processes and never
 leaves the computer. A phone gets a *different* credential — a per-device token, minted at pairing,
 stored only as a SHA-256 hash, revocable — and reaches only the allowlist in
-[`src/daemon/remote/policy.ts`](../src/daemon/remote/policy.ts).
+[`crates/warmstart-remote/src/policy.rs`](../crates/warmstart-remote/src/policy.rs).
 
 ⛔ That allowlist is a total map over `RpcMethod`, so **a new RPC method is denied until someone
 decides otherwise** — adding one without a decision fails the build by name. What a phone may not do:
@@ -156,16 +156,12 @@ One Warmstart desktop can drive another computer's fleet. The picker above **Ove
 computer, so terminals, workers, settings and diffs all belong to it until you pick again. The remote
 only has to be running (in the tray is enough), because the listener belongs to its daemon, not its window.
 
-**How it works.** The renderer already talks only in `rpc()` and daemon events, and Electron main
-is the daemon's only client. So a remote is a second client in main
-([`src/main/remoteclient.ts`](../src/main/remoteclient.ts)) pointed at the remote's *existing*
-listener. [`src/main/targets.ts`](../src/main/targets.ts) routes the window's calls and events to
-whichever computer is selected. This computer's daemon stays connected either way. Its
-`task.changed` events keep arriving as background events, so its notifications still reach you, and
-a remote's notifications name that computer. Only the selected remote is connected.
+**How it works.** Tauri sends RPCs and events to the selected computer through the
+[remote desktop client](../src-tauri/src/remoteclient.rs). This computer's daemon stays connected
+and its task notifications still reach you. Only the selected remote is connected.
 
 ⛔ **Authority: everything this window can do, except three things** (operator's decision, t419).
-[`desktoppolicy.ts`](../src/daemon/remote/desktoppolicy.ts) denies `daemon.shutdown` (stopping a fleet
+[`desktoppolicy.ts`](../crates/warmstart-remote/src/desktoppolicy.rs) denies `daemon.shutdown` (stopping a fleet
 is the host operator's call), `agent.*` (an agent's MCP identity, by prefix) and `remote.subscribe`
 (a phone's push). A desktop token can therefore run code on the host. The fence is built out of that:
 
@@ -185,11 +181,9 @@ is the host operator's call), `agent.*` (an agent's MCP identity, by prefix) and
   Forgetting a remote on the client first asks that computer to revoke the credential, if it can be
   reached.
 
-**Where the credential lives.** On the client it is sealed by Electron `safeStorage` into main's own
-`remotes.json` (in the UI profile directory), next to which remote is selected. ⛔ It is not stored in
-the fleet database, which every local agent can read, and it never reaches the renderer. Where no OS
-keychain is available (including Linux's `basic_text` fallback, which is not encryption), pairing
-is refused rather than storing the token in plain text.
+**Where the credential lives.** The [Tauri host](../src-tauri/src/keystore.rs) seals the desktop
+credential with the operating system and stores it in the local UI profile. Pairing requires a
+credential store. The renderer receives only target summaries.
 
 **Pairing.**
 

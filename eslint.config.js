@@ -29,7 +29,7 @@ export default tseslint.config(
   },
 
   {
-    files: ['src/**/*.ts', 'src/**/*.tsx', '*.config.ts'],
+    files: ['src/**/*.ts', 'src/**/*.tsx', 'test/tooling/**/*.ts', '*.config.ts'],
     extends: [js.configs.recommended, tseslint.configs.recommendedTypeChecked],
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname }
@@ -52,7 +52,7 @@ export default tseslint.config(
   // Tests may reach for a method without calling it - `expect(adapter.writePermissions).toBe(...)`
   // is asking whether the capability is implemented at all, and never binds `this`.
   {
-    files: ['src/**/*.test.ts'],
+    files: ['src/**/*.test.ts', 'test/tooling/*.test.ts'],
     rules: { '@typescript-eslint/unbound-method': 'off' }
   },
 

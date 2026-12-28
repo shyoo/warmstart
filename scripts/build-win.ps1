@@ -3,42 +3,14 @@
   Build Warmstart on Windows: checks, bundle, packaged app, and optionally an installer.
 
 .DESCRIPTION
-  A wrapper over the npm scripts, with the three things that actually go wrong on this machine
-  handled up front:
-
-  1. Electron 44 ships no postinstall, so `node_modules/electron/dist` can be empty and every suite
-     that starts a window fails in a way that reads as a broken build. `ensure-electron.mjs` runs
-     first, always.
-
-  2. electron-builder deletes and rewrites its output directory, so a running app - or a daemon left
-     behind by an earlier `test:pack` - fails the build with `EBUSY: resource busy or locked, rmdir`.
-     This script looks for those processes first and tells you which PIDs to close, or stops them for
-     you with -StopDaemon.
-
-  3. Every step used to run from scratch, every time. Steps are now content-addressed: each records a
-     SHA-256 over the files it actually reads, and is skipped when that fingerprint is unchanged
-     *and* its outputs are still on disk. Measured on this machine 2026-08-26, a full cold run is
-     ~95s and the two suites that start the app are two thirds of it (test:daemon 50s, test:ui 12s);
-     a warm run that changed nothing is a few seconds of hashing.
-
-  ⛔ The cache is deliberately paranoid, because this repo has already been burnt three times by a
-  suite reporting a confident pass for code that was no longer in the tree - which is why
-  `checkBuildIsCurrent()` exists in test/lib/harness.mjs. So: fingerprints are over file *content*,
-  never mtimes; a stamp is written only after the step exits 0; every stamp carries this script's own
-  hash, so editing the build invalidates every key; and a skip is printed with the date the step last
-  really ran, rather than passing silently.
-
-  It never runs `npm run test:e2e`: that is the only suite that spends tokens.
-
-.PARAMETER Electron
-  Build the backup Electron app instead of the default Tauri 2 desktop app.
+  Build the Vite frontend and package the Tauri app with its Rust sidecars.
+  Successful steps are cached by file content and skipped while their outputs exist.
 
 .PARAMETER Installer
   Also build the Windows installer(s) into `release\`. Adds several minutes.
 
 .PARAMETER SkipTests
-  Bundle and package without running the suites. For a quick loop only - `test:pack` is the only
-  check that can catch a native module left inside the asar.
+  Bundle and package without running unit tests or packaged smoke checks.
 
 .PARAMETER Quick
   Typecheck, lint, unit tests and bundle. No packaging.
@@ -50,8 +22,7 @@
 
 .PARAMETER StopDaemon
   Stop this repo's running app and daemon before building, instead of reporting them and exiting.
-  Covers the packaged app under `release\` and a dev instance running out of this repo's
-  `node_modules\electron\dist` or with one of its `out\` bundles on the command line.
+  Covers the app and sidecars built in this checkout's target directories.
 
   ⛔ Refuses while the daemon has agent processes under it - see -StopAgents. Windows has no SIGTERM:
   Stop-Process is TerminateProcess, so the daemon's own shutdown - which closes sessions and releases
@@ -74,12 +45,6 @@
   ⭐ The inner loop, and the only option that guarantees the window in front of you is the binary
   this run produced.
 
-  ⚠️ There is now exactly **one** packaged app in the tree, `release\win-unpacked\`, and every
-  step here writes it. The second copy under release\suite\ is gone (2026-08-27): it existed so
-  packaging could not collide with an app being run from the repo, and the app to *use* is the one
-  the installer installs. ⛔ Which means running release\win-unpacked\ while building will block
-  the pack step - correctly. Install the app if you want one you can keep open.
-
   ⚠️ Nothing to start under -Quick, which bundles but packages nothing; it says so rather than
   starting yesterday's app.
 
@@ -97,7 +62,7 @@
 
 .EXAMPLE
   .\scripts\build-win.ps1
-  Checks, bundle, packaged app, and drive it. ~92s cold, seconds when nothing changed.
+  Checks, frontend build, Tauri packaging, and smoke test.
 
 .EXAMPLE
   .\scripts\build-win.ps1 -StopAgents
@@ -105,7 +70,7 @@
 
 .EXAMPLE
   .\scripts\build-win.ps1 -Installer
-  The above, plus "release\Warmstart Setup <version>.exe".
+  The above, plus "release\warmstart-<version>-win-<arch>.exe".
 
 .EXAMPLE
   .\scripts\build-win.ps1 -Quick
@@ -117,7 +82,6 @@
 #>
 [CmdletBinding()]
 param(
-  [switch]$Electron,
   [switch]$Installer,
   [switch]$SkipTests,
   [switch]$Quick,
@@ -144,11 +108,10 @@ Set-Location $repo
 if ($Help) {
   Write-Host ""
   Write-Host "  build-win.ps1 - build Warmstart on Windows" -ForegroundColor Green
-  Write-Host "  Checks, bundle, packaged app, drive it. ~92s cold; seconds when nothing changed."
+  Write-Host "  Checks, frontend build, Tauri packaging, and smoke test."
   Write-Host ""
   Write-Host "  HOW MUCH TO BUILD" -ForegroundColor Cyan
   Write-Host "    (none)         types, lint, unit, bundle, suites, package, drive the package"
-  Write-Host "    -Electron      build the backup Electron app instead of the default Tauri 2 app"
   Write-Host "    -Quick         types, lint, unit, bundle. Packages nothing"
   Write-Host "    -SkipTests     bundle and package, no suites. ⛔ test:pack is the only check that"
   Write-Host "                   catches packaging or sidecar startup failures"
@@ -231,7 +194,7 @@ if ($Fresh -and (Test-Path $cacheDir)) {
   are walked recursively.
 
   ⛔ Content, not mtime, and the reason is specific rather than fastidious. `npm run build` rewrites
-  out\ unconditionally, git restores files with a fresh mtime, and electron-builder touches what it
+  out\ unconditionally, git restores files with a fresh mtime, and packaging touches what it
   copies - an mtime cache would either invalidate on every checkout or miss a real change, and the
   second of those is the failure this repo has actually had. Hashing ~100 files costs milliseconds
   against the 50s suite it decides.
@@ -320,7 +283,7 @@ function Invoke-Step {
 
 # The input sets, named once. A step whose inputs are wrong is a step that reports a pass for
 # something it never looked at.
-$LOCK = 'package-lock.json'   # stands in for node_modules; hashing 11MB of @lydell does not pay
+$LOCK = 'package-lock.json'
 $TSCONFIGS = @('tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json')
 # ⭐ The version is a git fact (scripts/version.mjs), not a file's content, so it is written to a
 # file first and that file is an input: a new tag alone then re-bundles and re-packs, as it must.
@@ -328,48 +291,24 @@ New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 $VERSION_IN = '.build-cache/version.txt'
 $version = (node scripts/version.mjs).Trim()
 Set-Content -LiteralPath (Join-Path $repo $VERSION_IN) -Value $version -NoNewline
-$BUNDLE_IN = @('src', 'costmodels', 'electron.vite.config.ts', 'vite.mobile.config.ts', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', $LOCK) + $TSCONFIGS
+$BUNDLE_IN = @('src', 'costmodels', 'vite.config.ts', 'vite.mobile.config.ts', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', $LOCK) + $TSCONFIGS
 $RUST_IN = @('Cargo.toml', 'Cargo.lock', 'crates', 'src-tauri/Cargo.toml', 'src-tauri/Cargo.lock', 'src-tauri/tauri.conf.json', 'src-tauri/build.rs', 'src-tauri/capabilities', 'src-tauri/icons', 'src-tauri/src', 'scripts/pack-tauri.mjs', 'scripts/version.mjs', $VERSION_IN)
-$PACK_IN = if ($Electron) {
-  @('out', 'costmodels', 'benchmarks', 'electron-builder.yml', 'scripts/pack.mjs', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', 'resources', $LOCK)
-} else {
-  @('out/renderer', 'out/mobile', 'costmodels', 'benchmarks') + $RUST_IN
-}
+$PACK_IN = @('out/renderer', 'out/mobile', 'costmodels', 'benchmarks') + $RUST_IN
+$BUNDLE_OUT = @('out/renderer/index.html', 'out/mobile/index.html')
+$PACKED_APP = 'src-tauri/target/release/warmstart-tauri.exe'
+$PACKED_OUT = @($PACKED_APP, 'src-tauri/target/release/warmstart-daemon.exe', 'src-tauri/target/release/warmstart-agent.exe', 'src-tauri/target/release/warmstart-mcp.exe')
 
-# What `npm run build` is expected to leave behind.
-$BUNDLE_OUT = @(
-  'out/main/index.js', 'out/main/orchestratord.js', 'out/main/agentyard-mcp.js',
-  'out/preload/index.cjs', 'out/renderer/index.html', 'out/mobile/index.html'
-)
-$PACKED_APP = if ($Electron) {
-  'release/win-unpacked/Warmstart.exe'
-} else {
-  'src-tauri/target/release/warmstart-tauri.exe'
-}
-
-# ================================================================ stopping what is running
-#
-# ⛔ Nothing here is found by image name. "Warmstart.exe" and "electron.exe" are shared
-# with the user's editor, their other agent windows, and every other Electron app on the machine.
-# Ownership is proved by path: a process executing out of this repo's release\, out of this repo's
-# node_modules\electron\dist, or with one of this repo's out\ bundles on its command line, is this
-# build's own output by definition.
-
+# Match build processes by their executable path under this checkout.
 function Get-RepoProcesses {
   $sep = [IO.Path]::DirectorySeparatorChar
   $releaseDir = (Join-Path $repo 'release') + $sep
   $tauriTargetDir = (Join-Path $repo 'src-tauri\target') + $sep
   $rustTargetDir = (Join-Path $repo 'target') + $sep
-  $devElectron = (Join-Path $repo 'node_modules\electron\dist') + $sep
-  $outBundle = (Join-Path $repo 'out') + $sep
-
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     ($_.ExecutablePath -and (
         $_.ExecutablePath.StartsWith($releaseDir, 'OrdinalIgnoreCase') -or
         $_.ExecutablePath.StartsWith($tauriTargetDir, 'OrdinalIgnoreCase') -or
-        $_.ExecutablePath.StartsWith($rustTargetDir, 'OrdinalIgnoreCase') -or
-        $_.ExecutablePath.StartsWith($devElectron, 'OrdinalIgnoreCase'))) -or
-    ($_.CommandLine -and $_.CommandLine.IndexOf($outBundle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        $_.ExecutablePath.StartsWith($rustTargetDir, 'OrdinalIgnoreCase')))
   }
 }
 
@@ -459,20 +398,7 @@ function Stop-RepoProcesses {
   Write-Host "    precisely because a daemon can die without warning." -ForegroundColor DarkGray
 }
 
-<#
-  Who is holding the directory electron-builder is about to delete?
-
-  ⛔ Ask about the directory that is actually being rewritten, and nothing more - and say **whose**
-  the process is rather than assuming it is stale. Every step here writes release\, so a running
-  app from release\win-unpacked\ genuinely does block a build now: that is the cost of dropping
-  the second copy, and it is paid by installing the app rather than running it from the repo.
-
-  ⛔ Reports PIDs; it does not kill anything unless you asked for that with -StopDaemon. Only you
-  know whether that window matters.
-#>
-# ⚠️ -Except is gone with release\suite\: it existed to carve one subdirectory out of the guard,
-# and with a single output directory there is nothing to carve. A parameter no caller passes is a
-# claim that some caller might.
+# Report processes holding a build output directory.
 function Assert-OutputIsFree([string]$relative) {
   $dir = Join-Path $repo $relative
   if (-not (Test-Path $dir)) { return }
@@ -491,50 +417,12 @@ function Assert-OutputIsFree([string]$relative) {
     Write-Host ("  PID {0,-7} started {1}  {2}" -f $p.ProcessId, $p.CreationDate, $p.ExecutablePath)
   }
   Write-Host ""
-  Write-Host "Stop those PIDs, then run this again - or re-run with -StopDaemon." -ForegroundColor Yellow
-  Write-Host "  Stop-Process -Id $($holders.ProcessId -join ',')" -ForegroundColor DarkGray
-  Write-Host ""
-  Write-Host "⚠️  Closing the window is not enough. orchestratord is spawned detached and outlives" -ForegroundColor DarkGray
-  Write-Host "    the UI on purpose - the whole premise is unattended progress across quota windows" -ForegroundColor DarkGray
-  Write-Host "    that are hours long. A daemon stranded by an earlier test:pack looks the same." -ForegroundColor DarkGray
-  Write-Host "⛔  Stop it by PID. Never by image name: 'Warmstart.exe' and 'electron.exe'" -ForegroundColor DarkGray
-  Write-Host "    are shared with other apps and other agent windows." -ForegroundColor DarkGray
+  Write-Host "Quit those app instances and ask their daemons to stop before rebuilding." -ForegroundColor Yellow
   exit 1
 }
 
-<#
-  Refuse to package a bundle older than the source it claims to be.
-
-  This is `checkBuildIsCurrent()` from test/lib/harness.mjs, applied one stage earlier. It exists
-  because this script now calls electron-builder directly rather than through `npm run pack`, which
-  would have re-run `npm run build` for it - that rebuild was the guarantee, and dropping it means
-  stating the guarantee out loud instead of assuming it.
-#>
-function Assert-BundleIsCurrent {
-  $newest = {
-    param($dir)
-    $path = Join-Path $repo $dir
-    if (-not (Test-Path $path)) { return $null }
-    (Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
-      Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
-  }
-  $built = & $newest 'out'
-  $source = & $newest 'src'
-  if ($null -eq $built) {
-    Write-Host "No out\ to package - run without -SkipTests, or `npm run build` first." -ForegroundColor Red
-    exit 1
-  }
-  if ($source -and $built -lt $source) {
-    Write-Host ""
-    Write-Host "⛔ STALE: out\ was built $built but src\ changed $source." -ForegroundColor Red
-    Write-Host "   Packaging this would ship code that is no longer in the tree. Re-run with -Fresh." -ForegroundColor Red
-    exit 1
-  }
-}
-
 # ================================================================ the build
-$runtimeLabel = if ($Electron) { 'Electron backup' } else { 'Tauri 2 (default)' }
-Write-Host "Warmstart - Windows build ($runtimeLabel)" -ForegroundColor Green
+Write-Host "Warmstart - Windows build (Tauri 2)" -ForegroundColor Green
 Write-Host "repo: $repo" -ForegroundColor DarkGray
 if ($Fresh) { Write-Host "cache: ignored (-Fresh)" -ForegroundColor DarkGray }
 
@@ -547,12 +435,6 @@ if ($StopDaemon) {
 Step "Dependencies (sync node_modules if package-lock.json moved)"
 Run "node scripts/ensure-deps.mjs"
 
-# Electron is needed for the backup runtime and for L2/L3 suites (`test:daemon`, `test:ui`).
-if ($Electron -or (-not $SkipTests -and -not $Quick)) {
-  Step "Electron runtime (it does not download itself)"
-  Run "node scripts/ensure-electron.mjs"
-}
-
 if (-not $SkipTests) {
   Invoke-Step -Name 'typecheck' -Title 'Types' -Inputs (@('src') + $TSCONFIGS + @($LOCK)) -Body {
     Run "npm run typecheck"
@@ -562,7 +444,7 @@ if (-not $SkipTests) {
     Run "npm run lint"
   }
 
-  Invoke-Step -Name 'unit' -Title 'Unit tests' -Inputs @('src', 'test', 'costmodels', 'vitest.config.ts', $LOCK) -Body {
+  Invoke-Step -Name 'unit' -Title 'Unit tests' -Inputs @('src', 'test', 'scripts', 'docs', 'AGENTS.md', 'HANDOFF.md', 'README.md', 'crates/warmstart-remote/src/policy.rs', 'vitest.config.ts', $LOCK) -Body {
     Run "npm test"
   }
 }
@@ -579,63 +461,23 @@ if ($Quick) {
   exit 0
 }
 
+Invoke-Step -Name 'pack-tauri' -Title 'Packaged app' -Inputs $PACK_IN -Outputs $PACKED_OUT -Body {
+  Assert-OutputIsFree 'src-tauri/target/release'
+  Assert-OutputIsFree 'target/release'
+  Run "node scripts/pack-tauri.mjs --no-bundle"
+}
+
 if (-not $SkipTests) {
-  # ⚠️ The two most expensive steps in the script - 50s and 12s measured 2026-08-26 - and so both the
-  # most to gain from a cache and the most to lose from a wrong one. Both drive out\, so both are
-  # keyed on it: a bundle that did not change cannot make them say something new.
-  Invoke-Step -Name 'test-daemon' -Title 'Daemon suite' -Inputs @('out', 'test', $LOCK) -Body {
-    Run "npm run test:daemon"
-  }
-  Invoke-Step -Name 'test-ui' -Title 'UI suite' -Inputs @('out', 'test', $LOCK) -Body {
-    Run "npm run test:ui"
+  Invoke-Step -Name 'test-pack-tauri' -Title 'Packaged smoke test' -Inputs (@('test/tauri-smoke.test.mjs', 'test/lib/harness.mjs') + $PACKED_OUT) -Body {
+    Run "node test/tauri-smoke.test.mjs --require-bin --release"
   }
 }
 
-if ($Electron) {
-  Invoke-Step -Name 'pack-electron' -Title 'Packaged app (Electron backup)' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
-    Assert-BundleIsCurrent
-    Assert-OutputIsFree 'release'
-    # ⛔ scripts/pack.mjs --dir directly (not `npm run pack:electron`, which re-runs `npm run build`).
-    Run "node scripts/pack.mjs --dir"
-  }
-
-  if (-not $SkipTests) {
-    # ⛔ The only suite that can catch a native left inside the asar, an app that cannot start its own
-    # daemon, or a PTY that will not open.
-    Invoke-Step -Name 'test-pack-electron' -Title 'Drive the packaged Electron app' -Inputs @('out', 'test', 'electron-builder.yml', $LOCK) -Body {
-      Run "npm run test:pack:electron"
-    }
-  }
-
-  if ($Installer) {
-    Invoke-Step -Name 'installer-electron' -Title 'Installer (Electron backup)' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
-      Assert-BundleIsCurrent
-      Assert-OutputIsFree 'release'
-      Run "node scripts/pack.mjs --win"
-    }
-  }
-}
-else {
-  Invoke-Step -Name 'pack-tauri' -Title 'Packaged app (Tauri 2)' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
-    Assert-BundleIsCurrent
-    Assert-OutputIsFree 'src-tauri\target'
-    Assert-OutputIsFree 'target'
-    Run "node scripts/pack-tauri.mjs --no-bundle"
-  }
-
-  if (-not $SkipTests) {
-    Invoke-Step -Name 'test-pack-tauri' -Title 'Drive the packaged Tauri app' -Inputs @('out/renderer', 'test/tauri-smoke.test.mjs', $PACKED_APP) -Body {
-      Run "npm run test:pack"
-    }
-  }
-
-  if ($Installer) {
-    Invoke-Step -Name 'installer-tauri' -Title 'Installer (Tauri 2)' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
-      Assert-BundleIsCurrent
-      Assert-OutputIsFree 'src-tauri\target'
-      Assert-OutputIsFree 'target'
-      Run "node scripts/pack-tauri.mjs --win"
-    }
+if ($Installer) {
+  Invoke-Step -Name 'installer-tauri' -Title 'Windows installer' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
+    Assert-OutputIsFree 'src-tauri/target/release'
+    Assert-OutputIsFree 'target/release'
+    Run "node scripts/pack-tauri.mjs --win"
   }
 }
 
@@ -691,7 +533,7 @@ elseif ($Restart) {
     Write-Host "  $newApp" -ForegroundColor DarkGray
     $proc = Start-Process -FilePath $newApp -PassThru
     Write-Host ("  started PID {0}" -f $proc.Id) -ForegroundColor DarkGray
-    Write-Host "⚠️  It is now holding that directory, and orchestratord outlives the window it opens." -ForegroundColor DarkGray
+    Write-Host "⚠️  It is now holding that directory, and warmstart-daemon outlives the window it opens." -ForegroundColor DarkGray
     Write-Host "    The next build needs -Restart again, or -StopDaemon." -ForegroundColor DarkGray
   }
 }

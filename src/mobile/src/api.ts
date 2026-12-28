@@ -95,7 +95,7 @@ const BACKOFF_MS = [1000, 2000, 5000, 15_000, 30_000]
 
 /**
  * The live refresh socket. Reconnects with backoff after any drop — the pattern from
- * `src/main/daemon.ts`, minus the endpoint re-read: this app has exactly one address, the one
+ * `src-tauri/src/daemon.rs`, minus the endpoint re-read: this app has exactly one address, the one
  * that served it. Callers refresh on `question.opened`, `approval.opened`, `task.changed` and
  * `quota.changed`; anything else is ignored here.
  */

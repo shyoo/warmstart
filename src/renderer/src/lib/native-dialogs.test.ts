@@ -4,7 +4,6 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 const browserDialogs = new Set(['confirm', 'alert', 'prompt'])
-const nativeMessages = new Set(['showMessageBox', 'showMessageBoxSync', 'showErrorBox'])
 const globals = new Set(['window', 'globalThis', 'self'])
 
 /** Parse code so comments, UI copy and hostile text fixtures cannot trigger the guard. */
@@ -18,8 +17,7 @@ function violations(code: string): string[] {
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const name = ts.isPropertyAccessExpression(node) ? node.name.text
         : node.argumentExpression && ts.isStringLiteral(node.argumentExpression) ? node.argumentExpression.text : null
-      if (name && (nativeMessages.has(name) ||
-        (browserDialogs.has(name) && ts.isIdentifier(node.expression) && globals.has(node.expression.text)))) found.push(name)
+      if (name && browserDialogs.has(name) && ts.isIdentifier(node.expression) && globals.has(node.expression.text)) found.push(name)
     }
     if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer &&
       ts.isIdentifier(node.initializer) && globals.has(node.initializer.text)) {
@@ -28,7 +26,6 @@ function violations(code: string): string[] {
         if (browserDialogs.has(name)) found.push(name)
       }
     }
-    if (ts.isIdentifier(node) && nativeMessages.has(node.text)) found.push(node.text)
     ts.forEachChild(node, visit)
   }
   visit(file)
@@ -44,20 +41,18 @@ function sources(dir: string): string[] {
 }
 
 describe('desktop confirmations stay inside the app', () => {
-  it('rejects browser dialogs, aliases and Electron message boxes', () => {
+  it('rejects browser dialogs and aliases', () => {
     for (const code of [
       'confirm("Delete?")', 'alert("Oops")', 'prompt("Name")',
       'window.confirm("Delete?")', 'globalThis["alert"]("Oops")',
-      'const ask = window.confirm; ask("Delete?")', 'const { confirm: ask } = window;',
-      'dialog.showMessageBox({})', 'dialog["showMessageBoxSync"]({})',
-      'const { showErrorBox: report } = dialog;'
+      'const ask = window.confirm; ask("Delete?")', 'const { confirm: ask } = window;'
     ]) expect(violations(code), code).not.toEqual([])
     expect(violations('// window.confirm("x")\nconst prompt = "alert(1)"; dialog.showOpenDialog({})')).toEqual([])
   })
 
   it('has no native confirmation, alert or prompt API in desktop production source', () => {
     const root = resolve(import.meta.dirname, '../../..')
-    const failures = ['main', 'preload', 'renderer'].flatMap((dir) => sources(resolve(root, dir)))
+    const failures = sources(resolve(root, 'renderer'))
       .flatMap((path) => violations(readFileSync(path, 'utf8')).map((api) => `${relative(root, path)}: ${api}`))
     expect(failures).toEqual([])
   })

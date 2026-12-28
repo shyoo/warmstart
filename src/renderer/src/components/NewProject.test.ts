@@ -15,7 +15,7 @@ import {
 /**
  * The add-project wizard's rules.
  *
- * ⭐ Proved here rather than in `test:ui` for the reason `lib/` exists: the UI suite reads back what
+ * Test the form decision directly. A UI round trip only reads back what
  * rendered, so it can see that Next is disabled and not *why*. Every blocker below is a sentence an
  * operator is shown beside that button, and a disabled control with no stated reason is the failure
  * this whole module exists to prevent.

@@ -5,7 +5,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2023"],
-    "types": ["node", "electron-vite/node"],
+    "types": ["node"],
     "strict": true,
     "resolveJsonModule": true,
     "noUncheckedIndexedAccess": true,
@@ -16,6 +16,6 @@
     "baseUrl": ".",
     "paths": { "@shared/*": ["src/shared/*"] }
   },
-  "include": ["src/main/**/*", "src/preload/**/*", "src/daemon/**/*", "src/mcp/**/*", "src/agentcli/**/*", "src/shared/**/*",
-              "test/l1-perf-warning.ts", "electron.vite.config.ts", "vite.mobile.config.ts", "vitest.config.ts"]
+  "include": ["src/shared/**/*", "test/tooling/**/*.ts", "test/l1-perf-warning.ts",
+              "vite.config.ts", "vite.mobile.config.ts", "vitest.config.ts"]
 }

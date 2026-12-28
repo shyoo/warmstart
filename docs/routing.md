@@ -54,7 +54,7 @@ Task routing executes in four sequential phases:
 
 ## 2. Phase 1: Hard Eligibility & Capacity Gates
 
-Before scoring, every worker in the fleet is evaluated against hard admission rules in `src/daemon/scoring.ts`, `src/daemon/residency.ts` and `src/daemon/eligibility.ts`:
+Before scoring, every worker in the fleet is evaluated against hard admission rules in `crates/warmstart-scheduler/src/scoring.rs`, `crates/warmstart-scheduler/src/scheduler.rs` and `crates/warmstart-scheduler/src/eligibility.rs`:
 
 ### 2.1 Task Constraints & Account Fitness
 - **Target constraints:** If `task.constraints.workerId` or `task.constraints.adapterId` is set, only matching workers are considered; an explicit `workerId` pin takes precedence over any `workerIds` candidate list. ⛔ `workerIds` is the same gate over a **list** — what the composer's Each piece row writes onto every piece of a Plan & Split — and a candidate outside it is *discarded*, never merely scored lower. Setting a worker explicitly via `task.setWorker` clears leftover `workerIds` so manual assignments are never vetoed by a prior split constraint. A reassignment that names a model writes both constraints atomically: the scheduler ticks independently, so a worker write followed by a model write could start the account default in between. `modelsByWorker` then gives each named account its own model, because a model id belongs to one CLI and a single `model` alongside a list of accounts from different CLIs would hand at least one of them an id it cannot start on.
@@ -76,7 +76,7 @@ Each worker defines `maxConcurrent` (default `1` parallel run):
 - ⛔ **No Phantom Capacity Holds (t702, t715):** An idle session whose prompt cache has lapsed, whose task was paused by the operator (`paused_user`), or whose task is settled (`completed`, `cancelled`, `failed`), does not count against concurrency. `sweepStaleSessions()` on the tick and `onTaskSettled` close dead/idle sessions, `resolveTask` closes all live sessions of a task across workers, and `spawnSession` reaps stale sessions before raising capacity errors. In addition, closing sessions are immediately excluded from `sessionsForWorker` and `listSessions` so asynchronous process shutdown does not falsely exhaust capacity, and capacity exhaustion during dispatch throws `Contended`, keeping the task in `ready` (retryable on next tick) rather than marking it failed permanently.
 
 ```typescript
-// src/daemon/residency.ts
+// crates/warmstart-scheduler/src/scheduler.rs
 export function slotsInUse(
   sessions: Session[],
   reuse: Session | null,
@@ -212,7 +212,7 @@ Every formula above has the shape `a + b×cost + c×velocity + d×quality` — a
 coefficient per axis. **None of them are fit to data.** There is no historical record of "this was
 the correct dispatch" to regress against, and no two fleets look enough alike for one fitted set to
 travel between them. Every number is a design judgement, authored once in `weights()`
-(`src/daemon/objective.ts`) and published unchanged as the string in `WEIGHT_FORMULAS`
+(`crates/warmstart-scheduler/src/objective.rs`) and published unchanged as the string in `WEIGHT_FORMULAS`
 (`src/shared/routing.ts`) — the same string `cost.test.ts` evaluates and every stored
 `routing_decisions` row carries, so it cannot drift from the code that computed it.
 
@@ -773,7 +773,7 @@ modes and its own honest gaps. The UI is one tab per axis for that reason, not f
 | **Cost** | `estimator.ts`, `price.ts`, `spend.ts` — what runs actually cost, per (agent, model) | `cacheWarmth`, `cold`, `quotaRisk`, `projectSwitch`, `contextHeld`, and, since 2026-09-05, **`price`** | Routing Model › Cost and › Models |
 | **Velocity** | `pace.ts` over `activetime.ts` — median active time per finished task, per (agent, model) | `pace`, plus the concurrency multiplier in `policy()` | Routing Model › Velocity |
 
-⚠️ **Analytics › Statistics reads the same three axes and is not this table.** `src/daemon/statistics.ts`
+⚠️ **Analytics › Statistics reads the same three axes and is not this table.** `crates/warmstart-daemon/src/rpc/analytics_ext.rs`
 folds the last 200 finished tasks (or every one, when the page's *Window* control asks for `all`) into
 a measured distribution — average, p50, p99, p100 — per agent,
 then per model, then per effort, crediting each task exactly as §4.x does via the exported

@@ -35,7 +35,7 @@ describe('versionFromDescribe', () => {
     expect(versionFromDescribe('')).toBeNull()
   })
 
-  it('accepts what electron-builder and the updater both parse', () => {
+  it('accepts versions the build and updater accept', () => {
     for (const value of ['0.1.0', '0.2.0-rc.1', '0.1.0+7.gcced61f', '0.0.0+gabc1234']) expect(isSemver(value)).toBe(true)
     for (const value of ['v0.1.0', '0.1', '', 'latest', 0]) expect(isSemver(value)).toBe(false)
   })
@@ -43,7 +43,7 @@ describe('versionFromDescribe', () => {
 
 /**
  * ⛔ Run as a program, not imported. `scripts/version.mjs` is read three ways — imported by the vite
- * configs, imported by `scripts/pack.mjs`, and *executed* by `release.yml` and the two build scripts
+ * configs, imported by `scripts/pack-tauri.mjs`, and *executed* by `release.yml` and the two build scripts
  * as `version=$(node scripts/version.mjs)`. Only the third has ever been wrong, and every import-side
  * test stayed green through it: the file decided whether it had been invoked directly by comparing
  * `import.meta.url` against a hand-built `file:///${process.argv[1]}`, which is only ever true on

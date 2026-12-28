@@ -200,7 +200,7 @@ so they are the ones with a bar. All of these must hold:
    next build could read the new path and never did. Three runs of that branch were verified against
    real checks and the next two stopped at *"this project defines no check commands"* — a bar the
    work met, failed by a stale copy. `reloadProjectIfPresent` in
-   [`projects.ts`](../src/daemon/projects.ts) is the reader; `projectpolicy.test.ts` pins it.
+   [`projects.ts`](../crates/warmstart-daemon/src/rpc/projects.rs) is the reader; `projectpolicy.test.ts` pins it.
    ⭐ **And the pre-rename `.multi_agent_controller/project.json` is read again** (2026-09-11). It is
    the one thing the rename could not migrate, because it is a *tracked file in your own repository*
    and moving it is not the tool's to do — so `projectConfigPath` tries the new spelling, then the
@@ -222,7 +222,7 @@ so they are the ones with a bar. All of these must hold:
    ever having been told its name. The check-fix instruction now also says the bar in full: the
    named failure first, then every `check` command exactly as written and in full, because *"focused
    daemon tests"* green is what t347 reported over a suite the landing found red.
-   - **Staged checks (`checkGroups`), timings & Tree-SHA cache (`src/daemon/landing.ts`, `src/daemon/projects.ts`):**
+   - **Staged checks (`checkGroups`), timings & Tree-SHA cache (`crates/warmstart-daemon/src/runtime/auto_land.rs`, `crates/warmstart-daemon/src/rpc/projects.rs`):**
      Projects may declare optional `checkGroups: string[][]` alongside or instead of `check: string[]`
      (`readCheckStages` falls back to singleton stages from `check` when `checkGroups` is absent or
      empty, and `policy.check` / `checkCommandsFor` flatten `checkStages` so `decideFinish`, prompts,
@@ -236,7 +236,7 @@ so they are the ones with a bar. All of these must hold:
    - **Slow-landing-verify warning & Rust temp worktree `node_modules` reuse (`t1715`):**
      Both daemons warn whenever landing checks take **60s** or longer (`SLOW_LANDING_CHECKS_WARN_MS = 60_000`),
      naming the elapsed duration, slowest check command, and an action item to optimize checks: Node sets
-     `LandingResult.slowCheckWarning` (`src/shared/tasks.ts`, `src/daemon/landing.ts`), logs a warning, and
+     `LandingResult.slowCheckWarning` (`src/shared/tasks.ts`, `crates/warmstart-daemon/src/runtime/auto_land.rs`), logs a warning, and
      appends it to the thread detail; Rust sets `CheckStageResult.slow_warning` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
      and logs per-command timings. In `TempWorktreeGuard`, when `node_modules` is gitignored (checking both
      `node_modules/` and `node_modules`) and `package-lock.json` (or `package.json` if absent) matches byte-for-byte
@@ -274,7 +274,7 @@ and a global count would let one unrelated leftover hold every future task in th
 
 ⭐ **The empty commit guard stays** (5de8a42; the operator re-confirmed it on t734): a clean branch with
 nothing of its own rests at `awaiting_human`, from `decideFinish` or from `landTask`'s own guard, with
-one wording (`noCommitsReason` in [`finish.ts`](../src/daemon/finish.ts)): *the agent made no commits*,
+one wording (`noCommitsReason` in [`finish.ts`](../crates/warmstart-workflow/src/landing.rs)): *the agent made no commits*,
 **that can be intentional** — a question answered, or a decision that nothing needed to change — and
 the agent's reply above is then the whole outcome. The hold reason is the short `NO_COMMITS_HOLD`.
 
@@ -347,7 +347,7 @@ is the whole point: it means the conflict can be handed back to the conversation
 instead of surfacing after the session is gone.
 
 ⭐ **And the agent is asked to look before it says it is finished.** The closing contract every work
-task gets (`integrationClause`, [`src/daemon/prompt.ts`](../src/daemon/prompt.ts)) requires the agent,
+task gets (`integrationClause`, [`crates/warmstart-daemon/src/runtime/prompt_dispatch.rs`](../crates/warmstart-daemon/src/runtime/prompt_dispatch.rs)) requires the agent,
 immediately before `task_complete`, to fetch the landing target, rebase onto it if the branch has
 fallen behind or diverged, resolve every conflict, and **re-run the validation** on the rebased branch
 — and forbids reporting complete while a conflict is unresolved or a rebase is in progress. The target
@@ -394,7 +394,7 @@ way — aborting a rebase returns the branch to exactly where it started.
 the level the landing will *actually* run.** Those are two different questions and both had a wrong
 answer at some point:
 
-- `landingBaseFor` ([`landingbase.ts`](../src/daemon/landingbase.ts)) answers the first. `merge-local`,
+- `landingBaseFor` ([`landingbase.ts`](../crates/warmstart-workflow/src/landing.rs)) answers the first. `merge-local`,
   `merge-branch` and `trunk` rebase onto the **local** target; everything else onto `origin/<target>`
   where a remote exists. Fixed on t59 after `merge-tree origin/main` said clean and `git rebase main`
   then failed.
@@ -418,7 +418,7 @@ where it had to land, so every press had to replay history the conversation had 
 
 ⚠️ **And naming the right ref is not the same as ruling out the wrong one.** `origin/main` is the
 ref every agent reaches for by habit, and under `commit-and-merge` it is the one guaranteed to be
-stale. `localBaseNote` ([`landing.ts`](../src/daemon/landing.ts)) adds the measured gap to the
+stale. `localBaseNote` ([`landing.ts`](../crates/warmstart-daemon/src/runtime/auto_land.rs)) adds the measured gap to the
 instruction — *"⛔ Rebase onto `main` … and **not** onto `origin/main`: … 9 commits ahead …"* — and
 says nothing at all when there is no remote, no such remote branch, or no gap.
 
@@ -621,7 +621,7 @@ the row to stranded, which **Retire it** accepts as its licence.
 
 ⭐ **A *branch left behind* row asked a question with one answer** (t977). Measured 2026-10-07: t976,
 a reclaim that concluded nothing needed landing, was Completed and its empty branch stayed under Loose
-ends until somebody pressed **Retire it**. `retireSettledBranches` ([`branchsweep.ts`](../src/daemon/branchsweep.ts))
+ends until somebody pressed **Retire it**. `retireSettledBranches` (the original branch sweep)
 now runs at startup and every five minutes, after the pull-request sweep, and retires a branch when
 all of these hold at the moment it acts:
 
@@ -682,7 +682,7 @@ parent: it lands into the filing task's own branch for the filer to review and l
 is ordinary work landing onto the trunk — which is how t519 (2026-09-17) reached `main` despite five
 prompts each saying "do NOT land to main": prose in the child's prompt is read by an actor that never
 lands, so only the daemon-side target holds a branch off the trunk. (`integratesChildren` in
-`src/daemon/tasks.ts` simply checks `isIntegrationParent`, matching `plannerBranchFor`.)
+`crates/warmstart-workflow/src/lifecycle.rs` simply checks `isIntegrationParent`, matching `plannerBranchFor`.)
 
 ⛔ **A delegated piece (t704) is cut from its caller's branch and lands nowhere.** It is filed
 `commit-and-verify`, so it ends committed and checked on its own branch, and the caller merges it with
@@ -934,7 +934,7 @@ across 200 tasks**, **148** ranges filled in, **8** shas that no longer resolve,
 count moving from **51 of 233 tasks to 199**.
 
 ⛔ **And what a false landing attributed is taken back, on the same boot, after salvage** (t734,
-`disownForeignCommits` in [`disown.ts`](../src/daemon/disown.ts)). A `task_commits` row is another
+`disownForeignCommits` in the original foreign-commit sweep). A `task_commits` row is another
 task's when either proof holds: another task recorded the same sha **onto the same target** earlier
 (a split planner carrying its pieces' commits onto the trunk is not a second owner), or the commit was
 already an ancestor of the trunk at the task's first run (`runs.trunk_sha_before`; one `git` per row,
@@ -1242,7 +1242,7 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   the thread with the output and the landing stands: un-landing a merged, retired branch is not
   a thing the tool can do. Same runner shape as the checks (`spawnEnv` plus the project's
   `env`, thirty minutes per command). Check and post-landing commands run through
-  `runShellCommand` (`src/daemon/spawn.ts`), which terminates the entire descendant process tree via
+  `runShellCommand` (the original command runner), which terminates the entire descendant process tree via
   `killProcessTree` on timeout or output overflow (with a 2s post-kill close guard so orphaned pipe
   holders cannot wedge the global `checksInFlight` queue). The Rust daemon
   (`crates/warmstart-daemon/src/runtime/auto_land.rs`, `scheduler_loop.rs`) enforces the same
@@ -1273,14 +1273,14 @@ t903 their success went through the same sentence as a merge, and t902's thread 
 
 ## Colocated Jujutsu (`jj`) projects
 
-Every strategy (`verify-only`, `merge-local`, `merge-branch`, `auto-land`, `pull-request`, `trunk`), landing preflight (`readMergeability`, `beginConflictResolution`, `abortRebase`, `trunkNotReady`, `retireEmptyBranch`, `finishWithoutLanding`), conversation branch rotation (`conversationland.ts`), task diff & revision file lookup (`taskdiff.ts`), foreign-commit sweep (`disown.ts`), agent prompt/arrival contracts (`prompt.ts`, `scheduler.ts`), recovery asks (`resolutions.ts`), and delegation instructions (`delegation.ts`) routes VCS operations and wording through `driverFor(project)` (`src/daemon/vcs/`), gating mechanics on `driver.capabilities` (`autoSnapshot`, `storedConflicts`, `opLog`) rather than branching on VCS names. `src/daemon/vcsmigration.ts` (`project.migrateVcs`) handles reversible local `git` ⇄ `jj` migration, and both `reloadProject` and `relocateProject` preserve local migrated `'git' | 'jj'` state across shared `.warmstart/project.json` files:
+Every strategy (`verify-only`, `merge-local`, `merge-branch`, `auto-land`, `pull-request`, `trunk`), landing preflight (`readMergeability`, `beginConflictResolution`, `abortRebase`, `trunkNotReady`, `retireEmptyBranch`, `finishWithoutLanding`), conversation branch rotation (`conversationland.ts`), task diff & revision file lookup (`taskdiff.ts`), foreign-commit sweep (`disown.ts`), agent prompt/arrival contracts (`prompt.ts`, `scheduler.ts`), recovery asks (`resolutions.ts`), and delegation instructions (`delegation.ts`) routes VCS operations and wording through `driverFor(project)` (`crates/warmstart-vcs/`), gating mechanics on `driver.capabilities` (`autoSnapshot`, `storedConflicts`, `opLog`) rather than branching on VCS names. `crates/warmstart-daemon/src/rpc/projects_ext.rs` (`project.migrateVcs`) handles reversible local `git` ⇄ `jj` migration, and both `reloadProject` and `relocateProject` preserve local migrated `'git' | 'jj'` state across shared `.warmstart/project.json` files:
 
 - **Detached trunk `HEAD`:** Under colocated `jj`, the trunk working copy (`@`) sits as an empty, undescribed commit on top of the local target bookmark rather than pointing `HEAD` at `refs/heads/<target>`. `trunkBranch` resolves the effective target bookmark across `@` and `@-`, `trunkNotReady` treats undescribed non-empty files in trunk `@` as dirty (blocking `merge-local`), and `fastForwardTrunk` moves the target bookmark and refreshes the trunk working tree (`jj new <target>`) when `@` is empty and undescribed.
 - **Empty bookmark creation & immutable/shared resume (`t1446` ← `t1444`, 2026-11-24):** `switchBranch` cuts a fresh empty undescribed change with the task bookmark attached (`empty() & description(exact:"")`). When switching back to an existing bookmark, `jjDriver.switchBranch` checks `REV_META_TEMPLATE` (`immutable` and `local_bookmarks`): it runs `jj edit` only on mutable commits holding no other local bookmark, and runs `jj new <rev>` + `jj bookmark set <branch> -r @` whenever the target commit is immutable (such as `main`/`main@origin` after a push or an untracked remote bookmark) or shared with another bookmark (e.g. `createBranch` on a remote-less repo), preventing `Commit ... is immutable` failures on resume and keeping `main` / sibling bookmarks untouched. Both `commitsOnlyOn` and `workspaceState` ignore empty undescribed commits so untouched task branches hit the empty-commit guard and `retireEmptyBranch` cleanly.
 - **Auto-snapshot & dirty protection:** Before running `rebaseBranch` or landing checks, `rescueDirty` describes an undescribed non-empty `@` in place with `Warmstart-Rescue`, which blocks landing just like git's uncommitted-change and rescue-tip guards. Already-described changes are real commits and are never re-stamped.
 - **Stored conflicts & reversible rebases:** `jjDriver.hasConflicts` / `conflictedPaths` detect first-class stored conflicts so `canLand` refuses conflicted commits before touching trunk or remotes (`storedConflicts`). On a conflicting `rebaseBranch`, `jjDriver` restores the pre-rebase operation via `jj op revert` (never blind `jj undo` or `reset --hard`), leaving the workspace clean and the task branch intact.
-- **Windows `core.autocrlf=true` line-ending drift (`t1435`, 2026-11-22):** Jujutsu snapshots raw file bytes without applying Git's `core.autocrlf`. Migrating a Windows Git checkout (CRLF on disk, LF in `HEAD`) via `jj git init --colocate` previously left trunk `@` dirty with every tracked text file modified, blocking every subsequent landing (`trunkNotReady`). `migrateGitToJj` (`src/daemon/vcsmigration.ts`) now checks clean trunks (`!allowDirtyTrunk`) after bookmark verification using tree-to-tree `isPureLineEndingDiff` (`git diff --ignore-cr-at-eol --name-only` + `--summary` between `@-` and `@`): when 100% of modified paths are pure CRLF-only text diffs (zero added/deleted/mode/binary/content changes), it runs `jj restore`, sets local `core.autocrlf=false`, and refreshes the Git index (`git read-tree HEAD`), leaving untracked/gitignored files untouched; any real edit is left alone. `jjDriver.trunkNotReady` also checks `isPureLineEndingDiff` on already-migrated projects and appends an actionable remediation hint without mutating the trunk.
-- **Windows NTFS directory junctions & Rust migration parity (`t1699`, 2026-12-27):** On Windows, `jj 0.46.0` reports NTFS directory junctions as reparse points rather than directories, so trailing-slash ignore patterns (`.agent/`, `.agents/`) miss them and `jj` fails working-copy snapshotting with `os error 5`. Both `prepare_windows_junction_excludes` (`crates/warmstart-vcs/src/jj.rs`) and `prepareWindowsJunctionExcludes` (`src/daemon/vcs/jj.ts`) now scan untracked directory junctions (depth `<= 8`, skipping `.git`, `.jj`, and gitignored regular directories) and exclude them without trailing slashes in `<git-common-dir>/info/exclude` before `jj git init --colocate` / `jj git import`. `rpc_project_migrate_vcs` (`crates/warmstart-daemon/src/rpc/projects.rs`) now matches `src/daemon/vcsmigration.ts` on preconditions (active tasks, open claims, live sessions, `jj >= 0.46.0`, root `<= 106` chars, dirty trunk/workspaces), `.git` snapshot + `.jj` rollback with `vcs_migrations` `'rolled_back'` rows, bookmark SHA verification, clean-trunk CRLF normalization, full `resources.members_json` paths + `meta_json.vcs`, partial `.jj` recovery, and actionable error formatting (`format_migration_error` / `formatMigrationError`).
+- **Windows `core.autocrlf=true` line-ending drift (`t1435`, 2026-11-22):** Jujutsu snapshots raw file bytes without applying Git's `core.autocrlf`. Migrating a Windows Git checkout (CRLF on disk, LF in `HEAD`) via `jj git init --colocate` previously left trunk `@` dirty with every tracked text file modified, blocking every subsequent landing (`trunkNotReady`). `migrateGitToJj` (`crates/warmstart-daemon/src/rpc/projects_ext.rs`) now checks clean trunks (`!allowDirtyTrunk`) after bookmark verification using tree-to-tree `isPureLineEndingDiff` (`git diff --ignore-cr-at-eol --name-only` + `--summary` between `@-` and `@`): when 100% of modified paths are pure CRLF-only text diffs (zero added/deleted/mode/binary/content changes), it runs `jj restore`, sets local `core.autocrlf=false`, and refreshes the Git index (`git read-tree HEAD`), leaving untracked/gitignored files untouched; any real edit is left alone. `jjDriver.trunkNotReady` also checks `isPureLineEndingDiff` on already-migrated projects and appends an actionable remediation hint without mutating the trunk.
+- **Windows NTFS directory junctions & Rust migration parity (`t1699`, 2026-12-27):** On Windows, `jj 0.46.0` reports NTFS directory junctions as reparse points rather than directories, so trailing-slash ignore patterns (`.agent/`, `.agents/`) miss them and `jj` fails working-copy snapshotting with `os error 5`. Both `prepare_windows_junction_excludes` (`crates/warmstart-vcs/src/jj.rs`) and `prepareWindowsJunctionExcludes` (`crates/warmstart-vcs/src/jj.rs`) now scan untracked directory junctions (depth `<= 8`, skipping `.git`, `.jj`, and gitignored regular directories) and exclude them without trailing slashes in `<git-common-dir>/info/exclude` before `jj git init --colocate` / `jj git import`. `rpc_project_migrate_vcs` (`crates/warmstart-daemon/src/rpc/projects.rs`) now matches `crates/warmstart-daemon/src/rpc/projects_ext.rs` on preconditions (active tasks, open claims, live sessions, `jj >= 0.46.0`, root `<= 106` chars, dirty trunk/workspaces), `.git` snapshot + `.jj` rollback with `vcs_migrations` `'rolled_back'` rows, bookmark SHA verification, clean-trunk CRLF normalization, full `resources.members_json` paths + `meta_json.vcs`, partial `.jj` recovery, and actionable error formatting (`format_migration_error` / `formatMigrationError`).
 
 ## Why it is built this way
 

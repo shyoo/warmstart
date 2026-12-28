@@ -1,7 +1,6 @@
 # Architecture
 
-How Warmstart is put together: four processes, three loops, and the invariants that are
-not preferences. Read this before touching any code.
+Warmstart's runtime, background loops and invariants.
 
 > **Audience:** anyone changing the daemon, the shell or the protocol.
 > **Authority for:** process topology, loop cadences, the RPC/IPC surface, the data directory, the
@@ -11,138 +10,50 @@ not preferences. Read this before touching any code.
 
 ---
 
-## 1. Four processes
+## 1. Runtime
 
-```
-┌──────────────────────────────┐
-│ Tauri 2 shell  src-tauri/    │  default desktop shell + tray + OS notifications + ONLY daemon client
-│  (Electron backup: src/main) │  window.agentyard bridge (tauri-bridge.ts; preload CJS on Electron)
-│      └ renderer src/renderer │  React 19 UI. No port, no token, displays untrusted agent output
-└──────────────┬───────────────┘
-               │ Tauri IPC (or Electron IPC on backup; src/shared/ipc.ts)
-┌──────────────▼───────────────┐
-│ warmstart-daemon  crates/    │  default detached Rust daemon (Node backup: src/daemon)
-│   HTTP + WS on 127.0.0.1:<random>, bearer token in <dataDir>/orchestratord.json (0600)
-│   scheduler · cache clock · controller · quota poller · PTYs · SQLite store
-└──────────────┬───────────────┘
-               │ spawns agent CLIs (pty or stream), and writes each one an MCP config
-┌──────────────▼───────────────┐
-│ warmstart-mcp / agent        │  spawned BY the agent CLI. Two tiers. Talks back over RPC
-└──────────────────────────────┘
+```text
+React renderer (src/renderer)
+  │ window.agentyard over Tauri IPC
+Tauri desktop host (src-tauri)
+  │ authenticated HTTP /rpc and WebSocket /events on loopback
+warmstart-daemon (crates/warmstart-daemon)
+  │ spawns agent CLIs with a PTY or structured stream and configures their tools
+Agent CLI → warmstart-mcp over stdio, or warmstart-agent via the shell
 ```
 
-**Why a daemon and not all-in-Electron.** The premise is unattended progress across quota windows
-that are hours long. If closing the window killed the fleet, this would be a nicer way to arrange
-terminal tabs. `main/daemon.ts` spawns `process.execPath` with `ELECTRON_RUN_AS_NODE: '1'`,
-`detached: true`, and unrefs it — so a packaged app needs no system Node and native modules already
-match Electron's ABI.
+The Tauri host owns the local daemon endpoint credential. The renderer sends typed RPC requests
+and receives filtered events through `tauri-bridge.ts`. `session.data` carries terminal bytes.
+The daemon lives independently of the window so the fleet can keep moving across quota windows.
 
-**Startup order matters** (`daemon/index.ts` `main()`): acquire the lock (`daemon/lock.ts` records start time and executable/script metadata alongside the line-1 PID and verifies the holder's creation time and process identity rather than trusting bare `kill(pid, 0)`, recovering from OS PID reuse after forced shutdown/reboot) → open the DB (runs
-migrations) → load cost models → load declarative adapters → log cost factors → reconcile orphans,
-claims, tasks and consults → prune unbound attachments → start the server, poller, scheduler,
-controller and transcript tailers → publish the endpoint file.
-
-⛔ **Adapters load before the scheduler starts.** An adapter appearing under a running scheduler
-means capabilities changed between the gate that admitted a task and the dispatch that acted on it.
-
-⚠️ **The endpoint file is published last, so it is the whole startup that main is waiting on** — the
-lock, the migrations against a database that can be tens of MB, and every reconcile above it.
-`main/daemon.ts` `ensure()` polls for it for 20s; on a cold start of an unsigned packaged binary
-being scanned, that is not always enough. ⛔ **A timeout must not be terminal**: it re-runs `ensure`
-on a 2s → 5s → 15s → 30s backoff (last value repeating) rather than settling into `error` forever.
-It used to settle — `scheduleReconnect` hangs off the WebSocket `close` event, and on that path no
-socket was ever opened, so one slow start left the window showing an empty fleet until the operator
-quit and relaunched. ⛔ **And a daemon that exits is reported as an exit, with its own reason.**
-The child is spawned with `stdio: 'ignore'` so it can outlive the window, so main never sees its
-stderr — but it still gets the `exit` event, and `daemon/index.ts` writes one `ERROR orchestratord
-failed to start: …` line (including lock refusals before exit code 3) to the day's log before dying. `main/daemonexit.ts` reads that line back
-(today's file and yesterday's, since the spawn time) and it becomes the status message, at once
-rather than after the 20s poll. Measured 2026-09-15 on the first packaged `0.1.0-rc.1` install: the
-daemon refused a v73 database (the build understood v71) five times in two minutes, one actionable
-line each, while the window said *Starting orchestratord…* throughout. Pinned by
-`src/main/daemonretry.test.ts` and `src/main/daemonexit.test.ts`.
-
-### Talking to the daemon
+At startup the daemon obtains the PID lock, opens SQLite, loads cost models and adapters,
+reconciles orphaned sessions, claims, tasks, consults and reviews, and starts the server and
+loops. It publishes `orchestratord.json` after initialization. Tauri retries discovery on a
+2s → 5s → 15s → 30s backoff and reads failed starts from the daemon log
+([host lifecycle](../src-tauri/src/daemon.rs), [daemon lifecycle](../crates/warmstart-daemon/src/lifecycle.rs)).
 
 | Caller | Path |
 |---|---|
-| Renderer | `window.agentyard.rpc(method, params)` → `ipcRenderer.invoke('daemon:rpc')` → main → HTTP `POST /rpc` |
-| MCP server | reads `<dataDir>/orchestratord.json`, `POST /rpc` with `Authorization: Bearer <token>` |
-| Tests | the same HTTP + WS surface (`test/lib/harness.mjs`) |
-| Paired phone | a **second listener** on a second credential — see [`remote.md`](remote.md) |
-| Another computer's window | main's `RemoteClient` over that computer's same second listener, with a **desktop** credential over HTTPS only — see [`remote.md`](remote.md#remote-desktops) |
+| Renderer | `window.agentyard.rpc` → Tauri `rpc` command → daemon `POST /rpc` |
+| MCP server | Reads the local endpoint and calls `POST /rpc` with the daemon credential |
+| Native agent helper | Uses its per-session credential with `POST /agent` |
+| Phone or paired desktop | Separate listener and device credentials. See [Remote access](remote.md) |
 
-⛔ **Remote access is a separate listener with a separate credential, and that is the point.** The
-loopback endpoint above authorises spawning processes, so its token never leaves the machine.
-`daemon/remote/server.ts` binds its own port only while the operator has switched remote access on,
-authenticates a per-device token stored hashed, and reaches only the subset of methods
-`daemon/remote/policy.ts` allows — which is a total map over `RpcMethod`, so a new method is denied
-until someone decides otherwise. It is off by default and gated a second time per project.
+The loopback listener and the remote listener have separate credentials. Remote scopes are
+defined by [the phone allowlist](../crates/warmstart-remote/src/policy.rs) and
+[the desktop denylist](../crates/warmstart-remote/src/desktoppolicy.rs). Phone access is gated per
+project. The [RPC catalog](../src/shared/protocol.ts) describes the wire contract and the
+[live registration check](../test/rust-rpc-coverage.test.mjs) checks it against the Rust dispatcher.
 
-Events flow the other way over a WebSocket: `DaemonEvent` (`protocol.ts`) → main → `daemon:event-push`
-→ renderer. `session.data` carries raw terminal bytes; everything else is typed state.
-
-Electron main owns the one-time **When done** power action (`main/poweraction.ts`). Only the local
-window may arm it; a paired desktop cannot order another computer to shut down. While armed, main
-reads `task.list` and `session.list` every 5 s without consulting a model. Ready, blocked, scheduled,
-assigned, running, landing-queued and cancelling tasks (plus any task mid-landing via `task.landing`)
-hold the action; human and quota holds (`awaiting_human`, `paused_quota`, `paused_user`) do not.
-Work sessions with an open run (`!session.idle && session.state !== 'idle'`), as well as live consult
-and review sessions, hold it; warm idle work sessions kept open for a reply do not. An empty fleet starts a 60 s cancel window;
-new work clears that countdown, and main reads both lists again before issuing the OS command.
-RPC failure cancels the action with an error. The action is one-shot and lives only as long as the
-Electron process. Sleep and hibernate temporarily release the idle-sleep blocker and restore it on
-resume. macOS offers shutdown and sleep; Windows and Linux also offer hibernate. On Windows, main asks
-powrprof at startup (`probePowerActions`) and drops sleep or hibernate when this computer refuses
-them. Sleep and hibernate go through `SetSuspendState`, not `shutdown /h`, which exits 0 when
-hibernation is disabled (measured 2026-10-21, t1186). A failure names the action and the OS's own
-sentence; a `shutdown.exe` output ending in `(<Windows error>)` is a failure whatever its exit code.
-Windows shutdown uses `shutdown.exe /s /f /t 0` after the final queue read: `/t 0` alone does not
-imply `/f`, and a locked workstation can refuse it with error 1271 ([Windows error codes](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--1000-1299-)).
-`/f` closes applications with unsaved work; the menu warns before arming it. The 60 s countdown
-remains in Warmstart, so cancellation never needs to abort a Windows shutdown already scheduled.
-
-Quit confirmation uses main → preload → `ConfirmationHost`, with a request id and a closed set of
-answers accepted only from the requested window. A renderer lost or reloaded cancels the request.
-Without a tray on Windows/Linux, close waits for the choice while the window remains available;
-Cancel keeps it open, Leave them running exits only the window, and Stop asks the daemon to shut down.
-
-⛔ **The daemon is single-threaded and every handler is synchronous `node:sqlite`, so an expensive
-RPC is not slow — it is a stall for everyone.** And node's socket reapers are timers: they do not
-fire *during* a stall, they fire in a batch the instant it clears. Measured 2026-09-09 by stacking 40
-`quality.queue` calls: `/health` answered in **78s**, and one poll came back `TypeError: fetch
-failed` / `ECONNRESET` — node's 5s `keepAliveTimeout` had elapsed on a socket whose client, told
-`Keep-Alive: timeout=5` and subtracting its own safety margin, still believed it reusable. The work
-had succeeded; only the answer was destroyed in transit. Two rules follow:
-
-- **`applyLoopbackTimeouts` (`server.ts`)** gives *this* listener a 75s keep-alive and disables the
-  header/request reapers. They exist to stop a hostile client dribbling a request; on 127.0.0.1
-  behind a bearer token, with our own main process as the only client, the sole thing they ever
-  caught was our own slowness. ⚠️ **Not for `daemon/remote/`**, which is reachable from a tailnet.
-- ⛔ **A polled RPC's cost is multiplied by its cadence: historical Git checks belong outside reads.**
-  `reviewQueue` asked `isTaskGradable` for all 322 finished tasks, which built the reviewer *menu*,
-  whose `typicalReviewMs` is a `runs` scan **per worker**: 2,576 scans and **5.0s of a 5.1s** call
-  for a menu no caller read. `reviewread.ts` now batches metadata and current peer facts, with
-  persisted, fingerprinted range evidence (migration 91). Two background Git chains at most
-  validate ranges with a four-second abort budget; unknown is distinct from refusal. The display
-  cache never authorises review execution, which resolves current repository state afresh.
-  `QualityReview.tsx` keeps one request and one latest follow-up; see [`ui.md`](ui.md) for freshness.
-
-The RPC method table is split across six domain files — `daemon/api/workers.ts`,
-`projects.ts`, `tasks.ts`, `quality.ts`, `agent.ts` and `remote.ts` — that `daemon/api.ts` spreads
-into one object. `RpcMethod`/`RpcParams`/`RpcResult` in `shared/protocol.ts` are derived from it, so adding a
-method is one edit plus its types.
-
-⛔ **A method belongs to exactly one domain, and the mapped type is what enforces it.** `Api` is
-`{ [M in RpcMethod]: Handler<M> }`, each domain returns `Pick<Api, ItsMethodUnion>`, and `buildApi`
-closes with `satisfies Api` — so a method no domain claims fails the build *by name*. That check is
-the only reason splitting the table was safe, and nothing may replace it with a cast.
-`daemon/api/support.ts` holds what the domains share: the RPC types, `ApiContext`, and the
-`checkConstraints` / `checkWorkerDefaults` validators that refuse a bad request at the door.
+The host owns the one-shot **When done** power action. It uses task and session state to hold
+while work is open, then gives the operator a 60-second cancel window and checks again before
+calling the OS. Paired desktops have no authority over this action. Closing the local window can
+offer **Cancel**, **Leave them running** or **Stop**, using a request ID and a closed set of answers.
+**Stop** asks the daemon to shut down through RPC.
 
 ## 2. Three loops
 
-Performance sampling (`daemon/performance.ts`) adds no model calls: a five-second loop-delay/
+Performance sampling ([daemon metrics](../crates/warmstart-daemon/src/performance.rs)) adds no model calls: a five-second loop-delay/
 utilization sample and bounded timing/count/size metadata around RPC dispatch, encoding, event
 broadcast and pricing. `diagnostics.performance` is desktop-only; see
 [`external-task-debugging.md`](external-task-debugging.md#investigating-responsiveness) for scope.
@@ -153,9 +64,9 @@ full historical span scan; moving the single mutation owner is not part of this 
 
 | Loop | Cadence | Where | Spends |
 |---|---|---|---|
-| **Scheduler tick** | `TICK_MS` = 10s | `scheduler.ts` `tick()` | ⛔ **nothing** |
-| **Controller drain** | `CONTROLLER_LOOP_MS` = 30s | `controller.ts` | tokens, on judgment events only |
-| **Quota poller** | self-paced, `probeDemand()` | `quota.ts` | no tokens; opens a PTY per refresh. ⚠️ Reads **money** on the same pass — see below |
+| **Scheduler tick** | `TICK_MS` = 10s | [scheduler loop](../crates/warmstart-daemon/src/scheduler_loop.rs) | ⛔ **nothing** |
+| **Controller drain** | `CONTROLLER_LOOP_MS` = 30s | [controller RPCs](../crates/warmstart-daemon/src/rpc/chat_controller.rs) | tokens, on judgment events only |
+| **Quota poller** | self-paced, `probeDemand()` | [quota poller](../crates/warmstart-daemon/src/runtime/quota_poller.rs) | no tokens; opens a PTY per refresh. ⚠️ Reads **money** on the same pass — see below |
 
 ### The scheduler tick, in order
 
@@ -271,17 +182,14 @@ window reading every gate and reserve is computed from.
 ## 3. The data directory
 
 `<dataDir>` is `WARMSTART_DATA_DIR` if set, otherwise the platform app-data directory
-for `warmstart` (`paths.ts`). Computed there rather than from Electron's `app.getPath`,
-because orchestratord runs as plain Node where the `electron` module is unusable — main reads the
-same function so both agree.
+for `warmstart` ([daemon paths](../crates/warmstart-daemon/src/paths.rs)). The host and daemon resolve the same directory.
 
 ```
 <dataDir>/
-  warmstart.db        node:sqlite, WAL
+  warmstart.db        SQLite, WAL
   orchestratord.json               { port, token } — 0600, the endpoint file
   orchestratord.lock               single-instance lock
   logs/                            one file per day, pruned after a fortnight
-  backups/                         one warmstart.db copy per day, pruned after a fortnight
   workers/<worker>/                per-account isolation roots; the vendor CLI owns the contents
   costmodels/                      user-supplied pricing, takes precedence over bundled
   adapters/*.json                  declarative adapters
@@ -297,8 +205,8 @@ to the session**. `trustDirectory()` pre-answers that question for `scratch/` on
 project, a worktree, or anybody's home.
 
 ⚠️ **A pre-rename install is carried across by two halves, and both are required.**
-`adoptLegacyDataDir()` in `paths.ts` moves the old directory; `repointIsolationRoots()` in `db.ts`
-rewrites the absolute `isolation_root` of every worker inside it. `paths.test.ts` fails if either is
+`adopt_legacy_data_dir` in the daemon moves the old directory; `Db::repoint_isolation_roots`
+rewrites the absolute `isolation_root` of every worker inside it. The Rust daemon integration suite fails if either is
 removed.
 
 ⛔ **There have been two renames, so both are a chain rather than a pair** (2026-09-09):
@@ -309,48 +217,23 @@ file inside is matched against *every* old name, since a migration that failed p
 `agentyard.db` inside a `multi_agent_controller` directory. `repointIsolationRoots()` likewise loops
 every legacy root, so an install that skipped a release is still carried.
 
-⭐ **`backup.ts` copies `warmstart.db` into `backups/` once a day**, using `node:sqlite`'s own
-online backup API rather than a file copy — the database runs in WAL mode, so a raw copy can miss
-pages still sitting in the `-wal` sidecar. `backupToday()` is a no-op once today's file exists, so
-running it at startup and again on an hourly sweep (`index.ts`) costs nothing beyond an
-`existsSync` check until the date rolls over. `pruneBackups` removes anything older than fourteen
-days, by mtime, the same rule `pruneLogs` uses.
-
-⭐ **`openDb` logs which file it opened and what was in it** — path, size, and the worker, project,
-task and run counts, one `info` line per open (`describeDb` in `db.ts`). ⛔ **This is the line that
-settles "is the fleet gone".** 2026-09-10 cost a day to that question: an agent running inside the
-Claude desktop app measured `%APPDATA%\warmstart` and was reading a *container's* private copy of it,
-so every measurement was correct, all of them were about a different file from the one the operator's
-daemon had open, and each one contradicted a populated fleet visible on screen. Nothing in the log
-named a path, so the evidence could not tell the two files apart. ⚠️ The size is the main file only —
-writes land in the `-wal` sidecar first — so it is for telling two databases apart, not for
-accounting. `paths.test.ts` pins the line.
+Use an isolated copy for database inspection and performance measurements.
+See [Debugging tasks](external-task-debugging.md) for read-only access.
 
 ### Environment variables
 
-⚠️ **Every variable below is read through `appEnv()` (`src/shared/env.ts`), which falls back to the
-pre-rename `MULTI_AGENT_CONTROLLER_` prefix.** That is load-bearing rather than a courtesy for
-`_SESSION_ID` and `_TIER`: those are written into the **vendor CLIs' own MCP configuration files**,
-so a config written before the rename is still on disk after it, and a server that understood only
-the new name would answer *"no session"* for every tool call in a session already running. Only the
-current name is ever written, so configs converge as sessions are recreated. Remove the fallback once
-no supported install predates 2026-09-09.
+The Rust MCP and agent CLI readers support legacy variable prefixes for configurations already
+on disk. The daemon writes current `WARMSTART_*` names when starting new sessions.
 
 | Variable | Read by | Meaning |
 |---|---|---|
 | `WARMSTART_DATA_DIR` | everything | override the data directory. What tests use |
-| `WARMSTART_TIER` | `src/mcp` | `worker` (default) or `controller`. ⛔ Written **only** by the daemon into the session's MCP config; an agent cannot promote itself |
-| `WARMSTART_SESSION_ID` | `src/mcp` | which session a tool call belongs to |
-| `WARMSTART_AGENT_TOKEN` / `_URL` / `_NODE` / `_SCRIPT` | `src/agentcli` and its shims | the `warmstart-agent` helper's per-session token, its `/agent` door, and what the shim runs. ⛔ Written **only** by the daemon into an `agentCli` session's environment; the token opens nothing but that session's worker tier while it has an open run (mcp.md §6) |
-| `WARMSTART_HEADLESS` | `main/showwindow.ts` | suites set it; `createWindow` skips both `show()` paths |
-| `WARMSTART_LOG_LEVEL` / `_LOG_STDOUT` | `log.ts` | daemon log verbosity and destination |
+| `WARMSTART_TIER` | native MCP server | `worker` (default) or `controller`. ⛔ Written **only** by the daemon into the session's MCP config; an agent cannot promote itself |
+| `WARMSTART_SESSION_ID` | native MCP server | which session a tool call belongs to |
+| `WARMSTART_AGENT_TOKEN` / `_URL` | native agent helper | the `warmstart-agent` helper's per-session token, its `/agent` door, and what the shim runs. ⛔ Written **only** by the daemon into an `agentCli` session's environment; the token opens nothing but that session's worker tier while it has an open run (mcp.md §6) |
+| `WARMSTART_HEADLESS` | `src-tauri/src/lib.rs` | smoke tests set this to keep the app window hidden |
 | `WARMSTART_E2E` | `test/e2e.test.mjs` | the only gate on the only suite that spends tokens |
-| `WARMSTART_AUTO_TRUST` | `sessions.ts` | on unless set to `0`; pre-answers the trust dialog for `scratch/` only |
-| `ELECTRON_RUN_AS_NODE` | `main/daemon.ts` | turns the Electron binary into plain Node for the daemon |
-| `WARMSTART_RUST_DAEMON` | `src/main/daemon.ts` | default-on when a native `warmstart-daemon` binary is present; set to `0` to force the Node `orchestratord.js` daemon |
-| `WARMSTART_RUST_BINARIES` | `src/daemon/rustbin.ts` | default-on when native `warmstart-agent` / `warmstart-mcp` binaries are present; set to `0` to force the Node helper scripts |
-| `WARMSTART_AGENT_BIN` / `_MCP_BIN` / `_DAEMON_BIN` | `rustbin.ts`, `main/daemon.ts`, `src-tauri/src/daemon.rs` | explicit path overrides for the Rust CLI helper, MCP server, and daemon binaries |
-| `WARMSTART_TEST_RUST_DAEMON` | `test/daemon.test.mjs` | set to `1` to point the L2 daemon suite at `warmstart-daemon` instead of Node `orchestratord` |
+| `WARMSTART_AGENT_BIN` / `_MCP_BIN` / `_DAEMON_BIN` | Tauri host and Rust daemon | explicit path overrides for the Rust CLI helper, MCP server, and daemon binaries |
 
 ⛔ **Two tiers means two prompt-cache prefixes on an install.** Adding a third tier adds a third; do
 not add one casually.
@@ -493,8 +376,7 @@ left `quotaRisk` with no reachable trigger and quota vanished from routing for t
   method except `daemon.shutdown`, `agent.*` and `remote.subscribe` (`remote/desktoppolicy.ts`). On
   the client it is sealed by `safeStorage` in main's `remotes.json` and never reaches the renderer or
   the fleet database, which every local agent can read.
-- ⛔ **Native modules live in the daemon, never the renderer.** An Electron upgrade must not be able
-  to break a running fleet.
+- ⛔ **The renderer uses the Tauri bridge for native operations.** The desktop host and daemon own process, filesystem and credential access.
 - ⛔ **Code is never loaded from the data directory.** Declarative adapters are JSON driven by a
   generic driver. The daemon holds the RPC token, spawns agents and knows every credential root;
   executing a file anything on the machine can write would put all of that behind a file permission.
@@ -562,7 +444,7 @@ left `quotaRisk` with no reachable trigger and quota vanished from routing for t
   is in flight. The tray switch lives in main's own `ui-settings.json`, not the daemon's settings
   table: main must be able to read it when the daemon is *not answering*, which is when it matters.
 - ⛔ **Never kill a process by image name.** Not in code, not in a shell, not "just this once" in a
-  test. `taskkill /IM electron.exe` and `pkill -f node` take out the user's editor and their other
+  test. Image-name termination can take out the user's editor and their other
   agent windows. This app kills **only PIDs it recorded itself**, and stops when the pid it stored no
   longer matches the process it started.
 - ⛔ **Never kill a bare pid either.** Pids are recycled: a process you spawned can exit, the OS can
@@ -731,128 +613,23 @@ produces a question nobody can reply to.
 
 ## 5. Layout
 
-```
-src/main, src/preload   Electron shell. A window host and nothing more
-src-tauri/              Tauri 2 desktop shell (28-method AgentyardApi + lifecycle)
-src/renderer            React UI. Tokens in src/renderer/src/styles/tokens.css  → ui.md
-src/daemon              orchestratord: scheduler, PTYs, store, adapters
-src/mcp                 the MCP server the agent CLI spawns                     → mcp.md
-src/shared              types crossing a process boundary (protocol, ipc, tasks)
-crates/warmstart-*      15-crate Rust backend workspace (daemon, agent, mcp, core, …)
-costmodels/             versioned pricing data                                  → cost-model.md
-test/                   the .mjs suites that drive a built app                  → testing.md
-scripts/                ensure-electron, build-rust, build-mac.sh, build-win.ps1 → development.md
-.claude/skills/         /commit commits locally, /push publishes                → development.md
-```
-
-## 6. Rust backend & Tauri 2 shell
-
-Alongside the Electron + Node runtime, Warmstart maintains a 15-crate Rust workspace under
-`crates/warmstart-*` (`protocol`, `core`, `os`, `db`, `pty`, `agent`, `mcp`, `vcs`, `cost`,
-`adapters`, `scheduler`, `workflow`, `runner`, `remote`, `daemon`) and an optional Tauri 2 desktop
-shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it builds independently).
-
-- **Tauri 2 shell & renderer bridge**: `src-tauri/` exposes the 28-method `window.agentyard`
-  (`AgentyardApi`) surface and daemon lifecycle while preserving the token security boundary
-  (token types omit `Serialize` and redact `Debug`). Before React mounts, `src/renderer/src/main.tsx`
-  calls `installTauriAgentyardBridge()` from `src/renderer/src/lib/tauri-bridge.ts`, which installs
-  the Tauri invoke bridge only under `__TAURI_INTERNALS__` and leaves Electron's preload API
-  untouched. `tauri-bridge.ts` multiplexes Tauri event listeners per channel and ref-counts
-  `set_session_stream_interest` (from `Terminal.tsx`/`SessionStream.tsx`) so `src-tauri` drops
-  high-volume `session.data`/`session.stream` payloads with a zero-alloc type peek whenever no
-  pane needs them (avoiding WebView2 `ExecuteScript` V8 compilation churn). On Windows, `src-tauri`
-  passes trimmed `additionalBrowserArgs` (in-process software rendering, background networking
-  disabled, preserving wry's `msWebOOUI,msPdfOOUI,msSmartScreenProtection` disables), manages
-  WebView2 `SetMemoryUsageTargetLevel`/`TrySuspend`/`Resume` on focus/minimize/tray hide (skipped
-  under `WARMSTART_HEADLESS=1`), isolates `WEBVIEW2_USER_DATA_FOLDER` under `<dataDir>/ui/EBWebView`
-  whenever `WARMSTART_DATA_DIR` is overridden, and runs a 2-thread Tokio pool (daemon: `2..=4`).
-  Memory hygiene (`t1717`): `task.list` accepts optional `completedLimit` so `App.tsx`/`Dependencies.tsx`
-  fetch open tasks only (`completedLimit: 0`) and `Flow.tsx` fetches `MAX_COMPLETED_CARDS` closed rows
-  plus exact totals from `task.page`; `App.tsx` prunes closed tasks on live updates and isolates 1s
-  `useNow()` clocks in local wrapper components; `resource.list` filters dead `session:*` rows with
-  no open claims (rows stay in SQLite because `resource_claims` cascades on delete); the daemon
-  broadcasts events as `Arc<str>`, frees `closing_reply` backing buffers on turn settle, caps
-  retained finished sessions at `6` (64 KB scrollback), and calls `Db::shrink_memory()` every 30
-  scheduler ticks.
-- **Default-on native binary resolution & Node fallback (Wave 9)**: `src/main/daemon.ts`
-  (`resolveRustDaemonBinary`) and `src/daemon/rustbin.ts` (`resolveRustBinary`) prefer native
-  `warmstart-daemon`, `warmstart-agent`, and `warmstart-mcp` binaries by default whenever present
-  under Electron `resources/bin/`, `bin/`, or `target/{release,debug}/` (or via explicit
-  `WARMSTART_DAEMON_BIN` / `WARMSTART_AGENT_BIN` / `WARMSTART_MCP_BIN` overrides), and fall back
-  transparently to the Node scripts when absent (clean profiles, Node-only CI). Set
-  `WARMSTART_RUST_DAEMON=0` or `WARMSTART_RUST_BINARIES=0` to force the Node path explicitly
-  (`WARMSTART_RUST_BINARIES=0` overrides inherited `WARMSTART_AGENT_BIN`/`WARMSTART_MCP_BIN` so
-  tests running inside a daemon-spawned session never invoke the host native helper by accident).
-  `scripts/pack.mjs` stages available `target/release/` sidecars into `out/rust-bin/` (`resources/bin/`
-  via `electron-builder.yml` `extraResources`, alongside `costmodels/` and `benchmarks/`), leaving
-  `out/rust-bin/` empty when none are built or `--no-rust` is passed.
-- **Measured `v0.3.18` parity status** (`HANDOFF.md`, `2026-12-26`): **185/185** `RpcMap` methods
-  in `src/shared/protocol.ts` routed and verified with 0 HTTP 404s (`node test/rust-rpc-coverage.test.mjs`),
-  **226/226 passed, 2 skipped** on `WARMSTART_TEST_RUST_DAEMON=1 node test/daemon.test.mjs` (the
-  2 skips are POSIX-only `stty`/`sh` probe PTY checks on Windows), **604/604 passed, 4 skipped**
-  on default-on `npm run test:ui` (the 4 skips are viewport-width checks < 1050px), and **21/21** on
-  `npm run test:pack` (default-on Rust sidecars + live CLI versions from `adapter.detect`).
-  Wave 8 (`crates/warmstart-daemon/src/runtime/`) wires live `prompt_dispatch`, `turn_handler`,
-  zero-token `watchdogs`, and `auto_land` (with `CheckPassCache` and trunk leases) into
-  `scheduler_loop.rs` and `lifecycle.rs`, verified end-to-end by `tests/wave8_e2e.rs`.
-  `StallDetector` ignores early samples (`< MIN_SAMPLE_GAP_MS` after `reported`) instead of
-  resetting the confirmation clock; on confirmed stall `watchdogs` closes any open `runs` row as
-  `blocked`, records `hold_reason` (preventing duplicate `SessionExit` notices), and closes the
-  owned session tree via `warmstart_os::kill_process_tree` with a 2s pipe-drain guard so an
-  orphaned descendant holding stdout/stderr cannot wedge exit.
-  On startup, `lifecycle.rs` reconciles orphaned state in order before serving RPCs:
-  `reconcile_orphaned_sessions_on_startup` (marks non-terminal `sessions` `abandoned`, removes MCP
-  configs, and stops live orphans only when `mints_session_id` is true and `process_owns_session`
-  verifies the exact session ID in the command line), `reconcile_claims_on_startup`,
-  `reconcile_tasks_on_startup` (moves stranded `running`/`assigned` tasks to `awaiting_human` and
-  `cancelling` to `paused_user`, closes leftover open `runs` with `RESTART_REAP_NOTE`, and wakes
-  `landing_queued` or trunk-blocked `awaiting_human` tasks carrying undelivered human follow-ups),
-  `reconcile_consults_on_startup`, `reconcile_reviews_on_startup`, and
-  `sweep_settled_task_questions`. On clean shutdown, `finish_teardown` stops the scheduler first,
-  awaits `close_and_wait` in parallel across live sessions (marking them `closed` in SQLite), and
-  logs any runner event-bridge lag so missed exits cannot go silent; at runtime,
-  `park_orphaned_run_tasks` catches `running` tasks whose open run has no live session in
-  `SessionRegistry` (exempting in-flight landings), closing the orphaned run, marking the session
-  `abandoned`, releasing claims/trunks, and parking the task in `awaiting_human`.
-  Wave 10 adds native `helpers` (per-session MCP config with strict `WARMSTART_TIER` + pure-ASCII
-  `warmstart-agent` shims), zero-token `quota_poller` (`.claude.json`, `codex app-server`, `agy`/`muse`
-  screen parsers, empty-probe non-wipe guard), and incremental `transcript_tailer` (`claude-code`
-  `iterations[]`/`ephemeral_{1h,5m}`/`compact_boundary` and `muse-code` metering).
-
-### The daemon's modules
-
-| File | Owns |
+| Location | Owns |
 |---|---|
-| `index.ts` | entry: lock, db, server, poller, scheduler, tailer wiring, shutdown |
-| `server.ts` `api.ts` `api/` | HTTP + WS on 127.0.0.1, bearer token; `api.ts` spreads the five domain files in `api/` into one table (§1), and `api/support.ts` holds the types and validators they share |
-| `db.ts` | `node:sqlite` + numbered migrations → [`data-model.md`](data-model.md) |
-| `paths.ts` | the data directory, and the legacy-install adoption |
-| `scheduler.ts` | `tick`, dispatch, the watchdogs, `continueTask` → [`routing.md`](routing.md). Scoring, session residency, turn-end handling and the resolution RPCs are split into the five files below it |
-| `prompt.ts` | `promptFor` and its helpers — what an agent is actually told, what a resumed turn withholds, and what `recapTurns` gives back to a cold successor of a conversation already under way |
-| `scoring.ts` | `chooseTarget`, the score arithmetic and its explanation (`formatScore`, `briefScore`, `scoreLegend`), `poolPressure` |
-| `residency.ts` | session residency and worker capacity — `atCapacity`, the reservation counters, `leastValuableResident`, `sessionLeaseId`, `evictableResidents` |
-| `turnend.ts` | what happens when a turn ends — `onSessionExit`, `onStreamResult`, the two MCP-less prompt contracts (`needsDecisionIn`, `taskCompletionIn`), the idle-turn note, `overloadFailureRetry`, `deadOnArrival` |
-| `resolutions.ts` | RPC-driven actions, not scheduling: every Resolve & retry cause (`resolveConflictOnTask`, `resolveChecksOnTask`, `resolveCommitOnTask`, `resolveTrunkMovedOnTask`, `resolveRetryOnTask`), `pendingWorkFor`, `commitConversation`, `landConversation`, `relandTask` |
-| `eligibility.ts` | ⛔ the account gates, in ONE list |
-| `tasks.ts` | the DAG, admission, mandates, budgets, runs |
-| `sessions.ts` | pty and stream transports, reaping, resuming a closed conversation |
-| `transcript.ts` | metering: iterations, TTL split, the cache clock's inputs |
-| `cacheclock.ts` `compaction.ts` | moves 1–6 plus `revive_compact`, and the ledger that records the ask |
-| `reserve.ts` `objective.ts` `costmodel.ts` `estimator.ts` | the cost intelligence |
-| `quota.ts` `stream.ts` | the staleness ladder, the self-pacing poller, live rate-limit signals |
-| `controller.ts` `judgment.ts` `chat.ts` | the consult queue, the five events, the one tooled session |
-| `finish.ts` `landing.ts` `worktrees.ts` `depstore.ts` `cow.ts` `conflict` paths | → [`landing.md`](landing.md) (worktree pool, disk track) |
-| `conversations.ts` `sharing.ts` | → [`sessions.md`](sessions.md) |
-| `split.ts` `debate.ts` `debatecost.ts` | the two fan-out shapes and their safety boundaries: `split.ts` files a Plan & Split atomically; `debate.ts` seats a debate, runs the round loop, checks citations, reports flips and validates the agreement; `debatecost.ts` prices one before it exists. ⛔ Both boundaries live here rather than in the MCP tool for the same reason — expensive to get wrong, cheap to test against a temp database with no agent, no prompt and no UI in the way |
-| `approvals.ts` `questions.ts` | the two interrupt objects |
-| `resources.ts` | the broker: `exclusive`, `counted`, `rate_limited` |
-| `adapters/` | per-CLI integrations, capabilities as data → [`adapters.md`](adapters.md) |
-| `vcs/` `vcsmigration.ts` | `VcsDriver` interface, `VcsCapabilities`, `gitDriver`, colocated `jjDriver`, `driverFor`, and local `git` ⇄ `jj` migration (`migrateProjectVcs`, `listVcsMigrations`); workspace pool, landing, `conversationland.ts`, `taskdiff.ts`, `disown.ts`, `prompt.ts`, `resolutions.ts`, and `delegation.ts` gate mechanics on `driverFor(project)` capabilities (`autoSnapshot`, `storedConflicts`, `opLog`) |
-| `which.ts` `git.ts` `spawn.ts` | PATH resolution — node-pty does not do it; and the shared git / promise-based `execFile` runners |
-| `stats.ts` | shared medians: `null` is no series, never a measured zero |
-| `activetime.ts` `activity.ts` `log.ts` | agent time, the live peephole, the daily log |
-| `testkit.ts` | ⛔ test-only shared L1 fixtures — never bundled, never imported outside `*.test.ts` |
-| `../shared/policy.ts` | cross-process preference resolvers; task/project/fleet choices never widen a mandate |
-| `../shared/ansi.ts` | `stripAnsi`, for prose only — the daemon cleans check output as it writes it and the thread cleans what was written before; `resolveRetryCauses` in `../shared/tasks.ts` is the one classifier of a failed landing, read by the card and by `resolveRetryOnTask` |
+| `src-tauri/src/` | Desktop IPC, daemon discovery and events, window state, power, updates, target selection and native credential storage |
+| `crates/warmstart-daemon/src/` | Lifecycle, RPC dispatcher, live scheduler, quota/transcript polling, dispatch, turn handling, auto-landing and watchdogs |
+| `crates/warmstart-db/` | SQLite store and schema migrations |
+| `crates/warmstart-workflow/` | Task admission, run lifecycle, questions, approvals, delegation, reviews and landing |
+| `crates/warmstart-scheduler/` | Eligibility, routing, objective weights and quota reserve |
+| `crates/warmstart-runner/`, `crates/warmstart-pty/` | Agent session lifecycle, PTYs, transcripts and live activity |
+| `crates/warmstart-adapters/` | Per-CLI integration and capability declarations |
+| `crates/warmstart-os/`, `crates/warmstart-vcs/` | Process and path handling, git/jj, and worktree pools |
+| `crates/warmstart-cost/`, `crates/warmstart-core/` | Cost catalog, pricing, quota arithmetic and shared helpers |
+| `crates/warmstart-remote/` | Remote listener, pairing, scopes and notifications |
+| `crates/warmstart-mcp/`, `crates/warmstart-agent/` | Agent tools over MCP and the native shell helper |
+| `src/shared/`, `crates/warmstart-protocol/` | Types crossing a process boundary |
+| `src/renderer/`, `src/mobile/` | Desktop renderer and phone web app |
 
-`src/daemon/vcs/` (`driver.ts`, `git.ts`, `jj.ts`, `index.ts`) defines the `VcsDriver` / `VcsCapabilities` contract, `gitDriver`, colocated `jjDriver` (with `jjConflicted`, a `>= 0.46.0` version guard and the 106-character root guard from the t1393 spike), and `driverFor`. Both `'git'` and `'jj'` route workspace pool operations (`worktrees.ts`), landing strategies (`landing.ts`), conversation branch rotation (`conversationland.ts`), task diffs & file content (`taskdiff.ts`), foreign-commit disowning (`disown.ts`), agent prompt/arrival contracts (`prompt.ts`, `scheduler.ts`), recovery asks (`resolutions.ts`), and delegation instructions (`delegation.ts`) through `driverFor(project)` capabilities rather than VCS-name branches, while `vcsmigration.ts` provides reversible local `git` ⇄ `jj` migration (`project.migrateVcs`) with `reloadProject` / `relocateProject` preserving local VCS overrides across shared `.warmstart/project.json` files, and `projectsetup.ts` supports initializing a new project directly as colocated `'jj'` (`ProjectCreateRequest.initVcs`, checked via `probeJjBlockerSync` and initialized via `initColocatedJj` / `refreshColocatedJj`).
+The daemon startup reconciles sessions before claims and tasks. It stops live orphans only after
+matching a session ID in the process command line. At shutdown it stops the scheduler, awaits
+owned session teardown and releases the endpoint and lock. An orphaned-run watchdog handles
+missed exits while the daemon is running. See `crates/warmstart-daemon/tests/t1719_startup_reconcile_and_watchdog.rs`.
