@@ -33,13 +33,13 @@ import { autoModelCount, routableTags } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
 import { fleetTags, tagsLabel } from '@shared/modeltags'
 import { rpc, useActivity, useDaemonEvents, useNow, type ActivityLine, type FleetEntry } from '../lib/daemon'
-import { runTimingTaskId } from '../lib/refresh'
+import { currentTaskEventSeq, observeTasks, runTimingTaskId } from '../lib/refresh'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { ImageChips, usePastedImages } from '../lib/pasteimages'
 import { Pill, PillOptions, type PillOption } from './Pill'
 import { SplitButton } from './SplitButton'
 import { TagPicker, TagsPill } from './TagControls'
-import { useIsRemote } from '../lib/target'
+import { currentTargetId, useIsRemote } from '../lib/target'
 import { SettingSwitch } from './SettingRow'
 import { TaskQuestions } from './Questions'
 import { AddDependency, candidatesFor, DependencyList, useTaskCandidates } from './Dependencies'
@@ -242,11 +242,16 @@ export function TaskThread({
     () =>
       new TaskDetailStore<TaskDetailData>(async (id) => {
         try {
+          const reqSeq = currentTaskEventSeq()
+          const reqTarget = currentTargetId()
           const got = await rpc('task.get', { id })
           setLoadError((prev) => (prev?.taskId === id ? null : prev))
           // Seed the tail once from whatever the daemon is holding, so opening a task that is already
           // running does not start from a blank pane. Events take over from here.
-          if (got) seed(got.task.id, got.activity)
+          if (got) {
+            observeTasks([got.task], reqSeq, reqTarget)
+            seed(got.task.id, got.activity)
+          }
           return got
         } catch (err) {
           setLoadError({ taskId: id, message: errorMessage(err) })

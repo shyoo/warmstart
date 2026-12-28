@@ -356,7 +356,14 @@ async fn pump_events(
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "events websocket lagged; closing connection so client resyncs"
+                        );
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -389,6 +396,15 @@ async fn handle_fallback(State(state): State<ServerState>, headers: HeaderMap) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::broadcast;
+    use warmstart_adapters::AdapterRegistry;
+    use warmstart_cost::CostModelCatalog;
+    use warmstart_db::Db;
+    use warmstart_runner::{AgentTokenStore, SessionRegistry};
+
+    use crate::performance::TimingMetrics;
 
     #[test]
     fn constant_time_eq_compares_bytes_accurately() {
@@ -397,5 +413,99 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secret2"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn events_websocket_closes_on_broadcast_lag() {
+        let dir = std::env::temp_dir()
+            .join(format!("warmstart-server-lag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Arc::new(Db::open(dir.join("warmstart.db")).expect("open db"));
+        let cost_models = Arc::new(CostModelCatalog::default());
+        let adapters = Arc::new(AdapterRegistry::builtin());
+        let tokens = Arc::new(AgentTokenStore::new());
+        let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+        let timings = Arc::new(TimingMetrics::default());
+        let (events_tx, _) = broadcast::channel(2);
+        let (shutdown_tx, _) = watch::channel(false);
+        let rpc = RpcState::new(
+            db,
+            cost_models,
+            adapters,
+            sessions,
+            timings,
+            events_tx.clone(),
+            "lag-test".to_string(),
+            1_000,
+            shutdown_tx.clone(),
+            dir.clone(),
+        );
+        let server = DaemonServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            rpc,
+            None,
+            shutdown_tx.clone(),
+        )
+        .await
+        .expect("bind server");
+
+        let mut ws = TcpStream::connect(server.addr).await.expect("connect ws");
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            server.port
+        );
+        ws.write_all(req.as_bytes()).await.expect("write upgrade");
+        let mut handshake = Vec::new();
+        let mut byte = [0u8; 1];
+        while !handshake.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).await.expect("read handshake");
+            handshake.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&handshake).starts_with("HTTP/1.1 101"));
+
+        // Overflow the 2-slot broadcast buffer without draining the socket.
+        for i in 0..64 {
+            let _ = events_tx.send(json!({ "type": "task.activity", "i": i }).to_string());
+        }
+
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let mut hdr = [0u8; 2];
+                match ws.read_exact(&mut hdr).await {
+                    Ok(_) => {
+                        let opcode = hdr[0] & 0x0f;
+                        if opcode == 0x8 {
+                            return true;
+                        }
+                        let mut len = (hdr[1] & 0x7f) as usize;
+                        if len == 126 {
+                            let mut ext = [0u8; 2];
+                            if ws.read_exact(&mut ext).await.is_err() {
+                                return true;
+                            }
+                            len = u16::from_be_bytes(ext) as usize;
+                        } else if len == 127 {
+                            let mut ext = [0u8; 8];
+                            if ws.read_exact(&mut ext).await.is_err() {
+                                return true;
+                            }
+                            len = u64::from_be_bytes(ext) as usize;
+                        }
+                        let mut payload = vec![0u8; len];
+                        if ws.read_exact(&mut payload).await.is_err() {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+            }
+        })
+        .await;
+
+        let _ = shutdown_tx.send(true);
+        let _ = server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(closed, Ok(true), "lagged /events websocket must close");
     }
 }

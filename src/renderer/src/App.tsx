@@ -77,7 +77,15 @@ import { ProjectFilterButton, ProjectRowMenu, TaskRowMenu } from './components/P
 import { holdsProjectOpen } from '@shared/tasks'
 import { useUiSettings } from './lib/uisettings'
 import { useTarget } from './lib/target'
-import { refreshGate, patchTask, rememberTaskProjects } from './lib/refresh'
+import {
+  isObservedTaskStale,
+  noteTaskChangedEvent,
+  patchTask,
+  reconcileObservedTasksForTarget,
+  refreshGate,
+  rememberTaskProjects,
+  subscribeObservedTasks
+} from './lib/refresh'
 import { ProjectCompletions } from './lib/projectcompletion'
 import { MachinePicker } from './components/MachinePicker'
 import { WelcomeTour } from './components/WelcomeTour'
@@ -235,6 +243,7 @@ export function App({
   const [resources, setResources] = useState<ResourceAvailability[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
   const [taskSnapshotReady, setTaskSnapshotReady] = useState(false)
+  const taskSnapshotReadyRef = useRef(false)
   const projectCompletions = useRef(new ProjectCompletions())
   const completionSnapshotLoaded = useRef(false)
   const [completedProjects, setCompletedProjects] = useState<Set<string>>(new Set())
@@ -340,6 +349,7 @@ export function App({
         setCompletedProjects(projectCompletions.current.observe(merged, !completionSnapshotLoaded.current))
         completionSnapshotLoaded.current = true
         setTasks(merged)
+        taskSnapshotReadyRef.current = true
         setTaskSnapshotReady(true)
         const byId = new Map(resources.map((r) => [r.resource.id, r]))
         for (const [id, r] of resourcePatches.current) byId.set(id, r)
@@ -365,9 +375,10 @@ export function App({
     return () => window.removeEventListener('click', handleClickOutside)
   }, [activePrBadgeProjectId])
 
+  const connectedKey = status.state === 'connected' ? `${status.pid}:${status.connectedAt}` : null
   useEffect(() => {
-    void refreshProjects()
-  }, [refreshProjects])
+    if (connectedKey) void refreshProjects()
+  }, [connectedKey, refreshProjects])
 
   const openNewTask = useCallback(
     (projectId?: string, seed?: ComposerSeed) => {
@@ -408,9 +419,20 @@ export function App({
     return () => window.removeEventListener('warmstart:new-task', openFromTasks)
   }, [openNewTask])
 
+  useEffect(() => {
+    return subscribeObservedTasks((observed, startedAtSeq, reqTarget) => {
+      if (reqTarget !== target.id || !taskSnapshotReadyRef.current || snapshotRunning.current) return
+      const fresh = observed.filter((t) => !isObservedTaskStale(t.id, startedAtSeq, reqTarget))
+      if (fresh.length === 0) return
+      setCompletedProjects(projectCompletions.current.observe(fresh, false))
+      setTasks((prev) => reconcileObservedTasksForTarget(prev, fresh, startedAtSeq, reqTarget).tasks)
+    })
+  }, [target.id])
+
   useDaemonEvents((event) => {
     if (event.type === 'task.changed') {
-      rememberTaskProjects([event.task])
+      noteTaskChangedEvent(event.task.id, target.id)
+      rememberTaskProjects([event.task], false, target.id)
       setCompletedProjects(projectCompletions.current.observe([event.task], !completionSnapshotLoaded.current))
       if (snapshotRunning.current) taskPatches.current.set(event.task.id, event.task)
       setTasks((prev) => patchTask(prev, event.task))

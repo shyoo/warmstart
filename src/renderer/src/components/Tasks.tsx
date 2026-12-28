@@ -4,7 +4,8 @@ import { hasPendingSchedule, TASK_VIEW_ORDER, TASK_VIEWS, taskTypeLabel } from '
 import type { ModelOptions } from '@shared/protocol'
 import { rpc, useActivity, useDaemonEvents, useNow, type FleetEntry } from '../lib/daemon'
 import { latestRequest } from '../lib/latestrequest'
-import { taskPageChanged, rememberTaskProjects } from '../lib/refresh'
+import { currentTaskEventSeq, observeTasks, taskPageChanged } from '../lib/refresh'
+import { currentTargetId } from '../lib/target'
 import { showsLiveOutput } from '../lib/live'
 import { tokens, whenParts } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
@@ -384,6 +385,8 @@ export function Tasks({
     await requests.current.run(selection, async (current) => {
       if (!loadedOnce.current) setTasksLoaded(false)
       try {
+        const reqSeq = currentTaskEventSeq()
+        const reqTarget = currentTargetId()
         const got = await rpc('task.page', {
           ...(projectId ? { projectId } : {}),
           views,
@@ -394,7 +397,7 @@ export function Tasks({
           ...(deferredSearch.trim() ? { query: deferredSearch.trim() } : {})
         })
         if (!current()) return
-        rememberTaskProjects(got.tasks)
+        observeTasks(got.tasks, reqSeq, reqTarget)
         if (page > 0 && page * pageSize >= got.total) {
           setPage(Math.max(0, Math.ceil(got.total / pageSize) - 1))
           return
@@ -489,6 +492,8 @@ export function Tasks({
     )
     if (missing.length === 0) return
     let active = true
+    const reqSeq = currentTaskEventSeq()
+    const reqTarget = currentTargetId()
     void Promise.all(
       missing.map((d) =>
         rpc('task.get', { id: d.taskId })
@@ -497,6 +502,8 @@ export function Tasks({
       )
     ).then((results) => {
       if (!active) return
+      const fetched = results.filter((r): r is readonly [string, Task] => r !== null).map((r) => r[1])
+      observeTasks(fetched, reqSeq, reqTarget)
       setExtraTasks((prev) => {
         const next = { ...prev }
         for (const res of results) {

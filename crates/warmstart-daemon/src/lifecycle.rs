@@ -40,7 +40,7 @@ use crate::scheduler_loop::{SchedulerLoop, DEFAULT_SCHEDULER_INTERVAL_MS};
 use crate::server::DaemonServer;
 use crate::DaemonError;
 
-const EVENTS_CHANNEL_CAPACITY: usize = 512;
+const EVENTS_CHANNEL_CAPACITY: usize = 2048;
 
 /// Howard Hinnant's civil-from-days algorithm: convert days since 1970-01-01 to `(year, month, day)`.
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {

@@ -22,6 +22,10 @@ restores automatic plan resolution. The provider's identity and quota readings r
 
 The shell shares one task snapshot with Attention and patches task/resource event rows. Project
 membership/order is reconciled separately; run traffic does not reload historical sidebar rows.
+`App` also reconciles fresher task snapshots observed by `Tasks`, `TaskThread`, and `Flow` (guarded
+by a monotonic per-task `task.changed` sequence counter in `lib/refresh.ts`) and re-fetches on
+daemon/WebSocket reconnect (`connectedAt`), preventing stale `landing: true` / `running` indicators
+in the sidebar when a task is already `awaiting_human`.
 Task pages scope invalidations to their project (including moves/deletions) and serialize reads
 with one latest follow-up; threads do the same per task and retain visit/response guards.
 **Global → Status → Performance diagnostics** captures bounded local UI/daemon metadata and

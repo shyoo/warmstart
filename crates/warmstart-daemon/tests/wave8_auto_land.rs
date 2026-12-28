@@ -814,3 +814,124 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
         "normal completion via spawn_land_completed_task must emit landing=[true, false]"
     );
 }
+
+#[tokio::test]
+async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and_check_failure() {
+    let mut env = TestEnv::new("spawn-leave-and-fail");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    // 1. LeaveBranch early exit clears the slot AND broadcasts task.changed with landing=false.
+    let leave_proj = env.insert_git_project("proj-leave", "leave-proj", &repo, json!({}));
+    let tracker = env.state.runtime_tracker.clone();
+    let cache = CheckPassCache::new();
+    let leave_task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "leave branch task".to_string(),
+            project_id: Some(leave_proj),
+            branch: Some("warmstart/t1710-leave".to_string()),
+            finish_policy: "leave-branch".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create leave-branch task");
+
+    assert!(spawn_land_completed_task(
+        &env.state,
+        &tracker,
+        &cache,
+        leave_task.id.clone(),
+        10_000,
+        2_000,
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut leave_flags = Vec::new();
+    while leave_flags.is_empty() && std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == leave_task.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    leave_flags.push(flag);
+                }
+            }
+        }
+        if leave_flags.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    assert!(!tracker.is_task_landing(&leave_task.id));
+    assert_eq!(
+        leave_flags,
+        vec![false],
+        "LeaveBranch early exit must broadcast landing=false"
+    );
+
+    // 2. Check failure moves to awaiting_human and emits [true, false], ending with landing=false.
+    let fail_repo = env.tmp.0.join("fail-repo");
+    init_git_repo(&fail_repo);
+    git_text(&fail_repo, &["checkout", "-b", "warmstart/t1710-fail-check"]);
+    commit_file(&fail_repo, "fail.txt", "boom\n", "commit before failing check");
+    git_text(&fail_repo, &["checkout", "main"]);
+    let fail_proj = env.insert_git_project(
+        "proj-fail-check",
+        "fail-check-proj",
+        &fail_repo,
+        json!({ "check": ["exit 2"] }),
+    );
+    let fail_task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "failing check task".to_string(),
+            project_id: Some(fail_proj),
+            branch: Some("warmstart/t1710-fail-check".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        2_100,
+    )
+    .expect("create failing-check task");
+
+    assert!(spawn_land_completed_task(
+        &env.state,
+        &tracker,
+        &cache,
+        fail_task.id.clone(),
+        10_000,
+        2_200,
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut fail_events = Vec::new();
+    while fail_events.len() < 2 && std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == fail_task.id {
+                if let (Some(status), Some(flag)) = (
+                    ev["task"]["status"].as_str(),
+                    ev["task"]["landing"].as_bool(),
+                ) {
+                    fail_events.push((status.to_string(), flag));
+                }
+            }
+        }
+        if fail_events.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(
+        env.state.db.get_task(&fail_task.id).expect("get").unwrap().status,
+        "awaiting_human"
+    );
+    assert!(!tracker.is_task_landing(&fail_task.id));
+    assert_eq!(
+        fail_events.iter().map(|(_, flag)| *flag).collect::<Vec<_>>(),
+        vec![true, false],
+        "check failure via spawn_land_completed_task must emit landing=[true, false]"
+    );
+    assert_eq!(
+        fail_events.last().cloned(),
+        Some(("awaiting_human".to_string(), false)),
+        "final task.changed after check failure must report awaiting_human with landing=false"
+    );
+}

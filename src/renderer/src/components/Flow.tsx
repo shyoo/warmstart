@@ -3,7 +3,8 @@ import type { DaemonEvent } from '@shared/protocol'
 import type { FlowWorkspace, Task, TaskStatus } from '@shared/tasks'
 import { rpc, useDaemonEvents, useDaemonStatus, useNow, type FleetEntry } from '../lib/daemon'
 import { duration } from '../lib/format'
-import { patchTask, refreshGate } from '../lib/refresh'
+import { currentTaskEventSeq, observeTasks, patchTask, refreshGate } from '../lib/refresh'
+import { currentTargetId } from '../lib/target'
 import { assigneeLabel } from '../lib/taskview'
 import { AgentIcon } from './AgentIcon'
 import { errorMessage } from '@shared/errors.js'
@@ -298,12 +299,15 @@ export function Flow({ projectId, fleet, onOpenTask }: {
       try {
         // ⛔ Both together. A board drawn from tasks alone is the version that could not say which
         // workspace a running ticket was in — the whole point of this view.
+        const reqSeq = currentTaskEventSeq()
+        const reqTarget = currentTargetId()
         const [list, bound] = await Promise.all([
           rpc('task.list', { projectId: requestedProjectId }),
           rpc('project.flow', { projectId: requestedProjectId })
         ])
         if (!mountedRef.current || projectIdRef.current !== requestedProjectId) return
         const merged = mergeFlowTaskPatches(list, taskPatchesRef.current, requestedProjectId)
+        observeTasks(merged, reqSeq, reqTarget)
         knownTaskIdsRef.current = new Set(merged.map((t) => t.id))
         setTasks(merged)
         setWorkspaces(bound)

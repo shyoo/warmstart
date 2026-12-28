@@ -385,4 +385,21 @@ describe('Tauri renderer routing and regressions', () => {
     expect(src).toContain('workspace ? (\n                    <span\n                      className="mono"\n                      title={`${workspace} (${workspaceChoice(task, detail.inheritedWorkspaceMode).displayLabel}')
     expect(src).toContain('{workspace && !(task.projectId && detail.runs.some((r) => r.kind === \'work\')) && (')
   })
+
+  it('reconciles observed tasks into App sidebar and resyncs on reconnect (t1710)', () => {
+    const appSrc = readFileSync(resolve('src/renderer/src/App.tsx'), 'utf8')
+    expect(appSrc).toContain("const connectedKey = status.state === 'connected' ? `${status.pid}:${status.connectedAt}` : null")
+    expect(appSrc).toContain('if (connectedKey) void refreshProjects()')
+    expect(appSrc).toContain('subscribeObservedTasks(')
+    expect(appSrc).toContain('noteTaskChangedEvent(event.task.id, target.id)')
+
+    const tasksSrc = readFileSync(resolve('src/renderer/src/components/Tasks.tsx'), 'utf8')
+    expect(tasksSrc).toContain('observeTasks(got.tasks, reqSeq, reqTarget)')
+
+    const threadSrc = readFileSync(resolve('src/renderer/src/components/TaskThread.tsx'), 'utf8')
+    expect(threadSrc).toContain('observeTasks([got.task], reqSeq, reqTarget)')
+
+    const flowSrc = readFileSync(resolve('src/renderer/src/components/Flow.tsx'), 'utf8')
+    expect(flowSrc).toContain('observeTasks(merged, reqSeq, reqTarget)')
+  })
 })

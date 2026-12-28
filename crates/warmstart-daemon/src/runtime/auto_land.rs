@@ -1069,7 +1069,9 @@ fn land_completed_task_inner(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
     else {
-        drop(slot_guard);
+        if let Some(mut g) = slot_guard {
+            g.release_without_broadcast();
+        }
         return hold_task(
             state,
             task_id,
@@ -1091,7 +1093,9 @@ fn land_completed_task_inner(
     let requires_trunk = strategy.requires_trunk_lease();
     if requires_trunk {
         if let Err(holder) = tracker.try_acquire_trunk(&project.id, task_id) {
-            drop(slot_guard);
+            if let Some(mut g) = slot_guard {
+                g.release_without_broadcast();
+            }
             let reason = format!("waiting for trunk held by {holder}");
             return queue_task(state, task_id, &task.status, &reason, now);
         }
@@ -1453,6 +1457,7 @@ pub fn retry_queued_landings(
 }
 
 struct LandingSlotGuard {
+    state: RpcState,
     tracker: RuntimeTracker,
     task_id: String,
     armed: bool,
@@ -1462,12 +1467,22 @@ impl LandingSlotGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Clear the landing mark before a caller-owned `task.changed` broadcast so no duplicate
+    /// event is emitted while guaranteeing observers see `landing: false`.
+    fn release_without_broadcast(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.tracker.clear_landing(&self.task_id);
+        }
+    }
 }
 
 impl Drop for LandingSlotGuard {
     fn drop(&mut self) {
         if self.armed {
             self.tracker.clear_landing(&self.task_id);
+            broadcast_task(&self.state, &self.task_id);
         }
     }
 }
@@ -1494,6 +1509,7 @@ pub fn spawn_land_completed_task(
     let task_id_clone = task_id.clone();
     handle.spawn_blocking(move || {
         let slot_guard = LandingSlotGuard {
+            state: task_state.clone(),
             tracker: task_tracker.clone(),
             task_id: task_id_clone.clone(),
             armed: true,
