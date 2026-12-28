@@ -258,6 +258,120 @@ async fn task_page_filtering_counts_sorting_and_search() {
 }
 
 #[tokio::test]
+async fn task_took_uses_work_runs_and_excludes_human_waits() {
+    let tmp = TempDir::new("took");
+    let daemon = start_test_daemon(&tmp).await;
+    let client = reqwest::Client::new();
+    let (port, tok) = (daemon.port, daemon.token.clone());
+    let base = now_ms() - 60_000;
+    let mut ids = Vec::new();
+    for title in ["Long", "Short", "Untimed", "Live"] {
+        let task = rpc_ok(
+            &client,
+            port,
+            &tok,
+            "task.create",
+            Some(json!({ "title": title, "notBefore": base + 3_600_000 })),
+        )
+        .await;
+        ids.push(task["id"].as_str().unwrap().to_owned());
+    }
+    let [long, short, untimed, live] = ids.as_slice() else {
+        unreachable!()
+    };
+    daemon.db.write(|tx| {
+        for (run, task, start, end, kind) in [
+            ("long-1", long, 0, Some(10_000), "work"),
+            ("long-2", long, 18_000, Some(22_000), "work"),
+            ("long-review", long, 23_000, Some(50_000), "quality_review"),
+            ("short-1", short, 0, Some(5_000), "work"),
+            ("live-1", live, 25_000, None, "work"),
+        ] {
+            tx.execute(
+                "insert into runs (id, task_id, worker_id, started_at, ended_at, kind)
+                 values (?, ?, 'test-worker', ?, ?, ?)",
+                (run, task, base + start, end.map(|end| base + end), kind),
+            )?;
+        }
+        tx.execute(
+            "insert into questions
+                (id, session_id, run_id, task_id, origin, kind, question, asked_at, answered_at, parked_at)
+             values ('answered', 'session', 'long-1', ?, 'agent', 'text', 'Question', ?, ?, ?),
+                    ('pending', 'session', 'live-1', ?, 'agent', 'text', 'Question', ?, null, null)",
+            (long, base + 2_000, base + 9_000, base + 5_000, live, base + 28_000),
+        )?;
+        tx.execute(
+            "insert into approvals
+                (id, session_id, run_id, task_id, origin, tool, summary, policy_result,
+                 asked_at, answered_at, escalate_after_ms)
+             values ('approval', 'session', 'long-1', ?, 'agent', 'test', 'Approval', 'ask', ?, ?, 0)",
+            (long, base + 4_000, base + 6_000),
+        )?;
+        Ok(())
+    }).unwrap();
+
+    let list = rpc_ok(&client, port, &tok, "task.list", None).await;
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["activeMs"], 10_000);
+    assert_eq!(items[0]["activeSince"], Value::Null);
+    assert_eq!(items[0]["lastRunEndedAt"], base + 22_000);
+    assert_eq!(items[2]["firstRunAt"], Value::Null);
+    assert_eq!(items[3]["activeMs"], 3_000);
+    assert_eq!(items[3]["activeSince"], Value::Null);
+
+    let detail = rpc_ok(&client, port, &tok, "task.get", Some(json!({ "id": long }))).await;
+    assert_eq!(detail["task"]["activeMs"], 10_000);
+    let runs = detail["runs"].as_array().unwrap();
+    let first_run = runs.iter().find(|run| run["id"] == "long-1").unwrap();
+    assert_eq!(first_run["blockedMs"], 4_000);
+
+    for (asc, expected) in [(true, [live, short, long]), (false, [long, short, live])] {
+        let page = rpc_ok(
+            &client,
+            port,
+            &tok,
+            "task.page",
+            Some(json!({ "sort": "took", "asc": asc, "limit": 3 })),
+        )
+        .await;
+        let sorted_ids: Vec<_> = page["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(sorted_ids, expected.map(String::as_str));
+    }
+    let last = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "sort": "took", "asc": true, "offset": 3 })),
+    )
+    .await;
+    assert_eq!(last["tasks"][0]["id"], untimed.as_str());
+
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update questions set answered_at = ? where id = 'pending'",
+                (base + 35_000,),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let detail = rpc_ok(&client, port, &tok, "task.get", Some(json!({ "id": live }))).await;
+    assert_eq!(detail["task"]["activeMs"], 0);
+    assert_eq!(detail["task"]["activeSince"], base + 32_000);
+    assert_eq!(detail["runs"][0]["blockedMs"], 7_000);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn task_page_status_sort_order() {
     let tmp = TempDir::new("status_sort");
     let daemon = start_test_daemon(&tmp).await;

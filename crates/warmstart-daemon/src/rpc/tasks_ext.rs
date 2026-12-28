@@ -23,6 +23,7 @@ use warmstart_workflow::lifecycle::{
 use warmstart_workflow::questions::void_for_task;
 use warmstart_workflow::parse_status;
 
+use super::active_time::timing_for_tasks;
 use super::tasks::{resolve_adapter_model_spec, task_to_json};
 use super::{err_str, opt_bool, opt_i64, opt_str, opt_u64, req_str, RpcState};
 use crate::performance::now_ms;
@@ -838,8 +839,31 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
 
     let prices = crate::pricing::snapshot(state);
     let sort_by_price = sort == "price";
+    let now = now_ms();
+    let timings = (sort == "took").then(|| {
+        let ids: Vec<&str> = filtered.iter().map(|task| task.id.as_str()).collect();
+        timing_for_tasks(state, &ids, now)
+    });
 
     filtered.sort_by(|a, b| {
+        if let Some(timings) = &timings {
+            let active = |task: &Task| {
+                timings
+                    .get(&task.id)
+                    .copied()
+                    .unwrap_or_default()
+                    .total_at(now)
+            };
+            let (a_ms, b_ms) = (active(a), active(b));
+            // Untimed tasks follow measured ones in either direction.
+            return (a_ms == 0).cmp(&(b_ms == 0)).then_with(|| {
+                if asc {
+                    a_ms.cmp(&b_ms).then_with(|| a.seq.cmp(&b.seq))
+                } else {
+                    b_ms.cmp(&a_ms).then_with(|| b.seq.cmp(&a.seq))
+                }
+            });
+        }
         if sort_by_price {
             let pa = prices.task_usd(&a.id);
             let pb = prices.task_usd(&b.id);
@@ -873,7 +897,6 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
                 .unwrap_or("")
                 .cmp(b.assignee.as_deref().unwrap_or("")),
             "dep" => a.parent_task_id.cmp(&b.parent_task_id),
-            "took" => (a.updated_at - a.created_at).cmp(&(b.updated_at - b.created_at)),
             "quality" => a
                 .quality_review_score
                 .unwrap_or(-1.0)
@@ -892,7 +915,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
 
     let total = filtered.len();
     let page_tasks: Vec<Task> = filtered.into_iter().skip(offset).take(limit).collect();
-    let page = super::tasks::tasks_to_json_with_prices(state, &page_tasks, &prices);
+    let page = super::tasks::tasks_to_json_with_prices(state, &page_tasks, &prices, timings);
 
     Ok(json!({
         "tasks": page,

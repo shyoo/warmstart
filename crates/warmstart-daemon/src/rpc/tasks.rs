@@ -16,6 +16,7 @@ use warmstart_workflow::lifecycle::{
 use warmstart_workflow::questions::open_questions;
 use warmstart_workflow::{parse_status, status_to_str};
 
+use super::active_time::{blocked_ms, load_run_waits, timing_for_tasks, TaskTimings};
 use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
 
@@ -256,6 +257,9 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         })
         .map_err(err_str)?;
 
+    let run_ids: Vec<String> = raw_runs.iter().map(|run| run.id.clone()).collect();
+    let waits = load_run_waits(state, &run_ids);
+    let now = now_ms();
     let mut runs = Vec::with_capacity(raw_runs.len());
     for r in raw_runs {
         let quota_before: Value = r
@@ -280,6 +284,11 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         m.insert("model".to_string(), json!(r.model));
         m.insert("startedAt".to_string(), json!(r.started_at));
         m.insert("endedAt".to_string(), json!(r.ended_at));
+        let run_waits = waits.get(&r.id).map(Vec::as_slice).unwrap_or(&[]);
+        m.insert(
+            "blockedMs".to_string(),
+            json!(blocked_ms(run_waits, r.started_at, r.ended_at.unwrap_or(now))),
+        );
         m.insert("outcome".to_string(), json!(r.outcome));
         m.insert("note".to_string(), json!(r.note));
         m.insert("kind".to_string(), json!(r.kind));
@@ -432,7 +441,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
                 hydrate_ids.push(k.as_str());
             }
         }
-        let hydration = load_task_hydration(state, &hydrate_ids);
+        let hydration = load_task_hydration(state, &hydrate_ids, None);
 
         let dependencies: Vec<Value> = dep_ids
             .iter()
@@ -2341,22 +2350,27 @@ struct TaskHydrationRow {
     ran_on: Option<String>,
     ran_model: Option<String>,
     ran_effort: Option<String>,
-    first_run_at: Option<i64>,
-    last_run_ended_at: Option<i64>,
     quality_manual_count: i64,
 }
 
 #[derive(Default)]
 pub(crate) struct TaskHydration {
     rows: HashMap<String, TaskHydrationRow>,
+    timings: TaskTimings,
 }
 
 const BULK_JSON_EACH_LIMIT: usize = 200;
 
-/// Bulk-load per-task derived fields (`depends_on`, latest run metadata, run bounds, manual review
-/// count) in one reader checkout with 4 queries instead of 4 * N queries.
-pub(crate) fn load_task_hydration(state: &RpcState, task_ids: &[&str]) -> TaskHydration {
-    let mut hydration = TaskHydration::default();
+/// Bulk-load per-task derived fields, reusing timings when the page already sorted by them.
+fn load_task_hydration(
+    state: &RpcState,
+    task_ids: &[&str],
+    timings: Option<TaskTimings>,
+) -> TaskHydration {
+    let mut hydration = TaskHydration {
+        rows: HashMap::new(),
+        timings: timings.unwrap_or_else(|| timing_for_tasks(state, task_ids, now_ms())),
+    };
     if task_ids.is_empty() {
         return hydration;
     }
@@ -2482,51 +2496,7 @@ pub(crate) fn load_task_hydration(state: &RpcState, task_ids: &[&str]) -> TaskHy
             }
         }
 
-        // 3. First run start and last run end (null if any run is still open).
-        if use_filter {
-            let mut stmt = conn.prepare(
-                "select task_id,
-                        min(started_at),
-                        case when sum(case when ended_at is null then 1 else 0 end) > 0
-                             then null
-                             else max(ended_at)
-                        end
-                   from runs
-                  where task_id in (select value from json_each(?1))
-                  group by task_id",
-            )?;
-            let mut rows = stmt.query((&ids_json,))?;
-            while let Some(r) = rows.next()? {
-                let tid = warmstart_db::row_str(r, 0)?;
-                let entry = hydration.rows.entry(tid.to_owned()).or_default();
-                entry.first_run_at = r.get(1)?;
-                entry.last_run_ended_at = r.get(2)?;
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "select task_id,
-                        min(started_at),
-                        case when sum(case when ended_at is null then 1 else 0 end) > 0
-                             then null
-                             else max(ended_at)
-                        end
-                   from runs
-                  where task_id is not null
-                  group by task_id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let tid = warmstart_db::row_str(r, 0)?;
-                if !id_set.contains(tid) {
-                    continue;
-                }
-                let entry = hydration.rows.entry(tid.to_owned()).or_default();
-                entry.first_run_at = r.get(1)?;
-                entry.last_run_ended_at = r.get(2)?;
-            }
-        }
-
-        // 4. Manual review counts per task.
+        // 3. Manual review counts per task.
         if use_filter {
             let mut stmt = conn.prepare(
                 "select task_id, count(*)
@@ -2563,16 +2533,17 @@ pub(crate) fn load_task_hydration(state: &RpcState, task_ids: &[&str]) -> TaskHy
     hydration
 }
 
-pub(crate) fn tasks_to_json_with_prices(
+pub(super) fn tasks_to_json_with_prices(
     state: &RpcState,
     tasks: &[Task],
     prices: &crate::pricing::PricingSnapshot,
+    timings: Option<TaskTimings>,
 ) -> Vec<Value> {
     if tasks.is_empty() {
         return Vec::new();
     }
     let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-    let hydration = load_task_hydration(state, &ids);
+    let hydration = load_task_hydration(state, &ids, timings);
     tasks
         .iter()
         .map(|t| task_to_json_with(state, t, prices, &hydration))
@@ -2584,12 +2555,12 @@ pub(crate) fn tasks_to_json(state: &RpcState, tasks: &[Task]) -> Vec<Value> {
         return Vec::new();
     }
     let prices = crate::pricing::snapshot(state);
-    tasks_to_json_with_prices(state, tasks, &prices)
+    tasks_to_json_with_prices(state, tasks, &prices, None)
 }
 
 pub(crate) fn task_to_json(state: &RpcState, t: &Task) -> Value {
     let prices = crate::pricing::snapshot(state);
-    let hydration = load_task_hydration(state, &[t.id.as_str()]);
+    let hydration = load_task_hydration(state, &[t.id.as_str()], None);
     task_to_json_with(state, t, &prices, &hydration)
 }
 
@@ -2661,18 +2632,16 @@ pub(crate) fn task_to_json_with(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
 
-    let (depends_on, ran_on, ran_model, ran_effort, first_run_at, last_run_ended_at, quality_manual_count) =
+    let (depends_on, ran_on, ran_model, ran_effort, quality_manual_count) =
         match hydration.rows.get(&t.id) {
             Some(row) => (
                 row.depends_on.as_slice(),
                 row.ran_on.as_deref(),
                 row.ran_model.as_deref(),
                 row.ran_effort.as_deref(),
-                row.first_run_at,
-                row.last_run_ended_at,
                 row.quality_manual_count,
             ),
-            None => (&[][..], None, None, None, None, None, 0),
+            None => (&[][..], None, None, None, 0),
         };
 
     let status_norm = parse_status(&t.status)
@@ -2724,10 +2693,11 @@ pub(crate) fn task_to_json_with(
     map.insert("landingTarget".to_string(), json!(t.landing_target));
     map.insert("childDefaults".to_string(), child_defaults);
     map.insert("debate".to_string(), debate);
-    map.insert("firstRunAt".to_string(), json!(first_run_at));
-    map.insert("lastRunEndedAt".to_string(), json!(last_run_ended_at));
-    map.insert("activeMs".to_string(), json!(0));
-    map.insert("activeSince".to_string(), Value::Null);
+    let timing = hydration.timings.get(&t.id).copied().unwrap_or_default();
+    map.insert("firstRunAt".to_string(), json!(timing.first_run_at));
+    map.insert("lastRunEndedAt".to_string(), json!(timing.last_run_ended_at));
+    map.insert("activeMs".to_string(), json!(timing.active_ms));
+    map.insert("activeSince".to_string(), json!(timing.active_since));
     map.insert("ranOn".to_string(), json!(ran_on));
     map.insert("ranModel".to_string(), json!(ran_model));
     map.insert("ranEffort".to_string(), json!(ran_effort));

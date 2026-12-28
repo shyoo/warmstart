@@ -30,6 +30,7 @@ use warmstart_workflow::review::{
 };
 
 use super::tasks::task_to_json;
+use super::active_time::timing_for_tasks;
 use super::{err_str, opt_bool, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
 use crate::scheduler_loop::{build_account_eligibility, load_default_objective};
@@ -57,7 +58,6 @@ const MAX_MANUAL_EXPLANATION_CHARS: usize = 2_000;
 const MAX_PUSH_ENDPOINT_CHARS: usize = 2_048;
 const MAX_PUSH_P256DH_CHARS: usize = 512;
 const MAX_PUSH_AUTH_CHARS: usize = 256;
-const RESTART_REAP_NOTE: &str = "orchestratord restarted";
 const DEFAULT_CHAT_THREAD: &str = "default";
 
 const BUILTIN_BENCHMARKS_JSON: &str =
@@ -2480,160 +2480,6 @@ fn rpc_quality_batch_cancel(state: &RpcState) -> Result<Value, String> {
 
 // =========================================================================== active time & pace
 
-struct RunSpan {
-    id: String,
-    started_at: i64,
-    ended_at: Option<i64>,
-    last_sign_at: Option<Option<i64>>,
-}
-
-fn merge_waits(waits: &[(i64, Option<i64>)], from: i64, to: i64) -> Vec<(i64, i64)> {
-    let mut clamped: Vec<(i64, i64)> = waits
-        .iter()
-        .map(|&(wf, wt)| (wf.max(from), wt.unwrap_or(to).min(to)))
-        .filter(|&(wf, wt)| wt > wf)
-        .collect();
-    clamped.sort_by_key(|&(wf, _)| wf);
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (wf, wt) in clamped {
-        if let Some(last) = merged.last_mut() {
-            if wf <= last.1 {
-                last.1 = last.1.max(wt);
-                continue;
-            }
-        }
-        merged.push((wf, wt));
-    }
-    merged
-}
-
-fn timing_for_tasks(state: &RpcState, task_ids: &[String], now: i64) -> HashMap<String, i64> {
-    let mut out: HashMap<String, i64> = HashMap::new();
-    if task_ids.is_empty() {
-        return out;
-    }
-
-    let mut spans_by_task: HashMap<String, Vec<RunSpan>> = HashMap::new();
-    let mut all_run_ids: Vec<String> = Vec::new();
-    for chunk in task_ids.chunks(400) {
-        let ids_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".to_string());
-        let _ = state.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "select r.id, r.task_id, r.started_at, r.ended_at, r.note,
-                        case when r.note = ?1 then (
-                          select max(t.ts) from turns t
-                           where t.session_id = r.session_id
-                             and t.ts >= r.started_at
-                             and (r.ended_at is null or t.ts <= r.ended_at)
-                        ) end as last_sign_at
-                   from runs r
-                  where r.task_id in (select value from json_each(?2))
-                    and r.kind = 'work'",
-            )?;
-            let mut list = stmt.query((RESTART_REAP_NOTE, &ids_json))?;
-            while let Some(r) = list.next()? {
-                let id: String = r.get(0)?;
-                let task_id: String = r.get(1)?;
-                let started_at: i64 = r.get(2)?;
-                let ended_at: Option<i64> = r.get(3)?;
-                let note: Option<String> = r.get(4)?;
-                let last_sign_raw: Option<i64> = r.get(5)?;
-                let last_sign_at = if note.as_deref() == Some(RESTART_REAP_NOTE) {
-                    Some(last_sign_raw)
-                } else {
-                    None
-                };
-                all_run_ids.push(id.clone());
-                spans_by_task.entry(task_id).or_default().push(RunSpan {
-                    id,
-                    started_at,
-                    ended_at,
-                    last_sign_at,
-                });
-            }
-            Ok(())
-        });
-    }
-
-    let mut waits_by_run: HashMap<String, Vec<(i64, Option<i64>)>> = HashMap::new();
-    for chunk in all_run_ids.chunks(400) {
-        let ids_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".to_string());
-        let _ = state.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "select run_id, asked_at as from_ts,
-                        case
-                          when answered_at is not null and parked_at is not null
-                            then min(answered_at, parked_at)
-                          else coalesce(answered_at, parked_at)
-                        end as to_ts
-                   from questions
-                  where run_id in (select value from json_each(?1))
-                  union all
-                 select run_id, asked_at as from_ts, answered_at as to_ts
-                   from approvals
-                  where run_id in (select value from json_each(?1))",
-            )?;
-            let mut list = stmt.query((&ids_json,))?;
-            while let Some(r) = list.next()? {
-                let run_id: String = r.get(0)?;
-                let from_ts: i64 = r.get(1)?;
-                let to_ts: Option<i64> = r.get(2)?;
-                waits_by_run
-                    .entry(run_id)
-                    .or_default()
-                    .push((from_ts, to_ts));
-            }
-            Ok(())
-        });
-    }
-
-    for id in task_ids {
-        let Some(mut runs) = spans_by_task.remove(id) else {
-            out.insert(id.clone(), 0);
-            continue;
-        };
-        runs.sort_by_key(|r| r.started_at);
-        let mut active_ms = 0i64;
-        for run in &runs {
-            let ended_at = match run.ended_at {
-                None => None,
-                Some(raw_end) => match run.last_sign_at {
-                    None => Some(raw_end),
-                    Some(None) => continue,
-                    Some(Some(last)) if last > run.started_at => Some(last),
-                    Some(Some(_)) => continue,
-                },
-            };
-            let end = ended_at.unwrap_or(now);
-            if end <= run.started_at {
-                continue;
-            }
-            let raw = waits_by_run
-                .get(&run.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let merged = merge_waits(raw, run.started_at, end);
-            let served: i64 = merged.iter().map(|&(a, b)| b - a).sum();
-            if ended_at.is_some() {
-                active_ms += (end - run.started_at - served).max(0);
-            } else {
-                let blocked_now = raw.iter().any(|&(wf, wt)| wt.is_none() && wf <= now);
-                if blocked_now {
-                    if let Some(&(cur_from, cur_to)) = merged.last() {
-                        let prior_blocked = served - (cur_to - cur_from);
-                        active_ms += (cur_from - run.started_at - prior_blocked).max(0);
-                    }
-                } else {
-                    active_ms += (now - (run.started_at + served)).max(0);
-                }
-            }
-        }
-        out.insert(id.clone(), active_ms);
-    }
-
-    out
-}
-
 #[derive(Debug, Clone)]
 struct Credit {
     adapter_id: String,
@@ -2746,13 +2592,14 @@ fn compute_pace_factors(state: &RpcState, now: i64) -> PaceFactors {
         })
         .unwrap_or_default();
 
-    let timings = timing_for_tasks(state, &ids, now);
+    let timing_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let timings = timing_for_tasks(state, &timing_ids, now);
     let credits = credited_keys(state, &ids);
     let mut per_key: HashMap<(String, Option<String>), Vec<f64>> = HashMap::new();
     let mut all_vals: Vec<f64> = Vec::new();
 
     for id in &ids {
-        let active = timings.get(id).copied().unwrap_or(0);
+        let active = timings.get(id).copied().unwrap_or_default().total_at(now);
         if active < MIN_ACTIVE_MS {
             continue;
         }
@@ -3962,7 +3809,8 @@ fn rpc_statistics_report(state: &RpcState, params: Option<&Value>) -> Result<Val
         .map_err(err_str)?;
 
     let credits = credited_keys(state, &task_ids);
-    let timings = timing_for_tasks(state, &task_ids, now);
+    let timing_ids: Vec<&str> = task_ids.iter().map(String::as_str).collect();
+    let timings = timing_for_tasks(state, &timing_ids, now);
 
     let session_ids: Vec<String> = credits
         .values()
@@ -4010,7 +3858,7 @@ fn rpc_statistics_report(state: &RpcState, params: Option<&Value>) -> Result<Val
             subscription_usd: sub,
             overage_usd: over,
             price_estimated: est,
-            active_ms: timings.get(id).copied().unwrap_or(0),
+            active_ms: timings.get(id).copied().unwrap_or_default().total_at(now),
         });
     }
 

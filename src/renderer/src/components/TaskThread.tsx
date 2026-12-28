@@ -33,6 +33,7 @@ import { autoModelCount, routableTags } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
 import { fleetTags, tagsLabel } from '@shared/modeltags'
 import { rpc, useActivity, useDaemonEvents, useNow, type ActivityLine, type FleetEntry } from '../lib/daemon'
+import { runTimingTaskId } from '../lib/refresh'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { ImageChips, usePastedImages } from '../lib/pasteimages'
 import { Pill, PillOptions, type PillOption } from './Pill'
@@ -268,7 +269,7 @@ export function TaskThread({
     // ⚠️ Narrowed to this task. The pane used to re-fetch on every `task.changed` the fleet emitted,
     // which on a busy fleet is a fetch a second for a task nothing is happening to.
     if (event.type === 'task.changed' && event.task.id === taskId) void refresh()
-    if (event.type === 'run.changed' && event.run.taskId === taskId) void refresh()
+    if (runTimingTaskId(event) === taskId) void refresh()
   })
 
   const back = (

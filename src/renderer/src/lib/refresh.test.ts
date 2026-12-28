@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import type { Task } from '@shared/tasks'
 import type { DaemonEvent } from '@shared/protocol'
-import { refreshGate, patchTask, rememberTaskProjects, taskPageChanged } from './refresh'
+import { refreshGate, patchTask, rememberTaskProjects, runTimingTaskId, taskPageChanged } from './refresh'
 import { setCurrentTargetId } from './target'
 
 it('collapses a burst into one active read and one follow-up', async () => {
@@ -30,4 +30,22 @@ it('does not refetch another project, and remembers a move/deletion even off the
   rememberTaskProjects([task], true, 'refresh-test') // A late snapshot from the previous computer.
   expect(taskPageChanged(run, 'old', [])).toBe(true) // Missing metadata is unknown, not exclusion.
   setCurrentTargetId('local')
+})
+
+it('refreshes the task clock when a linked human wait starts or ends', () => {
+  rememberTaskProjects([{ id: 't', projectId: 'home' }], true)
+  const events = [
+    { type: 'question.opened', question: { runId: 'r', taskId: 't' } },
+    { type: 'question.answered', question: { runId: 'r', taskId: 't' } },
+    { type: 'question.parked', question: { runId: 'r', taskId: 't' } },
+    { type: 'approval.opened', approval: { runId: 'r', taskId: 't' } },
+    { type: 'approval.answered', approval: { runId: 'r', taskId: 't' } }
+  ] as DaemonEvent[]
+  for (const event of events) {
+    expect(runTimingTaskId(event)).toBe('t')
+    expect(taskPageChanged(event, 'home', [])).toBe(true)
+    expect(taskPageChanged(event, 'other', [])).toBe(false)
+  }
+  const unlinked = { type: 'question.opened', question: { runId: null, taskId: 't' } } as DaemonEvent
+  expect(taskPageChanged(unlinked, 'home', [])).toBe(false)
 })

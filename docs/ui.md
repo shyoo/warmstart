@@ -967,6 +967,11 @@ page by a number the database could not see would drop and repeat rows between p
 exactly like data loss. A name column opens A→Z and a measurement or status opens highest/most-active-first (`↓`); `null` sorts
 last in **both** directions, because unpriced is not free and ungraded is not zero. `status` orders by semantic activity/attention rank (`TASK_STATUS_SORT_RANK` / `TaskStatus::sort_rank`), not alphabetically: descending (`Status ↓`) shows `running` → `assigned` → `landing_queued` → `cancelling` → `ready` → `awaiting_human` → `paused_user` → `paused_quota` → `blocked` → `scheduled` → `failed` → `cancelled` → `completed`, with `Status ↑` reversing that order.
 
+The Rust daemon derives the **Took** column and the thread's agent time from recorded work runs.
+The clock pauses during a linked question or approval and resumes when the wait ends. Rust
+`task.page` sorts by total active time at the request's timestamp before taking the page, with
+untimed tasks last in both directions.
+
 ⭐ **The task table's ID is fixed; its other columns are an operator preference.** The **Columns**
 menu keeps the choice in guarded `localStorage`, scoped to the display like the task filters and page
 size. It starts with every optional column shown, and an absent, malformed or old value does the same

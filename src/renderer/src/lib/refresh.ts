@@ -45,6 +45,22 @@ export function rememberTaskProjects(tasks: readonly Pick<Task, 'id' | 'projectI
   }
 }
 
+export function runTimingTaskId(event: DaemonEvent): string | null {
+  switch (event.type) {
+    case 'run.changed':
+      return event.run.taskId
+    case 'approval.opened':
+    case 'approval.answered':
+      return event.approval.runId ? event.approval.taskId : null
+    case 'question.opened':
+    case 'question.answered':
+    case 'question.parked':
+      return event.question.runId ? event.question.taskId : null
+    default:
+      return null
+  }
+}
+
 export function taskPageChanged(event: DaemonEvent, projectId: string | undefined, visible: readonly Pick<Task, 'id'>[]): boolean {
   if (event.type === 'task.changed') {
     rememberTaskProjects([event.task])
@@ -52,7 +68,8 @@ export function taskPageChanged(event: DaemonEvent, projectId: string | undefine
     movedFrom.delete(event.task.id)
     return !projectId || event.task.projectId === projectId || previous === projectId || visible.some((t) => t.id === event.task.id)
   }
-  if (event.type !== 'run.changed' || !event.run.taskId) return false
-  const known = target === currentTargetId() ? projects.get(event.run.taskId) : undefined
+  const taskId = runTimingTaskId(event)
+  if (!taskId) return false
+  const known = target === currentTargetId() ? projects.get(taskId) : undefined
   return !projectId || known === undefined || known === projectId
 }
