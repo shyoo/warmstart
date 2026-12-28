@@ -631,12 +631,29 @@ async fn debate_round_enforces_rounds_matches_seat_index_exchanges_full_and_pers
         .unwrap();
     assert_eq!(extra_brief_count, 0);
 
+    // Round 1 organizer run must be closed as blocked after continuing to Round 2.
+    let r1_outcome: Option<String> = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select outcome from runs where session_id = ? order by started_at desc limit 1",
+                (org_sess,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(r1_outcome.as_deref(), Some("blocked"));
+
+    // Seed a fresh Round 2 organizer session/run before checking the round cap and converging.
+    let org_sess_r2 = "sess-org-t1740-r2";
+    seed_run(&daemon, &project.id, &parent_id, &w1.id, org_sess_r2, &repo);
+
     // Round 2 hit `rounds: 2` cap — asking for a third round must be refused.
     let refused = rpc_ok(
         &daemon,
         "agent.debateRound",
         Some(json!({
-            "sessionId": org_sess,
+            "sessionId": org_sess_r2,
             "continue": true,
             "briefs": [
                 { "seat": 1, "text": "one more" },
@@ -656,7 +673,7 @@ async fn debate_round_enforces_rounds_matches_seat_index_exchanges_full_and_pers
         &daemon,
         "agent.debateRound",
         Some(json!({
-            "sessionId": org_sess,
+            "sessionId": org_sess_r2,
             "converged": true,
             "agreement": "Adopt SQLite WAL with chunked blob store.",
             "dissent": "Seat 2 noted write amplification under small random updates.",

@@ -3322,7 +3322,13 @@ fn rpc_task_debate(state: &RpcState, params: Option<&Value>) -> Result<Value, St
             .map_err(err_str)?,
         None => "{}".to_string(),
     };
-    let mandate_json = serde_json::to_string(&json!({ "maxChildren": seats.len() })).map_err(err_str)?;
+    let mandate_json = serde_json::to_string(&json!({
+        "allowed": ["read", "write", "commit", "push", "spawn_tasks", "land"],
+        "projectIds": "creator",
+        "maxLineageDepth": 3,
+        "maxChildren": seats.len().max(5),
+    }))
+    .map_err(err_str)?;
     let debate_json = serde_json::to_string(&json!({
         "seats": seats,
         "rounds": rounds,
@@ -3521,31 +3527,11 @@ fn rpc_task_debate_state(state: &RpcState, params: Option<&Value>) -> Result<Val
             .or_else(|| cmap.get("adapterId").and_then(Value::as_str).map(ToOwned::to_owned));
         let model = cmap.get("model").and_then(Value::as_str).map(ToOwned::to_owned);
 
-        let agent_msgs: Vec<String> = state
-            .db
-            .read(|conn| {
-                let mut stmt = conn.prepare(
-                    "select text from task_messages where task_id = ? and role = 'agent' order by ts asc, id asc",
-                )?;
-                let mut rows = stmt.query((&seat.id,))?;
-                let mut out = Vec::new();
-                while let Some(r) = rows.next()? {
-                    out.push(r.get::<_, String>(0)?);
-                }
-                Ok(out)
-            })
-            .unwrap_or_default();
-
-        let rounds: Vec<Value> = agent_msgs
+        let rounds: Vec<Value> = crate::runtime::debate::seat_positions_by_round(state, &seat.id)
             .into_iter()
             .enumerate()
             .map(|(i, text)| {
-                let confidence = text.lines().find_map(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("confidence:")
-                        .map(|_| line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default())
-                });
+                let confidence = crate::runtime::debate::stated_confidence(&text);
                 json!({
                     "round": i + 1,
                     "text": text,

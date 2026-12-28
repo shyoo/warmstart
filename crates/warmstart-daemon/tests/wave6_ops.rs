@@ -660,6 +660,22 @@ async fn agent_debate_round_and_land() {
     assert_eq!(updated_debate.status, "blocked");
     let updated_seat = daemon.db.get_task(&seat_id).unwrap().unwrap();
     assert_eq!(updated_seat.status, "ready");
+    // Round 1 organizer run is closed as blocked when continue opens Round 2.
+    let r1_outcome: Option<String> = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select outcome from runs where session_id = ? order by started_at desc limit 1",
+                (debate_sess,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(r1_outcome.as_deref(), Some("blocked"));
+
+    // Seed a fresh Round 2 organizer session/run before converging.
+    let debate_sess_r2 = "sess-debate-2";
+    seed_run(&daemon, &debate_id, &worker_id, debate_sess_r2);
 
     // Converge round.
     let conv = rpc_ok(
@@ -668,7 +684,7 @@ async fn agent_debate_round_and_land() {
         &token,
         "agent.debateRound",
         Some(json!({
-            "sessionId": debate_sess,
+            "sessionId": debate_sess_r2,
             "converged": true,
             "agreement": "Use approach B for clarity.",
             "dissent": "Seat A prefers A for micro-perf.",

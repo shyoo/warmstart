@@ -6,6 +6,25 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Debate arbitration, `warmstart-agent` prompts & seat position extraction (t1744 ← t1737)** fixes six
+defects that prevented non-MCP debate organizers (like `t1737` on `antigravity-cli`) from
+arbitrating: adds shared `crates/warmstart-daemon/src/runtime/debate.rs` as the single source of
+truth for seat lookup, round-grouped substantive seat position extraction (fixing `t1738`'s short
+`task_complete` summary overwriting the 25 KB critique and `task.debateState` inflating 1 round to
+2), markdown-tolerant `stated_confidence`, `DEBATE ROUND CONTINUE:` / `DEBATE ROUND CONVERGED:`
+parsing, and unified `apply_debate_continue` / `apply_debate_converge` (requiring non-empty
+`dissent`, closing the organizer run as `blocked`, and releasing trunk leases without killing HTTP
+callers); adds capability-driven `PromptToolCaps` (`mcp`, `agent_cli`) to `build_task_prompt_for_caps`
+and `build_epoch_cold_start_prompt_for_caps`, including `warmstart-agent debate_round` + terminal
+fallback and preserving `## Debate Arbitration` / `## Debate Verdict` across warm resumes; wires
+terminal debate fallback in `turn_handler.rs` for both `StreamPrompts::Conversation` and `Once`
+while closing sessions cleanly on `run.ended_at.is_some()` for `blocked` / `awaiting_human` /
+`paused_user`; grants debate parents the standard root mandate (`spawn_tasks`, `maxChildren >= 5`);
+and transitions `discuss` verdicts cleanly to `conversation` (`ready` with follow-up text, else
+`paused_user`). On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped),
+and `cargo test --workspace` (542 passed, 1 ignored across 79 targets, including
+`t1744_debate_fixes` 4/4, `t1740_debate_routing` 4/4, and `wave6_ops` 6/6) all passed.
+
 **Workspace-held deadlock & recovery (t1743)** fixes permanent `workspace held` stalls when a
 pool slot directory is left unregistered or corrupted (e.g., half-removed Git worktree missing
 `.git` after an ACL-restricted leftover directory): `VcsBackend` adds `is_valid_workspace` and
@@ -20,7 +39,6 @@ registered slots so shifted slots (e.g., `ws2`/`ws3`) are never pruned as `extra
 `task.setWorkspaceMode` clears `workspace held:` holds and nudges the scheduler. `QuotaDecide`
 and `Tasks` now show **Retry now**, **Run in trunk** (when eligible), and **Stop** for workspace
 holds without agent-reassignment prose.
-
 **Session TUI stream rendering (t1741)** fixes `Cannot read properties of undefined (reading 'seq')`
 in `SessionStream`: `crates/warmstart-runner/src/streamlog.rs` now formats decoded `StreamEvent`s
 into bounded wire `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) with monotonic `seq` and

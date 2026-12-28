@@ -1655,6 +1655,10 @@ fn finish_question_answer(
                         }
                         Some("discuss") => {
                             persist_verdict("discuss");
+                            let has_followup = answer_val
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty());
                             let _ = state.db.write(|tx| {
                                 tx.execute(
                                     "update tasks set kind = 'conversation', updated_at = ? where id = ?",
@@ -1662,9 +1666,39 @@ fn finish_question_answer(
                                 )?;
                                 Ok(())
                             });
-                            if let Ok(Some(fresh)) = state.db.get_task(task_id) {
-                                let task_out = task_to_json(state, &fresh);
-                                state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
+                            if has_followup {
+                                let _ = set_status(
+                                    &state.db,
+                                    task_id,
+                                    TaskStatus::Ready,
+                                    StatusExtra {
+                                        assignee: Some(None),
+                                        hold_reason: Some(None),
+                                        ..Default::default()
+                                    },
+                                    now,
+                                );
+                                let _ = admit(&state.db, task_id, now);
+                                if let Ok(Some(fresh)) = state.db.get_task(task_id) {
+                                    let task_out = task_to_json(state, &fresh);
+                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
+                                }
+                                state.nudge_scheduler();
+                            } else {
+                                let _ = set_status(
+                                    &state.db,
+                                    task_id,
+                                    TaskStatus::PausedUser,
+                                    StatusExtra {
+                                        hold_reason: Some(None),
+                                        ..Default::default()
+                                    },
+                                    now,
+                                );
+                                if let Ok(Some(fresh)) = state.db.get_task(task_id) {
+                                    let task_out = task_to_json(state, &fresh);
+                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
+                                }
                             }
                             debate_handled = true;
                         }

@@ -300,6 +300,176 @@ fn smart_route_delegation_hint(task: &Task) -> Option<String> {
     ))
 }
 
+/// Adapter tool channels exposed in task prompts (capability-driven, never adapter-ID branching).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptToolCaps {
+    pub mcp: bool,
+    pub agent_cli: bool,
+}
+
+impl PromptToolCaps {
+    pub fn from_adapter(info: &warmstart_adapters::AdapterInfo) -> Self {
+        Self {
+            mcp: info.capabilities.mcp.value,
+            agent_cli: info.capabilities.agent_cli.value,
+        }
+    }
+
+    pub const fn mcp_only() -> Self {
+        Self {
+            mcp: true,
+            agent_cli: false,
+        }
+    }
+}
+
+fn agent_cli_clause(has_project: bool) -> String {
+    let settings_part = if has_project {
+        "settings (project_settings, project_settings_update)"
+    } else {
+        "settings (project_settings_update)"
+    };
+    format!(
+        "Warmstart shell CLI `warmstart-agent` mirrors worker tools (`warmstart-agent help`, `warmstart-agent help <tool>`): \
+         tasks (task_read, task_list, task_create, task_resume, task_modify, task_split, debate_round), \
+         projects (project_list, project_add), {settings_part}, and folders (request_directory, directory_add). \
+         For multi-line or large JSON payloads, pass `--args-file <path>` (or `--args-file -` to pipe JSON on stdin). \
+         Stop immediately when a reply says STOP, and fall back to the text contracts if `warmstart-agent` is unreachable."
+    )
+}
+
+fn build_debate_verdict_section(verdict: &str, caps: PromptToolCaps) -> String {
+    let (complete_call, split_call) = if caps.mcp {
+        ("call `task_complete`", "Call `task_split` once")
+    } else if caps.agent_cli {
+        (
+            "run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`)",
+            "Run `warmstart-agent task_split` once",
+        )
+    } else {
+        (
+            "end with `TASK COMPLETE: <summary>`",
+            "Emit `NEEDS DECISION:` proposing concrete pieces for the operator to split",
+        )
+    };
+    let guidance = match verdict {
+        "execute" | "implement" => format!(
+            "The operator chose EXECUTE AS AGREED. Implement the reported agreement on this branch, verify your work, commit cleanly, and {complete_call} with a one-line summary."
+        ),
+        "split" | "delegate" => format!(
+            "The operator chose SPLIT THE WORK. {split_call} with concrete, self-contained pieces that can each be executed independently, then stop and wait for them to settle."
+        ),
+        "discuss" => "The operator chose ASK FOLLOW-UP QUESTIONS. Continue as a conversation, answering one turn at a time; do not mark the task complete on your own judgement.".to_string(),
+        "complete" => format!(
+            "The operator chose MARK COMPLETED. The agreement is the deliverable; nothing more is to be built. {complete_call} with the agreement summary."
+        ),
+        "stop" => "The operator chose STOP THE WORK. Stop here; do not edit files or commit anything.".to_string(),
+        _ => "Proceed according to the operator's debate verdict.".to_string(),
+    };
+    format!("## Debate Verdict\n{guidance}")
+}
+
+fn build_debate_arbitration_section(
+    state: &RpcState,
+    debate_val: &Value,
+    debate_seats: &[(String, i64, String)],
+    caps: PromptToolCaps,
+) -> String {
+    let round = debate_val.get("round").and_then(Value::as_i64).unwrap_or(1);
+    let rounds = debate_val
+        .get("rounds")
+        .or_else(|| debate_val.get("maxRounds"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let can_continue = round < rounds;
+    let mut arb_lines = vec![
+        "## Debate Arbitration".to_string(),
+        format!(
+            "You are the ORGANIZER of a debate. Round {round} of at most {rounds} has finished across {} seat(s). Their latest positions, verbatim:",
+            debate_seats.len()
+        ),
+    ];
+    for (idx, (seat_id, seat_seq, seat_status)) in debate_seats.iter().enumerate() {
+        let body = crate::runtime::debate::latest_seat_position(state, seat_id)
+            .unwrap_or_else(|| format!("(no position — ended {seat_status})"));
+        arb_lines.push(format!(
+            "--- Seat {} · t{seat_seq} · {seat_status}\n{body}",
+            idx + 1
+        ));
+    }
+
+    let terminal_fallback_block = || -> String {
+        let mut lines = Vec::new();
+        if can_continue {
+            let mut seat_lines = Vec::with_capacity(debate_seats.len());
+            for i in 0..debate_seats.len() {
+                seat_lines.push(format!("Seat {}: <specific brief for seat {}>", i + 1, i + 1));
+            }
+            lines.push(format!(
+                "DEBATE ROUND CONTINUE:\n{}\n\nName the SPECIFIC disagreement each seat has to address next.",
+                seat_lines.join("\n")
+            ));
+        } else {
+            lines.push(format!(
+                "Continuing is not available: this debate was authorised for {rounds} round(s) and this was the last one. Converge."
+            ));
+        }
+        lines.push(
+            "DEBATE ROUND CONVERGED:\nAgreed: <what to do, concretely enough to execute>\nDissent: <who disagreed, with what, on what grounds — never empty>\nConfidence: <your confidence and why>\nUnresolved: <what the debate did not settle and what would settle it>"
+                .to_string(),
+        );
+        lines.join("\n\n")
+    };
+
+    if caps.mcp {
+        arb_lines.push("Call `debate_round` ONCE with one of:".to_string());
+        if can_continue {
+            arb_lines.push(
+                "- `{ continue: true, briefs: [{ seat: 1, text: \"...\" }, ...] }` — one brief per seat naming the specific disagreement to address next."
+                    .to_string(),
+            );
+        } else {
+            arb_lines.push(format!(
+                "- Continuing is not available: this debate was authorised for {rounds} round(s) and this was the last one. Converge."
+            ));
+        }
+        arb_lines.push(
+            "- `{ converged: true, agreement, dissent, confidence, unresolved }` — weigh arguments on evidence (not vote counting) and record dissent explicitly (dissent must never be empty)."
+                .to_string(),
+        );
+    } else if caps.agent_cli {
+        arb_lines.push(
+            "Run `warmstart-agent debate_round --args-file -` ONCE (piping JSON on stdin, or use `--continue --briefs ...` / `--converged --agreement ... --dissent ... --confidence ... --unresolved ...`) with one of:"
+                .to_string(),
+        );
+        if can_continue {
+            arb_lines.push(
+                "- `{\"continue\": true, \"briefs\": [{\"seat\": 1, \"text\": \"...\"}, ...]}` — one brief per seat naming the specific disagreement to address next."
+                    .to_string(),
+            );
+        } else {
+            arb_lines.push(format!(
+                "- Continuing is not available: this debate was authorised for {rounds} round(s) and this was the last one. Converge."
+            ));
+        }
+        arb_lines.push(
+            "- `{\"converged\": true, \"agreement\": \"...\", \"dissent\": \"...\", \"confidence\": \"...\", \"unresolved\": \"...\"}` — weigh arguments on evidence (not vote counting) and record dissent explicitly (dissent must never be empty). Stop immediately when the command returns STOP."
+                .to_string(),
+        );
+        arb_lines.push(format!(
+            "If `warmstart-agent` is unreachable, emit your decision as a terminal contract block at the END of your response in ONE of these shapes:\n\n{}",
+            terminal_fallback_block()
+        ));
+    } else {
+        arb_lines.push(format!(
+            "You do not have an MCP tool or `warmstart-agent`. Emit your decision as a terminal contract block at the END of your response in ONE of the two shapes:\n\n{}",
+            terminal_fallback_block()
+        ));
+    }
+
+    arb_lines.join("\n\n")
+}
+
 /// (incremental undelivered human messages since last delivery).
 pub fn build_task_prompt(
     state: &RpcState,
@@ -309,10 +479,53 @@ pub fn build_task_prompt(
     is_trunk: bool,
     warm_resume: bool,
 ) -> String {
+    build_task_prompt_for_caps(
+        state,
+        task,
+        project,
+        workspace_path,
+        is_trunk,
+        warm_resume,
+        PromptToolCaps::mcp_only(),
+    )
+}
+
+/// Assemble the prompt delivered to an agent session for `task`, tailoring tool instructions to
+/// the target adapter's declared capabilities (`mcp` / `agent_cli`).
+pub fn build_task_prompt_for_caps(
+    state: &RpcState,
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+    is_trunk: bool,
+    warm_resume: bool,
+    caps: PromptToolCaps,
+) -> String {
     let messages = load_task_messages(state, &task.id);
     let attachments = load_task_attachments(state, &task.id);
     let file_attachments: Vec<&AttachmentRow> =
         attachments.iter().filter(|a| a.kind != "folder").collect();
+
+    let debate_val: Option<Value> = if task.kind == "debate" {
+        task.debate_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    } else {
+        None
+    };
+    let debate_verdict = debate_val
+        .as_ref()
+        .and_then(|d| d.get("verdict"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let debate_seats: Vec<(String, i64, String)> = if let Some(ref d) = debate_val {
+        crate::runtime::debate::debate_seat_tasks(state, &task.id, d)
+    } else {
+        Vec::new()
+    };
+    let is_debate_arbitrating =
+        debate_val.is_some() && debate_verdict.is_none() && !debate_seats.is_empty();
 
     if warm_resume {
         let undelivered: Vec<&MessageRow> = messages
@@ -336,7 +549,28 @@ pub fn build_task_prompt(
                     .to_string(),
             );
         }
-        if !undelivered.is_empty() {
+        if is_debate_arbitrating {
+            for msg in undelivered {
+                parts.push(msg.text.clone());
+            }
+            parts.push(build_debate_arbitration_section(
+                state,
+                debate_val.as_ref().expect("checked above"),
+                &debate_seats,
+                caps,
+            ));
+        } else if let Some(ref verdict) = debate_verdict {
+            if !undelivered.is_empty() {
+                for msg in undelivered {
+                    parts.push(msg.text.clone());
+                }
+            } else if let Some(last_human) = messages.iter().rev().find(|m| m.role == "human") {
+                parts.push(last_human.text.clone());
+            } else {
+                parts.push(task.title.clone());
+            }
+            parts.push(build_debate_verdict_section(verdict, caps));
+        } else if !undelivered.is_empty() {
             for msg in undelivered {
                 parts.push(msg.text.clone());
             }
@@ -373,50 +607,6 @@ pub fn build_task_prompt(
     sections.push(format!("# Task t{}: {}", task.seq, task.title));
 
     let reports_only = task.finish_policy == "report-only";
-    let debate_val: Option<Value> = if task.kind == "debate" {
-        task.debate_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-    } else {
-        None
-    };
-    let debate_verdict = debate_val
-        .as_ref()
-        .and_then(|d| d.get("verdict"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let debate_seats: Vec<(String, i64, String)> = if let Some(ref d) = debate_val {
-        let roster_len = d
-            .get("seats")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        let mut children: Vec<(String, i64, String)> = state
-            .db
-            .read(|conn| {
-                let mut stmt = conn.prepare(
-                    "select id, seq, status from tasks
-                      where parent_task_id = ? and deleted_at is null
-                      order by seq asc",
-                )?;
-                let mut out = Vec::new();
-                let mut rows = stmt.query((&task.id,))?;
-                while let Some(r) = rows.next()? {
-                    out.push((r.get(0)?, r.get(1)?, r.get(2)?));
-                }
-                Ok(out)
-            })
-            .unwrap_or_default();
-        if roster_len > 0 && children.len() > roster_len {
-            children.truncate(roster_len);
-        }
-        children
-    } else {
-        Vec::new()
-    };
-    let is_debate_arbitrating =
-        debate_val.is_some() && debate_verdict.is_none() && !debate_seats.is_empty();
 
     // Workspace contract.
     let mut ws_lines = Vec::new();
@@ -477,100 +667,60 @@ pub fn build_task_prompt(
             );
         }
     }
-    if is_debate_arbitrating {
+    if caps.mcp {
+        if is_debate_arbitrating {
+            ws_lines.push(
+                "When ready, call `debate_round` once with either `continue` or `converged` (see Debate Arbitration below)."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
+                    .to_string(),
+            );
+        }
         ws_lines.push(
-            "When ready, call `debate_round` once with either `continue` or `converged` (see Debate Arbitration below)."
+            "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
+                .to_string(),
+        );
+    } else if caps.agent_cli {
+        if is_debate_arbitrating {
+            ws_lines.push(
+                "When ready, run `warmstart-agent debate_round` once with either `continue` or `converged` (see Debate Arbitration below), or emit the terminal fallback block if `warmstart-agent` is unreachable."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person."
+                    .to_string(),
+            );
+        }
+        ws_lines.push(agent_cli_clause(project.is_some()));
+    } else if is_debate_arbitrating {
+        ws_lines.push(
+            "You do not have MCP or `warmstart-agent` tools in this session. Emit your arbitration decision as a terminal contract block at the end of your response (see Debate Arbitration below)."
                 .to_string(),
         );
     } else {
         ws_lines.push(
-            "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
+            "When finished, end your reply with a line beginning `TASK COMPLETE: ` followed by a one-line summary. If you need a decision from a person, end your reply with `NEEDS DECISION: <question>` (with `- <option> — <detail>` lines directly beneath it for choices) and stop."
                 .to_string(),
         );
     }
-    ws_lines.push(
-        "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
-            .to_string(),
-    );
     if let Some(hint) = smart_route_delegation_hint(task) {
         ws_lines.push(hint);
     }
     sections.push(ws_lines.join("\n"));
 
     if let Some(ref verdict) = debate_verdict {
-        let guidance = match verdict.as_str() {
-            "execute" | "implement" => {
-                "The operator chose EXECUTE AS AGREED. Implement the reported agreement on this branch, verify your work, commit cleanly, and call `task_complete` with a one-line summary."
-            }
-            "split" | "delegate" => {
-                "The operator chose SPLIT THE WORK. Call `task_split` once with concrete, self-contained pieces that can each be executed independently, then stop and wait for them to settle."
-            }
-            "discuss" => {
-                "The operator chose ASK FOLLOW-UP QUESTIONS. Continue as a conversation, answering one turn at a time; do not call `task_complete` on your own judgement."
-            }
-            "complete" => {
-                "The operator chose MARK COMPLETED. The agreement is the deliverable; nothing more is to be built. Call `task_complete` with the agreement summary."
-            }
-            "stop" => {
-                "The operator chose STOP THE WORK. Stop here; do not edit files or commit anything."
-            }
-            _ => "Proceed according to the operator's debate verdict.",
-        };
-        sections.push(format!("## Debate Verdict\n{guidance}"));
+        sections.push(build_debate_verdict_section(verdict, caps));
     } else if is_debate_arbitrating {
-        let d = debate_val.as_ref().expect("checked above");
-        let round = d.get("round").and_then(Value::as_i64).unwrap_or(1);
-        let rounds = d
-            .get("rounds")
-            .or_else(|| d.get("maxRounds"))
-            .and_then(Value::as_i64)
-            .unwrap_or(1);
-        let mut arb_lines = vec![
-            "## Debate Arbitration".to_string(),
-            format!(
-                "You are the ORGANIZER of a debate. Round {round} of at most {rounds} has finished across {} seat(s). Their latest positions, verbatim:",
-                debate_seats.len()
-            ),
-        ];
-        for (idx, (seat_id, seat_seq, seat_status)) in debate_seats.iter().enumerate() {
-            let latest_pos: Option<String> = state
-                .db
-                .read(|conn| {
-                    let mut stmt = conn.prepare(
-                        "select text from task_messages
-                          where task_id = ? and role = 'agent'
-                          order by ts desc, id desc limit 1",
-                    )?;
-                    let mut rows = stmt.query((seat_id,))?;
-                    match rows.next()? {
-                        Some(r) => Ok(Some(r.get::<_, String>(0)?)),
-                        None => Ok(None),
-                    }
-                })
-                .ok()
-                .flatten();
-            let body = latest_pos.unwrap_or_else(|| format!("(no position — ended {seat_status})"));
-            arb_lines.push(format!(
-                "--- Seat {} · t{seat_seq} · {seat_status}\n{body}",
-                idx + 1
-            ));
-        }
-        arb_lines.push("Call `debate_round` ONCE with one of:".to_string());
-        if round < rounds {
-            arb_lines.push(
-                "- `{ continue: true, briefs: [{ seat: 1, text: \"...\" }, ...] }` — one brief per seat naming the specific disagreement to address next."
-                    .to_string(),
-            );
-        } else {
-            arb_lines.push(format!(
-                "- Continuing is not available: this debate was authorised for {rounds} round(s) and this was the last one. Converge."
-            ));
-        }
-        arb_lines.push(
-            "- `{ converged: true, agreement, dissent, confidence, unresolved }` — weigh arguments on evidence (not vote counting) and record dissent explicitly."
-                .to_string(),
-        );
-        sections.push(arb_lines.join("\n\n"));
+        sections.push(build_debate_arbitration_section(
+            state,
+            debate_val.as_ref().expect("checked above"),
+            &debate_seats,
+            caps,
+        ));
     }
 
     // Cold successor recap.
@@ -1330,6 +1480,7 @@ fn build_epoch_prompt(
     workspace_path: &Path,
     is_trunk: bool,
     epoch: &warmstart_db::TaskEpoch,
+    caps: PromptToolCaps,
 ) -> String {
     let messages = load_task_messages(state, &task.id);
     let attachments = load_task_attachments(state, &task.id);
@@ -1351,7 +1502,7 @@ fn build_epoch_prompt(
     } else {
         vec![task.title.clone()]
     };
-    crate::runtime::epoch::build_epoch_cold_start_prompt(
+    crate::runtime::epoch::build_epoch_cold_start_prompt_for_caps(
         state,
         task,
         project,
@@ -1361,6 +1512,7 @@ fn build_epoch_prompt(
         &human_msgs,
         &file_attachments,
         &granted_dirs,
+        caps,
     )
 }
 
@@ -1585,6 +1737,7 @@ pub fn dispatch_planned_task(
     let resume_conv_id = resumable.as_ref().map(|r| r.vendor_conversation_id.clone());
     let warm_resume = resume_conv_id.is_some();
 
+    let tool_caps = PromptToolCaps::from_adapter(info);
     let prompt_text = if !warm_resume && active_epoch.epoch_num > 1 {
         build_epoch_prompt(
             state,
@@ -1593,15 +1746,17 @@ pub fn dispatch_planned_task(
             &claimed.path,
             claimed.is_trunk,
             &active_epoch,
+            tool_caps,
         )
     } else {
-        build_task_prompt(
+        build_task_prompt_for_caps(
             state,
             &task_for_prompt,
             project.as_ref(),
             &claimed.path,
             claimed.is_trunk,
             warm_resume,
+            tool_caps,
         )
     };
 

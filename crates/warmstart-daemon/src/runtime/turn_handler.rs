@@ -435,7 +435,21 @@ fn settle_conversation_stream_result(
         }
         acc.settled_run_id = Some(run.id.clone());
         acc.closing_reply = String::new();
-        if matches!(task.status.as_str(), "completed" | "cancelled" | "failed") {
+        if matches!(
+            task.status.as_str(),
+            "completed" | "cancelled" | "failed" | "blocked" | "awaiting_human" | "paused_user"
+        ) {
+            stamp_closing_plan_and_quota(state, &run.id, now);
+            release_session_claims(
+                state,
+                session_id,
+                Some(&task.id),
+                task.project_id.as_deref(),
+                now,
+            );
+            if !tracker.is_task_landing(&task.id) {
+                tracker.release_all_trunks_for_task(&task.id);
+            }
             state.sessions.close_session(session_id);
         }
         return TurnOutcome::Updated;
@@ -452,6 +466,23 @@ fn settle_conversation_stream_result(
     };
 
     if mcp_less {
+        if !acc.is_error {
+            if let Some(debate_outcome) = try_settle_debate_terminal(
+                state,
+                tracker,
+                session_id,
+                &run.id,
+                &task,
+                contract_source,
+                &acc.closing_reply,
+                now,
+            ) {
+                acc.settled_run_id = Some(run.id.clone());
+                acc.closing_reply = String::new();
+                state.sessions.peephole.forget_reply(&run.id);
+                return debate_outcome;
+            }
+        }
         if let Some(asked) = parse_needs_decision(contract_source) {
             if let Some(prose) = prose_above_contract(&asked.prose) {
                 if !run_has_equivalent_agent_message(state, &run.id, &prose) {
@@ -833,6 +864,17 @@ fn prose_for_reply(mcp_less: bool, text: &str) -> Option<String> {
         return None;
     }
     if mcp_less {
+        if let Some(debate_term) = crate::runtime::debate::parse_debate_round_terminal(trimmed) {
+            let prose = match debate_term {
+                crate::runtime::debate::ParsedDebateTerminal::Continue { prose_above, .. } => {
+                    prose_above
+                }
+                crate::runtime::debate::ParsedDebateTerminal::Converged { prose_above, .. } => {
+                    prose_above
+                }
+            };
+            return prose_above_contract(&prose);
+        }
         if let Some(decision) = parse_needs_decision(trimmed) {
             return prose_above_contract(&decision.prose);
         }
@@ -841,6 +883,146 @@ fn prose_for_reply(mcp_less: bool, text: &str) -> Option<String> {
         }
     }
     Some(trimmed.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_settle_debate_terminal(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    session_id: &str,
+    run_id: &str,
+    task: &warmstart_db::Task,
+    primary_text: &str,
+    fallback_text: &str,
+    now: i64,
+) -> Option<TurnOutcome> {
+    if !crate::runtime::debate::is_debate_arbitrating(state, task) {
+        return None;
+    }
+    let parsed = crate::runtime::debate::parse_debate_round_terminal(primary_text)
+        .or_else(|| crate::runtime::debate::parse_debate_round_terminal(fallback_text))?;
+    match parsed {
+        crate::runtime::debate::ParsedDebateTerminal::Continue {
+            briefs,
+            prose_above,
+        } => {
+            match crate::runtime::debate::apply_debate_continue(
+                state,
+                tracker,
+                session_id,
+                run_id,
+                &task.id,
+                &briefs,
+                now,
+            ) {
+                Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(prose) = prose_above_contract(&prose_above) {
+                        if !run_has_equivalent_agent_message(state, run_id, &prose) {
+                            if let Ok(mid) = append_task_message(
+                                &state.db,
+                                &task.id,
+                                "agent",
+                                &prose,
+                                Some(run_id),
+                                None,
+                                None,
+                                now,
+                            ) {
+                                crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                            }
+                        }
+                    }
+                    release_session_claims(
+                        state,
+                        session_id,
+                        Some(&task.id),
+                        task.project_id.as_deref(),
+                        now,
+                    );
+                    state.sessions.close_session(session_id);
+                    Some(TurnOutcome::Parked {
+                        task_id: task.id.clone(),
+                        status: "blocked".to_string(),
+                    })
+                }
+                Ok(res) => {
+                    tracing::warn!(
+                        task_seq = task.seq,
+                        reply = ?res.get("reply"),
+                        "non-MCP debate continue terminal block rejected"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(task_seq = task.seq, error = %err, "non-MCP debate continue failed");
+                    None
+                }
+            }
+        }
+        crate::runtime::debate::ParsedDebateTerminal::Converged {
+            agreement,
+            dissent,
+            confidence,
+            unresolved,
+            prose_above,
+        } => {
+            match crate::runtime::debate::apply_debate_converge(
+                state,
+                tracker,
+                session_id,
+                run_id,
+                &task.id,
+                &agreement,
+                &dissent,
+                &confidence,
+                &unresolved,
+                now,
+            ) {
+                Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(prose) = prose_above_contract(&prose_above) {
+                        if !run_has_equivalent_agent_message(state, run_id, &prose) {
+                            if let Ok(mid) = append_task_message(
+                                &state.db,
+                                &task.id,
+                                "agent",
+                                &prose,
+                                Some(run_id),
+                                None,
+                                None,
+                                now,
+                            ) {
+                                crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                            }
+                        }
+                    }
+                    release_session_claims(
+                        state,
+                        session_id,
+                        Some(&task.id),
+                        task.project_id.as_deref(),
+                        now,
+                    );
+                    state.sessions.close_session(session_id);
+                    Some(TurnOutcome::Parked {
+                        task_id: task.id.clone(),
+                        status: "awaiting_human".to_string(),
+                    })
+                }
+                Ok(res) => {
+                    tracing::warn!(
+                        task_seq = task.seq,
+                        reply = ?res.get("reply"),
+                        "non-MCP debate converge terminal block rejected"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(task_seq = task.seq, error = %err, "non-MCP debate converge failed");
+                    None
+                }
+            }
+        }
+    }
 }
 
 fn parse_task_complete(text: &str) -> Option<ParsedCompletion> {
@@ -1051,10 +1233,38 @@ fn handle_session_exit(
     stamp_closing_plan_and_quota(state, &run.id, now);
 
     // Post closing assistant reply once for this run when non-empty and not already settled.
-    let mcp_less = session_row
+    let adapter_opt = session_row
         .as_ref()
-        .and_then(|s| state.adapters.get(&s.adapter_id).ok())
+        .and_then(|s| state.adapters.get(&s.adapter_id).ok());
+    let mcp_less = adapter_opt
+        .as_ref()
         .is_some_and(|ad| !ad.info().capabilities.mcp.value);
+    let is_once_stream = adapter_opt
+        .as_ref()
+        .is_some_and(|ad| ad.info().capabilities.stream_prompts.value == StreamPrompts::Once);
+    if mcp_less
+        && is_once_stream
+        && !run_already_ended
+        && !session_failed
+        && !was_restarting_for_reply
+        && acc.settled_run_id.as_deref() != Some(run.id.as_str())
+        && task.status == "running"
+    {
+        let peephole_reply = state.sessions.peephole.closing_reply(&run.id);
+        if let Some(debate_outcome) = try_settle_debate_terminal(
+            state,
+            tracker,
+            session_id,
+            &run.id,
+            &task,
+            &acc.closing_reply,
+            &peephole_reply,
+            now,
+        ) {
+            state.sessions.peephole.forget_reply(&run.id);
+            return debate_outcome;
+        }
+    }
     if !acc.is_error && !was_restarting_for_reply && acc.settled_run_id.as_deref() != Some(run.id.as_str()) {
         if let Some(prose) = prose_for_reply(mcp_less, &acc.closing_reply) {
             if !run_has_equivalent_agent_message(state, &run.id, &prose) {
@@ -1289,7 +1499,7 @@ fn handle_session_exit(
     parked
 }
 
-fn stamp_closing_plan_and_quota(state: &RpcState, run_id: &str, now: i64) {
+pub(crate) fn stamp_closing_plan_and_quota(state: &RpcState, run_id: &str, now: i64) {
     // Stamp plan and closing quota snapshot when available (never clobbering existing values).
     if let Ok(Some((worker_id, started_at, plan_id, plan_source, quota_after_json))) =
         state.db.read(|conn| {

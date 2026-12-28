@@ -1079,6 +1079,35 @@ pub fn build_epoch_cold_start_prompt(
     file_attachments: &[(String, String, String)],
     granted_dirs: &[PathBuf],
 ) -> String {
+    build_epoch_cold_start_prompt_for_caps(
+        state,
+        task,
+        project,
+        workspace_path,
+        is_trunk,
+        epoch,
+        human_messages,
+        file_attachments,
+        granted_dirs,
+        super::prompt_dispatch::PromptToolCaps::mcp_only(),
+    )
+}
+
+/// Assemble the cold-start prompt for Epoch N+1 (`epoch_num > 1`), adapting completion/tool
+/// guidance to the target adapter's declared capabilities.
+#[allow(clippy::too_many_arguments)]
+pub fn build_epoch_cold_start_prompt_for_caps(
+    state: &RpcState,
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+    is_trunk: bool,
+    epoch: &TaskEpoch,
+    human_messages: &[String],
+    file_attachments: &[(String, String, String)],
+    granted_dirs: &[PathBuf],
+    caps: super::prompt_dispatch::PromptToolCaps,
+) -> String {
     let mut sections = Vec::new();
     sections.push(format!(
         "# Task t{}: {} (Epoch {})",
@@ -1102,10 +1131,14 @@ pub fn build_epoch_cold_start_prompt(
             workspace_path.display()
         ));
     }
-    ws_lines.push(
+    let finish_line = if caps.mcp {
         "Commit your work cleanly on your branch. When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`)."
-            .to_string(),
-    );
+    } else if caps.agent_cli {
+        "Commit your work cleanly on your branch. When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`)."
+    } else {
+        "Commit your work cleanly on your branch. When finished, end your reply with `TASK COMPLETE: <summary>`."
+    };
+    ws_lines.push(finish_line.to_string());
     sections.push(ws_lines.join("\n"));
 
     if let Some(docs) = orientation_docs_line(project, workspace_path) {

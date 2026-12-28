@@ -17,9 +17,7 @@ use warmstart_runner::SessionRecord;
 use warmstart_workflow::approvals::{
     answer_approval, list_rules, record_approval, remove_rule, NewApprovalInput, RuleEffect,
 };
-use warmstart_workflow::lifecycle::{
-    add_dependency, append_task_message, set_status, DependencyRequirement, StatusExtra,
-};
+use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
 use warmstart_workflow::questions::{
     create_question_with_timing, NewQuestionInput, QuestionRecord,
 };
@@ -40,34 +38,6 @@ const DEFAULT_LOG_LIMIT: usize = 500;
 const MAX_LOG_LIMIT: usize = 2_000;
 const DEFAULT_ESCALATE_AFTER_MS: i64 = 5 * 60 * 1_000;
 const DEFAULT_APPROVAL_WAIT_MS: u64 = 10 * 60 * 1_000;
-
-const DEBATE_VERDICTS: &[(&str, &str, &str)] = &[
-    (
-        "implement",
-        "Implement here",
-        "The organizer implements the agreed design in this task.",
-    ),
-    (
-        "delegate",
-        "Delegate pieces",
-        "The organizer splits the agreed design into delegated child tasks.",
-    ),
-    (
-        "discuss",
-        "Keep discussing",
-        "Convert this debate into a conversation to keep exploring with the operator.",
-    ),
-    (
-        "complete",
-        "Complete as report",
-        "Finish this debate with the written agreement as its deliverable.",
-    ),
-    (
-        "stop",
-        "Stop",
-        "Pause and keep every round, position, and run intact without landing.",
-    ),
-];
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -1409,19 +1379,6 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
         }));
     };
 
-    let mut parent = state
-        .db
-        .get_task(&parent_task_id)
-        .map_err(err_str)?
-        .ok_or_else(|| format!("task '{parent_task_id}' not found"))?;
-
-    if parent.kind != "debate" || parent.debate_json.is_none() {
-        return Ok(json!({
-            "ok": false,
-            "reply": format!("t{} is not a Debate task. This tool is only for a debate's organizer.", parent.seq),
-        }));
-    }
-
     let wants_continue = opt_bool(params, "continue").unwrap_or(false);
     let wants_converge = opt_bool(params, "converged").unwrap_or(false);
     if wants_continue == wants_converge {
@@ -1431,275 +1388,67 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
         }));
     }
 
-    let mut debate: Value = parent
-        .debate_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({ "round": 1 }));
-    let current_round = debate.get("round").and_then(Value::as_i64).unwrap_or(1);
-    let max_rounds = debate
-        .get("maxRounds")
-        .or_else(|| debate.get("rounds"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let exchange = debate
-        .get("exchange")
-        .and_then(Value::as_str)
-        .unwrap_or("digest");
-    let roster_len = debate
-        .get("seats")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
     let now = now_ms();
 
-    let mut seats = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select id, seq from tasks where parent_task_id = ? and deleted_at is null order by seq asc",
-            )?;
-            let mut out = Vec::new();
-            let mut iter = stmt.query_map((&parent.id,), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?;
-            for item in &mut iter {
-                out.push(item?);
-            }
-            Ok(out)
-        })
-        .map_err(err_str)?;
-    if roster_len > 0 && seats.len() > roster_len {
-        seats.truncate(roster_len);
-    }
-
     if wants_continue {
-        if max_rounds > 0 && current_round >= max_rounds {
-            return Ok(json!({
-                "ok": false,
-                "reply": format!("Maximum debate rounds ({max_rounds}) reached; call with converged."),
-            }));
-        }
-        if seats.is_empty() {
-            return Ok(json!({
-                "ok": false,
-                "reply": "No debate seats found for this task.",
-            }));
-        }
-
-        let prior_positions: Vec<Option<String>> = seats
-            .iter()
-            .map(|(seat_id, _)| {
-                state
-                    .db
-                    .read(|conn| {
-                        let mut stmt = conn.prepare(
-                            "select text from task_messages
-                              where task_id = ? and role = 'agent'
-                              order by ts desc, id desc limit 1",
-                        )?;
-                        let mut rows = stmt.query((seat_id,))?;
-                        match rows.next()? {
-                            Some(r) => Ok(Some(r.get::<_, String>(0)?)),
-                            None => Ok(None),
+        let briefs: Vec<crate::runtime::debate::DebateBriefInput> = params
+            .and_then(|p| p.get("briefs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| {
+                        let seat = item.get("seat").and_then(Value::as_i64);
+                        let task_id = item
+                            .get("taskId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let seq = item.get("seq").and_then(Value::as_i64);
+                        let text = item
+                            .as_str()
+                            .or_else(|| item.get("brief").and_then(Value::as_str))
+                            .or_else(|| item.get("prompt").and_then(Value::as_str))
+                            .or_else(|| item.get("text").and_then(Value::as_str))
+                            .unwrap_or("")
+                            .to_string();
+                        crate::runtime::debate::DebateBriefInput {
+                            seat,
+                            task_id,
+                            seq,
+                            text,
                         }
                     })
-                    .ok()
-                    .flatten()
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
-        let new_round = current_round + 1;
-        let briefs = params.and_then(|p| p.get("briefs")).and_then(Value::as_array);
-
-        for (idx, (seat_id, seat_seq)) in seats.iter().enumerate() {
-            let brief_text = briefs
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|item| {
-                            item.get("seat").and_then(Value::as_i64) == Some((idx + 1) as i64)
-                                || item.get("taskId").and_then(Value::as_str)
-                                    == Some(seat_id.as_str())
-                                || item.get("seq").and_then(Value::as_i64) == Some(*seat_seq)
-                        })
-                        .or_else(|| arr.get(idx))
-                })
-                .and_then(|item| {
-                    item.as_str()
-                        .or_else(|| item.get("brief").and_then(Value::as_str))
-                        .or_else(|| item.get("prompt").and_then(Value::as_str))
-                        .or_else(|| item.get("text").and_then(Value::as_str))
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let mut msg_parts = vec![match brief_text {
-                Some(text) => format!("Round {new_round} brief:\n{text}"),
-                None => format!("Round {new_round} is open. Share your updated position."),
-            }];
-            if let Some(own) = prior_positions.get(idx).and_then(Option::as_deref) {
-                msg_parts.push(format!(
-                    "Your own position from the previous round, verbatim:\n{own}"
-                ));
-            }
-            if exchange == "full" {
-                let others: Vec<String> = seats
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != idx)
-                    .map(|(j, (_, other_seq))| {
-                        let body = prior_positions
-                            .get(j)
-                            .and_then(Option::as_deref)
-                            .unwrap_or("(no position recorded)");
-                        format!("--- Seat {} (t{other_seq}) said:\n{body}", j + 1)
-                    })
-                    .collect();
-                if !others.is_empty() {
-                    msg_parts.push(format!(
-                        "What the others argued, verbatim and unedited:\n\n{}",
-                        others.join("\n\n")
-                    ));
-                }
-            }
-            let msg = msg_parts.join("\n\n");
-            append_task_message(&state.db, seat_id, "human", &msg, Some(&run_id), Some("debate_brief"), None, now)
-                .map_err(err_str)?;
-            let updated_seat = set_status(
-                &state.db,
-                seat_id,
-                TaskStatus::Ready,
-                StatusExtra::default(),
-                now,
-            )
-            .map_err(err_str)?;
-            // Ensure the organizer remains blocked until every seat settles, and wakes automatically
-            // via `set_status` -> `admit_dependents`.
-            let _ = add_dependency(
-                &state.db,
-                &parent.id,
-                seat_id,
-                DependencyRequirement::Settled,
-            );
-            let seat_out = task_to_json(state, &updated_seat);
-            state.broadcast(&json!({ "type": "task.changed", "task": seat_out }));
-        }
-
-        if let Some(obj) = debate.as_object_mut() {
-            obj.insert("round".to_string(), json!(new_round));
-        }
-        parent.debate_json = Some(serde_json::to_string(&debate).map_err(err_str)?);
-        parent.updated_at = now;
-        state.db.update_task(&parent).map_err(err_str)?;
-
-        let updated_parent = set_status(
-            &state.db,
-            &parent.id,
-            TaskStatus::Blocked,
-            StatusExtra {
-                hold_reason: Some(Some(format!("Waiting for debate round {new_round}"))),
-                ..Default::default()
-            },
+        return crate::runtime::debate::apply_debate_continue(
+            state,
+            &state.runtime_tracker,
+            session_id,
+            &run_id,
+            &parent_task_id,
+            &briefs,
             now,
-        )
-        .map_err(err_str)?;
-        let parent_out = task_to_json(state, &updated_parent);
-        state.broadcast(&json!({ "type": "task.changed", "task": parent_out }));
-        state.nudge_scheduler();
-
-        return Ok(json!({
-            "ok": true,
-            "round": new_round,
-            "reply": format!(
-                "Round {new_round} is open: every seat has your brief and is answering it. STOP NOW — you will be restarted when every seat answers."
-            ),
-        }));
+        );
     }
 
-    // wants_converge == true
-    let agreement = opt_str(params, "agreement").unwrap_or("").trim();
-    if agreement.is_empty() {
-        return Ok(json!({
-            "ok": false,
-            "reply": "agreement cannot be empty when converging a debate.",
-        }));
-    }
-    let dissent = opt_str(params, "dissent").unwrap_or("").trim();
-    let confidence = opt_str(params, "confidence").unwrap_or("").trim();
-    let unresolved = opt_str(params, "unresolved").unwrap_or("").trim();
+    let agreement = opt_str(params, "agreement").unwrap_or("");
+    let dissent = opt_str(params, "dissent").unwrap_or("");
+    let confidence = opt_str(params, "confidence").unwrap_or("");
+    let unresolved = opt_str(params, "unresolved").unwrap_or("");
 
-    let mut sections = vec![format!("## Agreement\n{agreement}")];
-    if !dissent.is_empty() {
-        sections.push(format!("## Dissent\n{dissent}"));
-    }
-    if !confidence.is_empty() {
-        sections.push(format!("## Confidence\n{confidence}"));
-    }
-    if !unresolved.is_empty() {
-        sections.push(format!("## Unresolved\n{unresolved}"));
-    }
-    let rendered = sections.join("\n\n");
-
-    append_task_message(&state.db, &parent.id, "agent", &rendered, Some(&run_id), Some("debate_agreement"), None, now)
-        .map_err(err_str)?;
-
-    let options: Vec<Value> = DEBATE_VERDICTS
-        .iter()
-        .map(|(id, label, detail)| json!({ "id": id, "label": label, "detail": detail }))
-        .collect();
-
-    let q = create_question_with_timing(
-        &state.db,
-        NewQuestionInput {
-            id: None,
-            session_id: session_id.to_string(),
-            run_id: Some(run_id),
-            task_id: Some(parent.id.clone()),
-            project_id: parent.project_id.clone(),
-            origin: "debate".to_string(),
-            kind: "choice".to_string(),
-            question: format!(
-                "{} agent(s) debated over {current_round} round(s). The organizer reports:\n\n{rendered}\n\nChoose what happens next. Nothing is built and nothing is landed until you do.",
-                seats.len()
-            ),
-            header: Some(format!("t{}: the debate has an answer — what now?", parent.seq)),
-            options_json: Some(Value::Array(options).to_string()),
-            wait_ms: None,
-            action_json: None,
-        },
-        None,
-        Some(now),
+    crate::runtime::debate::apply_debate_converge(
+        state,
+        &state.runtime_tracker,
+        session_id,
+        &run_id,
+        &parent_task_id,
+        agreement,
+        dissent,
+        confidence,
+        unresolved,
         now,
     )
-    .map_err(err_str)?;
-
-    let q_val = super::workflow::question_record_to_json(&q);
-    state.broadcast(&json!({ "type": "question.opened", "question": q_val.clone() }));
-    state.broadcast(&json!({ "type": "question.parked", "question": q_val }));
-    if parent.status == "running" {
-        let short_q = super::workflow::truncate_chars(&q.question, 300);
-        if let Ok(updated) = set_status(
-            &state.db,
-            &parent.id,
-            TaskStatus::AwaitingHuman,
-            StatusExtra {
-                assignee: Some(Some("human".to_string())),
-                hold_reason: Some(Some(format!(
-                    "the agent asked and is waiting on you: {short_q}"
-                ))),
-                ..Default::default()
-            },
-            now,
-        ) {
-            let out = task_to_json(state, &updated);
-            state.broadcast(&json!({ "type": "task.changed", "task": out }));
-        }
-    }
-    Ok(json!({
-        "ok": true,
-        "questionId": q.id,
-        "reply": "Your agreement is on the thread and the operator has the five-way card. STOP HERE.",
-    }))
 }
 
 fn rpc_agent_land(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
