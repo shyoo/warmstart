@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::RpcState;
 
-const RESTART_REAP_NOTE: &str = "orchestratord restarted";
+pub const RESTART_REAP_NOTE: &str = "orchestratord restarted";
 
 type Wait = (i64, Option<i64>);
 pub(super) type RunWaits = HashMap<String, Vec<Wait>>;

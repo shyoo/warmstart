@@ -26,8 +26,11 @@ use warmstart_adapters::AdapterRegistry;
 use warmstart_cost::{CostModelCatalog, CostModelSource};
 use warmstart_db::Db;
 use warmstart_os::lock::{acquire_lock, LockAttempt, LockGuard};
-use warmstart_protocol::DaemonEndpoint;
+use warmstart_protocol::{DaemonEndpoint, TaskStatus};
 use warmstart_runner::{AgentTokenStore, SessionRegistry};
+use warmstart_workflow::lifecycle::{
+    admit, append_task_message, resume_task, set_status, StatusExtra,
+};
 
 use crate::agent_bridge::RunnerAgentAuth;
 use crate::paths::{
@@ -35,6 +38,7 @@ use crate::paths::{
     resolve_data_dir, DaemonPaths,
 };
 use crate::performance::{now_ms, TimingMetrics};
+use crate::rpc::active_time::RESTART_REAP_NOTE;
 use crate::rpc::{AgentAuthHandler, RpcState};
 use crate::scheduler_loop::{SchedulerLoop, DEFAULT_SCHEDULER_INTERVAL_MS};
 use crate::server::DaemonServer;
@@ -177,6 +181,76 @@ fn discover_bundled_cost_models_dirs() -> Vec<PathBuf> {
     found
 }
 
+/// Summary of orphaned sessions reconciled during daemon startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrphanSessionReport {
+    pub abandoned: usize,
+    pub killed: usize,
+    pub unidentifiable: usize,
+}
+
+/// Mark sessions left open by a previous daemon run as `abandoned`.
+///
+/// Only terminates a live process when its adapter mints session IDs and the exact session ID is
+/// verified in that process's command line (fails closed if unreadable).
+pub fn reconcile_orphaned_sessions_on_startup(
+    db: &Db,
+    adapters: &AdapterRegistry,
+    data_dir: &Path,
+    now: i64,
+) -> OrphanSessionReport {
+    let mut report = OrphanSessionReport::default();
+    let stale: Vec<(String, String, Option<i64>)> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, adapter_id, pid from sessions
+                  where state not in ('closed', 'abandoned', 'failed')",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for (id, adapter_id, pid_opt) in stale {
+        let mints_id = adapters
+            .get(&adapter_id)
+            .ok()
+            .is_some_and(|a| a.info().capabilities.mints_session_id.value);
+        if let Some(pid) = pid_opt
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            if warmstart_os::is_pid_alive(pid) {
+                if !mints_id {
+                    report.unidentifiable += 1;
+                } else if warmstart_os::process_owns_session(pid, &id) {
+                    warmstart_os::kill_process_tree(pid);
+                    report.killed += 1;
+                }
+            }
+        }
+        let _ = db.write(|tx| {
+            tx.execute(
+                "update sessions set state = 'abandoned', closed_at = coalesce(closed_at, ?) where id = ?",
+                (now, &id),
+            )?;
+            Ok(())
+        });
+        crate::runtime::helpers::remove_mcp_config(data_dir, &id);
+        report.abandoned += 1;
+    }
+
+    report
+}
+
 /// Release any open `resource_claims` left behind by a previous daemon run.
 pub fn reconcile_claims_on_startup(db: &Db, now: i64) -> usize {
     db.write(|tx| {
@@ -187,6 +261,271 @@ pub fn reconcile_claims_on_startup(db: &Db, now: i64) -> usize {
         Ok(count)
     })
     .unwrap_or(0)
+}
+
+/// Summary of tasks, runs, and queued follow-ups reconciled during daemon startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileTasksReport {
+    pub recovered_tasks: usize,
+    pub closed_runs: usize,
+    pub woke_followups: usize,
+}
+
+/// Recover tasks and close open runs left behind by a previous daemon run.
+pub fn reconcile_tasks_on_startup(db: &Db, now: i64) -> ReconcileTasksReport {
+    let mut report = ReconcileTasksReport::default();
+
+    let stuck: Vec<(String, String)> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, status from tasks
+                  where deleted_at is null
+                    and status in ('running', 'assigned', 'cancelling')",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for (task_id, status) in stuck {
+        let closed = db
+            .write(|tx| {
+                let n = tx.execute(
+                    "update runs
+                        set ended_at = ?, outcome = coalesce(outcome, 'terminated'),
+                            note = coalesce(note, ?)
+                      where task_id = ? and ended_at is null",
+                    (now, RESTART_REAP_NOTE, &task_id),
+                )?;
+                Ok(n)
+            })
+            .unwrap_or(0);
+        report.closed_runs += closed;
+
+        if status == "cancelling" {
+            let why = "orchestratord restarted while this was cancelling; paused.";
+            let _ = append_task_message(
+                db,
+                &task_id,
+                "system",
+                "Restarted while cancelling — paused",
+                None,
+                None,
+                Some(why),
+                now,
+            );
+            let _ = set_status(
+                db,
+                &task_id,
+                TaskStatus::PausedUser,
+                StatusExtra {
+                    assignee: Some(None),
+                    hold_reason: Some(Some(why.to_string())),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            );
+        } else {
+            let why =
+                "orchestratord restarted while this was running; awaiting human input before resuming.";
+            let _ = append_task_message(
+                db,
+                &task_id,
+                "system",
+                "Restarted while running — over to you",
+                None,
+                None,
+                Some(why),
+                now,
+            );
+            let _ = set_status(
+                db,
+                &task_id,
+                TaskStatus::AwaitingHuman,
+                StatusExtra {
+                    assignee: Some(Some("human".to_string())),
+                    hold_reason: Some(Some(why.to_string())),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        report.recovered_tasks += 1;
+    }
+
+    // Reap all remaining open runs across other tasks (including taskless runs).
+    // Pending quality-review runs are left to `reconcile_reviews_on_startup` so they are
+    // recorded as `terminated` with the grading note rather than inheriting the task's
+    // `completed` status.
+    let open_runs: Vec<(String, Option<String>)> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select r.id, t.status
+                   from runs r
+                   left join tasks t on t.id = r.task_id
+                  where r.ended_at is null
+                    and not exists (
+                        select 1 from quality_reviews q
+                         where q.run_id = r.id and q.status = 'pending'
+                    )",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for (run_id, task_status) in open_runs {
+        let outcome = match task_status.as_deref() {
+            Some("completed") => "completed",
+            Some("cancelled") => "cancelled",
+            _ => "terminated",
+        };
+        let closed = db
+            .write(|tx| {
+                let n = tx.execute(
+                    "update runs
+                        set ended_at = ?, outcome = coalesce(outcome, ?),
+                            note = coalesce(note, ?)
+                      where id = ? and ended_at is null",
+                    (now, outcome, RESTART_REAP_NOTE, &run_id),
+                )?;
+                Ok(n)
+            })
+            .unwrap_or(0);
+        report.closed_runs += closed;
+    }
+
+    // Wake queued-landing or trunk-blocked awaiting-human tasks with undelivered human follow-ups.
+    let followups: Vec<(String, String, Option<String>)> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, status, hold_reason from tasks
+                  where deleted_at is null
+                    and status in ('landing_queued', 'awaiting_human')
+                    and exists (
+                        select 1 from task_messages m
+                         where m.task_id = tasks.id
+                           and m.role = 'human'
+                           and m.delivered_at is null
+                    )",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for (task_id, status, hold_reason) in followups {
+        if status == "landing_queued" {
+            let transitioned = set_status(
+                db,
+                &task_id,
+                TaskStatus::Ready,
+                StatusExtra {
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_ok();
+            if transitioned && admit(db, &task_id, now).is_ok() {
+                report.woke_followups += 1;
+            }
+        } else if hold_reason
+            .as_deref()
+            .is_some_and(crate::rpc::tasks_ext::is_trunk_blocked_reason)
+            && resume_task(db, &task_id, now).is_ok()
+        {
+            report.woke_followups += 1;
+        }
+    }
+
+    report
+}
+
+/// Requeue pending consults whose session vanished with the previous daemon run.
+pub fn reconcile_consults_on_startup(db: &Db) -> usize {
+    db.write(|tx| {
+        let count = tx.execute(
+            "update consults
+                set session_id = null, worker_id = null, started_at = null
+              where status = 'pending' and session_id is not null",
+            (),
+        )?;
+        Ok(count)
+    })
+    .unwrap_or(0)
+}
+
+/// Settle pending quality reviews left behind by a previous daemon run.
+pub fn reconcile_reviews_on_startup(db: &Db, now: i64) -> usize {
+    let pending: Vec<(String, String, String)> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, task_id, run_id from quality_reviews where status = 'pending'",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    let why = "orchestratord restarted while this was grading";
+    let mut settled = 0usize;
+    for (review_id, task_id, run_id) in pending {
+        let changed = db
+            .write(|tx| {
+                let n = tx.execute(
+                    "update quality_reviews
+                        set status = 'failed', failure_reason = ?, composite = null,
+                            completed_at = ?
+                      where id = ? and status = 'pending'",
+                    (why, now, &review_id),
+                )?;
+                if n > 0 {
+                    tx.execute(
+                        "update runs
+                            set ended_at = coalesce(ended_at, ?),
+                                outcome = coalesce(outcome, 'terminated'),
+                                note = coalesce(note, ?)
+                          where id = ? and ended_at is null",
+                        (now, why, &run_id),
+                    )?;
+                }
+                Ok(n > 0)
+            })
+            .unwrap_or(false);
+        if changed {
+            let _ = warmstart_workflow::review::recompute_task_quality(db, &task_id);
+            settled += 1;
+        }
+    }
+    settled
 }
 
 /// Start a daemon instance on `127.0.0.1:<config.port>`.
@@ -248,22 +587,6 @@ async fn start_daemon_inner(
             tracing::info!("repointed {repointed} worker isolation root(s) after migration");
         }
     }
-    let released_claims = reconcile_claims_on_startup(&db, started_at);
-    if released_claims > 0 {
-        tracing::warn!(
-            "released {released_claims} resource claim(s) left behind by a previous run"
-        );
-    }
-    if let Ok((relinked, voided)) =
-        warmstart_workflow::questions::sweep_settled_task_questions(&db, started_at)
-    {
-        if relinked > 0 || voided > 0 {
-            tracing::info!(
-                "swept questions on startup: {relinked} relinked to run/task, {voided} voided"
-            );
-        }
-    }
-
     let mut cost_dirs = vec![(paths.cost_models(), CostModelSource::User)];
     let bundled_dirs = if config.cost_models_dirs.is_empty() {
         discover_bundled_cost_models_dirs()
@@ -282,6 +605,85 @@ async fn start_daemon_inner(
         tracing::warn!("external adapter skipped: {problem}");
     }
     let adapters = Arc::new(registry);
+
+    let orphans = reconcile_orphaned_sessions_on_startup(&db, &adapters, &paths.root, started_at);
+    if orphans.abandoned > 0 {
+        let msg = format!(
+            "marked {} orphaned session(s) abandoned at startup{}{}",
+            orphans.abandoned,
+            if orphans.killed > 0 {
+                format!(", stopped {} still-running agent process(es)", orphans.killed)
+            } else {
+                String::new()
+            },
+            if orphans.unidentifiable > 0 {
+                format!(
+                    ", left {} unidentifiable process(es) running",
+                    orphans.unidentifiable
+                )
+            } else {
+                String::new()
+            }
+        );
+        tracing::warn!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "WARN", &msg);
+        }
+    }
+    let released_claims = reconcile_claims_on_startup(&db, started_at);
+    if released_claims > 0 {
+        let msg = format!(
+            "released {released_claims} resource claim(s) left behind by a previous run"
+        );
+        tracing::warn!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "WARN", &msg);
+        }
+    }
+    let task_report = reconcile_tasks_on_startup(&db, started_at);
+    if task_report.recovered_tasks > 0
+        || task_report.closed_runs > 0
+        || task_report.woke_followups > 0
+    {
+        let msg = format!(
+            "reconciled startup task state: {} recovered task(s), {} closed run(s), {} woken follow-up(s)",
+            task_report.recovered_tasks, task_report.closed_runs, task_report.woke_followups
+        );
+        tracing::warn!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "WARN", &msg);
+        }
+    }
+    let requeued_consults = reconcile_consults_on_startup(&db);
+    if requeued_consults > 0 {
+        let msg = format!("requeued {requeued_consults} consult(s) interrupted by a restart");
+        tracing::warn!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "WARN", &msg);
+        }
+    }
+    let settled_reviews = reconcile_reviews_on_startup(&db, started_at);
+    if settled_reviews > 0 {
+        let msg = format!("settled {settled_reviews} quality review(s) interrupted by a restart");
+        tracing::warn!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "WARN", &msg);
+        }
+    }
+    if let Ok((relinked, voided)) =
+        warmstart_workflow::questions::sweep_settled_task_questions(&db, started_at)
+    {
+        if relinked > 0 || voided > 0 {
+            let msg = format!(
+                "swept questions on startup: {relinked} relinked to run/task, {voided} voided"
+            );
+            tracing::info!("{msg}");
+            if write_file_log {
+                let _ = append_daemon_log(&paths.logs(), "INFO", &msg);
+            }
+        }
+    }
+
     let timings = Arc::new(TimingMetrics::default());
     let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
     let (shutdown_tx, _) = watch::channel(false);
@@ -395,7 +797,12 @@ async fn start_daemon_inner(
                                 );
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                "runner event bridge lagged by {skipped} event(s); runtime watchdog will reconcile any missed exit"
+                            );
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -529,12 +936,37 @@ async fn finish_teardown(
     event_bridge: Option<JoinHandle<()>>,
     lock: Option<LockGuard>,
 ) {
-    rpc_state.remote_state.shutdown().await;
-    for s in rpc_state.sessions.list_live() {
-        rpc_state.sessions.close_session(&s.session_id);
-    }
     if let Some(sched) = scheduler {
         sched.stop().await;
+    }
+    rpc_state.remote_state.shutdown().await;
+    let live_ids: Vec<String> = rpc_state
+        .sessions
+        .list_live()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    if !live_ids.is_empty() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for sid in &live_ids {
+            let sessions = Arc::clone(&rpc_state.sessions);
+            let sid_owned = sid.clone();
+            join_set.spawn(async move {
+                let _ = sessions.close_and_wait(&sid_owned, Duration::from_secs(3)).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+        let closed_at = now_ms();
+        let _ = rpc_state.db.write(|tx| {
+            let mut stmt = tx.prepare(
+                "update sessions set state = 'closed', closed_at = coalesce(closed_at, ?)
+                  where id = ? and state not in ('closed', 'abandoned', 'failed')",
+            )?;
+            for sid in &live_ids {
+                let _ = stmt.execute((closed_at, sid));
+            }
+            Ok(())
+        });
     }
     if let Some(bridge) = event_bridge {
         let _ = bridge.await;

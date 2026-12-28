@@ -742,7 +742,7 @@ fn requeue_task(state: &RpcState, task: &Task, now: i64) -> Result<Task, String>
     Ok(updated)
 }
 
-fn is_trunk_blocked_reason(reason: &str) -> bool {
+pub(crate) fn is_trunk_blocked_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("trunk is not ready")
         || lower.contains("trunk checkout")

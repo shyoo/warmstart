@@ -1,6 +1,6 @@
 //! Zero-token stall watchdogs, runless-task recovery, and quota reset/poller updates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
 use warmstart_cost::{stamp_quota_freshness, RunQuotaSnapshot};
@@ -17,6 +17,7 @@ pub const DEFAULT_RUNLESS_AFTER_MS: i64 = 120_000;
 pub struct WatchdogReport {
     pub stalled_sessions: Vec<String>,
     pub parked_runless_tasks: Vec<String>,
+    pub parked_orphaned_run_tasks: Vec<String>,
     pub resumed_quota_tasks: Vec<String>,
     pub skipped_landing_tasks: Vec<String>,
 }
@@ -24,6 +25,7 @@ pub struct WatchdogReport {
 pub struct WatchdogState {
     pub stall_detector: StallDetector,
     runless_since: HashMap<String, i64>,
+    orphaned_run_since: HashMap<String, i64>,
     pub runless_after_ms: i64,
     last_samples: HashMap<String, (i64, Option<i64>)>,
 }
@@ -39,6 +41,7 @@ impl WatchdogState {
         Self {
             stall_detector: StallDetector::default(),
             runless_since: HashMap::new(),
+            orphaned_run_since: HashMap::new(),
             runless_after_ms: ms,
             last_samples: HashMap::new(),
         }
@@ -170,6 +173,7 @@ where
     report.skipped_landing_tasks.sort_unstable();
 
     park_runless_tasks(state, wd, now, &mut report);
+    park_orphaned_run_tasks(state, tracker, wd, now, &mut report);
     resume_quota_tasks(state, now, &mut report);
     report
 }
@@ -211,6 +215,215 @@ fn park_runless_tasks(
         {
             wd.runless_since.remove(task_id);
             report.parked_runless_tasks.push(task_id.clone());
+        }
+    }
+}
+
+fn park_orphaned_run_tasks(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    wd: &mut WatchdogState,
+    now: i64,
+    report: &mut WatchdogReport,
+) {
+    let live_sessions = state.sessions.list_live();
+    let live_tasks: HashSet<String> = live_sessions
+        .iter()
+        .filter_map(|session| session.task_id.clone())
+        .collect();
+    let live_session_ids: HashSet<String> = live_sessions
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+
+    let rows: Vec<(String, String, Option<String>)> = match state.db.read(|conn| {
+        let mut stmt = conn.prepare_cached(
+            "select r.task_id, r.id, r.session_id
+               from runs r
+               join tasks t on t.id = r.task_id
+              where t.status = 'running' and t.deleted_at is null and r.ended_at is null",
+        )?;
+        let mut q = stmt.query(())?;
+        let mut out = Vec::new();
+        while let Some(r) = q.next()? {
+            out.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ));
+        }
+        Ok(out)
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "watchdog orphaned-run scan failed");
+            wd.orphaned_run_since.clear();
+            return;
+        }
+    };
+
+    let mut by_task: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    for (task_id, run_id, session_id) in rows {
+        by_task
+            .entry(task_id)
+            .or_default()
+            .push((run_id, session_id));
+    }
+
+    let candidates: BTreeMap<String, Vec<(String, Option<String>)>> = by_task
+        .into_iter()
+        .filter(|(task_id, runs)| {
+            !tracker.is_task_landing(task_id)
+                && !live_tasks.contains(task_id)
+                && runs.iter().all(|(_, sid)| {
+                    sid.as_deref()
+                        .is_none_or(|id| !live_session_ids.contains(id))
+                })
+        })
+        .collect();
+
+    wd.orphaned_run_since
+        .retain(|id, _| candidates.contains_key(id));
+
+    let note = "This task was marked running with an open run, but no live session was attached to it. Warmstart closed the orphaned run and parked it for human attention.";
+    for task_id in candidates.keys() {
+        let first_seen = *wd.orphaned_run_since.entry(task_id.clone()).or_insert(now);
+        if now.saturating_sub(first_seen) < wd.runless_after_ms {
+            continue;
+        }
+
+        // Re-check live session and landing state right before closing to avoid a TOCTOU race.
+        if tracker.is_task_landing(task_id) {
+            wd.orphaned_run_since.remove(task_id);
+            continue;
+        }
+        let fresh_live = state.sessions.list_live();
+        if fresh_live
+            .iter()
+            .any(|s| s.task_id.as_deref() == Some(task_id.as_str()))
+        {
+            wd.orphaned_run_since.remove(task_id);
+            continue;
+        }
+        let fresh_live_sids: HashSet<String> = fresh_live
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+
+        let orphaned_sids: Result<Option<Vec<String>>, _> = state.db.write(|tx| {
+            let status: Option<String> = tx
+                .query_row(
+                    "select status from tasks where id = ? and deleted_at is null",
+                    (task_id,),
+                    |r| r.get(0),
+                )
+                .ok();
+            if status.as_deref() != Some("running") {
+                return Ok(None);
+            }
+
+            let mut open_runs = Vec::new();
+            let mut open_sids = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "select id, session_id from runs where task_id = ? and ended_at is null",
+                )?;
+                let mut q = stmt.query((task_id,))?;
+                while let Some(r) = q.next()? {
+                    let run_id: String = r.get(0)?;
+                    let sid: Option<String> = r.get(1)?;
+                    if sid
+                        .as_deref()
+                        .is_some_and(|id| fresh_live_sids.contains(id))
+                    {
+                        return Ok(None);
+                    }
+                    open_runs.push(run_id);
+                    if let Some(s) = sid {
+                        open_sids.push(s);
+                    }
+                }
+            }
+            if open_runs.is_empty() {
+                return Ok(None);
+            }
+
+            for run_id in &open_runs {
+                tx.execute(
+                    "update runs
+                        set ended_at = coalesce(ended_at, ?1),
+                            outcome = coalesce(outcome, 'terminated'),
+                            note = coalesce(note, ?2)
+                      where id = ?3 and ended_at is null",
+                    (now, note, run_id),
+                )?;
+            }
+            for sid in &open_sids {
+                tx.execute(
+                    "update sessions
+                        set state = 'abandoned', closed_at = coalesce(closed_at, ?1)
+                      where id = ?2 and state not in ('closed', 'abandoned', 'failed')",
+                    (now, sid),
+                )?;
+            }
+
+            let mut claim_holders: Vec<&str> = Vec::with_capacity(1 + open_runs.len() + open_sids.len());
+            claim_holders.push(task_id.as_str());
+            for rid in &open_runs {
+                claim_holders.push(rid.as_str());
+            }
+            for sid in &open_sids {
+                claim_holders.push(sid.as_str());
+            }
+            for holder in claim_holders {
+                tx.execute(
+                    "update resource_claims set released_at = ?1
+                      where holder = ?2 and released_at is null",
+                    (now, holder),
+                )?;
+            }
+
+            let changed = tx.execute(
+                "update tasks
+                    set status = 'awaiting_human', assignee = 'human', updated_at = ?1,
+                        not_before = null, hold_reason = ?2, hold_until = null
+                  where id = ?3 and status = 'running' and deleted_at is null",
+                (now, note, task_id),
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            tx.execute(
+                "insert into task_messages (task_id, role, text, ts) values (?, 'system', ?, ?)",
+                (task_id, note, now),
+            )?;
+            Ok(Some(open_sids))
+        });
+
+        match orphaned_sids {
+            Ok(Some(sids)) => {
+                tracker.release_all_trunks_for_task(task_id);
+                for sid in sids {
+                    crate::runtime::helpers::remove_mcp_config(&state.data_dir, &sid);
+                }
+                match state.db.get_task(task_id) {
+                    Ok(Some(task)) => state.broadcast(&json!({
+                        "type": "task.changed", "task": task_to_json(state, &task)
+                    })),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, task_id, "could not read changed task")
+                    }
+                }
+                wd.orphaned_run_since.remove(task_id);
+                report.parked_orphaned_run_tasks.push(task_id.clone());
+            }
+            Ok(None) => {
+                wd.orphaned_run_since.remove(task_id);
+            }
+            Err(error) => {
+                tracing::warn!(%error, task_id, "watchdog orphaned-run transition failed");
+            }
         }
     }
 }

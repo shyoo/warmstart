@@ -38,7 +38,7 @@ pub const FINISHED_SESSIONS_LIMIT: usize = 12;
 /// Bounded non-protocol diagnostic tail per stream session.
 pub const DIAGNOSTIC_LINES: usize = 5;
 pub const DIAGNOSTIC_CHARS: usize = 300;
-const EVENTS_CAPACITY: usize = 1024;
+const EVENTS_CAPACITY: usize = 4096;
 
 /// Metadata snapshot for one session (distinct from its owning worker account).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

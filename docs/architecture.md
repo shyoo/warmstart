@@ -792,6 +792,20 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   `blocked`, records `hold_reason` (preventing duplicate `SessionExit` notices), and closes the
   owned session tree via `warmstart_os::kill_process_tree` with a 2s pipe-drain guard so an
   orphaned descendant holding stdout/stderr cannot wedge exit.
+  On startup, `lifecycle.rs` reconciles orphaned state in order before serving RPCs:
+  `reconcile_orphaned_sessions_on_startup` (marks non-terminal `sessions` `abandoned`, removes MCP
+  configs, and stops live orphans only when `mints_session_id` is true and `process_owns_session`
+  verifies the exact session ID in the command line), `reconcile_claims_on_startup`,
+  `reconcile_tasks_on_startup` (moves stranded `running`/`assigned` tasks to `awaiting_human` and
+  `cancelling` to `paused_user`, closes leftover open `runs` with `RESTART_REAP_NOTE`, and wakes
+  `landing_queued` or trunk-blocked `awaiting_human` tasks carrying undelivered human follow-ups),
+  `reconcile_consults_on_startup`, `reconcile_reviews_on_startup`, and
+  `sweep_settled_task_questions`. On clean shutdown, `finish_teardown` stops the scheduler first,
+  awaits `close_and_wait` in parallel across live sessions (marking them `closed` in SQLite), and
+  logs any runner event-bridge lag so missed exits cannot go silent; at runtime,
+  `park_orphaned_run_tasks` catches `running` tasks whose open run has no live session in
+  `SessionRegistry` (exempting in-flight landings), closing the orphaned run, marking the session
+  `abandoned`, releasing claims/trunks, and parking the task in `awaiting_human`.
   Wave 10 adds native `helpers` (per-session MCP config with strict `WARMSTART_TIER` + pure-ASCII
   `warmstart-agent` shims), zero-token `quota_poller` (`.claude.json`, `codex app-server`, `agy`/`muse`
   screen parsers, empty-probe non-wipe guard), and incremental `transcript_tailer` (`claude-code`

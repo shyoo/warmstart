@@ -20,7 +20,7 @@ use warmstart_runner::SessionRegistry;
 use crate::performance::TimingMetrics;
 
 pub mod agent;
-mod active_time;
+pub mod active_time;
 pub mod analytics_ext;
 pub mod chat_controller;
 pub mod ops_ext;

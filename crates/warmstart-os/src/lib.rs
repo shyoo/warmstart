@@ -21,13 +21,14 @@ pub mod which;
 pub use cow::{probe_cow_support, CowCapability, CowMechanism, CANT_CLONE_PREFIX};
 pub use fspath::{canonical_path, same_path, within_path};
 pub use lock::{
-    acquire_lock, acquire_lock_with, lock_holder_verdict, read_lock, release_lock,
+    acquire_lock, acquire_lock_with, is_pid_alive, lock_holder_verdict, read_lock, release_lock,
     AcquireLockOptions, AliveSignal, LockAttempt, LockGuard, LockReadResult, LockRecord,
     LockVerdict, ProcessProbeResult,
 };
 pub use spawn_env::{
-    configure_command_env, hide_window, is_denied_env_key, kill_process_tree, scrub_env,
-    spawn_env, spawn_env_with_overrides,
+    configure_command_env, hide_window, is_denied_env_key, kill_process_tree,
+    process_owns_session, read_process_command_line, scrub_env, spawn_env,
+    spawn_env_with_overrides,
 };
 pub use stall::{
     descendants_of, looks_stuck, sample_process_tree, stall_confirmed, tree_cpu_gain,

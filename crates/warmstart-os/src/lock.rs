@@ -424,6 +424,11 @@ pub fn read_lock(path: impl AsRef<Path>) -> LockReadResult {
     })
 }
 
+/// Return `true` when `pid` appears to exist (including when access is denied).
+pub fn is_pid_alive(pid: u32) -> bool {
+    default_signal_alive(pid) != AliveSignal::No
+}
+
 /// Native PID existence check (does NOT kill or signal any real event).
 pub fn default_signal_alive(pid: u32) -> AliveSignal {
     if pid == 0 {

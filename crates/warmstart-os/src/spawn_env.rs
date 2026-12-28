@@ -127,6 +127,72 @@ pub fn kill_process_tree(pid: u32) {
         .status();
 }
 
+/// Read the command line of `pid`, or `None` if unavailable.
+pub fn read_process_command_line(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let joined = bytes
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        let filter = format!("ProcessId={pid}");
+        let script = format!("(Get-CimInstance Win32_Process -Filter \"{filter}\").CommandLine");
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut cmd);
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::Stdio;
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
+/// Confirm `pid` is alive and its command line carries the exact `session_id` Warmstart minted.
+///
+/// Fails closed (`false`) if the command line cannot be read.
+pub fn process_owns_session(pid: u32, session_id: &str) -> bool {
+    if pid == 0 || session_id.trim().is_empty() || !crate::lock::is_pid_alive(pid) {
+        return false;
+    }
+    read_process_command_line(pid).is_some_and(|cmd| cmd.contains(session_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +256,15 @@ mod tests {
             .filter(|k| k.eq_ignore_ascii_case("PATH"))
             .collect();
         assert_eq!(path_keys.len(), 1, "expected exactly one PATH key");
+    }
+
+    #[test]
+    fn process_owns_session_fails_closed_for_invalid_or_mismatched_inputs() {
+        assert!(!process_owns_session(0, "abc"));
+        assert!(!process_owns_session(std::process::id(), ""));
+        assert!(!process_owns_session(
+            std::process::id(),
+            "nonexistent-session-uuid-t1719"
+        ));
     }
 }
