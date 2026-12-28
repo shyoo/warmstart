@@ -38,27 +38,21 @@ export function age(ms: number): string {
   return `${Math.round(hours / 24)}d ago`
 }
 
-/** How long ago an agent last emitted activity, keeping second resolution for live stalls. */
-export function activityAge(ts: number, now = Date.now()): string {
-  const ms = Math.max(0, now - ts)
-  if (ms < 1000) return 'just now'
-  return `${duration(ms)} ago`
-}
-
 /**
  * How long something took, at the resolution a person cares about.
  *
  * ⛔ Not `countdown` inverted. A countdown is a deadline and reads down to the second because the
  * seconds matter; a duration is a fact about the past, and "1h 12m" is what somebody wants where
  * "72:14" makes them do arithmetic. Under a minute keeps its seconds, because that is the range
- * where a run being three seconds long is the whole story.
+ * where a run being three seconds long is the whole story. The live thread uses minute precision
+ * to keep its elapsed label steady between minutes.
  */
-export function duration(ms: number): string {
+export function duration(ms: number, precision: 'second' | 'minute' = 'second'): string {
   if (!Number.isFinite(ms) || ms < 0) return '—'
   const seconds = Math.floor(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
+  if (seconds < 60) return precision === 'minute' ? '<1m' : `${seconds}s`
   const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ${seconds % 60}s`
+  if (minutes < 60) return precision === 'minute' ? `${minutes}m` : `${minutes}m ${seconds % 60}s`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}h ${minutes % 60}m`
   return `${Math.floor(hours / 24)}d ${hours % 24}h`

@@ -50,7 +50,7 @@ import { effectiveWorkspaceMode } from '../lib/finishlevel'
 import { outcomeHintStale } from '../lib/composeoutcome'
 import { codeSpans } from '../lib/codespans'
 import { bubbleSide, buildThreadItems, promptAnchors, runActivityAnchors, type ThreadItem } from '../lib/threadbubble'
-import { activityAge, duration, tokens, when } from '../lib/format'
+import { duration, tokens, when } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
 import { modelLabel } from '../lib/modelname'
 import {
@@ -1675,6 +1675,11 @@ export const Thread = memo(function Thread({
    */
   const showLive = live
   const liveRun = showLive ? runs.find((r) => !r.endedAt) : undefined
+  const lastActivity = activity[activity.length - 1]
+  const liveTimestamp = lastActivity?.ts ?? liveRun?.startedAt
+  const liveElapsed = liveRun && now !== undefined
+    ? duration(Math.max(0, now - liveRun.startedAt), 'minute')
+    : null
   const items = useMemo(
     () => buildThreadItems(messages, activity, showLive, landing, liveRun?.startedAt),
     [messages, activity, showLive, landing, liveRun?.startedAt]
@@ -1802,14 +1807,6 @@ export const Thread = memo(function Thread({
         const stepLabel = item.isLiveTail && working
           ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
           : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
-        const liveAgeText = now === undefined
-          ? null
-          : lastLine
-            ? `Last activity ${activityAge(lastLine.ts, now)}`
-            : liveRun?.startedAt
-              ? `Started ${activityAge(liveRun.startedAt, now)}`
-              : null
-        const liveAgeTs = lastLine?.ts ?? liveRun?.startedAt ?? null
         const showUnanchoredPrompt = Boolean(item.isLiveTail && liveRun?.prompt && ![...anchors.values()].includes(liveRun.id))
         return (
           <div key={item.id} className="msg msg--agent msg--left msg--live">
@@ -1839,14 +1836,16 @@ export const Thread = memo(function Thread({
                 </span>
               </div>
               {item.isLiveTail ? (
-                (liveAgeText || showUnanchoredPrompt) && (
+                (liveTimestamp !== undefined || showUnanchoredPrompt) && (
                   <div className="msg-meta">
-                    {liveAgeText && liveAgeTs !== null && (
-                      <span
-                        className="msg-when msg-live-activity-age"
-                        title={new Date(liveAgeTs).toLocaleString()}
-                      >
-                        {liveAgeText}
+                    {liveTimestamp !== undefined && (
+                      <span className="msg-when">
+                        {lastActivity ? 'Last activity ' : 'Started '}
+                        <time
+                          dateTime={new Date(liveTimestamp).toISOString()}
+                          title={new Date(liveTimestamp).toLocaleString()}
+                        >{when(liveTimestamp)}</time>
+                        {liveElapsed && ` · ${liveElapsed} elapsed`}
                       </span>
                     )}
                     {showUnanchoredPrompt && liveRun?.prompt && (

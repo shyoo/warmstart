@@ -62,8 +62,8 @@ live bubbles. Mid-turn live activity lines fold into a collapsed disclosure chip
 and `task.activity` carries `totalCount` so late watchers show the true total immediately and merge
 in-flight events (`useActivity({ taskId })`, while `Tasks` uses `useActivity({ cap: 1 })`). If a run
 ever exceeds the 2,000-step cap, the disclosure displays an omission notice (`… N earlier steps
-omitted`). The live/thinking bubble's `.msg-meta` line shows second-resolution
-last-activity age (`Last activity X ago` / `Started X ago` via `activityAge` in `src/renderer/src/lib/format.ts`).
+omitted`). The live bubble's `.msg-meta` line shows the latest activity's local timestamp to the minute,
+or the run's start before any activity arrives. The open run's elapsed time updates in whole minutes.
 Once a work run has a session `cwd`, the task status pane's `WORKSPACE` row (`.fact--workspace`) renders the
 full workspace path and suppresses a duplicate `DIRECTORY` row when equal. Requeuing a task for continuation
 clears the live tail so a resumed turn starts with a clean pane.

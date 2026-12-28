@@ -9,16 +9,14 @@ The Windows smoke suite verifies desktop startup, bundled resources, a PTY echo 
 shutdown in a temporary profile. See [Testing](docs/testing.md) for the checks and what they cover.
 Drive project and thread interaction changes in the real WebView.
 
-Baseline (2026-12-28, Windows 11): `npm test` passed 1,410 tests with 1 skipped (127/128 files)
-in 10.00s wall time; `npm run typecheck`, `npm run lint`, and `npm run build` (desktop + mobile)
-passed after t1721 raised the live/run peephole cap to 2,000 steps and added `activityCount` /
-`totalCount` sync with an omission notice past the cap. `cargo test --workspace` passed 472 tests
-with 1 ignored (`t1721` added 2 peephole unit tests + 1 daemon `task.get` test; `src-tauri` was
-unchanged). Clippy on `warmstart-runner` and `warmstart-daemon` passed with `-D warnings`. Earlier
-baseline (before t1718) also passed the daemon integration, RPC catalog, CLI/MCP, desktop smoke
-checks, `scripts/build-win.ps1 -Installer`, and mounted WebView `task.list` over Tauri IPC.
-The dedicated screenshot/video generators and GUI performance fixture were retired with their
-runtime. The published screenshots and demo media stay in the tree.
+Baseline (2026-12-28, Windows 11): `npm run test:all` passed with 1,410 frontend tests (1 skipped,
+14.28s), 472 Rust workspace tests (1 ignored), 55 Tauri host tests, 57 daemon integration checks,
+and 8 debug desktop smoke checks. The release build passed the same 8 smoke checks. The desktop
+and mobile builds, lint, CLI/MCP, RPC catalog, and packager configuration checks passed. In the
+release Windows WebView, a fixture thread kept the latest activity clock at 08:24 AM as t1722's
+elapsed label advanced from 2m to 3m, and the activity disclosure opened. The dedicated screenshot
+and video generators and GUI performance fixture were retired with their runtime. The published
+screenshots and demo media stay in the tree.
 
 ## Remaining work — ordered by payoff
 

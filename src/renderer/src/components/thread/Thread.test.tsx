@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { Run, TaskMessage } from '@shared/tasks'
 import { Thread } from '../TaskThread'
+import { when } from '../../lib/format'
 
 const msg = (over: Partial<TaskMessage> & Pick<TaskMessage, 'id' | 'role' | 'text' | 'ts'>): TaskMessage => ({
   taskId: 't-thread',
@@ -115,16 +116,17 @@ describe('Thread rendering for queued follow-up prompts (t1464)', () => {
   })
 })
 
-describe('Thread live activity disclosure and last activity age (t1683)', () => {
-  it('folds live activity lines into a collapsed expandable badge showing step count and last activity age', () => {
-    const now = 1_700_000_020_000
+describe('Thread live activity disclosure and timing', () => {
+  it('shows last activity as a clock time alongside the elapsed duration of the open run', () => {
+    const lastActivityAt = new Date().setHours(23, 23, 15, 0)
+    const now = lastActivityAt + 10_000
     const html = renderToStaticMarkup(
       <Thread
-        messages={[msg({ id: 1, role: 'human', text: 'Investigate bug', ts: now - 30_000, deliveredAt: now - 29_000 })]}
-        runs={[run('r1', now - 29_000, 'Investigate prompt')]}
+        messages={[msg({ id: 1, role: 'human', text: 'Investigate bug', ts: now - 126_000, deliveredAt: now - 125_000 })]}
+        runs={[run('r1', now - 125_000, 'Investigate prompt')]}
         activity={[
-          { text: '[Tool: read_file]', ts: now - 20_000, afterMessageId: 1 },
-          { text: '[run: cargo test]', ts: now - 10_000, afterMessageId: 1 }
+          { text: '[Tool: read_file]', ts: lastActivityAt - 60_000, afterMessageId: 1 },
+          { text: '[run: cargo test]', ts: lastActivityAt, afterMessageId: 1 }
         ]}
         activityCount={45}
         live={true}
@@ -139,10 +141,12 @@ describe('Thread live activity disclosure and last activity age (t1683)', () => 
     expect(html).toContain('Agent is working in 45 steps…')
     expect(html).toContain('[Tool: read_file]')
     expect(html).toContain('[run: cargo test]')
-    expect(html).toContain('Last activity 10s ago')
+    const clockTime = new Date(lastActivityAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    expect(html).toContain(`Last activity <time dateTime="${new Date(lastActivityAt).toISOString()}"`)
+    expect(html).toContain(`>${clockTime}</time> · 2m elapsed`)
   })
 
-  it('shows Started age under empty Thinking bubble when no activity lines have arrived yet', () => {
+  it('shows the start time and elapsed duration when no activity lines have arrived yet', () => {
     const now = 1_700_000_020_000
     const html = renderToStaticMarkup(
       <Thread
@@ -157,7 +161,8 @@ describe('Thread live activity disclosure and last activity age (t1683)', () => 
     )
 
     expect(html).toContain('Thinking…')
-    expect(html).toContain('Started 10s ago')
+    expect(html).toContain(`Started <time dateTime="${new Date(now - 10_000).toISOString()}"`)
+    expect(html).toContain(`>${when(now - 10_000)}</time> · &lt;1m elapsed`)
   })
 })
 
@@ -192,6 +197,7 @@ describe('Thread mid-turn thinking-bubble preservation and paused run steps (t17
     expect(stepAIdx).toBeGreaterThan(chunkIdx)
     expect(humanIdx).toBeGreaterThan(stepAIdx)
     expect(continuingIdx).toBeGreaterThan(humanIdx)
+    expect(html.indexOf(`Last activity <time dateTime="${new Date(now - 15_000).toISOString()}"`)).toBeGreaterThan(continuingIdx)
     expect(html).not.toContain('Thinking…')
   })
 

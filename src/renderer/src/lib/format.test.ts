@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Worker } from '@shared/protocol'
 import { QUOTA_STALE_AFTER_MS, quotaFreshness } from '@shared/tasks'
 import { claudeBilling, codexBilling } from '@shared/billing'
-import { activityAge, billingLine, cacheRemaining, countdown, formatCowCapability, formatDependencyStoreStatus, formatMeasuredAge, formatPoolBytes, formatPoolMemberSize, money, quotaGap, quotaWindowDeltas, spendDeltas, timeRange, when, whenParts } from './format'
+import { billingLine, cacheRemaining, countdown, duration, formatCowCapability, formatDependencyStoreStatus, formatMeasuredAge, formatPoolBytes, formatPoolMemberSize, money, quotaGap, quotaWindowDeltas, spendDeltas, timeRange, when, whenParts } from './format'
 
 describe('countdown', () => {
   const NOW = Date.UTC(2026, 8, 2, 12, 0, 0)
@@ -20,14 +20,13 @@ describe('countdown', () => {
   })
 })
 
-describe('activityAge', () => {
-  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0)
-
-  it('formats sub-second as just now and preserves seconds/minutes/hours', () => {
-    expect(activityAge(NOW - 400, NOW)).toBe('just now')
-    expect(activityAge(NOW - 10_000, NOW)).toBe('10s ago')
-    expect(activityAge(NOW - 125_000, NOW)).toBe('2m 5s ago')
-    expect(activityAge(NOW - 3_780_000, NOW)).toBe('1h 3m ago')
+describe('duration', () => {
+  it('shows whole minutes for live elapsed time and keeps seconds by default', () => {
+    expect(duration(59_999, 'minute')).toBe('<1m')
+    expect(duration(60_000, 'minute')).toBe('1m')
+    expect(duration(125_000, 'minute')).toBe('2m')
+    expect(duration(3_780_000, 'minute')).toBe('1h 3m')
+    expect(duration(125_000)).toBe('2m 5s')
   })
 })
 
