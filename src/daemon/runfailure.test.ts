@@ -2163,10 +2163,20 @@ describe('a note written into a running turn', () => {
     expect(tasks.requireTask(task.id).status).toBe('cancelling')
     expect(tasks.messagesFor(task.id).filter((m) => m.id === id || m.id === later).every((m) => !m.deliveredAt)).toBe(true)
     stopped(true)
-    await vi.waitFor(() => expect(tasks.requireTask(task.id).status).toBe('ready'))
-    expect(tasks.runsFor(task.id)[0]?.outcome).toBe('terminated')
-    db.db().prepare('delete from sessions').run()
-    db.db().prepare('delete from workers where id = ?').run(worker.id)
+    try {
+      await vi.waitFor(() => expect(tasks.requireTask(task.id).status).toBe('ready'))
+      const endedRun = tasks.runsFor(task.id)[0]
+      expect(endedRun?.outcome).toBe('terminated')
+      expect(endedRun?.note).toBe('Stopped to deliver a new reply')
+      const pausedMsg = tasks.messagesFor(task.id).find((m) => m.role === 'system' && m.text.includes('Paused current turn'))
+      expect(pausedMsg?.runId).toBe(endedRun?.id)
+      const promptMod = await import('./prompt.js')
+      const resumedPrompt = promptMod.promptFor(tasks.requireTask(task.id), 'antigravity-cli', true)
+      expect(resumedPrompt.text).toContain('Your previous turn was paused mid-flight to deliver this follow-up')
+    } finally {
+      db.db().prepare('delete from sessions').run()
+      db.db().prepare('delete from workers where id = ?').run(worker.id)
+    }
   })
 
   it('says nothing for an adapter nobody has measured', () => {

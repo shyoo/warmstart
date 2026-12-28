@@ -163,7 +163,8 @@ export function buildThreadItems(
   messages: TaskMessage[],
   activity: ActivityLine[],
   showLive: boolean,
-  landing = false
+  landing = false,
+  liveRunStartedAt?: number
 ): ThreadItem[] {
   const deduped = dedupeThreadMessages(messages)
   const hiddenLandingIds = suppressedLandingMessageIds(deduped, landing)
@@ -221,7 +222,9 @@ export function buildThreadItems(
         activityIdx++
       }
       const prev = activeMessages[i - 1]
-      const isMidFlightHumanReply = m.role === 'human' && prev?.role === 'human'
+      const isMidFlightHumanReply =
+        m.role === 'human' &&
+        (prev?.role === 'human' || liveRunStartedAt === undefined || m.ts >= liveRunStartedAt)
       if (isMidFlightHumanReply && chunkLines.length > 0) {
         items.push({
           kind: 'activity',

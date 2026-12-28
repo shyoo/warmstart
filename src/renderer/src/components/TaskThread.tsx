@@ -557,6 +557,9 @@ function TaskDetail({
    * never off its id — and `null` while the list has not answered or nothing is pinned, which
    * stays silent rather than warning about a dispatch the scheduler has not resolved yet.
    */
+  const liveAdapterCaps = liveSession
+    ? (adapters.find((a) => a.id === liveSession.adapterId)?.capabilities ?? null)
+    : null
   const delegateCanToolSplit: boolean | null = assigned
     ? (() => {
         const caps = adapters.find((a) => a.id === assigned.adapterId)?.capabilities
@@ -745,6 +748,7 @@ function TaskDetail({
             work={work}
             choice={choice}
             delegateCanToolSplit={delegateCanToolSplit}
+            liveAdapterCaps={liveAdapterCaps}
           />
           {/* The mark the open-task jump scrolls to: the bottom of the thread, above nothing. */}
           <div ref={threadBottom} aria-hidden="true" />
@@ -1649,9 +1653,17 @@ export const Thread = memo(function Thread({
   const showLive = live
   const liveRun = showLive ? runs.find((r) => !r.endedAt) : undefined
   const items = useMemo(
-    () => buildThreadItems(messages, activity, showLive, landing),
-    [messages, activity, showLive, landing]
+    () => buildThreadItems(messages, activity, showLive, landing, liveRun?.startedAt),
+    [messages, activity, showLive, landing, liveRun?.startedAt]
   )
+  const activityItems = useMemo(
+    () => items.filter((it): it is Extract<ThreadItem, { kind: 'activity' }> => it.kind === 'activity'),
+    [items]
+  )
+  const hasPriorActivityChunk = activityItems.some((it) => !it.isLiveTail && it.lines.length > 0)
+  const firstNonEmptyActivityId = activityItems.find((it) => it.lines.length > 0)?.id ?? null
+  const totalBuffered = activityItems.reduce((sum, it) => sum + it.lines.length, 0)
+  const evictedSteps = Math.max(0, (activityCount ?? 0) - totalBuffered)
   const visibleMessages = useMemo(
     () =>
       items
@@ -1761,7 +1773,7 @@ export const Thread = memo(function Thread({
 
         const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
         if (landing && item.lines.length === 0) return null
-        const stepCount = item.isLiveTail ? Math.max(item.lines.length, activityCount ?? 0) : item.lines.length
+        const stepCount = item.lines.length + (item.id === firstNonEmptyActivityId ? evictedSteps : 0)
         const stepLabel = item.isLiveTail && working
           ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
           : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
@@ -1782,7 +1794,13 @@ export const Thread = memo(function Thread({
                   {item.lines.length === 0 ? (
                     <span className="msg-live-status dim">
                       <SparkleIcon size={12} className="msg-live-sparkle" />
-                      <span>{landing ? 'Landing — rebasing, verifying and merging…' : 'Thinking…'}</span>
+                      <span>
+                        {landing
+                          ? 'Landing — rebasing, verifying and merging…'
+                          : item.isLiveTail && hasPriorActivityChunk
+                            ? 'Continuing…'
+                            : 'Thinking…'}
+                      </span>
                       {item.isLiveTail && working && <Working />}
                     </span>
                   ) : (
@@ -2446,7 +2464,8 @@ function Compose({
   blocking,
   work,
   choice,
-  delegateCanToolSplit
+  delegateCanToolSplit,
+  liveAdapterCaps
 }: {
   task: Task
   refresh: () => Promise<void>
@@ -2457,6 +2476,8 @@ function Compose({
   choice: ReassignChoice
   /** Whether the worker can file splits by tool (via native MCP or CLI helper) (t706, t1289). */
   delegateCanToolSplit: boolean | null
+  /** Capabilities of the currently live session's adapter, when running. */
+  liveAdapterCaps?: AdapterInfo['capabilities'] | null
 }): React.JSX.Element {
   // ⭐ Seeded from the draft this task's box was left holding (t979): the box unmounts with its
   //    thread, and what was typed there is the person's until they send it or empty it themselves.
@@ -2801,7 +2822,11 @@ function Compose({
                   value: 'send',
                   label: 'Send',
                   hint: running
-                    ? 'Deliver immediately (interrupts active turn if needed)'
+                    ? liveAdapterCaps?.streamPrompts === 'once'
+                      ? 'Queues for the next turn (this CLI cannot accept mid-turn input)'
+                      : liveAdapterCaps?.promptDuringTurn === 'queued'
+                        ? 'Deliver now (pauses and resumes this conversation — CLI cannot steer mid-turn)'
+                        : 'Deliver into the running turn without cancelling'
                     : 'Send reply now'
                 },
                 {

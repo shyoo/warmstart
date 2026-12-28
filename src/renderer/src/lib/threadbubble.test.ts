@@ -197,6 +197,50 @@ describe('thread bubbles', () => {
       ])
     })
 
+    it('preserves preceding thinking steps on a mid-turn human reply after an agent message', () => {
+      const openingAgent = { id: 1, role: 'agent', text: 'Delegated subtask', ts: 100 } as TaskMessage
+      const midTurnHuman = { id: 2, role: 'human', text: 'Also check edge case', ts: 250 } as TaskMessage
+      const lines = [
+        { text: 'Reading module A', ts: 150, afterMessageId: 1 },
+        { text: 'Running unit tests', ts: 180, afterMessageId: 1 }
+      ]
+      const items = buildThreadItems([openingAgent, midTurnHuman], lines, true, false, 120)
+      expect(items).toEqual([
+        { kind: 'message', message: openingAgent },
+        { kind: 'activity', id: 'activity-chunk-0', lines, isLiveTail: false },
+        { kind: 'message', message: midTurnHuman },
+        { kind: 'activity', id: 'activity-live-1', lines: [], isLiveTail: true }
+      ])
+    })
+
+    it('preserves preceding thinking steps on a mid-turn human reply after a system message', () => {
+      const sysMsg = { id: 1, role: 'system', text: 'Rebased onto main', ts: 100 } as TaskMessage
+      const midTurnHuman = { id: 2, role: 'human', text: 'Keep existing API', ts: 250 } as TaskMessage
+      const lines = [
+        { text: 'Inspecting rebase diff', ts: 150, afterMessageId: 1 }
+      ]
+      const items = buildThreadItems([sysMsg, midTurnHuman], lines, true, false, 120)
+      expect(items).toEqual([
+        { kind: 'message', message: sysMsg },
+        { kind: 'activity', id: 'activity-chunk-0', lines, isLiveTail: false },
+        { kind: 'message', message: midTurnHuman },
+        { kind: 'activity', id: 'activity-live-1', lines: [], isLiveTail: true }
+      ])
+    })
+
+    it('does not resurrect stale pre-run activity before a human reply that predates liveRunStartedAt', () => {
+      const sysMsg = { id: 1, role: 'system', text: 'Question asked', ts: 100 } as TaskMessage
+      const preRunHuman = { id: 2, role: 'human', text: 'Option A', ts: 200 } as TaskMessage
+      const staleLines = [{ text: 'Old run narration', ts: 150, afterMessageId: 1 }]
+      const newLine = { text: 'New run step', ts: 350, afterMessageId: 2 }
+      const items = buildThreadItems([sysMsg, preRunHuman], [...staleLines, newLine], true, false, 300)
+      expect(items).toEqual([
+        { kind: 'message', message: sysMsg },
+        { kind: 'message', message: preRunHuman },
+        { kind: 'activity', id: 'activity-live-0', lines: [newLine], isLiveTail: true }
+      ])
+    })
+
     it('does not emit activity chunks before agent messages', () => {
       const agentMsg = { id: 2, role: 'agent', text: 'Here is the fix', ts: 200 } as TaskMessage
       const pastLine = { text: 'Running tests', ts: 150, afterMessageId: 1 }

@@ -765,9 +765,13 @@ typed:
 - **Send / Queue split button in the thread composer** (`TaskThread.tsx`, `SplitButton.tsx`). Unless
   `Reassign` (worker/model/effort changed while resting) or empty-box `Resume`/`Retry` is shown, the
   primary composer button is rendered as `.compose-send-split` (`SplitButton` with `tone="primary"`,
-  `align="right"`, and `<ChevronDownIcon />`): pressing **Send** delivers immediately (interrupting an
-  active `promptDuringTurn: 'queued'` turn or writing into a live session), while opening the split
-  arrow lets the operator pick **Send** or **Queue**. Picking **Queue** calls
+  `align="right"`, and `<ChevronDownIcon />`): while running, **Send**'s menu hint follows the live
+  session's adapter capabilities (`streamPrompts === 'once'` queues cleanly for the next turn;
+  `promptDuringTurn === 'queued'` pauses and resumes the same conversation; otherwise it delivers
+  into the running turn without cancelling). Mid-turn human replies preserve preceding thinking steps
+  even after `agent`/`system` messages (`buildThreadItems` gated on `liveRunStartedAt`), evicted steps
+  attach to the first non-empty activity chunk rather than double-counting on the live tail, and an
+  empty live tail following an earlier chunk reads *Continuing…* (t1712). Picking **Queue** calls
   `task.message { delivery: 'queue' }`, leaving any running turn uninterrupted (`deliveredAt: null`),
   showing a `Queued` badge (`.msg-queued`) in `.msg-meta` on queued follow-ups below the active
   turn (`activity-live`) and any completed reply until delivered (`buildThreadItems`, `task_messages.sort_order`),

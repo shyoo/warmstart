@@ -161,6 +161,105 @@ describe('Thread live activity disclosure and last activity age (t1683)', () => 
   })
 })
 
+describe('Thread mid-turn thinking-bubble preservation and paused run steps (t1712)', () => {
+  it('preserves thinking steps after an agent message, assigns evicted count to the first chunk, and shows Continuing…', () => {
+    const now = 1_700_000_020_000
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'agent', text: 'Delegated work', ts: now - 30_000 }),
+          msg({ id: 2, role: 'human', text: 'Keep existing behavior', ts: now - 5_000, deliveredAt: now - 4_000 })
+        ]}
+        runs={[run('r1', now - 25_000, 'Delegated prompt')]}
+        activity={[
+          { text: 'Step A', ts: now - 20_000, afterMessageId: 1 },
+          { text: 'Step B', ts: now - 15_000, afterMessageId: 1 }
+        ]}
+        activityCount={42}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    const chunkIdx = html.indexOf('42 steps')
+    const stepAIdx = html.indexOf('Step A')
+    const humanIdx = html.indexOf('Keep existing behavior')
+    const continuingIdx = html.indexOf('Continuing…')
+
+    expect(chunkIdx).toBeGreaterThan(-1)
+    expect(stepAIdx).toBeGreaterThan(chunkIdx)
+    expect(humanIdx).toBeGreaterThan(stepAIdx)
+    expect(continuingIdx).toBeGreaterThan(humanIdx)
+    expect(html).not.toContain('Thinking…')
+  })
+
+  it('attaches evicted steps to the first chunk without double-counting on the live tail', () => {
+    const now = 1_700_000_020_000
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'system', text: 'Resumed run', ts: now - 30_000 }),
+          msg({ id: 2, role: 'human', text: 'Add test coverage', ts: now - 10_000, deliveredAt: now - 9_000 })
+        ]}
+        runs={[run('r1', now - 25_000, 'Resumed prompt')]}
+        activity={[
+          { text: 'Before A', ts: now - 20_000, afterMessageId: 1 },
+          { text: 'Before B', ts: now - 15_000, afterMessageId: 1 },
+          { text: 'After C', ts: now - 5_000, afterMessageId: 2 }
+        ]}
+        activityCount={10}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    // Total buffered = 3, evicted = 10 - 3 = 7 => first chunk shows 2 + 7 = 9 steps, live tail shows 1 step.
+    expect(html).toContain('<span>9 steps</span>')
+    expect(html).toContain('<span>Agent is working in 1 step…</span>')
+  })
+
+  it('attaches a paused run activity disclosure onto the paused-for-reply system message', () => {
+    const pausedRun: Run = {
+      ...run('r-paused', 100, 'Original prompt', 200),
+      outcome: 'terminated',
+      note: 'Stopped to deliver a new reply',
+      activity: [
+        { text: '[Tool: read_file]', ts: 120 },
+        { text: '[run: cargo test]', ts: 150 }
+      ]
+    }
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'human', text: 'Original prompt', ts: 100, deliveredAt: 101 }),
+          msg({
+            id: 2,
+            role: 'system',
+            text: 'Paused current turn to deliver your reply — resuming the same conversation',
+            runId: 'r-paused',
+            ts: 200
+          }),
+          msg({ id: 3, role: 'human', text: 'Also check edge case', ts: 199, deliveredAt: 210 })
+        ]}
+        runs={[pausedRun]}
+        activity={[]}
+        live={false}
+        landing={false}
+        working={false}
+      />
+    )
+
+    expect(html).toContain('Paused current turn to deliver your reply')
+    expect(html).toContain('<span>2 steps</span>')
+    expect(html).toContain('[Tool: read_file]')
+    expect(html).toContain('[run: cargo test]')
+  })
+})
+
 describe('Thread duplicate bubble and disclosure prevention (t1690)', () => {
   it('reproduces the t1685 thread shape without duplicating prose, steps disclosure, or landing bubbles', () => {
     const prose = `I have applied all fixes across Steps 1–4.\n\n${'Verification line details. '.repeat(310)}Root causes fixed.`

@@ -94,6 +94,7 @@ struct PriorRunRow {
     id: String,
     outcome: Option<String>,
     note: Option<String>,
+    ended_at: Option<i64>,
 }
 
 fn load_task_messages(state: &RpcState, task_id: &str) -> Vec<MessageRow> {
@@ -104,7 +105,7 @@ fn load_task_messages(state: &RpcState, task_id: &str) -> Vec<MessageRow> {
                 "select id, role, text, delivered_at
                    from task_messages
                   where task_id = ?
-                  order by ts asc, id asc",
+                  order by coalesce(sort_order, id) asc, id asc",
             )?;
             let mut out = Vec::new();
             let mut rows = stmt.query((task_id,))?;
@@ -146,7 +147,7 @@ fn load_task_attachments(state: &RpcState, task_id: &str) -> Vec<AttachmentRow> 
         .unwrap_or_default()
 }
 
-fn resolve_attachment_path(state: &RpcState, task_id: &str, file: &str) -> PathBuf {
+pub(crate) fn resolve_attachment_path(state: &RpcState, task_id: &str, file: &str) -> PathBuf {
     let p = Path::new(file);
     if p.is_absolute() {
         p.to_path_buf()
@@ -205,7 +206,7 @@ fn load_prior_runs(state: &RpcState, task_id: &str) -> Vec<PriorRunRow> {
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, outcome, note
+                "select id, outcome, note, ended_at
                    from runs
                   where task_id = ?
                   order by started_at asc",
@@ -217,6 +218,7 @@ fn load_prior_runs(state: &RpcState, task_id: &str) -> Vec<PriorRunRow> {
                     id: r.get(0)?,
                     outcome: r.get(1)?,
                     note: r.get(2)?,
+                    ended_at: r.get(3)?,
                 });
             }
             Ok(out)
@@ -285,6 +287,21 @@ pub fn build_task_prompt(
             .collect();
         let undelivered_ids: Vec<i64> = undelivered.iter().map(|m| m.id).collect();
         let mut parts = Vec::new();
+        let latest_ended = load_prior_runs(state, &task.id)
+            .into_iter()
+            .rev()
+            .find(|r| r.ended_at.is_some());
+        if latest_ended.as_ref().is_some_and(|r| {
+            r.outcome.as_deref() == Some("terminated")
+                && r.note.as_deref() == Some(crate::runtime::turn_handler::PAUSED_FOR_REPLY_NOTE)
+        }) {
+            parts.push(
+                "Your previous turn was paused mid-flight to deliver this follow-up from the operator. \
+                 Continue your in-progress work on this task while incorporating this message — \
+                 do not discard completed work unless asked."
+                    .to_string(),
+            );
+        }
         if !undelivered.is_empty() {
             for msg in undelivered {
                 parts.push(msg.text.clone());
@@ -1422,14 +1439,39 @@ pub fn dispatch_planned_task(
         "reset": true,
     }));
 
-    let _ = state.db.write(|tx| {
-        tx.execute(
-            "update task_messages set delivered_at = ?
-              where task_id = ? and role = 'human' and delivered_at is null",
-            (now, &task.id),
+    let undelivered_human_ids: Vec<i64> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id from task_messages
+                  where task_id = ? and role = 'human' and delivered_at is null
+                  order by coalesce(sort_order, id) asc, id asc",
+            )?;
+            let mut rows = stmt.query((&task.id,))?;
+            let mut ids = Vec::new();
+            while let Some(r) = rows.next()? {
+                ids.push(r.get::<_, i64>(0)?);
+            }
+            Ok(ids)
+        })
+        .unwrap_or_default();
+    if let Ok(anchored) =
+        warmstart_workflow::lifecycle::mark_messages_delivered(&state.db, &undelivered_human_ids, now)
+    {
+        for (tid, mid) in anchored {
+            crate::rpc::tasks::anchor_thread_message(state, &tid, mid);
+        }
+    }
+    if let Ok(Some(latest_mid)) = state.db.read(|conn| {
+        let mid: Option<i64> = conn.query_row(
+            "select max(id) from task_messages where task_id = ? and not (queued = 1 and delivered_at is null)",
+            (&task.id,),
+            |r| r.get(0),
         )?;
-        Ok(())
-    });
+        Ok(mid)
+    }) {
+        crate::rpc::tasks::anchor_thread_message(state, &task.id, latest_mid);
+    }
 
     let updated = set_status(
         &state.db,

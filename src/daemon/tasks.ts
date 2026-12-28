@@ -1964,6 +1964,13 @@ export function queuedHumanFollowups(taskId: string): TaskMessage[] {
   return messagesFor(taskId).filter((m) => Boolean(m.queued) && m.deliveredAt === null)
 }
 
+/** Mark an undelivered message as queued behind an active turn. */
+export function markMessageQueued(id: number): void {
+  db()
+    .prepare('update task_messages set queued = 1 where id = ? and delivered_at is null')
+    .run(id)
+}
+
 // ---------------------------------------------------------------------------- runs
 
 interface RunRow {

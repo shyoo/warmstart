@@ -17,7 +17,7 @@ import { closeAndWait, getSession, hasOpenRun } from '../sessions.js'
 import { getProject, landingTargetFor, policyFor, requireProject } from '../projects.js'
 import { deleteUnlandedBranch, retireStrandedBranch } from '../worktrees.js'
 import { cleanUpMergedBranch, pendingDeliveries, reconcilePullRequestDeliveries } from '../deliveries.js'
-import { addMessage, attachDependency, blockedDependentsOf, createTask, dependentsOf, detachDependency, getTask, listTasks, messagesFor, pageTasks, projectActivity, requireTask, startScheduledNow, setHoldReason, setQuotaOverride, setQuotaPreemptWarning, runsFor, setStatus, setTaskStatsExcluded, setWorkspaceMode, updateTask } from '../tasks.js'
+import { addMessage, attachDependency, blockedDependentsOf, createTask, dependentsOf, detachDependency, getTask, listTasks, markMessageQueued, messagesFor, pageTasks, projectActivity, requireTask, startScheduledNow, setHoldReason, setQuotaOverride, setQuotaPreemptWarning, runsFor, setStatus, setTaskStatsExcluded, setWorkspaceMode, updateTask } from '../tasks.js'
 import { taskCommits } from '../taskcommits.js'
 import { commitDiffFor, commitFileFor, diffFileFor, diffSummaryFor, fileContentFor } from '../taskdiff.js'
 import { cancelTask, deleteBlockers, deleteTask, restoreTask, resumeTask } from '../cancel.js'
@@ -26,7 +26,7 @@ import { answerQuestion, askQuestion, openQuestions, questionsForTask, voidQuest
 import { childrenOf as splitChildrenOf } from '../split.js'
 import { allAvailability } from '../resources.js'
 import { activityFor } from '../activity.js'
-import { closeIdleSessionsForRestart, continueTask, deliverToLiveSession, liveSessionsOfTask, nudgeScheduler, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
+import { closeIdleSessionsForRestart, continueTask, deliverToLiveSession, isRestartingForReply, liveSessionsOfTask, nudgeScheduler, QUOTA_HIGH_WATER, QUOTA_OVERRIDE_FALLBACK_MS, releaseWorkspaceOf, resolveTask } from '../scheduler.js'
 import { GRANT } from '../dirgrants.js'
 import { commandPromptFor, promptFor } from '../prompt.js'
 import { commitConversation, landConversation, pendingWorkFor, relandTask, resolveChecksOnTask, resolveCommitOnTask, resolveConflictOnTask, resolveRetryOnTask } from '../resolutions.js'
@@ -652,6 +652,22 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
         }
         return { ok: true as const, outcome }
       }
+      const beforeSend = getTask(p.id)
+      const activeBeforeSend =
+        beforeSend?.status === 'running' || beforeSend?.status === 'assigned' || beforeSend?.status === 'cancelling'
+      if (activeBeforeSend && !hasFolder) {
+        const liveOnce = liveSessionsOfTask(p.id).some(
+          (s) => adapter(s.adapterId).info.capabilities.streamPrompts === 'once'
+        )
+        if (liveOnce) {
+          addMessage(p.id, 'human', p.text, null, p.attachmentIds ?? [], {
+            ...(command ? { event: command.event } : {}),
+            queued: true
+          })
+          emit({ type: 'task.changed', task: beforeSend })
+          return { ok: true as const, outcome: 'queued' as const }
+        }
+      }
       const id = addMessage(p.id, 'human', p.text, null, p.attachmentIds ?? [], command ? { event: command.event } : {})
       // ⛔ Delivered into the live session if there is one. That is `0.1·C` and it refreshes the TTL;
       // the same note delivered by restarting the task is `2.0·C` plus everything the successor has
@@ -660,15 +676,29 @@ export function apiTasks(_ctx: ApiContext): Pick<Api, TaskMethod> {
       // ⚠️ The id comes back from `addMessage` rather than from `lastMessageId`. This row now
       // binds attachments, and a second insert landing between the two calls would hand this
       // note's delivery — and its images — to somebody else's message.
-      const beforeSend = getTask(p.id)
-      const activeBeforeSend =
-        beforeSend?.status === 'running' || beforeSend?.status === 'assigned' || beforeSend?.status === 'cancelling'
+      let delivered = false
       if (hasFolder && !activeBeforeSend) {
         // ⛔ A new folder grant only reaches the CLI on spawn argv (`--add-dir`); close any idle
         //    warm session so the next dispatch starts a fresh process instead of continuing warm.
         await closeIdleSessionsForRestart(p.id)
       } else {
-        deliverToLiveSession(p.id, id, command ? commandPromptFor(p.id, command.id, p.text) : p.text, true, { drainQueued: true })
+        delivered = deliverToLiveSession(
+          p.id,
+          id,
+          command ? commandPromptFor(p.id, command.id, p.text) : p.text,
+          true,
+          { drainQueued: true }
+        )
+      }
+      if (
+        !delivered &&
+        !isRestartingForReply(p.id) &&
+        (beforeSend?.status === 'running' || beforeSend?.status === 'assigned')
+      ) {
+        markMessageQueued(id)
+        const task = getTask(p.id)
+        if (task) emit({ type: 'task.changed', task })
+        return { ok: true as const, outcome: 'queued' as const }
       }
       // ⛔ And a task that had stopped is started again — same task, same thread, a new run. Without
       // this the note reached a live process and produced nothing anybody could see: no run, no

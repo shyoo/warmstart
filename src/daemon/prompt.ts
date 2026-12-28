@@ -33,6 +33,8 @@ import { driverFor } from './vcs/index.js'
  * the *bytes* travel by a route the sentence cannot express, and each adapter takes a different
  * one. See `AdapterCapabilities.imageInput`.
  */
+export const PAUSED_FOR_REPLY_NOTE = 'Stopped to deliver a new reply'
+
 export interface BuiltPrompt {
   text: string
   attachments: Attachment[]
@@ -951,6 +953,16 @@ export function promptFor(
   }
   const current = newMessages.filter((message) => !outcomes.includes(message))
   if (current.length > 0) {
+    const latestEnded = runsFor(task.id).find((r) => r.endedAt !== null)
+    const pausedForReply =
+      resumed && latestEnded?.outcome === 'terminated' && latestEnded.note === PAUSED_FOR_REPLY_NOTE
+    if (pausedForReply) {
+      requestParts.push(
+        'Your previous turn was paused mid-flight to deliver this follow-up from the operator. ' +
+          'Continue your in-progress work on this task while incorporating this message — ' +
+          'do not discard completed work unless asked.'
+      )
+    }
     if (!holdsContract) requestParts.push('## Current request — newly delivered messages')
     requestParts.push(...current.map(withAttachments))
   }

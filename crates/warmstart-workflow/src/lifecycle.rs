@@ -294,6 +294,22 @@ pub fn append_task_message(
     detail: Option<&str>,
     now_ms: i64,
 ) -> Result<i64> {
+    append_task_message_queued(db, task_id, role, text, run_id, event, detail, false, now_ms)
+}
+
+/// Append a message or system event to `task_messages`, optionally marking it `queued = 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_task_message_queued(
+    db: &Db,
+    task_id: &str,
+    role: &str,
+    text: &str,
+    run_id: Option<&str>,
+    event: Option<&str>,
+    detail: Option<&str>,
+    queued: bool,
+    now_ms: i64,
+) -> Result<i64> {
     let msg_id = db.write(|tx| {
         let sort_order: i64 = tx
             .query_row(
@@ -303,13 +319,82 @@ pub fn append_task_message(
             )
             .unwrap_or(1);
         tx.execute(
-            "insert into task_messages (task_id, role, text, run_id, ts, event, detail, sort_order)
-             values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (task_id, role, text, run_id, now_ms, event, detail, sort_order),
+            "insert into task_messages (task_id, role, text, run_id, ts, event, detail, queued, sort_order)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                role,
+                text,
+                run_id,
+                now_ms,
+                event,
+                detail,
+                if queued { 1 } else { 0 },
+                sort_order,
+            ),
         )?;
         Ok(tx.last_insert_rowid())
     })?;
     Ok(msg_id)
+}
+
+/// Mark the given `task_messages` ids delivered in FIFO `(sort_order, id)` order.
+///
+/// Mirrors `markDelivered` in `src/daemon/tasks.ts`: rows that were pending-queued
+/// (`queued = 1 && delivered_at is null`) have their `sort_order` advanced to the end of
+/// the thread and are returned as `(task_id, message_id)` pairs so callers can advance the
+/// peephole thread-message anchor monotonically.
+pub fn mark_messages_delivered(db: &Db, ids: &[i64], now_ms: i64) -> Result<Vec<(String, i64)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let anchored = db.write(|tx| {
+        let mut rows_to_deliver: Vec<(i64, String, i64, Option<i64>, i64)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "select id, task_id, queued, delivered_at, coalesce(sort_order, id)
+                   from task_messages
+                  where id = ?",
+            )?;
+            for id in ids {
+                let mut rows = stmt.query((*id,))?;
+                if let Some(r) = rows.next()? {
+                    rows_to_deliver.push((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ));
+                }
+            }
+        }
+        rows_to_deliver.sort_by_key(|r| (r.4, r.0));
+        let mut anchored = Vec::new();
+        for (id, task_id, queued, delivered_at, _) in rows_to_deliver {
+            if queued != 0 && delivered_at.is_none() {
+                let next_order: i64 = tx
+                    .query_row(
+                        "select coalesce(max(coalesce(sort_order, id)), 0) + 1 from task_messages where task_id = ?",
+                        (&task_id,),
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                tx.execute(
+                    "update task_messages set delivered_at = ?, queued = 0, sort_order = ? where id = ?",
+                    (now_ms, next_order, id),
+                )?;
+                anchored.push((task_id, id));
+            } else {
+                tx.execute(
+                    "update task_messages set delivered_at = ?, queued = 0 where id = ?",
+                    (now_ms, id),
+                )?;
+            }
+        }
+        Ok(anchored)
+    })?;
+    Ok(anchored)
 }
 
 /// Return `true` if `from_id` depends (directly or transitively) on `target_id`.

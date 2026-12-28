@@ -9,9 +9,9 @@ use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend};
 use warmstart_workflow::approvals::open_approvals;
 use warmstart_workflow::lifecycle::{
-    add_dependency, admit, append_task_message, cancel_task, create_task, delete_blockers,
-    delete_task, resume_task, set_status, CallerKind, CancelOptions, DeleteOptions,
-    DependencyRequirement, StatusExtra, TaskCreateInput,
+    add_dependency, admit, append_task_message, append_task_message_queued, cancel_task,
+    create_task, delete_blockers, delete_task, mark_messages_delivered, resume_task, set_status,
+    CallerKind, CancelOptions, DeleteOptions, DependencyRequirement, StatusExtra, TaskCreateInput,
 };
 use warmstart_workflow::questions::open_questions;
 use warmstart_workflow::{parse_status, status_to_str};
@@ -180,6 +180,29 @@ pub(crate) fn load_task_messages_json(state: &RpcState, task_id: &str) -> Result
         .map_err(err_str)
 }
 
+/// Advance the peephole thread-message anchor monotonically and broadcast any settled open line.
+pub(crate) fn anchor_thread_message(state: &RpcState, task_id: &str, message_id: i64) {
+    let settled = state.sessions.peephole.mark_thread_message(task_id, message_id);
+    for ev in settled {
+        let mut obj = json!({
+            "type": "task.activity",
+            "taskId": ev.task_id,
+            "text": ev.text,
+            "ts": ev.ts,
+        });
+        if let Some(aid) = ev.after_message_id {
+            obj["afterMessageId"] = json!(aid);
+        }
+        if ev.append {
+            obj["append"] = json!(true);
+        }
+        if ev.reset {
+            obj["reset"] = json!(true);
+        }
+        state.broadcast(&obj);
+    }
+}
+
 pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec<Value>, String> {
     struct RawRunRow {
         id: String,
@@ -207,6 +230,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         quota_before_json: Option<String>,
         quota_after_json: Option<String>,
         on_overage: Option<bool>,
+        activity_json: Option<String>,
     }
 
     let raw_runs: Vec<RawRunRow> = state
@@ -217,7 +241,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
                         outcome, note, kind, task_id, prompt, input_tokens, output_tokens,
                         cache_read_tokens, cache_write_tokens, quota_unverified, cost_model_id,
                         started_warm, plan_id, plan_source, list_usd,
-                        quota_before_json, quota_after_json, on_overage
+                        quota_before_json, quota_after_json, on_overage, activity_json
                    from runs
                   where task_id = ?
                   order by started_at desc",
@@ -251,6 +275,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
                     quota_before_json: r.get(22)?,
                     quota_after_json: r.get(23)?,
                     on_overage: r.get::<_, Option<i64>>(24)?.map(|v| v != 0),
+                    activity_json: r.get(25)?,
                 });
             }
             Ok(out)
@@ -275,7 +300,17 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         let price_json = crate::pricing::price_for_run(state, &r.id)
             .and_then(|p| serde_json::to_value(p).ok())
             .unwrap_or(Value::Null);
-        let run_activity = state.sessions.peephole.run_activity_for(&r.id);
+        let run_activity_val = {
+            let live_act = state.sessions.peephole.run_activity_for(&r.id);
+            if !live_act.is_empty() {
+                Some(json!(live_act))
+            } else {
+                r.activity_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            }
+        };
         let mut m = serde_json::Map::with_capacity(29);
         m.insert("id".to_string(), json!(r.id));
         m.insert("workerId".to_string(), json!(r.worker_id));
@@ -308,8 +343,8 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         m.insert("quotaAfter".to_string(), quota_after);
         m.insert("onOverage".to_string(), json!(r.on_overage));
         m.insert("price".to_string(), price_json);
-        if !run_activity.is_empty() {
-            m.insert("activity".to_string(), json!(run_activity));
+        if let Some(act_val) = run_activity_val {
+            m.insert("activity".to_string(), act_val);
         }
         runs.push(Value::Object(m));
     }
@@ -1175,6 +1210,7 @@ fn rpc_task_create(
         let msg_text = initial_prompt.unwrap_or(&task.title);
         let msg_id = append_task_message(&state.db, &task.id, "human", msg_text, None, None, None, now)
             .map_err(err_str)?;
+        anchor_thread_message(state, &task.id, msg_id);
         if !attachment_ids.is_empty() {
             bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
         }
@@ -1331,6 +1367,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
     };
 
     let now = now_ms();
+    let _ = state.runtime_tracker.take_restarting_for_reply(&task.id);
     let res = cancel_task(
         &state.db,
         &task.id,
@@ -1368,7 +1405,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
         TaskStatus::Cancelled => "Task cancelled",
         _ => "Task paused",
     };
-    let _ = append_task_message(
+    if let Ok(mid) = append_task_message(
         &state.db,
         &task.id,
         "system",
@@ -1377,7 +1414,9 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
         Some("cancelled"),
         reason.as_deref(),
         now,
-    );
+    ) {
+        anchor_thread_message(state, &task.id, mid);
+    }
 
     let updated = state
         .db
@@ -1451,18 +1490,197 @@ fn rpc_task_delete(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     Ok(out)
 }
 
+fn attachment_ids_has_folder(state: &RpcState, attachment_ids: &[String]) -> bool {
+    if attachment_ids.is_empty() {
+        return false;
+    }
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare("select kind from attachments where id = ?")?;
+            for id in attachment_ids {
+                let mut rows = stmt.query((id,))?;
+                if let Some(r) = rows.next()? {
+                    let kind: String = r.get(0)?;
+                    if kind == "folder" {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false)
+}
+
+struct LiveRunSession {
+    run_id: String,
+    session_id: String,
+    adapter_id: String,
+}
+
+fn latest_open_run_and_session(state: &RpcState, task_id: &str) -> Option<LiveRunSession> {
+    let candidates: Vec<(String, String, Option<String>)> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, session_id, adapter_id
+                   from runs
+                  where task_id = ? and ended_at is null and session_id is not null
+                  order by started_at desc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    for (run_id, session_id, db_adapter_id) in candidates {
+        if let Some(sess) = state.sessions.get(&session_id) {
+            if sess.state == warmstart_runner::SessionState::Live {
+                let adapter_id = db_adapter_id
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(sess.adapter_id);
+                return Some(LiveRunSession {
+                    run_id,
+                    session_id,
+                    adapter_id,
+                });
+            }
+        }
+    }
+    None
+}
+
+struct QueuedFollowup {
+    id: i64,
+    text: String,
+    attachments: Vec<FollowupAttachment>,
+}
+
+struct FollowupAttachment {
+    kind: String,
+    media_type: String,
+    file: String,
+    bytes: i64,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
+fn format_followup_attachment(a: &FollowupAttachment) -> String {
+    if a.kind == "folder" {
+        return format!("{} (folder)", a.file);
+    }
+    let size = match (a.width, a.height) {
+        (Some(w), Some(h)) => format!(", {w}\u{00d7}{h}"),
+        _ => String::new(),
+    };
+    let bytes = if a.bytes >= 1024 * 1024 {
+        format!("{:.1} MB", a.bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (a.bytes as f64 / 1024.0).round() as i64)
+    };
+    format!("{} ({}{size}, {bytes})", a.file, a.media_type)
+}
+
+fn load_attachments_for_messages(
+    state: &RpcState,
+    msg_ids: &[i64],
+) -> HashMap<i64, Vec<FollowupAttachment>> {
+    if msg_ids.is_empty() {
+        return HashMap::new();
+    }
+    state
+        .db
+        .read(|conn| {
+            let mut map: HashMap<i64, Vec<FollowupAttachment>> = HashMap::new();
+            let mut stmt = conn.prepare(
+                "select kind, media_type, file, bytes, width, height
+                   from attachments
+                  where message_id = ?
+                  order by created_at asc",
+            )?;
+            for mid in msg_ids {
+                let mut rows = stmt.query((*mid,))?;
+                while let Some(r) = rows.next()? {
+                    map.entry(*mid).or_default().push(FollowupAttachment {
+                        kind: r.get(0)?,
+                        media_type: r.get(1)?,
+                        file: r.get(2)?,
+                        bytes: r.get(3)?,
+                        width: r.get(4)?,
+                        height: r.get(5)?,
+                    });
+                }
+            }
+            Ok(map)
+        })
+        .unwrap_or_default()
+}
+
+fn load_queued_human_followups(state: &RpcState, task_id: &str) -> Vec<QueuedFollowup> {
+    let rows: Vec<(i64, String)> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, text
+                   from task_messages
+                  where task_id = ? and role = 'human' and queued = 1 and delivered_at is null
+                  order by coalesce(sort_order, id) asc, id asc",
+            )?;
+            let mut out = Vec::new();
+            let mut qrows = stmt.query((task_id,))?;
+            while let Some(r) = qrows.next()? {
+                out.push((r.get(0)?, r.get(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let mut att_map = load_attachments_for_messages(state, &ids);
+    rows.into_iter()
+        .map(|(id, text)| QueuedFollowup {
+            id,
+            text,
+            attachments: att_map.remove(&id).unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn mark_message_queued_db(state: &RpcState, msg_id: i64) {
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update task_messages set queued = 1 where id = ? and delivered_at is null",
+            (msg_id,),
+        )?;
+        Ok(())
+    });
+}
+
 fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let text = req_str(params, "text")?;
     if text.trim().is_empty() {
         return Err("message text cannot be empty".to_string());
     }
+    let delivery = match opt_str(params, "delivery") {
+        None | Some("send") => "send",
+        Some("queue") => "queue",
+        Some(other) => {
+            return Err(format!(
+                "invalid delivery '{other}'; expected 'send' or 'queue'"
+            ))
+        }
+    };
     let task = resolve_task_id(state, id)?;
     let now = now_ms();
 
-    // Record the person's own message verbatim (never add a restating system line).
-    let msg_id = append_task_message(&state.db, &task.id, "human", text, None, None, None, now)
-        .map_err(err_str)?;
     let attachment_ids: Vec<String> = params
         .and_then(|p| p.get("attachmentIds"))
         .and_then(Value::as_array)
@@ -1473,12 +1691,320 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                 .collect()
         })
         .unwrap_or_default();
+    let has_folder = attachment_ids_has_folder(state, &attachment_ids);
+    let current = parse_status(&task.status).map_err(err_str)?;
+    let active_turn = matches!(
+        current,
+        TaskStatus::Running | TaskStatus::Assigned | TaskStatus::Cancelling
+    );
+
+    if delivery == "queue" {
+        let msg_id = append_task_message_queued(
+            &state.db,
+            &task.id,
+            "human",
+            text,
+            None,
+            None,
+            None,
+            active_turn,
+            now,
+        )
+        .map_err(err_str)?;
+        if !attachment_ids.is_empty() {
+            bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+        }
+        if !active_turn {
+            anchor_thread_message(state, &task.id, msg_id);
+        }
+        if active_turn {
+            let out = task_to_json(state, &task);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            return Ok(json!({
+                "ok": true,
+                "outcome": "queued",
+                "task": out,
+            }));
+        }
+        let (outcome, updated) = requeue_resting_for_message(state, task, current, now)?;
+        let out = task_to_json(state, &updated);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        return Ok(json!({
+            "ok": true,
+            "outcome": outcome,
+            "task": out,
+        }));
+    }
+
+    if active_turn {
+        use warmstart_adapters::capabilities::{ImageInput, PromptDuringTurn, StreamPrompts};
+
+        let live = latest_open_run_and_session(state, &task.id);
+        let live_info = live
+            .as_ref()
+            .and_then(|l| state.adapters.get(&l.adapter_id).ok().map(|ad| (l, ad)));
+
+        // Case 1: Steerable / conversation live session (non-queued promptDuringTurn, no new folder grant).
+        if !has_folder {
+            if let Some((l, ad)) = live_info.as_ref() {
+                let caps = &ad.info().capabilities;
+                if caps.stream_prompts.value == StreamPrompts::Conversation
+                    && caps.prompt_during_turn.value != PromptDuringTurn::Queued
+                {
+                    let msg_id = append_task_message(
+                        &state.db, &task.id, "human", text, None, None, None, now,
+                    )
+                    .map_err(err_str)?;
+                    if !attachment_ids.is_empty() {
+                        bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+                    }
+                    anchor_thread_message(state, &task.id, msg_id);
+
+                    let queued = load_queued_human_followups(state, &task.id);
+                    let to_drain: Vec<QueuedFollowup> = if queued
+                        .iter()
+                        .any(|m| m.attachments.iter().any(|a| a.kind == "folder"))
+                    {
+                        Vec::new()
+                    } else {
+                        queued.into_iter().filter(|m| m.id != msg_id).collect()
+                    };
+                    let current_atts = load_attachments_for_messages(state, &[msg_id])
+                        .remove(&msg_id)
+                        .unwrap_or_default();
+                    let mut parts: Vec<String> = Vec::new();
+                    for q in &to_drain {
+                        let named: Vec<String> =
+                            q.attachments.iter().map(format_followup_attachment).collect();
+                        let part = if named.is_empty() {
+                            q.text.clone()
+                        } else if q.text.is_empty() {
+                            named.join("\n")
+                        } else {
+                            format!("{}\n{}", q.text, named.join("\n"))
+                        };
+                        if !part.is_empty() {
+                            parts.push(part);
+                        }
+                    }
+                    let cur_named: Vec<String> =
+                        current_atts.iter().map(format_followup_attachment).collect();
+                    let cur_part = if cur_named.is_empty() {
+                        text.to_string()
+                    } else if text.is_empty() {
+                        cur_named.join("\n")
+                    } else {
+                        format!("{text}\n{}", cur_named.join("\n"))
+                    };
+                    if !cur_part.is_empty() {
+                        parts.push(cur_part);
+                    }
+                    let payload_text = parts.join("\n\n");
+
+                    let inline_images: Vec<warmstart_adapters::InlineImage> =
+                        if caps.image_input.value == ImageInput::Inline {
+                            let mut imgs = Vec::new();
+                            for att in to_drain
+                                .iter()
+                                .flat_map(|q| q.attachments.iter())
+                                .chain(current_atts.iter())
+                            {
+                                if att.kind == "image" {
+                                    let p = crate::runtime::prompt_dispatch::resolve_attachment_path(
+                                        state, &task.id, &att.file,
+                                    );
+                                    if let Ok(bytes) = std::fs::read(&p) {
+                                        imgs.push(warmstart_adapters::InlineImage {
+                                            media_type: att.media_type.clone(),
+                                            bytes,
+                                        });
+                                    }
+                                }
+                            }
+                            imgs
+                        } else {
+                            Vec::new()
+                        };
+
+                    let encoded = format!(
+                        "{}\n",
+                        ad.encode_stream_prompt(&payload_text, &inline_images)
+                    );
+                    if state
+                        .sessions
+                        .write_input(&l.session_id, encoded.as_bytes())
+                        .is_ok()
+                    {
+                        let mut delivered_ids: Vec<i64> = to_drain.iter().map(|q| q.id).collect();
+                        delivered_ids.push(msg_id);
+                        if let Ok(anchored) =
+                            mark_messages_delivered(&state.db, &delivered_ids, now)
+                        {
+                            for (tid, mid) in anchored {
+                                anchor_thread_message(state, &tid, mid);
+                            }
+                        }
+                        let out = task_to_json(state, &task);
+                        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+                        return Ok(json!({
+                            "ok": true,
+                            "outcome": "delivered",
+                            "task": out,
+                        }));
+                    }
+
+                    mark_message_queued_db(state, msg_id);
+                    let out = task_to_json(state, &task);
+                    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+                    return Ok(json!({
+                        "ok": true,
+                        "outcome": "queued",
+                        "task": out,
+                    }));
+                }
+            }
+        }
+
+        // Case 2: Running task whose CLI queues prompts mid-turn or needs a new folder grant (--add-dir).
+        if current == TaskStatus::Running {
+            if let Some((l, ad)) = live_info.as_ref() {
+                let caps = &ad.info().capabilities;
+                if caps.prompt_during_turn.value == PromptDuringTurn::Queued || has_folder {
+                    let msg_id = append_task_message(
+                        &state.db, &task.id, "human", text, None, None, None, now,
+                    )
+                    .map_err(err_str)?;
+                    if !attachment_ids.is_empty() {
+                        bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+                    }
+                    anchor_thread_message(state, &task.id, msg_id);
+
+                    let mut latest = task;
+                    if state.runtime_tracker.mark_restarting_for_reply(&latest.id) {
+                        let detail = format!(
+                            "{} reads input one turn at a time and cannot steer mid-turn, \
+                             so the active turn was paused to resume the same conversation with your reply.",
+                            ad.info().label
+                        );
+                        if let Ok(sys_id) = append_task_message(
+                            &state.db,
+                            &latest.id,
+                            "system",
+                            "Paused current turn to deliver your reply \u{2014} resuming the same conversation",
+                            Some(&l.run_id),
+                            None,
+                            Some(&detail),
+                            now,
+                        ) {
+                            anchor_thread_message(state, &latest.id, sys_id);
+                        }
+                        latest = set_status(
+                            &state.db,
+                            &latest.id,
+                            TaskStatus::Cancelling,
+                            StatusExtra {
+                                hold_reason: Some(Some(
+                                    "Pausing current turn to deliver your reply".to_string(),
+                                )),
+                                ..Default::default()
+                            },
+                            now,
+                        )
+                        .map_err(err_str)?;
+                        let out = task_to_json(state, &latest);
+                        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+
+                        if !state.sessions.close_session(&l.session_id) {
+                            let _ = state.runtime_tracker.take_restarting_for_reply(&latest.id);
+                            crate::runtime::turn_handler::close_run_row_with_note(
+                                state,
+                                &l.run_id,
+                                "terminated",
+                                Some(crate::runtime::turn_handler::PAUSED_FOR_REPLY_NOTE),
+                                now,
+                            );
+                            latest = set_status(
+                                &state.db,
+                                &latest.id,
+                                TaskStatus::Ready,
+                                StatusExtra {
+                                    assignee: Some(None),
+                                    hold_reason: Some(None),
+                                    ..Default::default()
+                                },
+                                now,
+                            )
+                            .map_err(err_str)?;
+                            let ready_out = task_to_json(state, &latest);
+                            state.broadcast(&json!({ "type": "task.changed", "task": ready_out }));
+                            state.nudge_scheduler();
+                            return Ok(json!({
+                                "ok": true,
+                                "outcome": "queued",
+                                "task": ready_out,
+                            }));
+                        }
+                        return Ok(json!({
+                            "ok": true,
+                            "outcome": "queued",
+                            "task": out,
+                        }));
+                    }
+
+                    let out = task_to_json(state, &latest);
+                    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+                    return Ok(json!({
+                        "ok": true,
+                        "outcome": "queued",
+                        "task": out,
+                    }));
+                }
+            }
+        }
+
+        // Case 3: One-shot (`streamPrompts: 'once'`) or no steerable live session — queue cleanly
+        // without advancing the peephole anchor so the active thinking bubble stays intact.
+        let msg_id = append_task_message_queued(
+            &state.db, &task.id, "human", text, None, None, None, true, now,
+        )
+        .map_err(err_str)?;
+        if !attachment_ids.is_empty() {
+            bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
+        }
+        let out = task_to_json(state, &task);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        return Ok(json!({
+            "ok": true,
+            "outcome": "queued",
+            "task": out,
+        }));
+    }
+
+    // Record the person's own message verbatim (never add a restating system line).
+    let msg_id = append_task_message(&state.db, &task.id, "human", text, None, None, None, now)
+        .map_err(err_str)?;
     if !attachment_ids.is_empty() {
         bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
     }
+    anchor_thread_message(state, &task.id, msg_id);
 
-    let current = parse_status(&task.status).map_err(err_str)?;
-    let (outcome, updated) = match current {
+    let (outcome, updated) = requeue_resting_for_message(state, task, current, now)?;
+    let out = task_to_json(state, &updated);
+    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    Ok(json!({
+        "ok": true,
+        "outcome": outcome,
+        "task": out,
+    }))
+}
+
+fn requeue_resting_for_message(
+    state: &RpcState,
+    task: Task,
+    current: TaskStatus,
+    now: i64,
+) -> Result<(&'static str, Task), String> {
+    match current {
         TaskStatus::PausedUser
         | TaskStatus::Cancelled
         | TaskStatus::PausedQuota
@@ -1486,14 +2012,15 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         | TaskStatus::AwaitingHuman => {
             let next = resume_task(&state.db, &task.id, now).map_err(err_str)?;
             state.nudge_scheduler();
-            ("requeued", next)
+            Ok(("requeued", next))
         }
-        TaskStatus::Completed => {
+        TaskStatus::Completed | TaskStatus::LandingQueued => {
             let next = set_status(
                 &state.db,
                 &task.id,
                 TaskStatus::Ready,
                 StatusExtra {
+                    assignee: Some(None),
                     hold_reason: Some(None),
                     hold_until: Some(None),
                     ..Default::default()
@@ -1502,18 +2029,10 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             )
             .map_err(err_str)?;
             state.nudge_scheduler();
-            ("requeued", next)
+            Ok(("requeued", next))
         }
-        _ => ("queued", task),
-    };
-
-    let out = task_to_json(state, &updated);
-    state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    Ok(json!({
-        "ok": true,
-        "outcome": outcome,
-        "task": out,
-    }))
+        _ => Ok(("queued", task)),
+    }
 }
 
 fn rpc_task_resolve(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

@@ -18,6 +18,8 @@ struct TrackerInner {
     trunk_leases: HashMap<String, String>,
     /// Tasks with an active or queued landing (exempt from false stall confirmations, t1663).
     landing_tasks: HashSet<String>,
+    /// Tasks whose active turn is being paused to deliver a reply and resume the conversation.
+    restarting_for_reply: HashSet<String>,
 }
 
 /// Thread-safe coordinator for per-project trunk leases and active-landing flags.
@@ -120,6 +122,34 @@ impl RuntimeTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.landing_tasks.contains(task_id)
+    }
+
+    /// Atomically mark `task_id` as restarting to deliver a mid-turn reply.
+    /// Returns `true` if this call claimed the flag, `false` if already set.
+    pub fn mark_restarting_for_reply(&self, task_id: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.restarting_for_reply.insert(task_id.to_string())
+    }
+
+    /// Return `true` when `task_id` is currently restarting to deliver a mid-turn reply.
+    pub fn is_restarting_for_reply(&self, task_id: &str) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.restarting_for_reply.contains(task_id)
+    }
+
+    /// Remove and return whether `task_id` was marked as restarting for a reply.
+    pub fn take_restarting_for_reply(&self, task_id: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.restarting_for_reply.remove(task_id)
     }
 }
 

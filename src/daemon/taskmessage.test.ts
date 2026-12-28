@@ -580,4 +580,38 @@ describe('task.message', () => {
     expect(i3).toBeGreaterThan(i2)
     expect(tasks.queuedHumanFollowups(fifoTask.id)).toEqual([])
   })
+
+  it('queues immediate Send cleanly on a running streamPrompts:once task instead of falsely returning delivered (t1712)', async () => {
+    const handlers = api.buildApi({ version: '1.0.0', startedAt: Date.now(), port: 8080 })
+    const worker = workers.createWorker({ adapterId: 'openai-compatible', label: `w-codex-once-${++seq}`, enabled: false })
+    const task = tasks.createTask({ title: 'Initial codex work' })
+    const session = seedSession(worker.id, 'openai-compatible')
+    const run = tasks.startRun({
+      taskId: task.id,
+      workerId: worker.id,
+      sessionId: session.id,
+      projectId: null,
+      quotaUnverified: true,
+      costModelId: null
+    })
+    tasks.setStatus(task.id, 'running', { assignee: worker.id })
+    tasks.markDelivered([tasks.messagesFor(task.id)[0]!.id])
+
+    const sendSpy = vi.spyOn(sessions, 'sendPrompt').mockImplementation(() => {
+      throw new Error('one-shot session stdin closed')
+    })
+    const closeSpy = vi.spyOn(sessions, 'closeAndWait').mockResolvedValue(true)
+
+    const res = await handlers['task.message']({ id: task.id, text: 'Follow-up note' })
+
+    expect(res.outcome).toBe('queued')
+    expect(sendSpy).not.toHaveBeenCalled()
+    expect(closeSpy).not.toHaveBeenCalled()
+    expect(tasks.requireTask(task.id).status).toBe('running')
+    expect(tasks.requireRun(run.id).endedAt).toBeNull()
+    expect(tasks.queuedHumanFollowups(task.id).map((m) => m.text)).toEqual(['Follow-up note'])
+
+    db.db().prepare('delete from sessions where id = ?').run(session.id)
+    db.db().prepare('delete from workers where id = ?').run(worker.id)
+  })
 })

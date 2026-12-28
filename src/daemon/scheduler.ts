@@ -260,7 +260,7 @@ import {
 import { costModel } from './costmodel.js'
 import { errorMessage } from '@shared/errors.js'
 import { emit } from './events.js'
-import { commandPromptFor, framingLapsed, promptFor } from './prompt.js'
+import { commandPromptFor, framingLapsed, PAUSED_FOR_REPLY_NOTE, promptFor } from './prompt.js'
 import {
   chooseTarget,
   formatScore,
@@ -3961,11 +3961,19 @@ async function readTrunkMovement(
 /** Replies for a CLI that cannot steer a turn stay undelivered until its replacement run. */
 const restartingForReply = new Set<string>()
 
+export function isRestartingForReply(taskId: string): boolean {
+  return restartingForReply.has(taskId)
+}
+
 async function restartForReply(taskId: string, session: Session, run: Run): Promise<void> {
   restartingForReply.add(taskId)
   completing.add(session.id)
-  setStatus(taskId, 'cancelling', { holdReason: 'Stopping the current turn to deliver your reply' })
-  addMessage(taskId, 'system', 'Stopping the current turn to deliver your reply')
+  setStatus(taskId, 'cancelling', { holdReason: 'Pausing current turn to deliver your reply' })
+  addMessage(taskId, 'system', 'Paused current turn to deliver your reply — resuming the same conversation', run.id, [], {
+    detail:
+      `${adapter(session.adapterId).info.label} reads input one turn at a time and cannot steer mid-turn, ` +
+      'so the active turn was paused to resume the same conversation with your reply.'
+  })
   let waitingForExit = false
   try {
     if (!(await closeAndWait(session.id))) {
@@ -3979,7 +3987,7 @@ async function restartForReply(taskId: string, session: Session, run: Run): Prom
       })
       return
     }
-    finishRun(run.id, 'terminated', 'Stopped to deliver a new reply')
+    finishRun(run.id, 'terminated', PAUSED_FOR_REPLY_NOTE)
     void captureQuotaAfter(requireRun(run.id))
     await releaseWorkspaceOf(session.id)
     await releaseFor(run.id, taskId, null)
@@ -4026,6 +4034,7 @@ export function deliverToLiveSession(
   if (restartingForReply.has(taskId)) return false
   const session = sessionOf(taskId)
   if (!session || (session.state !== 'live' && session.state !== 'idle') || isSessionClosing(session.id)) return false
+  if (adapter(session.adapterId).info.capabilities.streamPrompts === 'once') return false
   if (restartIfQueued && adapter(session.adapterId).info.capabilities.promptDuringTurn === 'queued' && idleSinceOf(taskId) === null) {
     const run = runForSession(session.id)
     if (run && getTask(taskId)?.status === 'running' && !completing.has(session.id)) {

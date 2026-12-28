@@ -384,8 +384,73 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     }
 
     let now = now_ms();
+    let queued_followups: i64 = state
+        .db
+        .read(|conn| {
+            let count: i64 = conn.query_row(
+                "select count(*) from task_messages
+                  where task_id = ? and queued = 1 and delivered_at is null",
+                (&task_id,),
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })
+        .unwrap_or(0);
+    if queued_followups > 0 {
+        if let Ok(mid) = append_task_message(
+            &state.db,
+            &task_id,
+            "agent",
+            summary,
+            Some(&run_id),
+            None,
+            None,
+            now,
+        ) {
+            super::tasks::anchor_thread_message(state, &task_id, mid);
+        }
+        crate::runtime::turn_handler::close_run_row_with_note(
+            state,
+            &run_id,
+            "completed",
+            Some(summary),
+            now,
+        );
+        let updated = set_status(
+            &state.db,
+            &task_id,
+            TaskStatus::Ready,
+            StatusExtra {
+                assignee: Some(None),
+                hold_reason: Some(None),
+                ..Default::default()
+            },
+            now,
+        )
+        .map_err(err_str)?;
+        let out = task_to_json(state, &updated);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        state.sessions.close_session(session_id);
+        state.nudge_scheduler();
+        return Ok(json!({
+            "ok": true,
+            "taskId": updated.id,
+            "status": updated.status,
+            "requeued": true,
+        }));
+    }
+
     let updated = complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now)
         .map_err(err_str)?;
+    if let Some(aj) = crate::runtime::turn_handler::consume_run_activity_json(state, &run_id) {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update runs set activity_json = coalesce(?, activity_json) where id = ?",
+                (aj, &run_id),
+            )?;
+            Ok(())
+        });
+    }
     super::workflow::void_open_questions_for_task(state, &task_id, "task completed", now);
     settle_overtaken_consults(
         state,

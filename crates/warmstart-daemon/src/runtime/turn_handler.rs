@@ -27,6 +27,8 @@ use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
 use crate::runtime::RuntimeTracker;
 
+pub const PAUSED_FOR_REPLY_NOTE: &str = "Stopped to deliver a new reply";
+
 const MAX_CLOSING_REPLY_BYTES: usize = 64_000;
 
 /// Per-session stream usage, error status, model, and closing assistant text accumulator.
@@ -248,7 +250,7 @@ fn settle_conversation_stream_result(
         if !acc.is_error {
             if let Some(prose) = prose_for_reply(mcp_less, &effective_reply) {
                 if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-                    let _ = append_task_message(
+                    if let Ok(mid) = append_task_message(
                         &state.db,
                         &task.id,
                         "agent",
@@ -257,7 +259,9 @@ fn settle_conversation_stream_result(
                         None,
                         None,
                         now,
-                    );
+                    ) {
+                        crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                    }
                 }
             }
         }
@@ -283,7 +287,7 @@ fn settle_conversation_stream_result(
         if let Some(asked) = parse_needs_decision(contract_source) {
             if let Some(prose) = prose_above_contract(&asked.prose) {
                 if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-                    let _ = append_task_message(
+                    if let Ok(mid) = append_task_message(
                         &state.db,
                         &task.id,
                         "agent",
@@ -292,7 +296,9 @@ fn settle_conversation_stream_result(
                         None,
                         None,
                         now,
-                    );
+                    ) {
+                        crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                    }
                 }
             }
             let options_json = if asked.options.is_empty() {
@@ -342,7 +348,7 @@ fn settle_conversation_stream_result(
         if let Some(done) = parse_task_complete(contract_source) {
             if let Some(prose) = prose_above_contract(&done.prose) {
                 if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-                    let _ = append_task_message(
+                    if let Ok(mid) = append_task_message(
                         &state.db,
                         &task.id,
                         "agent",
@@ -351,10 +357,48 @@ fn settle_conversation_stream_result(
                         None,
                         None,
                         now,
-                    );
+                    ) {
+                        crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                    }
+                }
+            }
+            if count_queued_followups(state, &task.id) > 0 {
+                close_run_row_with_note(state, &run.id, "completed", Some(&done.summary), now);
+                stamp_closing_plan_and_quota(state, &run.id, now);
+                release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+                tracker.release_all_trunks_for_task(&task.id);
+                acc.settled_run_id = Some(run.id.clone());
+                acc.closing_reply.clear();
+                if let Ok(updated) = set_status(
+                    &state.db,
+                    &task.id,
+                    TaskStatus::Ready,
+                    StatusExtra {
+                        assignee: Some(None),
+                        hold_reason: Some(None),
+                        ..Default::default()
+                    },
+                    now,
+                ) {
+                    broadcast_task_changed(state, &updated);
+                    state.nudge_scheduler();
+                    state.sessions.close_session(session_id);
+                    return TurnOutcome::Requeued {
+                        task_id: updated.id,
+                    };
                 }
             }
             let _ = complete_by_signal(&state.db, &task.id, Some(&run.id), &done.summary, now);
+            let act_json = consume_run_activity_json(state, &run.id);
+            if let Some(ref aj) = act_json {
+                let _ = state.db.write(|tx| {
+                    tx.execute(
+                        "update runs set activity_json = coalesce(?, activity_json) where id = ?",
+                        (aj, &run.id),
+                    )?;
+                    Ok(())
+                });
+            }
             crate::rpc::workflow::void_open_questions_for_task(state, &task.id, "task completed", now);
             stamp_closing_plan_and_quota(state, &run.id, now);
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
@@ -378,7 +422,7 @@ fn settle_conversation_stream_result(
         } else {
             "The agent reported a failure and said nothing about it.".to_string()
         };
-        let _ = append_task_message(
+        if let Ok(mid) = append_task_message(
             &state.db,
             &task.id,
             "system",
@@ -387,7 +431,9 @@ fn settle_conversation_stream_result(
             None,
             None,
             now,
-        );
+        ) {
+            crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+        }
         close_run_row(state, &run.id, "failed", now);
         stamp_closing_plan_and_quota(state, &run.id, now);
         release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
@@ -401,7 +447,7 @@ fn settle_conversation_stream_result(
 
     if let Some(prose) = prose_for_reply(mcp_less, &effective_reply) {
         if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-            let _ = append_task_message(
+            if let Ok(mid) = append_task_message(
                 &state.db,
                 &task.id,
                 "agent",
@@ -410,7 +456,9 @@ fn settle_conversation_stream_result(
                 None,
                 None,
                 now,
-            );
+            ) {
+                crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+            }
         }
     }
 
@@ -464,17 +512,42 @@ fn settle_conversation_stream_result(
     out
 }
 
-fn close_run_row(state: &RpcState, run_id: &str, outcome: &str, now: i64) {
+pub(crate) fn consume_run_activity_json(state: &RpcState, run_id: &str) -> Option<String> {
+    let entries = state.sessions.peephole.consume_run_activity(run_id);
+    if entries.is_empty() {
+        return None;
+    }
+    let arr: Vec<Value> = entries
+        .into_iter()
+        .map(|e| json!({ "text": e.text, "ts": e.ts }))
+        .collect();
+    serde_json::to_string(&arr).ok()
+}
+
+pub(crate) fn close_run_row_with_note(
+    state: &RpcState,
+    run_id: &str,
+    outcome: &str,
+    note: Option<&str>,
+    now: i64,
+) {
+    let activity_json = consume_run_activity_json(state, run_id);
     let _ = state.db.write(|tx| {
         tx.execute(
             "update runs
                 set ended_at = coalesce(ended_at, ?),
-                    outcome = coalesce(outcome, ?)
+                    outcome = coalesce(outcome, ?),
+                    note = coalesce(note, ?),
+                    activity_json = coalesce(?, activity_json)
               where id = ?",
-            (now, outcome, run_id),
+            (now, outcome, note, activity_json.as_deref(), run_id),
         )?;
         Ok(())
     });
+}
+
+fn close_run_row(state: &RpcState, run_id: &str, outcome: &str, now: i64) {
+    close_run_row_with_note(state, run_id, outcome, None, now);
 }
 
 struct ParsedCompletion {
@@ -637,14 +710,23 @@ fn handle_session_exit(
         tracker.release_all_trunks_for_task(&task.id);
     }
 
+    let was_restarting_for_reply = tracker.take_restarting_for_reply(&task.id);
     let task_already_completed = matches!(task.status.as_str(), "completed" | "landing_queued");
-    let run_outcome = if task_already_completed {
+    let run_outcome = if was_restarting_for_reply {
+        "terminated"
+    } else if task_already_completed {
         "completed"
     } else if session_failed {
         "failed"
     } else {
         "ended"
     };
+    let run_note = if was_restarting_for_reply {
+        Some(PAUSED_FOR_REPLY_NOTE)
+    } else {
+        diagnostics.as_deref()
+    };
+    let activity_json = consume_run_activity_json(state, &run.id);
 
     let effective_model = acc
         .model
@@ -672,7 +754,8 @@ fn handle_session_exit(
                     list_usd = coalesce(?, list_usd),
                     ended_at = coalesce(ended_at, ?),
                     outcome = coalesce(outcome, ?),
-                    note = coalesce(note, ?)
+                    note = coalesce(note, ?),
+                    activity_json = coalesce(?, activity_json)
               where id = ?",
             (
                 acc.input_tokens,
@@ -684,7 +767,8 @@ fn handle_session_exit(
                 list_usd,
                 now,
                 run_outcome,
-                diagnostics.as_deref(),
+                run_note,
+                activity_json.as_deref(),
                 &run.id,
             ),
         )?;
@@ -698,10 +782,12 @@ fn handle_session_exit(
         .as_ref()
         .and_then(|s| state.adapters.get(&s.adapter_id).ok())
         .is_some_and(|ad| !ad.info().capabilities.mcp.value);
-    if !acc.is_error && acc.settled_run_id.as_deref() != Some(run.id.as_str()) {
+    if !acc.is_error && !was_restarting_for_reply && acc.settled_run_id.as_deref() != Some(run.id.as_str()) {
         if let Some(prose) = prose_for_reply(mcp_less, &acc.closing_reply) {
             if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-                let _ = append_task_message(&state.db, &task.id, "agent", &prose, Some(&run.id), None, None, now);
+                if let Ok(mid) = append_task_message(&state.db, &task.id, "agent", &prose, Some(&run.id), None, None, now) {
+                    crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                }
             }
         }
     }
@@ -781,6 +867,29 @@ fn handle_session_exit(
         return park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(reason), now);
     }
 
+    if was_restarting_for_reply {
+        if task.status == "cancelling" {
+            if let Ok(updated) = set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::Ready,
+                StatusExtra {
+                    assignee: Some(None),
+                    hold_reason: Some(None),
+                    ..Default::default()
+                },
+                now,
+            ) {
+                broadcast_task_changed(state, &updated);
+                state.nudge_scheduler();
+                return TurnOutcome::Requeued {
+                    task_id: updated.id,
+                };
+            }
+        }
+        return TurnOutcome::Updated;
+    }
+
     // If a helper call (`deferQuestion` / `agent.awaitHuman`) already ended this run, do not
     // clobber the task status or hold_reason (the operator may even have answered and requeued it).
     if run_already_ended {
@@ -853,7 +962,7 @@ fn handle_session_exit(
             Ok(())
         });
     }
-    let _ = append_task_message(
+    if let Ok(mid) = append_task_message(
         &state.db,
         &task.id,
         "system",
@@ -862,7 +971,9 @@ fn handle_session_exit(
         None,
         None,
         now,
-    );
+    ) {
+        crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+    }
     park_task(state, &task.id, target_status, Some(reason), now)
 }
 
