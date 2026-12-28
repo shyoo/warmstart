@@ -62,7 +62,7 @@ function ensureCommitTemplate(): string {
       name: 'commitland-fixture',
       vcs: 'git',
       workspaces: { poolSize: 1 },
-      check: ['node --version'],
+      check: [process.platform === 'win32' ? 'exit 0' : 'true'],
       landing: { target: 'main', finish: 'commit-and-merge' }
     })
   )

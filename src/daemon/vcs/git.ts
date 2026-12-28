@@ -16,6 +16,7 @@ import {
   gitRescueAtTip,
   gitRescueDirty,
   gitWorkspaceState,
+  readHeadBranchFast,
   repairTrunkConfig,
   trunkBaseRef
 } from '../worktrees.js'
@@ -71,6 +72,8 @@ async function gitDiff(cwd: string, specs: string[], path?: string): Promise<Dif
   return numstatEntries(cwd, specs)
 }
 
+let supportsRelativeWorktreeAdd: boolean | null = null
+
 /** Git implementation of `VcsDriver`, delegating cleanly to `worktrees.ts`, `review.ts`, and `git.ts`. */
 export const gitDriver: VcsDriver = {
   capabilities: {
@@ -85,7 +88,21 @@ export const gitDriver: VcsDriver = {
   },
 
   async addWorkspace(project: Project, path: string, base: string): Promise<void> {
-    await git(project.root, ['worktree', 'add', '--detach', path, base])
+    if (process.platform === 'win32' && supportsRelativeWorktreeAdd !== false) {
+      try {
+        await git(project.root, ['worktree', 'add', '--relative-paths', '--detach', path, base])
+        supportsRelativeWorktreeAdd = true
+      } catch (err) {
+        if (/unknown option|unrecognized|relative-paths/i.test(errorMessage(err))) {
+          supportsRelativeWorktreeAdd = false
+          await git(project.root, ['worktree', 'add', '--detach', path, base])
+        } else {
+          throw err
+        }
+      }
+    } else {
+      await git(project.root, ['worktree', 'add', '--detach', path, base])
+    }
     await ensureWorktreePointer(project, path)
     cleanStaleGitLocks(path)
   },
@@ -109,12 +126,16 @@ export const gitDriver: VcsDriver = {
   },
 
   async currentBranch(path: string): Promise<string | null> {
+    const fast = readHeadBranchFast(path, { allowUnborn: true })
+    if (fast.ok) return fast.branch
     const out = await tryGit(path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
     const trimmed = out?.trim() ?? ''
     return trimmed.length > 0 ? trimmed : null
   },
 
   async trunkBranch(root: string, _expectedTarget?: string): Promise<string | null> {
+    const fast = readHeadBranchFast(root)
+    if (fast.ok) return fast.branch
     const head = await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
     return head === 'HEAD' ? null : head
   },
@@ -124,7 +145,8 @@ export const gitDriver: VcsDriver = {
     // agent's test run had written into the trunk's config. See `repairTrunkConfig`.
     repairTrunkConfig({ root, vcs: 'git' })
     try {
-      const head = await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
+      const fast = readHeadBranchFast(root)
+      const head = fast.ok ? (fast.branch ?? 'HEAD') : await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
       if (head !== target) {
         return head === 'HEAD'
           ? `the trunk is on a detached HEAD rather than \`${target}\` — switch the trunk checkout back to \`${target}\` to let the merge run`
@@ -267,7 +289,9 @@ export const gitDriver: VcsDriver = {
 
   async retireBranch(cwd: string, _project: Project, branch: string): Promise<boolean> {
     try {
-      if ((await git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])) === branch) {
+      const fast = readHeadBranchFast(cwd)
+      const current = fast.ok ? (fast.branch ?? 'HEAD') : await git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+      if (current === branch) {
         await git(cwd, ['switch', '--detach', await git(cwd, ['rev-parse', 'HEAD'])])
       }
       await git(cwd, ['branch', '-D', branch])

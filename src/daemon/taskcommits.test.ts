@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -24,17 +24,27 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+let repoTemplate: string | undefined
+
+function ensureRepoTemplate(): string {
+  if (repoTemplate) return repoTemplate
+  const tpl = join(dir, '_tpl-taskcommits')
+  mkdirSync(tpl, { recursive: true })
+  git(tpl, 'init', '--template=', '--initial-branch=main')
+  git(tpl, 'config', 'user.name', 'agentyard test')
+  git(tpl, 'config', 'user.email', 'test@example.invalid')
+  git(tpl, 'config', 'gc.auto', '0')
+  commit(tpl, 'initial')
+  repoTemplate = tpl
+  return tpl
+}
 
 /** A project row backed by a real repository, because the salvage reads git for every project. */
 function makeProject(): { id: string; root: string } {
   seq += 1
   const id = `p${seq}`
   const root = join(dir, `repo${seq}`)
-  mkdirSync(root, { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
-  commit(root, 'initial')
+  cpSync(ensureRepoTemplate(), root, { recursive: true })
   store
     .db()
     .prepare(

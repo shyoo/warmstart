@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -30,28 +30,39 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+const templates = new Map<number, string>()
 
-function makeProject(poolSize = 1): Project {
-  seq += 1
-  const root = join(dir, `repo${seq}`)
-  mkdirSync(join(root, '.warmstart'), { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
+function templateFor(poolSize: number): string {
+  const existing = templates.get(poolSize)
+  if (existing) return existing
+  const tpl = join(dir, `_tpl-trunkonly-p${poolSize}`)
+  mkdirSync(join(tpl, '.warmstart'), { recursive: true })
+  git(tpl, 'init', '--template=', '--initial-branch=main')
+  git(tpl, 'config', 'user.name', 'agentyard test')
+  git(tpl, 'config', 'user.email', 'test@example.invalid')
+  git(tpl, 'config', 'gc.auto', '0')
   writeFileSync(
-    join(root, '.warmstart', 'project.json'),
+    join(tpl, '.warmstart', 'project.json'),
     JSON.stringify({
       schema_version: 1,
-      name: `repo${seq}`,
+      name: `trunkonly-p${poolSize}`,
       vcs: 'git',
       check: [],
       workspaces: { poolSize },
       landing: { strategy: 'auto-land', target: 'main' }
     })
   )
-  writeFileSync(join(root, 'kept.txt'), 'as committed\n')
-  git(root, 'add', '-A')
-  git(root, 'commit', '-m', 'initial')
+  writeFileSync(join(tpl, 'kept.txt'), 'as committed\n')
+  git(tpl, 'add', '-A')
+  git(tpl, 'commit', '-m', 'initial')
+  templates.set(poolSize, tpl)
+  return tpl
+}
+
+function makeProject(poolSize = 1): Project {
+  seq += 1
+  const root = join(dir, `repo${seq}`)
+  cpSync(templateFor(poolSize), root, { recursive: true })
   return projects.addProject({ root })
 }
 

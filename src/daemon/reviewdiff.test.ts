@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -31,17 +31,27 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 let seq = 0
+let repoTemplate: string | undefined
+
+function ensureRepoTemplate(): string {
+  if (repoTemplate) return repoTemplate
+  const tpl = join(dir, '_tpl-reviewdiff')
+  mkdirSync(tpl, { recursive: true })
+  git(tpl, 'init', '--template=', '--initial-branch=main')
+  git(tpl, 'config', 'user.name', 'agentyard test')
+  git(tpl, 'config', 'user.email', 'test@example.invalid')
+  git(tpl, 'config', 'gc.auto', '0')
+  writeFileSync(join(tpl, 'kept.txt'), 'one\n')
+  git(tpl, 'add', '-A')
+  git(tpl, 'commit', '-m', 'initial')
+  repoTemplate = tpl
+  return tpl
+}
 
 function makeRepo(): Project {
   seq += 1
   const root = join(dir, `repo${seq}`)
-  mkdirSync(root, { recursive: true })
-  git(root, 'init', '--initial-branch=main')
-  git(root, 'config', 'user.name', 'agentyard test')
-  git(root, 'config', 'user.email', 'test@example.invalid')
-  writeFileSync(join(root, 'kept.txt'), 'one\n')
-  git(root, 'add', '-A')
-  git(root, 'commit', '-m', 'initial')
+  cpSync(ensureRepoTemplate(), root, { recursive: true })
   return {
     id: `p${seq}`,
     name: `repo${seq}`,

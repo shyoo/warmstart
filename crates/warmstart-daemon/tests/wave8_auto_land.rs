@@ -16,12 +16,13 @@ use warmstart_daemon::runtime::auto_land::{
     land_completed_task, retry_queued_landings, run_check_stages, spawn_land_completed_task,
     AutoLandResult, CheckPassCache,
 };
+use warmstart_daemon::runtime::prompt_dispatch::claim_task_workspace;
 use warmstart_daemon::runtime::RuntimeTracker;
 use warmstart_daemon::RpcState;
 use warmstart_db::{Db, NewProject};
 use warmstart_protocol::{RpcId, RpcRequest, TaskStatus};
 use warmstart_runner::{AgentTokenStore, SessionRegistry};
-use warmstart_vcs::{git, GitBackend, VcsBackend};
+use warmstart_vcs::{git, GitBackend, VcsBackend, WorktreePool};
 use warmstart_workflow::lifecycle::{
     add_dependency, create_task, DependencyRequirement, TaskCreateInput,
 };
@@ -1255,4 +1256,220 @@ fn failing_check_mentioning_conflict_auto_retries_with_checks_cause() {
     assert!(!msgs
         .iter()
         .any(|(text, _, _)| text.contains("does not rebase cleanly")));
+}
+
+#[test]
+fn auto_land_leases_pool_worktree_so_concurrent_dispatch_cannot_steal_it() {
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("lease-pool-wt");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    let pool_dir = PathBuf::from(format!("{}_workspaces", repo.display()));
+    let backend = GitBackend;
+    let mut pool = WorktreePool::new(&backend, &repo, &pool_dir).expect("open pool");
+    let slots = pool.ensure(1, "main").expect("ensure 1 slot");
+    let ws1 = slots[0].clone();
+    pool.prepare(1, "warmstart/t-land", "main")
+        .expect("prepare ws1");
+    commit_file(&ws1, "feature.txt", "land me\n", "feature commit");
+
+    let started_marker = env.tmp.0.join("check-started.txt");
+    let release_marker = env.tmp.0.join("check-release.txt");
+
+    #[cfg(windows)]
+    let gate_cmd = {
+        let script = env.tmp.0.join("gate.ps1");
+        let ps = format!(
+            "Set-Content -Path '{}' -Value 'started'\n\
+             $deadline = (Get-Date).AddSeconds(15)\n\
+             while (-not (Test-Path '{}') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 50 }}\n\
+             if (-not (Test-Path '{}')) {{ exit 1 }}\n",
+            started_marker.display(),
+            release_marker.display(),
+            release_marker.display(),
+        );
+        std::fs::write(&script, ps).expect("write gate.ps1");
+        format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            script.display()
+        )
+    };
+    #[cfg(not(windows))]
+    let gate_cmd = {
+        let script = env.tmp.0.join("gate.sh");
+        let sh = format!(
+            "echo started > '{}'\n\
+             i=0\n\
+             while [ ! -f '{}' ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done\n\
+             test -f '{}'\n",
+            started_marker.display(),
+            release_marker.display(),
+            release_marker.display(),
+        );
+        std::fs::write(&script, sh).expect("write gate.sh");
+        format!("sh \"{}\"", script.display())
+    };
+
+    let project_id = env.insert_git_project(
+        "proj-lease",
+        "lease-proj",
+        &repo,
+        json!({
+            "poolSize": 1,
+            "landing": { "strategy": "merge-local", "target": "main" },
+            "check": [gate_cmd]
+        }),
+    );
+    let project = env
+        .state
+        .db
+        .get_project(&project_id)
+        .expect("get project")
+        .unwrap();
+
+    let land_task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "task landing".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t-land".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create land task");
+    let other_task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "other task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t-other".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create other task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+
+    let state_bg = env.state.clone();
+    let tracker_bg = tracker.clone();
+    let cache_bg = cache.clone();
+    let land_task_id = land_task.id.clone();
+    let handle = std::thread::spawn(move || {
+        land_completed_task(&state_bg, &tracker_bg, &cache_bg, &land_task_id, 20_000, 2_000)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        started_marker.exists(),
+        "check command did not start within 10s"
+    );
+
+    assert!(
+        tracker.is_workspace_leased(&ws1),
+        "auto_land must lease PoolWorktree while running verification checks"
+    );
+    let hold = claim_task_workspace(&env.state, &tracker, &other_task, &project);
+    assert!(
+        hold.is_err(),
+        "concurrent claim_task_workspace must be held while auto_land leases ws1, got {hold:?}"
+    );
+    assert!(
+        ws1.join("feature.txt").exists(),
+        "ws1 files must remain intact while auto_land is verifying"
+    );
+
+    std::fs::write(&release_marker, "go").expect("write release marker");
+    let result = handle
+        .join()
+        .expect("join land thread")
+        .expect("land_completed_task");
+    assert!(
+        matches!(result, AutoLandResult::Landed { verified: true, .. }),
+        "expected Landed(verified: true), got {result:?}"
+    );
+    assert!(
+        !tracker.is_workspace_leased(&ws1),
+        "auto_land must release PoolWorktree lease after landing"
+    );
+    let claimed = claim_task_workspace(&env.state, &tracker, &other_task, &project);
+    assert!(
+        claimed.is_ok(),
+        "claim_task_workspace should succeed once auto_land finishes: {claimed:?}"
+    );
+}
+
+#[test]
+fn auto_land_queues_when_pool_worktree_is_leased_by_another_holder() {
+    let env = TestEnv::new("queue-leased-wt");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    let pool_dir = PathBuf::from(format!("{}_workspaces", repo.display()));
+    let backend = GitBackend;
+    let mut pool = WorktreePool::new(&backend, &repo, &pool_dir).expect("open pool");
+    let slots = pool.ensure(1, "main").expect("ensure 1 slot");
+    let ws1 = slots[0].clone();
+    pool.prepare(1, "warmstart/t-contended", "main")
+        .expect("prepare ws1");
+    commit_file(&ws1, "work.txt", "contended change\n", "work commit");
+
+    let project_id = env.insert_git_project(
+        "proj-ql",
+        "queue-leased-proj",
+        &repo,
+        json!({
+            "poolSize": 1,
+            "landing": { "strategy": "merge-local", "target": "main" }
+        }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "contended landing".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t-contended".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let lease = tracker
+        .try_acquire_workspace_guard(ws1.clone(), "dispatch:other")
+        .expect("acquire external lease");
+
+    let queued = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("queue contended landing");
+    assert!(
+        matches!(queued, AutoLandResult::Queued { .. }),
+        "expected Queued when ws1 is leased, got {queued:?}"
+    );
+    assert!(
+        !tracker.is_task_landing(&task.id),
+        "landing flag must be cleared after queueing"
+    );
+    let after_queue = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after_queue.status, "landing_queued");
+
+    drop(lease);
+    let landed = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 3_000)
+        .expect("land after lease release");
+    assert!(
+        matches!(landed, AutoLandResult::Landed { .. }),
+        "expected Landed after lease release, got {landed:?}"
+    );
+    assert!(!tracker.is_workspace_leased(&ws1));
 }

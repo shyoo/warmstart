@@ -2,7 +2,16 @@
 //! and `auto_land`) plus shared in-memory [`RuntimeTracker`] coordination state.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use warmstart_os::{canonical_path, same_path};
+
+fn normalize_lease_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .map(canonical_path)
+        .unwrap_or_else(|_| canonical_path(path))
+}
 
 pub mod auto_land;
 pub mod helpers;
@@ -20,6 +29,35 @@ struct TrackerInner {
     landing_tasks: HashSet<String>,
     /// Tasks whose active turn is being paused to deliver a reply and resume the conversation.
     restarting_for_reply: HashSet<String>,
+    /// Active pool-worktree leases: `(workspace_path, holder)` matched via `same_path`.
+    workspace_leases: Vec<(PathBuf, String)>,
+}
+
+/// RAII guard releasing a [`RuntimeTracker`] workspace lease on drop.
+pub struct WorkspaceLeaseGuard {
+    tracker: RuntimeTracker,
+    path: PathBuf,
+    holder: String,
+    active: bool,
+}
+
+impl WorkspaceLeaseGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.tracker.release_workspace(&self.path, &self.holder);
+        }
+    }
+}
+
+impl Drop for WorkspaceLeaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Thread-safe coordinator for per-project trunk leases and active-landing flags.
@@ -151,6 +189,78 @@ impl RuntimeTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.restarting_for_reply.remove(task_id)
     }
+
+    /// Acquire an exclusive lease on `path` for `holder` using canonical `same_path` matching.
+    ///
+    /// Resolves existing paths via `std::fs::canonicalize` first so Windows 8.3 short aliases
+    /// (e.g. `SUNGHW~1`) match long paths returned by `git worktree list`.
+    /// Re-entrant for the current holder. Returns `Err(holder)` when leased by another holder.
+    pub fn try_acquire_workspace(&self, path: &Path, holder: &str) -> Result<(), String> {
+        let key = normalize_lease_path(path);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, existing_holder)) = inner
+            .workspace_leases
+            .iter()
+            .find(|(p, _)| same_path(p, &key))
+        {
+            if existing_holder == holder {
+                return Ok(());
+            }
+            return Err(existing_holder.clone());
+        }
+        inner.workspace_leases.push((key, holder.to_string()));
+        Ok(())
+    }
+
+    /// Release the lease on `path` only if currently held by `holder`.
+    pub fn release_workspace(&self, path: &Path, holder: &str) {
+        let key = normalize_lease_path(path);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .workspace_leases
+            .retain(|(p, h)| !(same_path(p, &key) && h == holder));
+    }
+
+    /// Return the holder currently leasing `path`, if any.
+    pub fn workspace_holder(&self, path: &Path) -> Option<String> {
+        let key = normalize_lease_path(path);
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .workspace_leases
+            .iter()
+            .find(|(p, _)| same_path(p, &key))
+            .map(|(_, h)| h.clone())
+    }
+
+    /// Return `true` when `path` is currently leased by any holder.
+    pub fn is_workspace_leased(&self, path: &Path) -> bool {
+        self.workspace_holder(path).is_some()
+    }
+
+    /// Acquire a workspace lease and return an RAII guard that releases it on drop.
+    pub fn try_acquire_workspace_guard(
+        &self,
+        path: PathBuf,
+        holder: impl Into<String>,
+    ) -> Result<WorkspaceLeaseGuard, String> {
+        let holder = holder.into();
+        self.try_acquire_workspace(&path, &holder)?;
+        Ok(WorkspaceLeaseGuard {
+            tracker: self.clone(),
+            path,
+            holder,
+            active: true,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -190,5 +300,59 @@ mod tests {
         assert!(!tracker.is_task_landing("task-2"));
         tracker.clear_landing("task-1");
         assert!(!tracker.is_task_landing("task-1"));
+    }
+
+    #[test]
+    fn workspace_lease_supports_reentrancy_contention_and_release() {
+        use std::path::PathBuf;
+
+        let tracker = RuntimeTracker::new();
+        let ws1 = PathBuf::from(r"C:\Dev\warmstart_workspaces\ws1");
+        let ws1_alt = if cfg!(windows) {
+            PathBuf::from(r"c:/dev/warmstart_workspaces/ws1/")
+        } else {
+            ws1.clone()
+        };
+        let ws2 = PathBuf::from(r"C:\Dev\warmstart_workspaces\ws2");
+
+        assert!(!tracker.is_workspace_leased(&ws1));
+        assert_eq!(tracker.workspace_holder(&ws1), None);
+
+        {
+            let guard = tracker
+                .try_acquire_workspace_guard(ws1.clone(), "land:t1")
+                .expect("acquire ws1");
+            assert!(tracker.is_workspace_leased(&ws1));
+            assert!(tracker.is_workspace_leased(&ws1_alt));
+            assert_eq!(tracker.workspace_holder(&ws1_alt).as_deref(), Some("land:t1"));
+
+            // Re-entrant for same holder (even with alternate path representation).
+            assert!(tracker.try_acquire_workspace(&ws1_alt, "land:t1").is_ok());
+
+            // Contended for a different holder.
+            assert_eq!(
+                tracker.try_acquire_workspace(&ws1_alt, "dispatch:t2"),
+                Err("land:t1".to_string())
+            );
+
+            // Non-holder release is a no-op.
+            tracker.release_workspace(&ws1_alt, "dispatch:t2");
+            assert_eq!(tracker.workspace_holder(&ws1).as_deref(), Some("land:t1"));
+
+            // Different path is unaffected.
+            assert!(tracker.try_acquire_workspace(&ws2, "dispatch:t2").is_ok());
+            assert_eq!(guard.path(), ws1.as_path());
+        }
+
+        // Guard drop releases ws1 while leaving ws2 intact.
+        assert!(!tracker.is_workspace_leased(&ws1));
+        assert!(!tracker.is_workspace_leased(&ws1_alt));
+        assert_eq!(tracker.workspace_holder(&ws2).as_deref(), Some("dispatch:t2"));
+
+        assert!(tracker.try_acquire_workspace(&ws1, "dispatch:t2").is_ok());
+        tracker.release_workspace(&ws1, "dispatch:t2");
+        tracker.release_workspace(&ws2, "dispatch:t2");
+        assert!(!tracker.is_workspace_leased(&ws1));
+        assert!(!tracker.is_workspace_leased(&ws2));
     }
 }

@@ -31,7 +31,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { Session, Worker } from '@shared/protocol.js'
@@ -40,6 +40,7 @@ import { db, openDb, row } from './db.js'
 import { addProject } from './projects.js'
 import { createTask, requireTask, type CreateTaskInput } from './tasks.js'
 import { createWorker } from './workers.js'
+import { pathKey } from './which.js'
 
 /**
  * A scratch database for one suite: temp dir, `WARMSTART_DATA_DIR` pointed at it,
@@ -113,7 +114,8 @@ export async function forceInstalled(...adapterIds: string[]): Promise<() => voi
  * `PATH` is process-wide, and a suite that leaks it changes what every later suite can resolve.
  */
 export function stubCliPath(...commands: string[]): () => void {
-  const realPath = process.env.PATH
+  const key = pathKey(process.env)
+  const realPath = process.env[key]
   const stubDir = mkdtempSync(join(tmpdir(), 'agentyard-clistub-'))
   for (const command of commands) {
     for (const name of [command, `${command}.exe`]) {
@@ -122,10 +124,10 @@ export function stubCliPath(...commands: string[]): () => void {
       chmodSync(file, 0o755)
     }
   }
-  process.env.PATH = `${stubDir}${delimiter}${realPath ?? ''}`
+  process.env[key] = `${stubDir}${delimiter}${realPath ?? ''}`
   return () => {
-    if (realPath === undefined) delete process.env.PATH
-    else process.env.PATH = realPath
+    if (realPath === undefined) delete process.env[key]
+    else process.env[key] = realPath
     rmSync(stubDir, { recursive: true, force: true })
   }
 }
@@ -450,6 +452,59 @@ export function cloneGitRepoTemplate(
     writeFileSync(join(dest, '.warmstart', 'project.json'), JSON.stringify(opts.projectJson, null, 2))
   }
   return dest
+}
+
+export interface GitRepoWithRemoteTemplate {
+  root: string
+  remote: string
+}
+
+/**
+ * Create a template git repository paired with a local bare `origin` remote with `main` pushed once.
+ * Clone per test with `cloneGitRepoWithRemoteTemplate` (`cpSync` + `.git/config` rewrite, 0 git spawns).
+ */
+export function createGitRepoWithRemoteTemplate(opts: {
+  dir?: string
+  projectJson?: Record<string, unknown>
+  files?: Record<string, string>
+  docs?: string[]
+  commitMessage?: string
+} = {}): GitRepoWithRemoteTemplate {
+  const base = opts.dir ?? tmpdir()
+  const pairDir = mkdtempSync(join(base, 'agentyard-reporemote-tpl-'))
+  const root = createGitRepoTemplate({
+    dir: pairDir,
+    projectJson: opts.projectJson,
+    files: opts.files,
+    docs: opts.docs,
+    commitMessage: opts.commitMessage
+  })
+  const remote = join(pairDir, 'origin.git')
+  git(pairDir, 'init', '--template=', '--bare', '--initial-branch=main', remote)
+  git(root, 'remote', 'add', 'origin', remote)
+  git(root, 'push', '-u', 'origin', 'main')
+  return { root, remote }
+}
+
+/** Copy a pre-built `(repo, bareRemote)` template pair and rewrite `origin` in `.git/config` (0 git spawns). */
+export function cloneGitRepoWithRemoteTemplate(
+  template: GitRepoWithRemoteTemplate,
+  destRoot: string,
+  destRemote: string
+): { root: string; remote: string } {
+  cpSync(template.remote, destRemote, { recursive: true })
+  cpSync(template.root, destRoot, { recursive: true })
+  const cfgPath = join(destRoot, '.git', 'config')
+  const tplFwd = template.remote.replaceAll('\\', '/')
+  const tplBack = template.remote.replaceAll('/', '\\')
+  const tplEsc = tplBack.replaceAll('\\', '\\\\')
+  const dstFwd = destRemote.replaceAll('\\', '/')
+  const updated = readFileSync(cfgPath, 'utf8')
+    .replaceAll(tplEsc, dstFwd)
+    .replaceAll(tplFwd, dstFwd)
+    .replaceAll(tplBack, dstFwd)
+  writeFileSync(cfgPath, updated)
+  return { root: destRoot, remote: destRemote }
 }
 
 /**

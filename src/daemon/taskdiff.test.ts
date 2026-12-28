@@ -25,15 +25,28 @@ import type { Project, Task } from '@shared/tasks.js'
 let dir: string
 let taskdiff: typeof import('./taskdiff.js')
 let kit: typeof import('./testkit.js')
+let projects: typeof import('./projects.js')
 let tasks: typeof import('./tasks.js')
 let review: typeof import('./review.js')
 
 let seq = 0
+let taskdiffTemplate: string | undefined
+
+function makeTaskdiffProject(name: string): Project {
+  if (!taskdiffTemplate) {
+    taskdiffTemplate = kit.createGitRepoTemplate({
+      dir,
+      projectJson: { schema_version: 1, name: 'taskdiff-fixture', vcs: 'git', check: [] }
+    })
+  }
+  const root = kit.cloneGitRepoTemplate(taskdiffTemplate, join(dir, name))
+  return projects.addProject({ root })
+}
 
 /** A project whose branch `feature` carries one commit that has not landed. */
 function projectWithBranch(files: Record<string, string>): { project: Project; task: Task } {
   seq += 1
-  const project = kit.makeProject({ dir, name: `repo${seq}` })
+  const project = makeTaskdiffProject(`repo${seq}`)
   const branch = `warmstart/t${seq}-work`
   kit.git(project.root, 'switch', '-c', branch)
   for (const [name, content] of Object.entries(files)) {
@@ -68,6 +81,7 @@ beforeAll(async () => {
   const store = await import('./db.js')
   store.openDb(join(dir, 'taskdiff.db'))
   kit = await import('./testkit.js')
+  projects = await import('./projects.js')
   taskdiff = await import('./taskdiff.js')
   tasks = await import('./tasks.js')
   review = await import('./review.js')
@@ -116,7 +130,7 @@ describe('the summary', () => {
 
   it('refuses, with a reason, when nothing identifies the change', async () => {
     seq += 1
-    const project = kit.makeProject({ dir, name: `repo${seq}` })
+    const project = makeTaskdiffProject(`repo${seq}`)
     const task = kit.makeTask({ projectId: project.id })
 
     const summary = await taskdiff.diffSummaryFor(task.id)
@@ -402,7 +416,7 @@ describe('taskdiff.fileContentFor', () => {
 
   it('surfaces uncommitted and untracked markdown artifacts separately from committed files', async () => {
     seq += 1
-    const project = kit.makeProject({ dir, name: `trunk-${seq}` })
+    const project = makeTaskdiffProject(`trunk-${seq}`)
     const task = tasks.createTask({
       title: `trunk-${seq}`,
       kind: 'conversation',

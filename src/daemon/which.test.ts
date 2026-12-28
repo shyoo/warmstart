@@ -178,7 +178,8 @@ describe('which', () => {
       rmSync(binB)
       expect(which(cmd)).toBeNull()
     } finally {
-      process.env.PATH = origPath
+      if (origPath === undefined) delete process.env.PATH
+      else process.env.PATH = origPath
       clearWhichCache()
       rmSync(dirA, { recursive: true, force: true })
       rmSync(dirB, { recursive: true, force: true })
@@ -201,7 +202,8 @@ describe('which', () => {
       process.env.PATHEXT = `.CMD${delimiter}.EXE`.replace(delimiter, ';')
       expect(which(cmd)).toBe(bin)
     } finally {
-      process.env.PATH = origPath
+      if (origPath === undefined) delete process.env.PATH
+      else process.env.PATH = origPath
       if (origPathext === undefined) delete process.env.PATHEXT
       else process.env.PATHEXT = origPathext
       clearWhichCache()
@@ -291,6 +293,17 @@ describe('the key PATH is spelled under', () => {
     expect(keys).toHaveLength(1)
     expect(env[keys[0] ?? 'PATH']).toBe(augmentPath(process.env.PATH))
     expect((env[keys[0] ?? 'PATH'] ?? '').length).toBeGreaterThan(0)
+  })
+
+  it('collapses duplicate Windows case-variant PATH keys in withAugmentedPath', () => {
+    if (process.platform !== 'win32') return
+    const first = withAugmentedPath({ Path: 'C:\\Windows', PATH: '', SystemRoot: 'C:\\Windows' })
+    expect(Object.keys(first).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['Path'])
+    expect(first.Path).toBe('C:\\Windows')
+
+    const second = withAugmentedPath({ Path: '', PATH: 'C:\\Windows', SystemRoot: 'C:\\Windows' })
+    expect(Object.keys(second).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['Path'])
+    expect(second.Path).toBe('C:\\Windows')
   })
 })
 

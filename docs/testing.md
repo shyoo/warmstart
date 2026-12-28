@@ -473,6 +473,33 @@ of it, because CI has no vendor CLI and `which()` failed first.
   Measured before → after: `npm test` **199.22s → 77.83s** (330 unique files, **5,254 passed | 3 skipped**;
   two concurrent runs pass at **129.67s / 129.73s**), `npm run typecheck` **3.64s → 2.44s**,
   `npm run lint` **42.68s → 24.71s**, `npm run build` **9.64s → 8.49s** (**255.18s → 113.47s** sequential total).
+- **Further L1 git/DB/pool optimization and 1-minute slow warning (`t1715`, measured 2026-12-27 on Windows 11, 20 logical CPUs).**
+  `vitest.config.ts` splits into three inline projects (`unit`: `pool: 'threads'`, `isolate: false` including 37 pure
+  daemon/main/mcp/agentcli files; `isolated-db`: `pool: 'threads'`, `isolate: true` for non-spawning DB/stateful suites
+  and `<1s` files; `isolated-proc`: `pool: 'forks'`, `isolate: true` for 63 multi-second git/jj/spawn suites and
+  `process.env.PATH`-mutating / OS-env suites). In Vitest 3, `maxThreads`/`maxForks` are root-only (child projects only accept
+  `singleThread`/`singleFork` and `isolate`), so root `maxWorkers` is omitted and root `poolOptions` sets
+  `maxThreads: Math.min(3, cpus)` and `maxForks: Math.min(16, cpus)` so concurrent projects stay bounded at `<= CPUS`
+  without oversubscription; git/jj suites stay on `forks` because Windows serializes handle inheritance inside
+  `CreateProcessW` across worker threads (measured **97.56s** on threads vs **78.94s** on forks). `which.test.ts`,
+  `orchestrator.test.ts`, `resume.test.ts`, `headlesspermission.test.ts`, and `adapters/muse-code.test.ts` stay on `forks`
+  because Node `worker_threads` uses a case-sensitive `process.env` store on Windows (writing `process.env.PATH` when the
+  host spells it `Path` creates duplicate `['Path', 'PATH']` keys), and `withAugmentedPath` / `which()` / `stubCliPath`
+  (`src/daemon/which.ts`, `src/daemon/testkit.ts`) are hardened against `Path`/`PATH` case collisions. Runtime and fixture wins: direct `mingw64\bin\git.exe` bypass on Windows (`src/daemon/git.ts`,
+  `test/l1-temproot.ts`, `crates/warmstart-vcs/src/command.rs`), single-transaction fresh DB migrations (`src/daemon/db.ts`),
+  fast paths in `src/daemon/worktrees.ts` / `src/daemon/vcs/git.ts` / `src/daemon/acl.ts` (`resolveWorktreeGitDir`,
+  `readHeadBranchFast`, `for-each-ref` batching, `.git/config` origin check, single-worktree `parkOtherHolders`,
+  `--relative-paths` worktree add, parallel `sweepAcls`, and L1 `WARMSTART_L1_NO_ACL_SWEEP`), remote template repo cloning
+  (`src/daemon/testkit.ts`), and 13 heavy suite splits (including `vcsmigration-roundtrip.test.ts` +
+  `vcsmigration-windows.test.ts`). `test/l1-perf-warning.ts` (`SlowTestWarningReporter`, tested in
+  `src/daemon/testperf.test.ts`) prints `[test-perf] WARNING:` naming the elapsed time, top 8 slowest files, and an action
+  item whenever `npm test` reaches `60s` (`120s` worst-case budget; override with `WARMSTART_TEST_WARN_MS`).
+  Measured before → after: solo `npm test` **91.76s Vitest / 93.29s wall** (333+1 files, **5,325 passed**) →
+  **68.0s Vitest / 69.53s wall** (**−25.9%**; post-`Path`-fix verify **68.21s Vitest / 69.73s wall**, 347+1 files,
+  **5,333 passed | 3 skipped**); two concurrent `npm test` runs **115.6s / 113.3s Vitest** (**117.69s / 115.77s wall**,
+  both exit 0); full sequential `typecheck + lint + test + build` **129.57s** under host load (**6.23s + 43.36s + 69.73s +
+  10.25s**, exit 0; baseline sequential was **122.58s** at idle `lint` 19.85s / `build` 7.10s). Solo `npm test` still
+  triggers the 60s warning (`68.2s`) with the slowest git/jj suites listed for follow-up optimization.
 
 ⚠️ **A synchronous test that times out is never about its own code**, and a test that passes alone and
 fails in the suite is reporting on the machine. If `%TEMP%` fills again, the question is which

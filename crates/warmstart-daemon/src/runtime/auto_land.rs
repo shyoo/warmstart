@@ -24,13 +24,16 @@ use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra
 
 use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
-use crate::runtime::RuntimeTracker;
+use crate::runtime::{RuntimeTracker, WorkspaceLeaseGuard};
 
 /// Maximum number of clean-tree passing entries retained in [`CheckPassCache`].
 pub const MAX_CHECK_CACHE_ENTRIES: usize = 64;
 
 /// Time-to-live for [`CheckPassCache`] entries (30 minutes).
 pub const CHECK_CACHE_TTL_MS: i64 = 1_800_000;
+
+/// Threshold above which passing landing verification checks emit an actionable warning (1 minute).
+pub const SLOW_LANDING_CHECKS_WARN_MS: i64 = 60_000;
 
 /// Tail buffer retained per stdout/stderr pipe when executing check commands.
 const MAX_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
@@ -133,6 +136,32 @@ pub struct CheckStageResult {
     pub failed: Option<String>,
     pub cache_hit: bool,
     pub elapsed_ms: i64,
+    pub slow_warning: Option<String>,
+}
+
+/// Format an actionable warning when landing verification checks exceed `warn_ms` (default 60s).
+/// Returns `None` when checks finished under the threshold or warnings are disabled (`warn_ms <= 0`).
+pub fn format_slow_check_warning(
+    elapsed_ms: i64,
+    command_timings: &[(String, i64)],
+    warn_ms: i64,
+) -> Option<String> {
+    if warn_ms <= 0 || elapsed_ms < warn_ms {
+        return None;
+    }
+    let elapsed_sec = elapsed_ms as f64 / 1000.0;
+    let warn_sec = warn_ms / 1000;
+    let slowest = command_timings
+        .iter()
+        .filter(|(_, ms)| *ms > 0)
+        .max_by_key(|(_, ms)| *ms);
+    let detail = match slowest {
+        Some((cmd, ms)) => format!(" Slowest check: `{cmd}` ({:.1}s).", *ms as f64 / 1000.0),
+        None => String::new(),
+    };
+    Some(format!(
+        "WARNING: landing verification checks took {elapsed_sec:.1}s (target <{warn_sec}s, worst-case <120s).{detail} Action item: optimize the check commands to bring landing verification back under {warn_sec}s."
+    ))
 }
 
 /// Outcome of attempting to automatically land a completed task.
@@ -207,10 +236,90 @@ fn landing_temp_base() -> PathBuf {
         .unwrap_or(base)
 }
 
+/// Best-effort junction (Windows) or symlink (Unix) of `root/node_modules` into a temporary
+/// landing worktree when `node_modules` is gitignored and dependency manifests match byte-for-byte.
+/// Avoids triggering a full `npm install` on every temp-worktree landing verification (`t1715`).
+fn maybe_link_temp_node_modules(root: &Path, worktree: &Path) -> Option<PathBuf> {
+    let root_nm = root.join("node_modules");
+    let wt_nm = worktree.join("node_modules");
+    if !root_nm.is_dir() || wt_nm.exists() {
+        return None;
+    }
+    if git(worktree, &["check-ignore", "-q", "node_modules/"]).is_err()
+        && git(worktree, &["check-ignore", "-q", "node_modules"]).is_err()
+    {
+        return None;
+    }
+    let root_lock = root.join("package-lock.json");
+    let wt_lock = worktree.join("package-lock.json");
+    let manifests_match = if root_lock.is_file() || wt_lock.is_file() {
+        match (std::fs::read(&root_lock), std::fs::read(&wt_lock)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    } else {
+        match (
+            std::fs::read(root.join("package.json")),
+            std::fs::read(worktree.join("package.json")),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    if !manifests_match {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let link = canonical_path(wt_nm.clone());
+        let target = canonical_path(root_nm);
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/d")
+            .arg("/s")
+            .arg("/c")
+            .raw_arg(format!(
+                "\"mklink /J \"{}\" \"{}\"\"",
+                link.to_string_lossy(),
+                target.to_string_lossy()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut cmd);
+        if cmd.status().ok().is_some_and(|s| s.success()) {
+            return Some(wt_nm);
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        if std::os::unix::fs::symlink(&root_nm, &wt_nm).is_ok() {
+            return Some(wt_nm);
+        }
+        None
+    }
+}
+
+/// Remove only the reparse point / symlink created by [`maybe_link_temp_node_modules`], never its target.
+fn unlink_temp_node_modules(link_path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(link_path);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(link_path);
+    }
+}
+
 /// RAII guard removing a temporary landing worktree created inside `landing_temp_base()`.
 struct TempWorktreeGuard {
     root: PathBuf,
     path: PathBuf,
+    linked_node_modules: Option<PathBuf>,
     active: bool,
 }
 
@@ -220,9 +329,11 @@ impl TempWorktreeGuard {
         let path_str = path.to_string_lossy().into_owned();
         git(root, &["worktree", "add", "--", &path_str, branch])
             .map_err(|e| format!("could not create landing worktree for '{branch}': {e}"))?;
+        let linked_node_modules = maybe_link_temp_node_modules(root, &path);
         Ok(Self {
             root: root.to_path_buf(),
             path,
+            linked_node_modules,
             active: true,
         })
     }
@@ -236,6 +347,9 @@ impl TempWorktreeGuard {
             return;
         }
         self.active = false;
+        if let Some(nm) = self.linked_node_modules.take() {
+            unlink_temp_node_modules(&nm);
+        }
         let path_str = self.path.to_string_lossy().into_owned();
         let _ = git(&self.root, &["worktree", "remove", "--force", &path_str]);
         if self.path.exists() {
@@ -511,6 +625,7 @@ fn run_check_stages_with_env(
             failed: None,
             cache_hit: false,
             elapsed_ms: 0,
+            slow_warning: None,
         };
     }
 
@@ -522,6 +637,7 @@ fn run_check_stages_with_env(
                 failed: None,
                 cache_hit: true,
                 elapsed_ms: 0,
+                slow_warning: None,
             };
         }
     }
@@ -540,6 +656,7 @@ fn run_check_stages_with_env(
                 failed: None,
                 cache_hit: true,
                 elapsed_ms: 0,
+                slow_warning: None,
             };
         }
     }
@@ -547,30 +664,45 @@ fn run_check_stages_with_env(
     let started = Instant::now();
     let env = build_check_env(sorted_env_pairs);
     let mut passed = 0usize;
+    let mut command_timings: Vec<(String, i64)> = Vec::new();
 
     for stage in &normalized {
-        let outcomes: Vec<Result<(), String>> = thread::scope(|scope| {
+        let outcomes: Vec<(String, i64, Result<(), String>)> = thread::scope(|scope| {
             let handles: Vec<_> = stage
                 .iter()
                 .map(|command| {
                     let env_ref = &env;
                     let cmd_ref = command.as_str();
                     scope.spawn(move || {
-                        run_shell_command_with_timeout(cmd_ref, cwd, env_ref, timeout_ms)
+                        let cmd_started = Instant::now();
+                        let res = run_shell_command_with_timeout(cmd_ref, cwd, env_ref, timeout_ms);
+                        let cmd_ms = cmd_started.elapsed().as_millis() as i64;
+                        if res.is_ok() {
+                            tracing::info!("{project_id}: check \"{cmd_ref}\" passed in {cmd_ms}ms");
+                        } else {
+                            tracing::info!("{project_id}: check \"{cmd_ref}\" failed in {cmd_ms}ms");
+                        }
+                        (cmd_ref.to_string(), cmd_ms, res)
                     })
                 })
                 .collect();
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("check command thread panicked".to_string()))
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            0,
+                            Err("check command thread panicked".to_string()),
+                        )
+                    })
                 })
                 .collect()
         });
 
         let mut first_failure: Option<String> = None;
-        for outcome in outcomes {
+        for (cmd_label, cmd_ms, outcome) in outcomes {
+            command_timings.push((cmd_label, cmd_ms));
             match outcome {
                 Ok(()) => passed += 1,
                 Err(msg) => {
@@ -586,6 +718,7 @@ fn run_check_stages_with_env(
                 failed: Some(reason),
                 cache_hit: false,
                 elapsed_ms: started.elapsed().as_millis() as i64,
+                slow_warning: None,
             };
         }
     }
@@ -599,11 +732,19 @@ fn run_check_stages_with_env(
         }
     }
 
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    let slow_warning =
+        format_slow_check_warning(elapsed_ms, &command_timings, SLOW_LANDING_CHECKS_WARN_MS);
+    if let Some(ref w) = slow_warning {
+        tracing::warn!("{project_id}: {w}");
+    }
+
     CheckStageResult {
         passed,
         failed: None,
         cache_hit: false,
-        elapsed_ms: started.elapsed().as_millis() as i64,
+        elapsed_ms,
+        slow_warning,
     }
 }
 
@@ -794,12 +935,13 @@ fn hold_task(
     })
 }
 
-fn queue_task(
+fn queue_task_inner(
     state: &RpcState,
     task_id: &str,
     previous_status: &str,
     reason: &str,
     now: i64,
+    broadcast: bool,
 ) -> Result<AutoLandResult, String> {
     set_status(
         &state.db,
@@ -826,11 +968,23 @@ fn queue_task(
         )
         .map_err(|e| e.to_string())?;
     }
-    broadcast_task(state, task_id);
+    if broadcast {
+        broadcast_task(state, task_id);
+    }
     Ok(AutoLandResult::Queued {
         task_id: task_id.to_string(),
         reason: reason.to_string(),
     })
+}
+
+fn queue_task(
+    state: &RpcState,
+    task_id: &str,
+    previous_status: &str,
+    reason: &str,
+    now: i64,
+) -> Result<AutoLandResult, String> {
+    queue_task_inner(state, task_id, previous_status, reason, now, true)
 }
 
 fn try_git_trimmed(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -845,9 +999,14 @@ fn is_sha40(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+enum PrepareWorktreeError {
+    Contended(String),
+    Failed(String),
+}
+
 enum WorktreeLocation {
-    /// Non-root worktree (e.g. a pool slot) already has `branch` checked out.
-    PoolWorktree(PathBuf),
+    /// Non-root worktree (e.g. a pool slot) already has `branch` checked out and is leased.
+    PoolWorktree(WorkspaceLeaseGuard),
     /// The project trunk root itself has `branch` checked out.
     Root,
     /// Temporary worktree created solely for rebase + checks.
@@ -857,7 +1016,7 @@ enum WorktreeLocation {
 impl WorktreeLocation {
     fn path<'a>(&'a self, root: &'a Path) -> &'a Path {
         match self {
-            Self::PoolWorktree(p) => p.as_path(),
+            Self::PoolWorktree(guard) => guard.path(),
             Self::Root => root,
             Self::Temp(g) => g.path(),
         }
@@ -865,10 +1024,13 @@ impl WorktreeLocation {
 
     fn release_for_trunk_merge(self, root: &Path, target: &str) -> Result<(), String> {
         match self {
-            Self::PoolWorktree(p) => {
-                git(&p, &["switch", "--detach", "HEAD"])
-                    .map_err(|e| format!("could not detach pool worktree before merge: {e}"))?;
-                Ok(())
+            Self::PoolWorktree(mut guard) => {
+                // Detach BEFORE releasing the workspace lease so no dispatch can claim the slot
+                // mid-switch.
+                let res = git(guard.path(), &["switch", "--detach", "HEAD"])
+                    .map_err(|e| format!("could not detach pool worktree before merge: {e}"));
+                guard.release();
+                res.map(|_| ())
             }
             Self::Root => {
                 git(root, &["switch", target])
@@ -884,67 +1046,105 @@ impl WorktreeLocation {
 }
 
 fn prepare_worktree(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
     root: &Path,
     branch: &str,
     target: &str,
     requires_trunk: bool,
-) -> Result<WorktreeLocation, String> {
+) -> Result<WorktreeLocation, PrepareWorktreeError> {
     let backend = GitBackend;
     let workspaces = backend.list_workspaces(root).unwrap_or_default();
 
     for ws in &workspaces {
         if ws.branch.as_deref() == Some(branch) {
             let is_root = same_path(&ws.path, root);
-            let status = git(&ws.path, &["status", "--porcelain"])
-                .map_err(|e| format!("could not inspect workspace for '{branch}': {e}"))?;
-            if !status.is_empty() {
-                return Err(format!(
-                    "the workspace holding '{branch}' has uncommitted changes"
-                ));
-            }
             if is_root {
+                let status = git(&ws.path, &["status", "--porcelain"]).map_err(|e| {
+                    PrepareWorktreeError::Failed(format!(
+                        "could not inspect workspace for '{branch}': {e}"
+                    ))
+                })?;
+                if !status.is_empty() {
+                    return Err(PrepareWorktreeError::Failed(format!(
+                        "the workspace holding '{branch}' has uncommitted changes"
+                    )));
+                }
                 return Ok(WorktreeLocation::Root);
+            }
+
+            let other_live = state.sessions.list_live().into_iter().any(|s| {
+                same_path(&s.cwd, &ws.path) && s.task_id.as_deref() != Some(task_id)
+            });
+            if other_live {
+                return Err(PrepareWorktreeError::Contended(format!(
+                    "waiting for workspace '{}' in use by another live session",
+                    ws.path.display()
+                )));
+            }
+
+            let ws_guard = tracker
+                .try_acquire_workspace_guard(ws.path.clone(), format!("land:{task_id}"))
+                .map_err(|holder| {
+                    PrepareWorktreeError::Contended(format!(
+                        "waiting for workspace '{}' held by {holder}",
+                        ws.path.display()
+                    ))
+                })?;
+
+            let status = git(ws_guard.path(), &["status", "--porcelain"]).map_err(|e| {
+                PrepareWorktreeError::Failed(format!(
+                    "could not inspect workspace for '{branch}': {e}"
+                ))
+            })?;
+            if !status.is_empty() {
+                return Err(PrepareWorktreeError::Failed(format!(
+                    "the workspace holding '{branch}' has uncommitted changes"
+                )));
             }
             if requires_trunk {
                 let root_branch = backend.current_branch(root).ok().flatten();
                 if root_branch.as_deref() != Some(target) {
-                    return Err(format!(
+                    return Err(PrepareWorktreeError::Failed(format!(
                         "trunk checkout is on '{}' instead of '{target}'",
                         root_branch.as_deref().unwrap_or("detached HEAD")
-                    ));
+                    )));
                 }
-                let root_status = git(root, &["status", "--porcelain"])
-                    .map_err(|e| format!("could not inspect trunk checkout: {e}"))?;
+                let root_status = git(root, &["status", "--porcelain"]).map_err(|e| {
+                    PrepareWorktreeError::Failed(format!("could not inspect trunk checkout: {e}"))
+                })?;
                 if !root_status.is_empty() {
-                    return Err(format!(
+                    return Err(PrepareWorktreeError::Failed(format!(
                         "trunk checkout has uncommitted changes; clean '{target}' before landing"
-                    ));
+                    )));
                 }
             }
-            return Ok(WorktreeLocation::PoolWorktree(ws.path.clone()));
+            return Ok(WorktreeLocation::PoolWorktree(ws_guard));
         }
     }
 
     if requires_trunk {
         let root_branch = backend.current_branch(root).ok().flatten();
         if root_branch.as_deref() != Some(target) {
-            return Err(format!(
+            return Err(PrepareWorktreeError::Failed(format!(
                 "trunk checkout is on '{}' instead of '{target}'",
                 root_branch.as_deref().unwrap_or("detached HEAD")
-            ));
+            )));
         }
-        let root_status = git(root, &["status", "--porcelain"])
-            .map_err(|e| format!("could not inspect trunk checkout: {e}"))?;
+        let root_status = git(root, &["status", "--porcelain"]).map_err(|e| {
+            PrepareWorktreeError::Failed(format!("could not inspect trunk checkout: {e}"))
+        })?;
         if !root_status.is_empty() {
-            return Err(format!(
+            return Err(PrepareWorktreeError::Failed(format!(
                 "trunk checkout has uncommitted changes; clean '{target}' before landing"
-            ));
+            )));
         }
     }
 
-    Ok(WorktreeLocation::Temp(TempWorktreeGuard::create(
-        root, branch,
-    )?))
+    Ok(WorktreeLocation::Temp(
+        TempWorktreeGuard::create(root, branch).map_err(PrepareWorktreeError::Failed)?,
+    ))
 }
 
 fn collect_branch_commits(
@@ -1118,9 +1318,11 @@ fn land_completed_task_inner(
 
     let result = land_completed_task_guarded(
         state,
+        tracker,
         &project,
         &project_cfg,
         task_id,
+        &task.status,
         &branch,
         &target,
         strategy,
@@ -1163,9 +1365,11 @@ fn land_completed_task_inner(
 #[allow(clippy::too_many_arguments)]
 fn land_completed_task_guarded(
     state: &RpcState,
+    tracker: &RuntimeTracker,
     project: &Project,
     project_cfg: &Value,
     task_id: &str,
+    previous_status: &str,
     branch: &str,
     target: &str,
     strategy: LandingStrategy,
@@ -1212,9 +1416,22 @@ fn land_completed_task_guarded(
         return hold_task(state, task_id, &reason, "empty_commit_guard", elapsed_now(), false);
     }
 
-    let worktree = match prepare_worktree(&root, branch, target, requires_trunk) {
+    let worktree = match prepare_worktree(
+        state,
+        tracker,
+        task_id,
+        &root,
+        branch,
+        target,
+        requires_trunk,
+    ) {
         Ok(wt) => wt,
-        Err(reason) => return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false),
+        Err(PrepareWorktreeError::Contended(reason)) => {
+            return queue_task_inner(state, task_id, previous_status, &reason, elapsed_now(), false)
+        }
+        Err(PrepareWorktreeError::Failed(reason)) => {
+            return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false)
+        }
     };
     let work_dir = worktree.path(&root).to_path_buf();
 
@@ -1270,7 +1487,7 @@ fn land_completed_task_guarded(
         } else {
             format!("Committed on `{branch}`; nothing verified and nothing landed")
         };
-        let detail = if verified {
+        let mut detail = if verified {
             format!(
                 "{} project check(s) passed on `{branch}`.",
                 check_res.passed
@@ -1278,6 +1495,9 @@ fn land_completed_task_guarded(
         } else {
             "Nothing was verified — this project declares no check commands.".to_string()
         };
+        if let Some(ref w) = check_res.slow_warning {
+            detail.push_str(&format!(" ⚠️ {w}"));
+        }
         append_task_message(
             &state.db,
             task_id,
@@ -1404,6 +1624,9 @@ fn land_completed_task_guarded(
         ));
     } else {
         parts.push(format!("`{branch}` was kept."));
+    }
+    if let Some(ref w) = check_res.slow_warning {
+        parts.push(format!("⚠️ {w}"));
     }
     let detail = parts.join(" ");
 
@@ -1980,5 +2203,101 @@ mod tests {
             std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir"),
         );
         assert_eq!(base, expected);
+    }
+
+    #[test]
+    fn format_slow_check_warning_flags_only_at_or_above_threshold() {
+        assert_eq!(
+            format_slow_check_warning(
+                59_999,
+                &[("npm test".to_string(), 59_999)],
+                SLOW_LANDING_CHECKS_WARN_MS,
+            ),
+            None
+        );
+        assert_eq!(
+            format_slow_check_warning(90_000, &[("npm test".to_string(), 90_000)], 0),
+            None
+        );
+        let msg = format_slow_check_warning(
+            72_500,
+            &[
+                ("npm run typecheck".to_string(), 2_500),
+                ("npm test".to_string(), 51_000),
+                ("npm run lint".to_string(), 19_000),
+            ],
+            SLOW_LANDING_CHECKS_WARN_MS,
+        )
+        .expect("expected warning");
+        assert!(msg.contains("72.5s"), "got: {msg}");
+        assert!(msg.contains("target <60s"), "got: {msg}");
+        assert!(msg.contains("npm test"), "got: {msg}");
+        assert!(msg.contains("51.0s"), "got: {msg}");
+        assert!(msg.contains("Action item:"), "got: {msg}");
+    }
+
+    #[test]
+    fn temp_worktree_links_node_modules_when_lockfile_matches_and_preserves_target_on_cleanup() {
+        let tmp = TempDir::new("nm-link-ok");
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").expect("write gitignore");
+        std::fs::write(repo.join("package.json"), r#"{"name":"demo"}"#).expect("write pkg");
+        std::fs::write(repo.join("package-lock.json"), r#"{"lockfileVersion":3}"#)
+            .expect("write lock");
+        git(&repo, &["add", ".gitignore", "package.json", "package-lock.json"])
+            .expect("git add");
+        git(&repo, &["commit", "-m", "add manifests"]).expect("git commit");
+        git(&repo, &["branch", "feature/nm"]).expect("create branch");
+
+        let root_nm = repo.join("node_modules");
+        std::fs::create_dir_all(&root_nm).expect("mkdir node_modules");
+        let sentinel = root_nm.join("sentinel.txt");
+        std::fs::write(&sentinel, "keep-me").expect("write sentinel");
+
+        let mut guard = TempWorktreeGuard::create(&repo, "feature/nm").expect("create worktree");
+        assert!(
+            guard.linked_node_modules.is_some(),
+            "expected node_modules link when gitignored and lockfile matches"
+        );
+        assert!(guard.path().join("node_modules").join("sentinel.txt").is_file());
+        let status = git(guard.path(), &["status", "--porcelain"]).expect("git status");
+        assert!(
+            status.is_empty(),
+            "linked node_modules must not dirty worktree: {:?}",
+            String::from_utf8_lossy(&status)
+        );
+        guard.cleanup();
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).expect("sentinel must survive cleanup"),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn temp_worktree_skips_node_modules_link_when_lockfile_differs() {
+        let tmp = TempDir::new("nm-link-diff");
+        let repo = tmp.0.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").expect("write gitignore");
+        std::fs::write(repo.join("package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#)
+            .expect("write lock v1");
+        git(&repo, &["add", ".gitignore", "package-lock.json"]).expect("git add");
+        git(&repo, &["commit", "-m", "v1"]).expect("git commit");
+        git(&repo, &["branch", "feature/diff"]).expect("create branch");
+        std::fs::write(repo.join("package-lock.json"), r#"{"lockfileVersion":3,"v":2}"#)
+            .expect("write lock v2");
+        git(&repo, &["add", "package-lock.json"]).expect("git add v2");
+        git(&repo, &["commit", "-m", "v2"]).expect("git commit v2");
+
+        let root_nm = repo.join("node_modules");
+        std::fs::create_dir_all(&root_nm).expect("mkdir node_modules");
+
+        let guard = TempWorktreeGuard::create(&repo, "feature/diff").expect("create worktree");
+        assert!(
+            guard.linked_node_modules.is_none(),
+            "must not link node_modules when package-lock.json differs"
+        );
+        assert!(!guard.path().join("node_modules").exists());
     }
 }

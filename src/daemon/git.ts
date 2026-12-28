@@ -1,5 +1,42 @@
+import { statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { run } from './spawn.js'
 import { spawnEnv, which } from './which.js'
+
+const directGitBinaryCache = new Map<string, string>()
+
+/** Clear cached direct Windows `git.exe` resolutions (tests only). */
+export function clearDirectGitBinaryCacheForTest(): void {
+  directGitBinaryCache.clear()
+}
+
+/**
+ * On Windows, `C:\Program Files\Git\cmd\git.exe` is a wrapper shim that spawns the real
+ * `mingw64\bin\git.exe` (or `clangarm64`/`mingw32`) child process on every invocation. Resolving
+ * straight to the sibling binary halves spawn latency with zero behavioral change.
+ */
+export function resolveDirectGitBinary(resolved: string): string {
+  if (process.platform !== 'win32') return resolved
+  const cached = directGitBinaryCache.get(resolved)
+  if (cached !== undefined) return cached
+  let direct = resolved
+  if (/[\\/]cmd[\\/]git\.exe$/i.test(resolved)) {
+    const gitRoot = dirname(dirname(resolved))
+    for (const arch of ['mingw64', 'clangarm64', 'mingw32']) {
+      const candidate = join(gitRoot, arch, 'bin', 'git.exe')
+      try {
+        if (statSync(candidate).isFile()) {
+          direct = candidate
+          break
+        }
+      } catch {
+        // Candidate missing or unreadable; keep checking.
+      }
+    }
+  }
+  directGitBinaryCache.set(resolved, direct)
+  return direct
+}
 
 /**
  * The one way this daemon shells out to git.
@@ -28,7 +65,8 @@ export const GIT_MAX_BUFFER = 64 * 1024 * 1024
 export interface GitOptions { signal?: AbortSignal; timeout?: number }
 
 export async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
-  const binary = which('git') ?? 'git'
+  const resolved = which('git')
+  const binary = resolved ? resolveDirectGitBinary(resolved) : 'git'
   const { stdout } = await run(binary, args, {
     cwd,
     env: spawnEnv(),

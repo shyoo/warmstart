@@ -2747,6 +2747,25 @@ function migrate(conn: DatabaseSync): void {
         'Upgrade Warmstart, or point WARMSTART_DATA_DIR somewhere else.'
     )
   }
+  if (current >= MIGRATIONS.length) return
+  if (current === 0) {
+    conn.exec('begin')
+    try {
+      for (let v = 0; v < MIGRATIONS.length; v++) {
+        const migration = MIGRATIONS[v]
+        if (!migration) continue
+        if (typeof migration === 'string') conn.exec(migration)
+        else migration(conn)
+      }
+      conn.exec(`pragma user_version = ${MIGRATIONS.length}`)
+      conn.exec('commit')
+    } catch (err) {
+      conn.exec('rollback')
+      throw err
+    }
+    log.info(`migrated database v0 -> v${MIGRATIONS.length}`)
+    return
+  }
   for (let v = current; v < MIGRATIONS.length; v++) {
     const migration = MIGRATIONS[v]
     if (!migration) continue
@@ -2756,12 +2775,12 @@ function migrate(conn: DatabaseSync): void {
       else migration(conn)
       conn.exec(`pragma user_version = ${v + 1}`)
       conn.exec('commit')
-      log.info(`migrated database to v${v + 1}`)
     } catch (err) {
       conn.exec('rollback')
       throw err
     }
   }
+  log.info(`migrated database v${current} -> v${MIGRATIONS.length}`)
 }
 
 /** `node:sqlite` returns null-prototype rows; this makes them ordinary objects for the rest of the code. */

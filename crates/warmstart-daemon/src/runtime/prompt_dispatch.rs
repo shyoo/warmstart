@@ -25,7 +25,7 @@ use warmstart_vcs::{
 };
 use warmstart_workflow::lifecycle::{set_status, StatusExtra};
 
-use super::RuntimeTracker;
+use super::{RuntimeTracker, WorkspaceLeaseGuard};
 use crate::performance::now_ms;
 use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
@@ -564,11 +564,12 @@ fn claim_trunk_workspace(
     })
 }
 
-fn claim_worktree_workspace(
+fn claim_worktree_workspace_with_guard(
     state: &RpcState,
+    tracker: &RuntimeTracker,
     task: &Task,
     project: &Project,
-) -> Result<ClaimedWorkspace, WorkspaceHold> {
+) -> Result<(ClaimedWorkspace, WorkspaceLeaseGuard), WorkspaceHold> {
     let root = PathBuf::from(&project.root);
     let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
     let pool_size = resolve_pool_size(state, project);
@@ -602,7 +603,8 @@ fn claim_worktree_workspace(
 
     let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
     for (idx, slot_path) in slots.iter().enumerate() {
-        let busy = live_cwds.iter().any(|cwd| same_path(cwd, slot_path));
+        let busy = live_cwds.iter().any(|cwd| same_path(cwd, slot_path))
+            || tracker.is_workspace_leased(slot_path);
         if busy {
             continue;
         }
@@ -613,21 +615,26 @@ fn claim_worktree_workspace(
         free_slots.push((idx + 1, slot_path.clone(), slot_branch));
     }
 
-    if free_slots.is_empty() {
+    // Prefer a free slot already checked out on this task's branch.
+    free_slots.sort_by_key(|(_, _, b)| b.as_deref() != Some(branch.as_str()));
+
+    let holder = format!("dispatch:{}", task.id);
+    let mut chosen: Option<(usize, PathBuf, WorkspaceLeaseGuard)> = None;
+    for (slot_idx, slot_path, _) in free_slots {
+        if let Ok(guard) = tracker.try_acquire_workspace_guard(slot_path.clone(), holder.clone()) {
+            chosen = Some((slot_idx, slot_path, guard));
+            break;
+        }
+    }
+
+    let Some((slot_idx, slot_path, ws_guard)) = chosen else {
         return Err(WorkspaceHold {
             reason: format!(
                 "all {pool_size} workspace slot(s) for '{}' are currently in use",
                 project.name
             ),
         });
-    }
-
-    // Prefer a free slot already checked out on this task's branch.
-    let (slot_idx, slot_path, _) = free_slots
-        .iter()
-        .find(|(_, _, b)| b.as_deref() == Some(branch.as_str()))
-        .cloned()
-        .unwrap_or_else(|| free_slots[0].clone());
+    };
 
     pool.prepare(slot_idx, &branch, &base)
         .map_err(|e| WorkspaceHold {
@@ -642,12 +649,15 @@ fn claim_worktree_workspace(
         }
     }
 
-    Ok(ClaimedWorkspace {
-        path: slot_path,
-        branch: Some(branch),
-        is_trunk: false,
-        pool_slots: slots,
-    })
+    Ok((
+        ClaimedWorkspace {
+            path: slot_path,
+            branch: Some(branch),
+            is_trunk: false,
+            pool_slots: slots,
+        },
+        ws_guard,
+    ))
 }
 
 /// Claim a workspace for `task` in `project`.
@@ -674,7 +684,10 @@ pub fn claim_task_workspace(
 
     match mode {
         WorkspaceMode::Trunk => claim_trunk_workspace(tracker, task, project),
-        WorkspaceMode::Worktree => claim_worktree_workspace(state, task, project),
+        WorkspaceMode::Worktree => {
+            let (ws, _guard) = claim_worktree_workspace_with_guard(state, tracker, task, project)?;
+            Ok(ws)
+        }
     }
 }
 
@@ -1031,6 +1044,7 @@ pub fn dispatch_planned_task(
     };
 
     let mut acquired_trunk_project: Option<String> = None;
+    let mut dispatch_ws_guard: Option<WorkspaceLeaseGuard> = None;
     let claimed = match (&project, opts.is_trunk_override) {
         (Some(proj), Some(true)) => {
             let ws = claim_trunk_workspace(tracker, &task, proj)
@@ -1041,8 +1055,10 @@ pub fn dispatch_planned_task(
         (Some(proj), Some(false)) => {
             let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
             if uses_branches {
-                claim_worktree_workspace(state, &task, proj)
-                    .map_err(|h| format!("workspace held: {}", h.reason))?
+                let (ws, guard) = claim_worktree_workspace_with_guard(state, tracker, &task, proj)
+                    .map_err(|h| format!("workspace held: {}", h.reason))?;
+                dispatch_ws_guard = Some(guard);
+                ws
             } else {
                 ClaimedWorkspace {
                     path: PathBuf::from(&proj.root),
@@ -1053,13 +1069,34 @@ pub fn dispatch_planned_task(
             }
         }
         (Some(proj), None) => {
-            let ws = claim_task_workspace(state, tracker, &task, proj)
-                .map_err(|h| format!("workspace held: {}", h.reason))?;
             let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
-            if ws.is_trunk && uses_branches {
-                acquired_trunk_project = Some(proj.id.clone());
+            if !uses_branches {
+                ClaimedWorkspace {
+                    path: PathBuf::from(&proj.root),
+                    branch: None,
+                    is_trunk: true,
+                    pool_slots: Vec::new(),
+                }
+            } else {
+                let task_mode = parse_workspace_mode(&task.workspace_mode);
+                let project_mode = project_workspace_mode(proj);
+                let (mode, _) = resolve_workspace_mode(uses_branches, task_mode, project_mode);
+                match mode {
+                    WorkspaceMode::Trunk => {
+                        let ws = claim_trunk_workspace(tracker, &task, proj)
+                            .map_err(|h| format!("workspace held: {}", h.reason))?;
+                        acquired_trunk_project = Some(proj.id.clone());
+                        ws
+                    }
+                    WorkspaceMode::Worktree => {
+                        let (ws, guard) =
+                            claim_worktree_workspace_with_guard(state, tracker, &task, proj)
+                                .map_err(|h| format!("workspace held: {}", h.reason))?;
+                        dispatch_ws_guard = Some(guard);
+                        ws
+                    }
+                }
             }
-            ws
         }
         (None, _) => {
             let scratch = state.data_dir.join("scratch");
@@ -1379,6 +1416,9 @@ pub fn dispatch_planned_task(
             return Err(reason);
         }
     };
+
+    // Live session registration now protects the pool slot from competing claims.
+    drop(dispatch_ws_guard.take());
 
     if let Err(err) = state
         .sessions

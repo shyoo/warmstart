@@ -60,6 +60,19 @@ export async function createWorktreesHarness(): Promise<WorktreesHarness> {
     return tpl
   }
 
+  let remoteTemplate: { root: string; remote: string } | null = null
+  function ensureRemoteTemplate(): { root: string; remote: string } {
+    if (remoteTemplate) return remoteTemplate
+    const tplRoot = join(dir, '_tpl-wt-remote-repo')
+    const tplRemote = join(dir, '_tpl-wt-remote-origin.git')
+    cpSync(templateFor(1), tplRoot, { recursive: true })
+    git(dir, 'init', '--template=', '--bare', '--initial-branch=main', tplRemote)
+    git(tplRoot, 'remote', 'add', 'origin', tplRemote)
+    git(tplRoot, 'push', '-u', 'origin', 'main')
+    remoteTemplate = { root: tplRoot, remote: tplRemote }
+    return remoteTemplate
+  }
+
   let seq = 0
 
   function makeProject(poolSize = 1): Project {
@@ -70,12 +83,23 @@ export async function createWorktreesHarness(): Promise<WorktreesHarness> {
   }
 
   function makeProjectWithRemote(): Project {
-    const project = makeProject()
+    const tpl = ensureRemoteTemplate()
+    seq += 1
+    const root = join(dir, `repo${seq}`)
     const remote = join(dir, `remote${seq}.git`)
-    git(dir, 'init', '--template=', '--bare', '--initial-branch=main', remote)
-    git(project.root, 'remote', 'add', 'origin', remote)
-    git(project.root, 'push', '-u', 'origin', 'main')
-    return project
+    cpSync(tpl.remote, remote, { recursive: true })
+    cpSync(tpl.root, root, { recursive: true })
+    const cfgPath = join(root, '.git', 'config')
+    const tplFwd = tpl.remote.replaceAll('\\', '/')
+    const tplBack = tpl.remote.replaceAll('/', '\\')
+    const tplEsc = tplBack.replaceAll('\\', '\\\\')
+    const dstFwd = remote.replaceAll('\\', '/')
+    const cfg = readFileSync(cfgPath, 'utf8')
+      .replaceAll(tplEsc, dstFwd)
+      .replaceAll(tplFwd, dstFwd)
+      .replaceAll(tplBack, dstFwd)
+    writeFileSync(cfgPath, cfg)
+    return projects.addProject({ root })
   }
 
   const teardown = (): void => {

@@ -36,7 +36,7 @@
 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { resolveVersion } from '../scripts/version.mjs'
 
 const ROOT_PREFIX = 'agentyard-l1-'
@@ -85,7 +85,53 @@ export function setup(): void {
   // check the daemon runs inherits whatever it was started with, and L1 must not write there.
   process.env.WARMSTART_DATA_DIR = join(root, 'data')
   process.env.__WARMSTART_TEST_APP_VERSION__ = resolveVersion()
-  shimVendorClis(root)
+  const shimDir = shimVendorClis(root)
+  preferDirectGitOnPath(shimDir)
+  // L1 shims out all vendor CLIs so no sandboxed agent can create foreign-owned NTFS files;
+  // skip per-prepareWorkspace icacls sweeps while keeping acl.test.ts and direct
+  // cleanWorkspaceAcls tests exercising real icacls.
+  process.env.WARMSTART_L1_NO_ACL_SWEEP = '1'
+}
+
+/**
+ * On Windows, `Git\cmd\git.exe` is a wrapper shim spawning `Git\mingw64\bin\git.exe`.
+ * Putting the direct `bin` directory right after `no-vendor-cli` speeds up raw `execFileSync('git')`
+ * calls across L1 suites and `jj`'s internal git subprocesses without shadowing vendor CLI shims.
+ */
+function preferDirectGitOnPath(shimDir: string | null): void {
+  if (process.platform !== 'win32') return
+  const entries = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  let firstGit: string | null = null
+  for (const dir of entries) {
+    const candidate = join(dir, 'git.exe')
+    try {
+      if (statSync(candidate).isFile()) {
+        firstGit = candidate
+        break
+      }
+    } catch {
+      // Not in this PATH entry.
+    }
+  }
+  if (!firstGit || !/[\\/]cmd[\\/]git\.exe$/i.test(firstGit)) return
+  const gitRoot = dirname(dirname(firstGit))
+  let directDir: string | null = null
+  for (const arch of ['mingw64', 'clangarm64', 'mingw32']) {
+    const binDir = join(gitRoot, arch, 'bin')
+    try {
+      if (statSync(join(binDir, 'git.exe')).isFile()) {
+        directDir = binDir
+        break
+      }
+    } catch {
+      // Keep probing.
+    }
+  }
+  if (!directDir) return
+  if (entries.some((e) => e.toLowerCase() === directDir!.toLowerCase())) return
+  const insertAt = shimDir ? Math.max(0, entries.indexOf(shimDir) + 1) : 0
+  entries.splice(insertAt, 0, directDir)
+  process.env.PATH = entries.join(delimiter)
 }
 
 /**
@@ -118,9 +164,9 @@ export function setup(): void {
  * `PATHEXT`-matching extension on it. ⛔ Prepended, so a suite calling `stubCliPath` still wins — its
  * directory goes in front of this one.
  */
-function shimVendorClis(runRoot: string): void {
+function shimVendorClis(runRoot: string): string | null {
   const installed = VENDOR_CLIS.filter((c) => resolvesOnPath(c))
-  if (!installed.length) return
+  if (!installed.length) return null
   const shims = join(runRoot, 'no-vendor-cli')
   mkdirSync(shims, { recursive: true })
   for (const command of installed) {
@@ -131,6 +177,7 @@ function shimVendorClis(runRoot: string): void {
     }
   }
   process.env.PATH = `${shims}${delimiter}${process.env.PATH ?? ''}`
+  return shims
 }
 
 /** Is this command on `PATH` as the real thing? Deliberately the same rule `which.ts` applies. */

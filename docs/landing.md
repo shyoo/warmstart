@@ -233,6 +233,19 @@ so they are the ones with a bar. All of these must hold:
      stages, sorted env)` (bounded 64-entry LRU, 30-minute TTL; cleared by `clearCheckCache` in
      tests). Failing runs and dirty trees are never cached, and warm hits bypass waiting behind
      another landing's check slot.
+   - **Slow-landing-verify warning & Rust temp worktree `node_modules` reuse (`t1715`):**
+     Both daemons warn whenever landing checks take **60s** or longer (`SLOW_LANDING_CHECKS_WARN_MS = 60_000`),
+     naming the elapsed duration, slowest check command, and an action item to optimize checks: Node sets
+     `LandingResult.slowCheckWarning` (`src/shared/tasks.ts`, `src/daemon/landing.ts`), logs a warning, and
+     appends it to the thread detail; Rust sets `CheckStageResult.slow_warning` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
+     and logs per-command timings. In `TempWorktreeGuard`, when `node_modules` is gitignored (checking both
+     `node_modules/` and `node_modules`) and `package-lock.json` (or `package.json` if absent) matches byte-for-byte
+     between the trunk and temp worktree, the Rust daemon links the trunk's `node_modules` (Windows NTFS junction /
+     Unix symlink) and unlinks the reparse point/symlink *before* `git worktree remove` or `remove_dir_all`.
+     Reused pool worktrees are also protected by an in-memory `RuntimeTracker` workspace lease
+     (`WorkspaceLeaseGuard`, matched via `same_path`): `auto_land` holds the lease across rebase, verification
+     checks, and detach (queueing as `landing_queued` if already leased or occupied by another live session),
+     while `prompt_dispatch` skips leased slots and holds a dispatch lease through `spawn_stream`.
 5. **The rebase onto the target applies.** If `base` is already an ancestor of `HEAD` (`git merge-base
    --is-ancestor <base> HEAD`), `gitDriver.rebaseBranch` skips spawning `git rebase` as a no-op. If
    a real rebase does not apply, the task is not stopped — the agent is asked to resolve it, once.

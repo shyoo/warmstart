@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { GIT_MAX_BUFFER, git, tryGit } from './git.js'
+import { GIT_MAX_BUFFER, clearDirectGitBinaryCacheForTest, git, resolveDirectGitBinary, tryGit } from './git.js'
 
 /**
  * The one git runner, and the whitespace rule that is the reason it is one.
@@ -94,5 +94,35 @@ describe('tryGit', () => {
   /** ⚠️ Not a general error swallow — a repository that is not one is still `null`, not a throw. */
   it('answers null outside a repository', async () => {
     expect(await tryGit(dir, ['rev-parse', 'HEAD'])).toBeNull()
+  })
+})
+
+describe('resolveDirectGitBinary', () => {
+  it('resolves Windows cmd/git.exe to sibling mingw64/bin/git.exe and falls back when absent', () => {
+    clearDirectGitBinaryCacheForTest()
+    const rootWithDirect = join(dir, 'git-with-direct')
+    const cmdGit = join(rootWithDirect, 'cmd', 'git.exe')
+    const directGit = join(rootWithDirect, 'mingw64', 'bin', 'git.exe')
+    mkdirSync(join(rootWithDirect, 'cmd'), { recursive: true })
+    mkdirSync(join(rootWithDirect, 'mingw64', 'bin'), { recursive: true })
+    writeFileSync(cmdGit, '')
+    writeFileSync(directGit, '')
+
+    const rootNoDirect = join(dir, 'git-no-direct')
+    const cmdOnly = join(rootNoDirect, 'cmd', 'git.exe')
+    mkdirSync(join(rootNoDirect, 'cmd'), { recursive: true })
+    writeFileSync(cmdOnly, '')
+
+    try {
+      if (process.platform === 'win32') {
+        expect(resolveDirectGitBinary(cmdGit)).toBe(directGit)
+        expect(resolveDirectGitBinary(cmdOnly)).toBe(cmdOnly)
+      } else {
+        expect(resolveDirectGitBinary(cmdGit)).toBe(cmdGit)
+        expect(resolveDirectGitBinary(cmdOnly)).toBe(cmdOnly)
+      }
+    } finally {
+      clearDirectGitBinaryCacheForTest()
+    }
   })
 })

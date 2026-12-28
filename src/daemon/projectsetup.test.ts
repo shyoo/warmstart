@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -45,16 +45,29 @@ let setup: typeof import('./projectsetup.js')
 
 let seq = 0
 
+let emptyRepoTemplate: string | undefined
+
+function ensureEmptyRepoTemplate(): string {
+  if (emptyRepoTemplate) return emptyRepoTemplate
+  const tpl = join(dir, '_tpl-empty-git')
+  mkdirSync(tpl, { recursive: true })
+  execFileSync('git', ['init', '-q', '--template=', '-b', 'main'], { cwd: tpl, stdio: 'ignore' })
+  // `--template=` omits `.git/info/`, which tests write `exclude` into directly.
+  mkdirSync(join(tpl, '.git', 'info'), { recursive: true })
+  // `createProject` commits what it wrote, and a CI runner has no global identity (run
+  // 35403359041: `fatal: empty ident name`). Passing locally was this machine's config, not the test's.
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: tpl, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tpl, stdio: 'ignore' })
+  execFileSync('git', ['config', 'gc.auto', '0'], { cwd: tpl, stdio: 'ignore' })
+  emptyRepoTemplate = tpl
+  return tpl
+}
+
 /** A directory with a git repo in it. ⚠️ Real, because `detectVcs` shells out to `git rev-parse`. */
 function repoDir(files: Record<string, string> = {}): string {
   seq += 1
   const root = join(dir, `repo${seq}`)
-  mkdirSync(root, { recursive: true })
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root, stdio: 'ignore' })
-  // `createProject` commits what it wrote, and a CI runner has no global identity (run
-  // 35403359041: `fatal: empty ident name`). Passing locally was this machine's config, not the test's.
-  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: root, stdio: 'ignore' })
-  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root, stdio: 'ignore' })
+  cpSync(ensureEmptyRepoTemplate(), root, { recursive: true })
   for (const [name, content] of Object.entries(files)) {
     const path = join(root, name)
     mkdirSync(join(path, '..'), { recursive: true })

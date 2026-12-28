@@ -711,11 +711,37 @@ function setCachedCheckResult(
  * check list is the state every project starts in, and a message calling that verified would be
  * making a claim nobody measured.
  */
+export const SLOW_LANDING_CHECKS_WARN_MS = 60_000
+
+/**
+ * Format an actionable warning when landing verification checks exceed `warnMs` (default 60s).
+ * Returns `null` when checks finished under the threshold.
+ */
+export function formatSlowLandingChecksWarning(
+  elapsedMs: number,
+  commands: Array<{ command: string; elapsedMs: number }>,
+  warnMs = SLOW_LANDING_CHECKS_WARN_MS
+): string | null {
+  if (warnMs <= 0 || elapsedMs < warnMs) return null
+  const elapsedSec = (elapsedMs / 1000).toFixed(1)
+  const warnSec = Math.round(warnMs / 1000)
+  const slowest = [...commands]
+    .filter((c) => c.elapsedMs > 0)
+    .sort((a, b) => b.elapsedMs - a.elapsedMs)[0]
+  const detail = slowest
+    ? ` Slowest check: \`${slowest.command}\` (${(slowest.elapsedMs / 1000).toFixed(1)}s).`
+    : ''
+  return (
+    `WARNING: landing verification checks took ${elapsedSec}s (target <${warnSec}s, worst-case <120s).${detail} ` +
+    `Action item: optimize the check commands to bring landing verification back under ${warnSec}s.`
+  )
+}
+
 async function runChecks(
   project: Project,
   cwd: string,
   task?: Pick<Task, 'id' | 'seq'>
-): Promise<{ ok: boolean; output: string; passed: number }> {
+): Promise<{ ok: boolean; output: string; passed: number; slowWarning?: string }> {
   const policy = policyFor(project)
   if (policy.checkStages.length === 0) return { ok: true, output: '', passed: 0 }
   const cacheKey = await readCheckCacheKey(project, cwd, policy.checkStages, policy.env)
@@ -817,7 +843,7 @@ async function runChecksNow(
   project: Project,
   cwd: string,
   task?: Pick<Task, 'id' | 'seq'>
-): Promise<{ ok: boolean; output: string; passed: number }> {
+): Promise<{ ok: boolean; output: string; passed: number; slowWarning?: string }> {
   const policy = policyFor(project)
   const stages = policy.checkStages
   if (stages.length === 0) return { ok: true, output: '', passed: 0 }
@@ -834,6 +860,8 @@ async function runChecksNow(
 
   let output = ''
   let passed = 0
+  const runStartedAt = Date.now()
+  const commandTimings: Array<{ command: string; elapsedMs: number }> = []
   const totalSteps = stages.reduce((sum, stage) => sum + stage.length, 0)
   let stepOffset = 0
   // ⛔ **No colour, asked for twice.** A check's output is read by a person in the thread and by an
@@ -875,6 +903,8 @@ async function runChecksNow(
           log.info(`${project.name}: check "${command}" passed in ${elapsedMs}ms`)
           return {
             ok: true as const,
+            command,
+            elapsedMs,
             segment: `$ ${command}\n${stripAnsi(result.stdout)}${stripAnsi(result.stderr)}\n`
           }
         } catch (err) {
@@ -883,6 +913,8 @@ async function runChecksNow(
           log.info(`${project.name}: check "${command}" failed in ${elapsedMs}ms`)
           return {
             ok: false as const,
+            command,
+            elapsedMs,
             segment: `$ ${command}\n${stripAnsi(e.stdout ?? '')}${stripAnsi(e.stderr ?? '')}${e.message ?? ''}\n`
           }
         }
@@ -891,6 +923,7 @@ async function runChecksNow(
     let stageFailed = false
     for (const outcome of outcomes) {
       output += outcome.segment
+      commandTimings.push({ command: outcome.command, elapsedMs: outcome.elapsedMs })
       if (outcome.ok) {
         passed += 1
       } else {
@@ -903,6 +936,12 @@ async function runChecksNow(
   }
   const finalResult = { ok: true as const, output: output.slice(-8000), passed }
   if (cacheKey) setCachedCheckResult(cacheKey, finalResult)
+  const totalElapsedMs = Date.now() - runStartedAt
+  const slowWarning = formatSlowLandingChecksWarning(totalElapsedMs, commandTimings)
+  if (slowWarning) {
+    log.warn(`${project.name}: ${slowWarning}`)
+    return { ...finalResult, slowWarning }
+  }
   return finalResult
 }
 
@@ -1008,6 +1047,7 @@ export const verifyOnly: LandingStrategy = {
           ok: true,
           branch: ctx.branch,
           checksPassed: checks.passed,
+          ...(checks.slowWarning ? { slowCheckWarning: checks.slowWarning } : {}),
           reason: `committed on \`${ctx.branch}\` and the project checks passed`
         }
       : {
@@ -1228,6 +1268,7 @@ export const mergeLocal: LandingStrategy = {
         branch: ctx.branch,
         branchDeleted,
         checksPassed: checks.passed,
+        ...(checks.slowWarning ? { slowCheckWarning: checks.slowWarning } : {}),
         pushed: false,
         reason:
           target === policyFor(ctx.project).landingTarget
@@ -1412,6 +1453,7 @@ export const mergeBranch: LandingStrategy = {
         branch: ctx.branch,
         branchDeleted,
         checksPassed: checks.passed,
+        ...(checks.slowWarning ? { slowCheckWarning: checks.slowWarning } : {}),
         pushed: false,
         reason: `merged into \`${target}\` as ${commit.slice(0, 8)}. Not pushed.`
       }
@@ -1781,6 +1823,7 @@ export const autoLand: LandingStrategy = {
         branch: ctx.branch,
         branchDeleted,
         checksPassed: checks.passed,
+        ...(checks.slowWarning ? { slowCheckWarning: checks.slowWarning } : {}),
         pushed: !!remote,
         checkOutput: checks.output,
         // ⚠️ Carried on the *success* too, because "it landed, after waiting for t26" is the sentence
@@ -2256,6 +2299,7 @@ export const trunkLanding: LandingStrategy = {
         commit,
         ...(ctx.trunkBase ? { base: ctx.trunkBase } : {}),
         checksPassed: checks.passed,
+        ...(checks.slowWarning ? { slowCheckWarning: checks.slowWarning } : {}),
         pushed: pushes
       }
     } finally {
@@ -2620,6 +2664,7 @@ export function landedMessage(
       )
     }
     parts.push(`\`${target}\` was not touched; the work stays on the branch, as this finish policy asks.`)
+    if (result.slowCheckWarning) parts.push(`⚠️ ${result.slowCheckWarning}`)
     return { headline, detail: parts.join(' ') }
   }
   if (result.strategy === 'pull-request') {
@@ -2692,6 +2737,7 @@ export function landedMessage(
   }
 
   if (behind) parts.push(`It queued behind t${behind.seq} and landed once that finished.`)
+  if (result.slowCheckWarning) parts.push(`⚠️ ${result.slowCheckWarning}`)
   return { headline, detail: parts.join(' ') }
 }
 

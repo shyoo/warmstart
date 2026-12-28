@@ -146,11 +146,15 @@ export function reown(path: string): void {
 export async function sweepAcls(roots: { path: string; recursive: boolean }[]): Promise<AclSweep> {
   const sweep: AclSweep = { denied: [], reowned: 0, stuck: [], timedOut: false }
   if (process.platform !== 'win32') return sweep
+  const existing = roots.filter((root) => existsSync(root.path))
+  const results = await Promise.all(
+    existing.map((root) => {
+      const target = root.recursive ? root.path : join(root.path, '*')
+      return resetAcls(target, root.recursive)
+    })
+  )
   const seen = new Set<string>()
-  for (const root of roots) {
-    if (!existsSync(root.path)) continue
-    const target = root.recursive ? root.path : join(root.path, '*')
-    const { denied, timedOut } = await resetAcls(target, root.recursive)
+  for (const { denied, timedOut } of results) {
     sweep.timedOut ||= timedOut
     for (const path of denied) {
       const key = path.toLowerCase()

@@ -3526,6 +3526,8 @@ export interface LandingResult {
   /** Why it fell back or refused. Always populated when `ok` is false. */
   reason?: string
   checkOutput?: string
+  /** Warning emitted when landing verification checks took >= 60s (t1715). */
+  slowCheckWarning?: string
   /**
    * The branch carried no commits the target did not already have, so nothing was landed and nothing
    * needed to be.

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { FinishPolicy, PoolMemberSize, PoolStorageReport, Project, ResourceClaim, Task, WorkspaceMode } from '@shared/tasks.js'
@@ -101,6 +101,108 @@ async function gitOk(cwd: string, args: string[]): Promise<boolean> {
  * ⚠️ `HEAD` only when neither ref resolves — a repository whose first commit is not on the target
  * branch yet. A repo with no remote is normal and must not be a failure.
  */
+function resolveWorktreeGitDir(path: string): string | null {
+  const pointer = worktreePointer(path)
+  if (pointer && existsSync(pointer.resolved)) return pointer.resolved
+  const dotGit = join(path, '.git')
+  try {
+    if (existsSync(dotGit) && statSync(dotGit).isDirectory()) return dotGit
+  } catch {
+    return null
+  }
+  return null
+}
+
+function resolveCommonGitDir(path: string): string | null {
+  const pointer = worktreePointer(path)
+  if (pointer && existsSync(pointer.resolved)) {
+    const commonFile = join(pointer.resolved, 'commondir')
+    if (existsSync(commonFile)) {
+      try {
+        return resolve(pointer.resolved, readFileSync(commonFile, 'utf8').trim())
+      } catch {
+        return null
+      }
+    }
+    return pointer.resolved
+  }
+  const dotGit = join(path, '.git')
+  try {
+    if (existsSync(dotGit) && statSync(dotGit).isDirectory()) return dotGit
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * Read `HEAD`'s branch name directly from `.git/HEAD` without spawning git.
+ * Falls back to `{ ok: false }` for packed/unborn refs (unless `allowUnborn`), symrefs, or unreadable metadata.
+ */
+export function readHeadBranchFast(
+  path: string,
+  opts?: { allowUnborn?: boolean }
+): { ok: true; branch: string | null } | { ok: false } {
+  const gitDir = resolveWorktreeGitDir(path)
+  if (!gitDir) return { ok: false }
+  let raw: string
+  try {
+    raw = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim()
+  } catch {
+    return { ok: false }
+  }
+  if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(raw)) {
+    return { ok: true, branch: null }
+  }
+  const refPrefix = 'ref: refs/heads/'
+  if (raw.startsWith(refPrefix)) {
+    const branch = raw.slice(refPrefix.length).trim()
+    if (!branch) return { ok: false }
+    if (opts?.allowUnborn) return { ok: true, branch }
+    // `git rev-parse --abbrev-ref HEAD` throws on an unborn branch, so only accept the fast
+    // path when the loose branch ref exists on disk; packed/unborn refs fall back to git.
+    const commonDir = resolveCommonGitDir(path)
+    if (commonDir && existsSync(join(commonDir, 'refs', 'heads', ...branch.split('/')))) {
+      return { ok: true, branch }
+    }
+  }
+  return { ok: false }
+}
+
+async function hasOriginRemoteFast(root: string): Promise<boolean> {
+  const commonDir = resolveCommonGitDir(root)
+  if (commonDir) {
+    const cfgPath = join(commonDir, 'config')
+    try {
+      if (existsSync(cfgPath)) {
+        const text = readFileSync(cfgPath, 'utf8')
+        if (!/^\s*\[include(?:If\b[^\]]*)?\]/im.test(text)) {
+          let inOrigin = false
+          let sawOrigin = false
+          for (const line of text.split(/\r?\n/)) {
+            const header = /^\s*\[([^\]]+)\]/.exec(line)
+            if (header) {
+              const sec = (header[1] ?? '').trim()
+              const match = /^remote\s+"([^"]+)"$/i.exec(sec)
+              inOrigin = match?.[1] === 'origin'
+              if (inOrigin) sawOrigin = true
+              continue
+            }
+            if (inOrigin) {
+              const urlMatch = /^\s*url\s*=\s*(.+?)\s*$/i.exec(line)
+              if (urlMatch?.[1]) return true
+            }
+          }
+          if (!sawOrigin) return false
+        }
+      }
+    } catch {
+      // Fall back to git below.
+    }
+  }
+  return gitOk(root, ['remote', 'get-url', 'origin'])
+}
+
 export async function trunkBaseRef(
   project: Project,
   policy?: FinishPolicy,
@@ -110,8 +212,15 @@ export async function trunkBaseRef(
   // tree git cannot enter, and this function would then answer `HEAD` as though that were a fact.
   repairTrunkConfig(project)
   const target = landingTargetFor(task, project)
-  const remote = await gitOk(project.root, ['rev-parse', '--verify', `refs/remotes/origin/${target}`])
-  const wanted = landingBaseFor(project, policy, remote, task)
+  const remoteRef = `refs/remotes/origin/${target}`
+  const localRef = `refs/heads/${target}`
+  const out = await tryGit(project.root, ['for-each-ref', '--format=%(refname)', remoteRef, localRef])
+  const found = new Set((out ?? '').split(/\r?\n/).filter(Boolean))
+  const hasRemote = found.has(remoteRef)
+  const hasLocal = found.has(localRef)
+  const wanted = landingBaseFor(project, policy, hasRemote, task)
+  if (wanted === `origin/${target}` && hasRemote) return wanted
+  if (wanted === target && hasLocal) return wanted
   if (await gitOk(project.root, ['rev-parse', '--verify', wanted])) return wanted
   if (await gitOk(project.root, ['rev-parse', '--verify', target])) return target
   return 'HEAD'
@@ -547,7 +656,9 @@ export async function surveyTrunk(project: Project): Promise<TrunkSurvey> {
     }
     return survey
   }
+  const gitDir = resolveWorktreeGitDir(project.root)
   const marker = async (name: string): Promise<boolean> => {
+    if (gitDir !== null) return existsSync(join(gitDir, name))
     try {
       const path = await git(project.root, ['rev-parse', '--git-path', name])
       return existsSync(resolve(project.root, path))
@@ -1349,7 +1460,9 @@ export async function prepareWorkspace(
   repairTrunkConfig(project)
   cleanStaleGitLocks(workspace.path)
   await ensureWorktreePointer(project, workspace.path)
-  await cleanWorkspaceAcls(workspace.path)
+  if (process.env.WARMSTART_L1_NO_ACL_SWEEP !== '1') {
+    await cleanWorkspaceAcls(workspace.path)
+  }
   const policy = policyFor(project)
   const steps: PrepareResult['steps'] = []
 
@@ -1357,7 +1470,7 @@ export async function prepareWorkspace(
     try {
       const driver = requireDriver(project)
       // A repo with no remote has nothing to fetch; that is fine, not an error.
-      if (await gitOk(project.root, ['remote', 'get-url', 'origin'])) {
+      if (await hasOriginRemoteFast(project.root)) {
         await driver.fetch(workspace.path, 'origin', undefined, { prune: true })
       }
       const target = landingTargetFor(task, project)
@@ -1479,6 +1592,24 @@ export async function parkOtherHolders(
   branch: string,
   keepPath: string
 ): Promise<void> {
+  if (project.vcs !== 'jj') {
+    const commonDir = resolveCommonGitDir(project.root)
+    if (commonDir) {
+      const worktreesDir = join(commonDir, 'worktrees')
+      if (!existsSync(worktreesDir)) return
+      try {
+        const names = readdirSync(worktreesDir)
+        if (names.length === 0) return
+        if (names.length === 1) {
+          const adminDir = join(worktreesDir, names[0]!)
+          const back = worktreeBackPointer(adminDir)
+          if (back && samePath(dirname(resolve(adminDir, back)), keepPath)) return
+        }
+      } catch {
+        // Fall through to driver.listWorkspaces.
+      }
+    }
+  }
   const driver = requireDriver(project)
   let entries: Array<{ path: string; branch: string | null }>
   try {
@@ -1623,6 +1754,8 @@ export async function rescueAtTip(
 
 /** The branch HEAD is on, or `null` when it is detached. */
 async function headBranch(path: string): Promise<string | null> {
+  const fast = readHeadBranchFast(path, { allowUnborn: true })
+  if (fast.ok) return fast.branch
   try {
     return (await git(path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])) || null
   } catch {
@@ -1677,9 +1810,10 @@ async function unhideIndexEntries(path: string): Promise<string[]> {
  * cannot say, or `null` when no rebase is in progress.
  */
 async function rebasingBranch(path: string): Promise<string | null> {
+  const gitDir = resolveWorktreeGitDir(path)
   for (const name of ['rebase-merge', 'rebase-apply']) {
     try {
-      const dir = resolve(path, await git(path, ['rev-parse', '--git-path', name]))
+      const dir = gitDir !== null ? join(gitDir, name) : resolve(path, await git(path, ['rev-parse', '--git-path', name]))
       if (!existsSync(dir)) continue
       try {
         return readFileSync(join(dir, 'head-name'), 'utf8').trim()
@@ -1982,8 +2116,16 @@ export async function gitCommitsOnlyOn(
     refs = [...resolvedTargetRefs]
   } else {
     refs = []
-    for (const ref of [target, `origin/${target}`]) {
-      if (await gitOk(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])) refs.push(ref)
+    const localRef = `refs/heads/${target}`
+    const remoteRef = `refs/remotes/origin/${target}`
+    const out = await tryGit(cwd, ['for-each-ref', '--format=%(refname)', localRef, remoteRef])
+    const found = new Set((out ?? '').split(/\r?\n/).filter(Boolean))
+    if (found.has(localRef)) refs.push(target)
+    if (found.has(remoteRef)) refs.push(`origin/${target}`)
+    if (refs.length === 0) {
+      for (const ref of [target, `origin/${target}`]) {
+        if (await gitOk(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])) refs.push(ref)
+      }
     }
     if (refs.length === 0) throw new Error(`neither \`${target}\` nor \`origin/${target}\` resolves`)
   }
@@ -2418,8 +2560,13 @@ export async function gitWorkspaceState(path: string, target: string): Promise<W
   if (!existsSync(path)) return state
 
   try {
-    const head = await git(path, ['rev-parse', '--abbrev-ref', 'HEAD'])
-    state.branch = head === 'HEAD' ? null : head
+    const fast = readHeadBranchFast(path)
+    if (fast.ok) {
+      state.branch = fast.branch
+    } else {
+      const head = await git(path, ['rev-parse', '--abbrev-ref', 'HEAD'])
+      state.branch = head === 'HEAD' ? null : head
+    }
   } catch {
     return state
   }
@@ -2445,11 +2592,25 @@ export async function gitWorkspaceState(path: string, target: string): Promise<W
     // Leave both empty; the caller reports what it has.
   }
 
+  const localRef = `refs/heads/${target}`
+  const remoteRef = `refs/remotes/origin/${target}`
+  const refOut = await tryGit(path, ['for-each-ref', '--format=%(refname)', localRef, remoteRef, 'refs/stash'])
+  const foundRefs = new Set((refOut ?? '').split(/\r?\n/).filter(Boolean))
+  const hasLocal = foundRefs.has(localRef)
+  const hasRemote = foundRefs.has(remoteRef)
+  const hasStash = foundRefs.has('refs/stash')
+
   // ⛔ Resolved before the count and kept, so the number and the ref it came from travel together.
-  try {
-    state.landedRef = await gitLandedRef(path, target)
-  } catch {
-    // Leave it as the local target; a repo git cannot answer for gets the conservative reading.
+  if (hasRemote) {
+    state.landedRef = `origin/${target}`
+  } else if (hasLocal) {
+    state.landedRef = target
+  } else {
+    try {
+      state.landedRef = await gitLandedRef(path, target)
+    } catch {
+      // Leave it as the local target; a repo git cannot answer for gets the conservative reading.
+    }
   }
 
   if (state.branch) {
@@ -2464,7 +2625,17 @@ export async function gitWorkspaceState(path: string, target: string): Promise<W
       // branch read as 5 unlanded commits (inkland's `main` was 5 ahead of `origin/main`), the finish
       // chose `land`, the rebase and fast-forward moved nothing, and the thread said *"Landed as
       // `ab96d6f5`"* — t729's commit. Same measure as `commitsOnlyOn`: what only this branch holds.
-      state.unlandedCommits = await gitCommitsOnlyOn(path, state.branch, target)
+      const resolvedTargetRefs = [
+        ...(hasLocal ? [target] : []),
+        ...(hasRemote ? [`origin/${target}`] : [])
+      ]
+      state.unlandedCommits = await gitCommitsOnlyOn(
+        path,
+        state.branch,
+        target,
+        [],
+        resolvedTargetRefs.length > 0 ? resolvedTargetRefs : undefined
+      )
     } catch {
       // A target that does not resolve - a fresh repo with no main yet - is not an error here.
     }
@@ -2479,17 +2650,19 @@ export async function gitWorkspaceState(path: string, target: string): Promise<W
     }
   }
 
-  try {
-    const stashes = (await git(path, ['stash', 'list', '--format=%gs']))
-      .split(/\r?\n/)
-      .filter(Boolean)
-    state.stashes = stashes.length
-    state.stashBranches = stashes.flatMap((subject) => {
-      const match = /^(?:On|WIP on) (.+?):/.exec(subject)
-      return match?.[1] ? [match[1]] : []
-    })
-  } catch {
-    // No stash ref yet.
+  if (refOut === null || hasStash) {
+    try {
+      const stashes = (await git(path, ['stash', 'list', '--format=%gs']))
+        .split(/\r?\n/)
+        .filter(Boolean)
+      state.stashes = stashes.length
+      state.stashBranches = stashes.flatMap((subject) => {
+        const match = /^(?:On|WIP on) (.+?):/.exec(subject)
+        return match?.[1] ? [match[1]] : []
+      })
+    } catch {
+      // No stash ref yet.
+    }
   }
 
   return state

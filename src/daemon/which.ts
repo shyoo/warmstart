@@ -22,8 +22,13 @@ export function clearWhichCache(): void {
   whichCache.clear()
 }
 
+function envPathValue(env: Record<string, string | undefined>): string | undefined {
+  if (process.platform !== 'win32') return env.PATH
+  return env.PATH ?? env[pathKey(env)]
+}
+
 function whichCacheKey(command: string): string {
-  return `${process.platform}\0${process.env.PATH ?? ''}\0${process.env.PATHEXT ?? ''}\0${command}`
+  return `${process.platform}\0${envPathValue(process.env) ?? ''}\0${process.env.PATHEXT ?? ''}\0${command}`
 }
 
 function storeWhichCache(key: string, resolved: string | null): void {
@@ -62,7 +67,7 @@ export function which(command: string): string | null {
       ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
       : ['']
 
-  const dirs = augmentPath(process.env.PATH).split(delimiter).filter(Boolean)
+  const dirs = augmentPath(envPathValue(process.env)).split(delimiter).filter(Boolean)
 
   for (const dir of dirs) {
     for (const ext of pathext) {
@@ -286,7 +291,31 @@ export function pathKey(env: Record<string, string | undefined>): string {
 /** `env` with its search path augmented **under the key it already uses**; see `pathKey`. */
 export function withAugmentedPath<T extends Record<string, string | undefined>>(env: T): T {
   const key = pathKey(env) as keyof T
-  return { ...env, [key]: augmentPath(env[key]) }
+  if (process.platform !== 'win32') {
+    return { ...env, [key]: augmentPath(env[key]) }
+  }
+  const keyStr = String(key)
+  const dupKeys = Object.keys(env).filter((k) => k !== keyStr && k.toUpperCase() === 'PATH')
+  if (dupKeys.length === 0) {
+    return { ...env, [key]: augmentPath(env[key]) }
+  }
+  let chosen: string | undefined = env[key]
+  if (!chosen) {
+    for (const dupKey of dupKeys) {
+      const value = env[dupKey]
+      if (value) {
+        chosen = value
+        break
+      }
+    }
+  }
+  const next: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (k !== keyStr && k.toUpperCase() === 'PATH') continue
+    next[k] = v
+  }
+  next[keyStr] = augmentPath(chosen)
+  return next as T
 }
 
 /**

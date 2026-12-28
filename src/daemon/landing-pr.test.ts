@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { cpSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createLandingHarness, type LandingHarness } from './landing.test-helpers.js'
@@ -60,13 +60,35 @@ describe('pull-request landing strategy', () => {
     return false
   }
 
-  function seedRepoWithRemote(branch: string) {
-    seq += 1
-    const root = makeRepo(`pr-root${seq}`)
-    const remote = join(dir, `pr-remote${seq}.git`)
-    git(dir, 'init', '--bare', remote)
+  let prRemoteTemplate: { root: string; remote: string } | null = null
+  function ensurePrRemoteTemplate(): { root: string; remote: string } {
+    if (prRemoteTemplate) return prRemoteTemplate
+    const root = makeRepo('_tpl-pr-root')
+    const remote = join(dir, '_tpl-pr-remote.git')
+    git(dir, 'init', '--template=', '--bare', '--initial-branch=main', remote)
     git(root, 'remote', 'add', 'origin', remote)
     git(root, 'push', '-u', 'origin', 'main')
+    prRemoteTemplate = { root, remote }
+    return prRemoteTemplate
+  }
+
+  function seedRepoWithRemote(branch: string) {
+    const tpl = ensurePrRemoteTemplate()
+    seq += 1
+    const root = join(dir, `pr-root${seq}`)
+    const remote = join(dir, `pr-remote${seq}.git`)
+    cpSync(tpl.remote, remote, { recursive: true })
+    cpSync(tpl.root, root, { recursive: true })
+    const cfgPath = join(root, '.git', 'config')
+    const tplFwd = tpl.remote.replaceAll('\\', '/')
+    const tplBack = tpl.remote.replaceAll('/', '\\')
+    const tplEsc = tplBack.replaceAll('\\', '\\\\')
+    const dstFwd = remote.replaceAll('\\', '/')
+    const cfg = readFileSync(cfgPath, 'utf8')
+      .replaceAll(tplEsc, dstFwd)
+      .replaceAll(tplFwd, dstFwd)
+      .replaceAll(tplBack, dstFwd)
+    writeFileSync(cfgPath, cfg)
 
     const project = projects.addProject({ root })
     const task = tasks.createTask({
