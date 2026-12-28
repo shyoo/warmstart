@@ -294,108 +294,117 @@ export function FleetSettings(): React.JSX.Element {
           }
         >
           {epochRolloutMode !== 'off' && (
-            <>
-              <div className="epoch-settings-inline">
-                <label className="epoch-settings-field">
-                  <span>Threshold (k tokens)</span>
-                  <input
-                    type="number"
-                    className="text-input epoch-num-input"
-                    min={50}
-                    max={2000}
-                    step={50}
-                    disabled={disabled}
-                    value={Math.round(epochThresholdTokens / 1000)}
-                    aria-label="Epoch threshold in thousands of tokens"
-                    onChange={(e) => {
-                      const k = Number(e.target.value)
-                      if (Number.isFinite(k) && k >= 50 && k <= 2000) {
-                        void save({ epochThresholdTokens: Math.round(k) * 1000 })
-                      }
-                    }}
-                  />
-                </label>
-                <label className="epoch-settings-field">
-                  <span>Max % of model window</span>
-                  <input
-                    type="number"
-                    className="text-input epoch-num-input"
-                    min={25}
-                    max={95}
-                    step={5}
-                    disabled={disabled}
-                    value={Math.round(epochThresholdPct * 100)}
-                    aria-label="Epoch threshold max percent of model window"
-                    onChange={(e) => {
-                      const pct = Number(e.target.value)
-                      if (Number.isFinite(pct) && pct >= 25 && pct <= 95) {
-                        void save({ epochThresholdPct: pct / 100 })
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-              <SettingRow
-                title="Epoch brief generation"
-                description={EPOCH_BRIEF_MODE_LABELS[epochBriefMode]}
-                control={
-                  <SettingButtonSelect
-                    value={epochBriefMode}
-                    aria-label="Epoch brief mode"
-                    disabled={disabled}
-                    onChange={(value) => void save({ epochBriefMode: value as EpochBriefMode })}
-                    options={[
-                      { value: 'hybrid', label: 'Hybrid (warm wrap-up)' },
-                      { value: 'daemon', label: 'Daemon snapshot (0 tokens)' }
-                    ]}
-                  />
-                }
-              />
-              <SettingRow
-                title="Roll out after vendor auto-compact"
-                description="When a CLI performs its own auto-compaction/checkpoint (for example Antigravity ~260k), start a fresh epoch at the next turn boundary."
-                control={
-                  <SettingSwitch
-                    label="Roll out after vendor auto-compact"
-                    on={epochRolloutOnVendorCompact}
-                    busy={disabled}
-                    onToggle={() =>
-                      void save({ epochRolloutOnVendorCompact: !epochRolloutOnVendorCompact })
-                    }
-                  />
-                }
-              />
-              <div className="epoch-settings-instructions">
-                <label className="dim">Default epoch rollout instructions</label>
-                <textarea
-                  className="text-input"
-                  rows={2}
+            <div className="epoch-settings-inline">
+              <label className="epoch-settings-field">
+                <span>Threshold (k tokens)</span>
+                <input
+                  type="number"
+                  className="text-input epoch-num-input"
+                  min={50}
+                  max={2000}
+                  step={50}
                   disabled={disabled}
-                  value={epochInstDraft}
-                  placeholder="Optional guidance included in every Epoch Brief (what files to read first, conventions to keep…)"
+                  value={Math.round(epochThresholdTokens / 1000)}
+                  aria-label="Epoch threshold in thousands of tokens"
                   onChange={(e) => {
-                    setEpochInstDraft(e.target.value)
-                    setEpochInstDirty(true)
+                    const k = Number(e.target.value)
+                    if (Number.isFinite(k) && k >= 50 && k <= 2000) {
+                      void save({ epochThresholdTokens: Math.round(k) * 1000 })
+                    }
                   }}
                 />
-                <div className="tbl-actions">
-                  <button
-                    type="button"
-                    className="btn btn--primary"
-                    disabled={disabled || !epochInstDirty}
-                    onClick={() => {
-                      void save({ epochInstructions: epochInstDraft.trim() }).then(() =>
-                        setEpochInstDirty(false)
-                      )
-                    }}
-                  >
-                    Save instructions
-                  </button>
-                </div>
-              </div>
-            </>
+              </label>
+              <label className="epoch-settings-field">
+                <span>Max % of model window</span>
+                <input
+                  type="number"
+                  className="text-input epoch-num-input"
+                  min={25}
+                  max={95}
+                  step={5}
+                  disabled={disabled}
+                  value={Math.round(epochThresholdPct * 100)}
+                  aria-label="Epoch threshold max percent of model window"
+                  onChange={(e) => {
+                    const pct = Number(e.target.value)
+                    if (Number.isFinite(pct) && pct >= 25 && pct <= 95) {
+                      void save({ epochThresholdPct: pct / 100 })
+                    }
+                  }}
+                />
+              </label>
+            </div>
           )}
         </SettingRow>
+
+        {/* ⛔ Keep these as flat siblings in `.setting-list`, never inside `SettingRow` children:
+            `.setting-row-extra` is capped at 360px for compact sliders, which shrunk these rows'
+            top borders, wrapped descriptions, shifted controls left, and squeezed the textarea. */}
+        {epochRolloutMode !== 'off' && (
+          <>
+            <SettingRow
+              title="Epoch brief generation"
+              description={EPOCH_BRIEF_MODE_LABELS[epochBriefMode]}
+              control={
+                <SettingButtonSelect
+                  value={epochBriefMode}
+                  aria-label="Epoch brief mode"
+                  disabled={disabled}
+                  onChange={(value) => void save({ epochBriefMode: value as EpochBriefMode })}
+                  options={[
+                    { value: 'hybrid', label: 'Hybrid (warm wrap-up)' },
+                    { value: 'daemon', label: 'Daemon snapshot (0 tokens)' }
+                  ]}
+                />
+              }
+            />
+            <SettingRow
+              title="Roll out after vendor auto-compact"
+              description="When a CLI performs its own auto-compaction/checkpoint (for example Antigravity ~260k), start a fresh epoch at the next turn boundary."
+              control={
+                <SettingSwitch
+                  label="Roll out after vendor auto-compact"
+                  on={epochRolloutOnVendorCompact}
+                  busy={disabled}
+                  onToggle={() =>
+                    void save({ epochRolloutOnVendorCompact: !epochRolloutOnVendorCompact })
+                  }
+                />
+              }
+            />
+            <div className="epoch-settings-instructions">
+              <label className="setting-row-title" htmlFor="fleet-epoch-instructions">
+                Default epoch rollout instructions
+              </label>
+              <textarea
+                id="fleet-epoch-instructions"
+                className="text-input"
+                rows={2}
+                disabled={disabled}
+                value={epochInstDraft}
+                placeholder="Optional guidance included in every Epoch Brief (what files to read first, conventions to keep…)"
+                onChange={(e) => {
+                  setEpochInstDraft(e.target.value)
+                  setEpochInstDirty(true)
+                }}
+              />
+              <div className="tbl-actions">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={disabled || !epochInstDirty}
+                  onClick={() => {
+                    void save({ epochInstructions: epochInstDraft.trim() }).then(() =>
+                      setEpochInstDirty(false)
+                    )
+                  }}
+                >
+                  Save instructions
+                </button>
+              </div>
+            </div>
+          </>
+        )}
 
         <SettingRow
           title="Wrap up before a quota window closes"

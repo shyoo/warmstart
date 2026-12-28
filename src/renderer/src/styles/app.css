@@ -10970,6 +10970,11 @@ button.scratch-tag:hover {
   gap: 0.35rem;
   margin-top: 0.45rem;
 }
+.setting-list > .epoch-settings-instructions {
+  margin-top: 0;
+  padding: var(--sp-3) 0;
+  border-top: 1px solid var(--color-border);
+}
 
 .epoch-modal {
   max-width: 34rem;

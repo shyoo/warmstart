@@ -6,6 +6,15 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Fleet settings epoch layout (t1733)** moved `Epoch brief generation`, `Roll out after vendor
+auto-compact`, and `Default epoch rollout instructions` out of the `Auto rollout (Epochs)`
+`SettingRow` children (`.setting-row-extra`, capped at `360px` for compact sliders) so they render
+as full-width flat siblings in `.setting-list` matching every other row, with a scoped top border
+and padding on `.setting-list > .epoch-settings-instructions`. Added `FleetSettings.test.tsx` to
+guard against nested `.setting-row` elements and `.epoch-settings-instructions` inside
+`.setting-row-extra`. On Windows (2026-12-28), `npm run typecheck`, `npm run lint`, and `npm test`
+(1,428 passed, 1 skipped) passed.
+
 **Per-pool default efforts (t1732)** now persist independently in `workers.default_efforts_json`
 (matching `default_models_json`) across DB, `worker.create`/`worker.update`, `resolve_model_choice`
 (Rust & TS), `scheduler_loop`, `modeltable.ts`, and `ModelTable.tsx`. Changing one quota pool's
