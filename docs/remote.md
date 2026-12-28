@@ -190,7 +190,7 @@ credential store. The renderer receives only target summaries.
 1. On the host: turn on *Allow paired desktops*, make sure the Tailscale HTTPS address is listed,
    and press **Generate desktop pairing code**. The code is eight characters, works once, and lasts
    two minutes. Copy the link shown with it.
-2. On the client: **Settings → Global → Remote connection → Paired computers → Add computer**, paste the link (or the address and code
+2. On the client: **Settings → Remote connection → Paired computers → Add computer**, paste the link (or the address and code
    separately), optionally name it, and press **Pair**.
 3. Pick it from the list above Overview.
 

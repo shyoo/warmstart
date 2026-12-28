@@ -23,14 +23,7 @@ import {
   ZOOM_STEP
 } from './lib/zoom'
 import { FleetStrip } from './components/FleetStrip'
-import { Workers } from './components/Workers'
-import { AutoModelSettings } from './components/AutoModelSettings'
-import { Conversations } from './components/Conversations'
-import { Logs } from './components/Logs'
-import { FleetSettings } from './components/FleetSettings'
-import { Doctor } from './components/Doctor'
 import { Attention } from './components/Attention'
-import { Projects } from './components/Projects'
 import { NewProject } from './components/NewProject'
 import { NewTaskModal } from './components/NewTaskModal'
 import type { ComposerSeed } from './components/NewTask'
@@ -44,12 +37,9 @@ import { SidebarResizer } from './components/SidebarResizer'
 import { DiffPane, DiffPaneResizer } from './components/DiffPane'
 import { DiffPaneContext, paneFollows, type DiffPaneApi, type DiffPaneRequest } from './lib/diffpane'
 import { hasTauriWindowControls, tauriWindowControls } from './lib/tauri-bridge'
-import { AppSettings } from './components/AppSettings'
-import { RemoteAccess } from './components/RemoteAccess'
-import { RemoteMachines } from './components/RemoteMachines'
-import { RoutingModel, type RoutingTab } from './components/RoutingModel'
-import { Statistics, type StatisticsTab } from './components/Statistics'
-import { QualityReview } from './components/QualityReview'
+import type { RoutingTab } from './components/RoutingModel'
+import type { StatisticsTab } from './components/Statistics'
+import { AnalyticsPage, HistoryPage, SettingsPage, type SettingsTab } from './components/UtilityPages'
 import {
   isWorking,
   statusAttention,
@@ -94,7 +84,7 @@ import { reorderedProjectIds } from './lib/projectorder'
 import { PowerActionControl } from './components/PowerActionControl'
 import { Scratchpad } from './components/Scratchpad'
 import { PillSelect } from './components/Pill'
-import { SidebarFooter } from './components/SidebarFooter'
+import { SidebarFooter, defaultUtilityRoute, type UtilityGroup } from './components/SidebarFooter'
 
 /**
  * The shell.
@@ -147,7 +137,7 @@ export type Route =
    * than the one that is open — or to none. The thread renders here and Back returns to the list.
    */
   | { kind: 'history'; page: 'conversations' | 'logs'; taskId?: string }
-  | { kind: 'settings'; page: 'workers' | 'auto-model' | 'global' }
+  | { kind: 'settings'; tab: SettingsTab }
 
 /** A notification click, for a task on the computer this App is showing. */
 export interface OpenTaskRequest {
@@ -182,21 +172,6 @@ function ClockedAttention(props: Omit<React.ComponentProps<typeof Attention>, 'n
 function ClockedController(): React.JSX.Element {
   const now = useNow()
   return <Controller now={now} />
-}
-
-function ClockedRoutingModel(props: Omit<React.ComponentProps<typeof RoutingModel>, 'now'>): React.JSX.Element {
-  const now = useNow()
-  return <RoutingModel {...props} now={now} />
-}
-
-function ClockedLogs(): React.JSX.Element {
-  const now = useNow()
-  return <Logs now={now} />
-}
-
-function ClockedGlobalSettings(props: Omit<React.ComponentProps<typeof GlobalSettings>, 'now'>): React.JSX.Element {
-  const now = useNow()
-  return <GlobalSettings {...props} now={now} />
 }
 
 export function App({
@@ -256,6 +231,19 @@ export function App({
       return f.slice(1)
     })
   }, [route])
+
+  const selectUtilityGroup = useCallback(
+    (group: UtilityGroup) => {
+      if (route.kind !== group) {
+        setRoute(defaultUtilityRoute(group))
+      } else if (route.kind === 'analytics' && route.page === 'quality-review' && route.taskId) {
+        setRoute({ kind: 'analytics', page: 'quality-review' })
+      } else if (route.kind === 'history' && route.page === 'conversations' && route.taskId) {
+        setRoute({ kind: 'history', page: 'conversations' })
+      }
+    },
+    [route, setRoute]
+  )
   const [openSession, setOpenSession] = useState<string | null>(null)
   const [keyboard, setKeyboard] = useState(false)
   const showTauriControls = useMemo(() => hasTauriWindowControls(), [])
@@ -729,7 +717,7 @@ export function App({
       </header>
       <aside className="sidebar">
         {/* ⛔ Above Overview, because it decides what every entry below it is *about*. */}
-        <MachinePicker onManage={() => setRoute({ kind: 'settings', page: 'global' })} />
+        <MachinePicker onManage={() => setRoute({ kind: 'settings', tab: 'remote' })} />
         <nav className="nav-group">
           <h2>Overview</h2>
           <NavItem
@@ -962,7 +950,7 @@ export function App({
             route={route}
             counts={counts}
             qualityBatchRunning={qualityBatchRunning}
-            onNavigate={setRoute}
+            onSelect={selectUtilityGroup}
           />
         </div>
       </aside>
@@ -973,7 +961,7 @@ export function App({
         <WelcomeTour
           onClose={() => { completeWelcome(); setShowWelcome(false) }}
           onAddProject={() => setAddingProject(true)}
-          onWorkers={() => setRoute({ kind: 'settings', page: 'workers' })}
+          onWorkers={() => setRoute({ kind: 'settings', tab: 'workers' })}
           onNewTask={() => openNewTask()}
         />
       )}
@@ -1022,40 +1010,31 @@ export function App({
             <Overview />
           ) : route.kind === 'overview' && route.page === 'controller' ? (
             <ClockedController />
-          ) : route.kind === 'analytics' && route.page === 'routing-model' ? (
-            <ClockedRoutingModel
-              tab={route.tab}
-              // ⚠️ `setRouteNow`, not `setRoute`: switching tab inside a page is a move, and pushing
-              // every one onto history would make Back walk the tabs instead of leaving the page.
-              setTab={(tab) => setRouteNow({ kind: 'analytics', page: 'routing-model', tab })}
+          ) : route.kind === 'analytics' ? (
+            <AnalyticsPage
+              page={route.page}
+              statisticsTab={route.page === 'statistics' ? route.tab : 'price'}
+              routingTab={route.page === 'routing-model' ? route.tab : 'overview'}
+              taskId={route.page === 'quality-review' ? route.taskId : undefined}
+              fleet={fleet}
+              projects={projects}
+              qualityBatchRunning={qualityBatchRunning}
+              // ⚠️ `setRouteNow` for tab switches inside a page: pushing every one onto history
+              // would make Back walk the tabs instead of leaving the page.
+              onSelectPage={(page) => {
+                if (page === 'statistics') setRouteNow({ kind: 'analytics', page: 'statistics', tab: 'price' })
+                else if (page === 'routing-model') setRouteNow({ kind: 'analytics', page: 'routing-model', tab: 'overview' })
+                else setRouteNow({ kind: 'analytics', page: 'quality-review' })
+              }}
+              setStatisticsTab={(tab) => setRouteNow({ kind: 'analytics', page: 'statistics', tab })}
+              setRoutingTab={(tab) => setRouteNow({ kind: 'analytics', page: 'routing-model', tab })}
               onOpenQualityReview={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
+              onOpenQualityTask={(taskId) => setRoute({ kind: 'analytics', page: 'quality-review', taskId })}
+              onBackToQualityReview={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
+              onOpenQualityStatistics={() =>
+                setRoute({ kind: 'analytics', page: 'statistics', tab: 'quality' })
+              }
             />
-          ) : route.kind === 'analytics' && route.page === 'statistics' ? (
-            <Statistics
-              tab={route.tab}
-              // ⚠️ `setRouteNow`, exactly as Routing Model does: a tab is a move inside a page, and
-              // pushing every one onto history would make Back walk the tabs instead of leaving.
-              setTab={(tab) => setRouteNow({ kind: 'analytics', page: 'statistics', tab })}
-              onOpenQualityReview={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
-            />
-          ) : route.kind === 'analytics' && route.page === 'quality-review' ? (
-            route.taskId ? (
-              <TaskThread
-                taskId={route.taskId}
-                fleet={fleet}
-                onBack={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
-                backLabel="Quality Review"
-                onOpenTask={(taskId) => setRoute({ kind: 'analytics', page: 'quality-review', taskId })}
-              />
-            ) : (
-              <QualityReview
-                projects={projects}
-                onOpenTask={(taskId) => setRoute({ kind: 'analytics', page: 'quality-review', taskId })}
-                onOpenStatistics={() =>
-                  setRoute({ kind: 'analytics', page: 'statistics', tab: 'quality' })
-                }
-              />
-            )
           ) : route.kind === 'unassigned' ? (
             route.taskId ? (
               <TaskThread
@@ -1078,30 +1057,23 @@ export function App({
                 />
               </div>
             )
-          ) : route.kind === 'history' && route.page === 'conversations' ? (
-            route.taskId ? (
-              <TaskThread
-                taskId={route.taskId}
-                fleet={fleet}
-                onBack={() => setRoute({ kind: 'history', page: 'conversations' })}
-                backLabel="Conversations"
-                onOpenTask={(taskId) => setRoute({ kind: 'history', page: 'conversations', taskId })}
-              />
-            ) : (
-              // ⛔ The same component the project tab renders, with no project. See
-              // Conversations.tsx: one table, two scopes.
-              <Conversations
-                onOpenTask={(taskId) => setRoute({ kind: 'history', page: 'conversations', taskId })}
-              />
-            )
-          ) : route.kind === 'history' && route.page === 'logs' ? (
-            <ClockedLogs />
-          ) : route.kind === 'settings' && route.page === 'workers' ? (
-            <Workers fleet={fleet} refresh={refresh} applyWorker={applyWorker} />
-          ) : route.kind === 'settings' && route.page === 'auto-model' ? (
-            <AutoModelSettings fleet={fleet} refresh={refresh} />
-          ) : route.kind === 'settings' && route.page === 'global' ? (
-            <ClockedGlobalSettings
+          ) : route.kind === 'history' ? (
+            <HistoryPage
+              page={route.page}
+              taskId={route.taskId}
+              fleet={fleet}
+              onSelectPage={(page) => setRouteNow({ kind: 'history', page })}
+              onOpenConversationTask={(taskId) => setRoute({ kind: 'history', page: 'conversations', taskId })}
+              onBackToConversations={() => setRoute({ kind: 'history', page: 'conversations' })}
+            />
+          ) : route.kind === 'settings' ? (
+            <SettingsPage
+              tab={route.tab}
+              setTab={(tab) => setRouteNow({ kind: 'settings', tab })}
+              fleet={fleet}
+              counts={counts}
+              refreshFleet={refresh}
+              applyWorker={applyWorker}
               projects={projects}
               resources={resources}
               refreshProjects={refreshProjects}
@@ -1196,72 +1168,6 @@ export function App({
       </footer>
     </div>
     </DiffPaneContext.Provider>
-  )
-}
-
-type GlobalTab = 'notice' | 'status' | 'fleet' | 'behavior' | 'remote'
-
-function GlobalSettings({
-  now,
-  projects,
-  resources,
-  refreshProjects,
-  onAddProject,
-  remoteMachineLabel
-}: {
-  now: number
-  projects: Project[]
-  resources: ResourceAvailability[]
-  refreshProjects: () => Promise<void>
-  onAddProject: () => void
-  remoteMachineLabel: string | null
-}): React.JSX.Element {
-  // Opening Global always returns to the controls people change; status panels remain one click away.
-  const [tab, setTab] = useState<GlobalTab>('fleet')
-  const tabs: Array<{ id: GlobalTab; label: string }> = [
-    { id: 'notice', label: 'Notice' },
-    { id: 'status', label: 'Status' },
-    { id: 'fleet', label: 'Fleet settings' },
-    { id: 'behavior', label: 'App behavior' },
-    { id: 'remote', label: 'Remote connection' }
-  ]
-  return (
-    <section className="global-settings">
-      <header className="page-head">
-        <div>
-          <h1>Global settings</h1>
-          <p>Fleet-wide controls, this app&apos;s behavior, and remote access.</p>
-        </div>
-      </header>
-      <nav className="tabs global-settings-tabs" aria-label="Global settings">
-        {tabs.map((item) => (
-          <button
-            key={item.id}
-            className={`tab${tab === item.id ? ' tab--active' : ''}`}
-            aria-current={tab === item.id ? 'page' : undefined}
-            onClick={() => setTab(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </nav>
-      {tab === 'notice' && <Doctor now={now} view="notice" />}
-      {tab === 'status' && <>
-        <Doctor now={now} view="status" />
-        <Projects projects={projects} resources={resources} refresh={refreshProjects} onAdd={onAddProject} />
-      </>}
-      {tab === 'fleet' && (
-        <div className="panel">
-          <header className="panel-head"><div><h2>Fleet settings</h2><p className="panel-sub">Defaults every project and session inherits.</p></div></header>
-          <FleetSettings />
-        </div>
-      )}
-      {tab === 'behavior' && <AppSettings />}
-      {tab === 'remote' && <>
-        <RemoteAccess machineLabel={remoteMachineLabel} />
-        <RemoteMachines />
-      </>}
-    </section>
   )
 }
 

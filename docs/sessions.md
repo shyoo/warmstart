@@ -60,7 +60,7 @@ this feature does not turn it on.
 
 | tier | where | values |
 |---|---|---|
-| Fleet | Settings → Global → **Reusing conversations** | `off` · `on` |
+| Fleet | Settings → Fleet settings → **Reusing conversations** | `off` · `on` |
 | Project | the project's **Settings** tab → **Policy** → *Reusing conversations*, or `session.share` in `.warmstart/project.json` | `off` · `on` · `inherit` |
 | Task | the **Reuse / Fresh** pill under the New Task prompt, and its **Thread** tab | `inherit` · `on` · `off` |
 

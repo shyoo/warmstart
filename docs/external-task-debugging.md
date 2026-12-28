@@ -6,7 +6,7 @@ the task's repository and branch; let Warmstart own task state.
 
 ## Find the live database
 
-In the app, open **Settings → Global → Status** and copy the **database** path. This is the safest
+In the app, open **Settings → Status** and copy the **database** path. This is the safest
 answer because `WARMSTART_DATA_DIR` may override the platform default. Without the app, the defaults
 are:
 
@@ -93,7 +93,7 @@ Epoch columns are milliseconds. JSON columns such as `mandate_json`, `budget_jso
 Separate interaction paint, the Tauri IPC/HTTP round trip, daemon queueing, synchronous
 handler work, SQLite reads, and result serialization. A responsive sidebar beside a Loading
 thread suggests delayed data; it does not establish whether the renderer or database is healthy.
-Open **Global → Status → Performance diagnostics**, reproduce the delay, then **Capture timings**
+Open **Settings → Status → Performance diagnostics**, reproduce the delay, then **Capture timings**
 and **Export timings**. Bounded local memory retains up to 512 stage labels and 128 recent samples
 per label; counters are cumulative for retained labels. No prompts, results, tokens or transcript
 content are recorded. Open run counts describe the capture instant, not CPU activity.

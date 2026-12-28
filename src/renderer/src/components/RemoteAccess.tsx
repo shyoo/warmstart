@@ -162,7 +162,7 @@ export function RemoteAccess({ machineLabel = null }: { machineLabel?: string | 
             <>
               <h3>Desktop pairing</h3>
               <p className="dim">
-                On the other computer, open Settings → Global → Remote Warmstarts and paste this link. It
+                On the other computer, open Settings → Remote connection → Remote Warmstarts and paste this link. It
                 needs this computer&apos;s Tailscale HTTPS address.
               </p>
               <button

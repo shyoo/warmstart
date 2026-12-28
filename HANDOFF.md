@@ -7,11 +7,14 @@ documented in [Data model](docs/data-model.md).
 
 Auto Model now filters by saved tier and available model/effort pairs before scoring (t1726),
 and `inherit`/explicit pins ignore stale tags, keep compatible effort defaults, fold legacy route
-columns, and pair each composer pill label with its own effort (t1727). The t1724, t1726, and t1722
-fixtures used mock CLIs and left live tasks untouched. On Windows 11 (2026-12-28, t1727),
-`cargo test --workspace` passed 484 tests (1 ignored), `npm test` passed 1,411 (1 skipped,
-19.47s), and `Reassign.test.tsx` (25), `npm run typecheck`, `npm run lint`, and `npm run build`
-passed after removing two unnecessary assertions.
+columns, and pair each composer pill label with its own effort (t1727). The left-bottom sidebar
+utility controls (`Analytics`, `History`, `Settings`) now open unified tabbed pages directly
+instead of popover menus (t1724): `Settings` holds seven flat tabs (`Workers`, `Auto model`,
+`Fleet settings`, `App behavior`, `Remote connection`, `Notice`, `Status`), `Analytics` nests
+`Statistics`, `Routing Model`, and `Quality Review`, and `History` holds `Conversations` and `Logs`.
+On Windows 11 (2026-12-28, t1724), `npm run typecheck`, `npm run lint`, `npm test` (1,411 passed,
+1 skipped, 11.18s), and `npm run build` passed. The earlier t1727 run passed `cargo test --workspace`
+(484 tests, 1 ignored).
 
 The earlier `npm run test:all` baseline (2026-12-28, Windows 11) passed 55 Tauri host tests,
 57 daemon integration checks,

@@ -3,20 +3,20 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   SidebarFooter,
   SidebarFooterIcon,
-  SidebarFooterMenu,
-  UTILITY_GROUPS
+  UTILITY_GROUPS,
+  defaultUtilityRoute
 } from './SidebarFooter'
 
 const defaultCounts = { running: 1, active: 2, total: 3 }
 
 describe('SidebarFooter', () => {
-  it('renders three distinct monochrome pictogram buttons with menu semantics', () => {
+  it('renders three distinct monochrome pictogram buttons for direct navigation', () => {
     const html = renderToStaticMarkup(
       <SidebarFooter
         route={{ kind: 'overview', page: 'dashboard' }}
         counts={defaultCounts}
         qualityBatchRunning={false}
-        onNavigate={() => {}}
+        onSelect={() => {}}
       />
     )
     expect(UTILITY_GROUPS.map((g) => g.label)).toEqual(['Analytics', 'History', 'Settings'])
@@ -34,9 +34,10 @@ describe('SidebarFooter', () => {
     for (const label of ['Analytics', 'History', 'Settings']) {
       expect(html).toContain(`aria-label="${label}"`)
     }
-    expect(html.match(/aria-haspopup="menu"/g)?.length).toBe(3)
+    expect(html).not.toContain('aria-haspopup="menu"')
+    expect(html).not.toContain('aria-expanded=')
     expect(html).not.toContain('sidebar-footer-btn--active')
-    expect(html).not.toContain('aria-current="true"')
+    expect(html).not.toContain('aria-current="page"')
   })
 
   it('highlights only the button matching the active utility route group', () => {
@@ -46,12 +47,12 @@ describe('SidebarFooter', () => {
           route={{ kind: group.id }}
           counts={defaultCounts}
           qualityBatchRunning={false}
-          onNavigate={() => {}}
+          onSelect={() => {}}
         />
       )
       expect(html.match(/sidebar-footer-btn--active/g)?.length).toBe(1)
       expect(html).toMatch(
-        new RegExp(`data-utility-group="${group.id}"[^>]*aria-current="true"`)
+        new RegExp(`data-utility-group="${group.id}"[^>]*aria-current="page"`)
       )
     }
   })
@@ -62,7 +63,7 @@ describe('SidebarFooter', () => {
         route={{ kind: 'overview', page: 'dashboard' }}
         counts={defaultCounts}
         qualityBatchRunning={false}
-        onNavigate={() => {}}
+        onSelect={() => {}}
       />
     )
     expect(idle).not.toContain('sidebar-footer-indicator')
@@ -73,7 +74,7 @@ describe('SidebarFooter', () => {
         route={{ kind: 'overview', page: 'dashboard' }}
         counts={defaultCounts}
         qualityBatchRunning={true}
-        onNavigate={() => {}}
+        onSelect={() => {}}
       />
     )
     expect(running).toContain('sidebar-footer-indicator')
@@ -86,66 +87,25 @@ describe('SidebarFooter', () => {
         route={{ kind: 'overview', page: 'dashboard' }}
         counts={defaultCounts}
         qualityBatchRunning={false}
-        onNavigate={() => {}}
+        onSelect={() => {}}
       />
     )
     expect(html).toContain('title="Settings · Workers 1/2/3"')
   })
-})
 
-describe('SidebarFooterMenu', () => {
-  it('lists Analytics destinations, active state, and running marker on Quality Review', () => {
-    const html = renderToStaticMarkup(
-      <SidebarFooterMenu
-        group="analytics"
-        activeKind="analytics"
-        activePage="statistics"
-        counts={defaultCounts}
-        qualityBatchRunning={true}
-        onSelect={() => {}}
-      />
-    )
-    expect(html).toContain('Routing Model')
-    expect(html).toContain('Statistics')
-    expect(html).toContain('Quality Review')
-    expect(html).toMatch(/nav-item--active[^>]*aria-current="page"[^>]*><span>Statistics<\/span>/)
-    expect(html).toMatch(/Quality Review<\/span><span[^>]*class="[^"]*working/)
-  })
-
-  it('lists History destinations and marks Conversations active', () => {
-    const html = renderToStaticMarkup(
-      <SidebarFooterMenu
-        group="history"
-        activeKind="history"
-        activePage="conversations"
-        counts={defaultCounts}
-        qualityBatchRunning={false}
-        onSelect={() => {}}
-      />
-    )
-    expect(html).toContain('Conversations')
-    expect(html).toContain('Logs')
-    expect(html).toMatch(
-      /nav-item--active[^>]*aria-current="page"[^>]*><span>Conversations<\/span>/
-    )
-  })
-
-  it('lists Settings destinations with the Workers running/active/total count and tooltip', () => {
-    const html = renderToStaticMarkup(
-      <SidebarFooterMenu
-        group="settings"
-        activeKind="settings"
-        activePage="workers"
-        counts={defaultCounts}
-        qualityBatchRunning={false}
-        onSelect={() => {}}
-      />
-    )
-    expect(html).toContain('Workers')
-    expect(html).toContain('Auto model')
-    expect(html).toContain('Global')
-    expect(html).toContain('1/2/3')
-    expect(html).toContain('title="1 running · 2 active · 3 total workers"')
-    expect(html).toMatch(/nav-item--active[^>]*aria-current="page"[^>]*><span>Workers<\/span>/)
+  it('maps each utility group to its default tabbed destination', () => {
+    expect(defaultUtilityRoute('analytics')).toEqual({
+      kind: 'analytics',
+      page: 'statistics',
+      tab: 'price'
+    })
+    expect(defaultUtilityRoute('history')).toEqual({
+      kind: 'history',
+      page: 'conversations'
+    })
+    expect(defaultUtilityRoute('settings')).toEqual({
+      kind: 'settings',
+      tab: 'workers'
+    })
   })
 })

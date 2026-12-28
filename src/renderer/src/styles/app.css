@@ -452,14 +452,9 @@ body {
     border-color var(--motion-fast) var(--ease);
 }
 
-.sidebar-footer-btn:hover,
-.sidebar-footer-btn--open {
+.sidebar-footer-btn:hover {
   background: var(--color-surface-2);
   color: var(--color-text);
-}
-
-.sidebar-footer-btn--open {
-  border-color: var(--color-border-strong);
 }
 
 .sidebar-footer-btn--active {
@@ -475,25 +470,6 @@ body {
   height: 6px;
   border-radius: 50%;
   background: var(--state-running);
-}
-
-.sidebar-footer-menu {
-  min-width: 196px;
-  gap: 2px;
-}
-
-.sidebar-footer-menu-head {
-  font-size: var(--text-meta);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-text-faint);
-  padding: var(--sp-1) var(--sp-2);
-  user-select: none;
-}
-
-.sidebar-footer-item {
-  justify-content: space-between;
 }
 
 .nav-group h2 {
@@ -4924,13 +4900,28 @@ select:focus-visible,
   flex-shrink: 0;
 }
 
-.global-settings-tabs {
+.utility-page-tabs {
+  overflow-x: auto;
+}
+
+.utility-page-tabs .tab {
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.settings-page-tabs {
   position: sticky;
   top: 0;
   z-index: 1;
   padding: var(--sp-1) 0;
   background: var(--color-bg);
-  overflow-x: auto;
+}
+
+.utility-tab-count {
+  font-size: var(--text-meta);
+  color: var(--color-text-faint);
+  flex-shrink: 0;
 }
 
 .remote-section-head {

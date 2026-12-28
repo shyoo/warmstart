@@ -27,6 +27,14 @@ import { Logs } from './components/Logs'
 import { Workers } from './components/Workers'
 import { AutoModelSettings } from './components/AutoModelSettings'
 import { Doctor } from './components/Doctor'
+import {
+  ANALYTICS_TABS,
+  AnalyticsPage,
+  HISTORY_TABS,
+  HistoryPage,
+  SETTINGS_TABS,
+  SettingsPage
+} from './components/UtilityPages'
 import { TargetContext, activeSummary } from './lib/target'
 import { installTauriAgentyardBridge } from './lib/tauri-bridge'
 import { modelLabel, syncOrchestratorPresetLabels } from './lib/modelname'
@@ -401,5 +409,101 @@ describe('Tauri renderer routing and regressions', () => {
 
     const flowSrc = readFileSync(resolve('src/renderer/src/components/Flow.tsx'), 'utf8')
     expect(flowSrc).toContain('observeTasks(merged, reqSeq, reqTarget)')
+  })
+
+  it('renders unified SettingsPage tabs with Workers full width and global tabs constrained (t1724)', () => {
+    const { targetsState } = stubTauriWindow()
+    const ctx = { state: targetsState, active: activeSummary(targetsState) }
+    const project = makeProject('p-1', 'warmstart')
+    const resources = makeResources(project.id)
+    const fleet = makeFleet()
+    const counts = { running: 1, active: 2, total: 3 }
+
+    for (const { id: tab } of SETTINGS_TABS) {
+      const html = renderToStaticMarkup(
+        <TargetContext.Provider value={ctx}>
+          <SettingsPage
+            tab={tab}
+            setTab={() => undefined}
+            fleet={fleet}
+            counts={counts}
+            refreshFleet={async () => undefined}
+            applyWorker={() => undefined}
+            projects={[project]}
+            resources={resources}
+            refreshProjects={async () => undefined}
+            onAddProject={() => undefined}
+            remoteMachineLabel={null}
+          />
+        </TargetContext.Provider>
+      )
+      expect(html).toContain('aria-label="Settings"')
+      expect(html).toContain('1/2/3')
+      if (tab === 'workers' || tab === 'auto-model') {
+        expect(html).not.toContain('class="global-settings"')
+      } else {
+        expect(html).toContain('class="global-settings"')
+      }
+    }
+  })
+
+  it('renders unified AnalyticsPage and HistoryPage tab-in-tab views (t1724)', () => {
+    const { targetsState } = stubTauriWindow()
+    const ctx = { state: targetsState, active: activeSummary(targetsState) }
+    const project = makeProject('p-1', 'warmstart')
+    const fleet = makeFleet()
+
+    for (const { id: page } of ANALYTICS_TABS) {
+      const html = renderToStaticMarkup(
+        <TargetContext.Provider value={ctx}>
+          <AnalyticsPage
+            page={page}
+            statisticsTab="price"
+            routingTab="overview"
+            fleet={fleet}
+            projects={[project]}
+            qualityBatchRunning={true}
+            onSelectPage={() => undefined}
+            setStatisticsTab={() => undefined}
+            setRoutingTab={() => undefined}
+            onOpenQualityReview={() => undefined}
+            onOpenQualityTask={() => undefined}
+            onBackToQualityReview={() => undefined}
+            onOpenQualityStatistics={() => undefined}
+          />
+        </TargetContext.Provider>
+      )
+      expect(html).toContain('aria-label="Analytics"')
+      expect(html).toContain('class="working"')
+      if (page === 'statistics') {
+        expect(html).toContain('Model Price per Task')
+        expect(html).toContain('Velocity per Task')
+        expect(html).toContain('Quality per Task')
+      }
+      if (page === 'routing-model') {
+        expect(html).toContain('aria-label="Contents"')
+        expect(html).toContain('Routing Model v')
+      }
+      if (page === 'quality-review') {
+        expect(html).toContain('Quality Review')
+      }
+    }
+
+    for (const { id: page } of HISTORY_TABS) {
+      const html = renderToStaticMarkup(
+        <TargetContext.Provider value={ctx}>
+          <HistoryPage
+            page={page}
+            fleet={fleet}
+            onSelectPage={() => undefined}
+            onOpenConversationTask={() => undefined}
+            onBackToConversations={() => undefined}
+          />
+        </TargetContext.Provider>
+      )
+      expect(html).toContain('aria-label="History"')
+      expect(html).toContain('Conversations')
+      expect(html).toContain('Logs')
+    }
   })
 })

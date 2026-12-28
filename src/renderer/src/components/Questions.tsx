@@ -228,7 +228,7 @@ export function QuestionCard({
                 type="button"
                 className="btn btn--ghost"
                 disabled={busy}
-                title="Switch Settings › Global → Directory access requests to Trust mode and allow this folder"
+                title="Switch Settings → Fleet settings → Directory access requests to Trust mode and allow this folder"
                 onClick={() => void trustAndAllow()}
               >
                 Always trust
