@@ -62,13 +62,17 @@ describe('macOS signing configuration', () => {
   })
 
   it('keeps notarisation out of the local build', () => {
-    // A release build turns it on through `dist:mac:release`, so the slow, credential-dependent
-    // step happens in exactly one place. Left unset, app-builder-lib notarises whenever the Apple
-    // environment variables happen to be present, which makes a local build's duration depend on
-    // the operator's shell.
+    // A release build turns it on through `dist:mac:release` (Tauri default) and
+    // `dist:electron:mac:release` (Electron backup), so the slow, credential-dependent step happens
+    // in one place. Left unset, electron-builder notarises whenever Apple env vars are present.
     expect(settings(macBlock()).get('notarize')).toBe('false')
     const pkg = JSON.parse(read('package.json')) as { scripts: Record<string, string> }
-    expect(pkg.scripts['dist:mac:release']).toContain('-c.mac.notarize=true')
+    expect(pkg.scripts['dist:mac:release']).toContain('--notarize')
+    expect(pkg.scripts['dist:electron:mac:release']).toContain('-c.mac.notarize=true')
+    const tauriConf = JSON.parse(read('src-tauri/tauri.conf.json')) as {
+      bundle?: { macOS?: { hardenedRuntime?: boolean } }
+    }
+    expect(tauriConf.bundle?.macOS?.hardenedRuntime).toBe(true)
   })
 
   it.each(PLISTS)('%s carries the keys electron-builder\'s own template does', (plist) => {

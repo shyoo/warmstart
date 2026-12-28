@@ -2083,6 +2083,12 @@ pub fn run() {
                     }
                     let _ = upd_handle.emit(events::UPDATE_PUSH, &next_state);
                 }));
+                if !headless && !isolated_profile && !cfg!(debug_assertions) {
+                    let updater = Arc::clone(updater);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = updater.check_and_download().await;
+                    });
+                }
             }
 
             let active = state.active_target_id();

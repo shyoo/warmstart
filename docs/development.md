@@ -26,10 +26,7 @@ retries and reports whether the release host is reachable. **The failure looks l
 not a missing download.** ⚠️ This is not npm blocking a script; there is no script to block, so there
 is no npm setting that fixes it. It is idempotent — safe to run when you are unsure.
 
-Requirements: Node 22+ (to build; the app runs on the Node inside Electron), Git 2.40+, and at least
-one agent CLI on `PATH` for anything beyond L1. Rust toolchain components (`rustc`/`cargo`, plus
-`cargo-tauri` and platform WebView prerequisites for `src-tauri/`) are needed only when building
-or testing the Rust crates or Tauri shell.
+Requirements: Rust toolchain (`rustc`/`cargo`, `cargo-tauri`, and platform WebView prerequisites) for the default Tauri 2 app, Node 22+ (to build the frontend and run the L1–L3 suites), Git 2.40+, and at least one agent CLI on `PATH` for anything beyond L1. `ensure-electron.mjs` is required for `test:daemon`, `test:ui`, and the Electron backup runtime.
 
 **Pulling source does not refresh dependencies.** When `package.json` or `package-lock.json` changes,
 run `npm ci` before building (or `npm install` only when deliberately changing the resolved dependencies),
@@ -60,22 +57,23 @@ there.
 ## 2. The scripts
 
 ```bash
-npm run dev          # electron-vite dev
+npm run dev          # Tauri 2 dev server + Rust sidecars (default; dev:electron for backup)
 npm run version:check # the version resolves from git; package.json keeps its 0.0.0 placeholder
 npm run typecheck    # tsc --noEmit over tsconfig.node.json and tsconfig.web.json
 npm run lint         # eslint, type-aware rules on
-npm run build        # typecheck + production bundle into out/
-npm start            # preview a production build
+npm run build        # typecheck + production bundles into out/ (renderer, mobile, Electron backup)
+npm start            # build and launch debug Tauri shell (start:electron for backup)
 
 npm test             # L1
 npm run test:daemon  # L2   ⚠️ needs out/ built
 npm run test:ui      # L3   ⚠️ needs out/ built
 npm run test:all     # L1 + L2 + L3 — the pre-commit set
-npm run test:pack    # the packaged app  ⚠️ needs release/ packed
+npm run test:pack    # packaged Tauri smoke test (--require-bin); test:pack:electron for backup
 npm run test:e2e     # ⛔ spends real tokens; WARMSTART_E2E=1 required
 
-npm run pack         # electron-builder --dir → release/win-unpacked
-npm run dist         # installers for the current platform (dist:win / dist:mac / dist:linux)
+npm run pack         # build + Tauri --no-bundle (pack:electron for Electron backup → release/win-unpacked)
+npm run dist         # default Tauri installers staged into release/ (dist:win / dist:mac / dist:linux)
+npm run dist:electron # Electron backup installers (dist:electron:{win,mac,mac:release,linux})
 
 npm run build:rust   # cargo build for warmstart-agent, warmstart-mcp, warmstart-daemon
 ```
@@ -95,13 +93,21 @@ Tauri 2 shell lives separately in `src-tauri/` (`src-tauri/Cargo.toml`).
   - `WARMSTART_RUST_DAEMON=0` — forces the Node `orchestratord.js` daemon instead of a present `warmstart-daemon` binary
   - `WARMSTART_RUST_BINARIES=0` — forces the Node helper scripts instead of present `warmstart-agent` / `warmstart-mcp` binaries via `src/daemon/rustbin.ts`
   - `WARMSTART_AGENT_BIN`, `WARMSTART_MCP_BIN`, `WARMSTART_DAEMON_BIN` — explicit file overrides for the CLI, MCP, and daemon binaries
-- `scripts/pack-tauri.mjs` (`npm run pack:tauri` / `npm run dist:tauri`) stages release/debug sidecars
-  into `src-tauri/binaries/`, normalizes `scripts/version.mjs` via MSI-safe `toTauriSemver()` (emitting
-  numeric `+count` build metadata for ahead-of-tag commits and passing `--bundles nsis` on Windows
-  when a non-numeric `-prerelease` like `-rc.1` is present), and builds via a temporary `--config`
-  overlay leaving tracked `src-tauri/tauri.conf.json` free of `externalBin`. On Windows 11 (`0.3.18+82`),
-  `npm run dist:tauri` produced **11.31 MiB** NSIS (`Warmstart_0.3.18+82_x64-setup.exe`) and
-  **15.05 MiB** MSI (`Warmstart_0.3.18+82_x64_en-US.msi`) bundles (`warmstart-tauri.exe` 16.62 MiB).
+- `scripts/dev-tauri.mjs` (`npm run dev` / `npm run dev:tauri`) builds debug Rust sidecars, starts a
+  Vite dev server for `src/renderer/` on `127.0.0.1:0`, and launches `cargo tauri dev` via a temp
+  `--config` overlay.
+- `scripts/pack-tauri.mjs` (`npm run pack` / `npm run dist` / `npm run pack:tauri` /
+  `npm run dist:tauri`) is the default packager. It stages sidecars into `src-tauri/binaries/`, maps
+  `costmodels`, `benchmarks`, and `out/mobile` cleanly into bundle resources, normalizes
+  `scripts/version.mjs` via MSI-safe `toTauriSemver()` (passing `--bundles nsis` on Windows when a
+  non-numeric `-prerelease` like `-rc.1` is present), strips Apple notarization env vars on macOS
+  unless `--notarize` is passed, copies sibling sidecars beside `warmstart-tauri` for `--no-bundle`,
+  and stages canonical `warmstart-<version>-<os>-<arch>.<ext>` installers into `release/` via a
+  temporary `--config` overlay leaving tracked `src-tauri/tauri.conf.json` free of `externalBin`.
+  Supports `--win`, `--mac`, `--linux`, `--target <triple>`, `--bundles <list>`, `--notarize`, and
+  `--run`. On Windows 11 (`0.3.18+82`), `npm run dist:tauri` produced **11.31 MiB** NSIS
+  (`Warmstart_0.3.18+82_x64-setup.exe`) and **15.05 MiB** MSI (`Warmstart_0.3.18+82_x64_en-US.msi`)
+  bundles (`warmstart-tauri.exe` 16.62 MiB).
 - `src-tauri/build.rs` and `crates/warmstart-daemon/build.rs` embed `WARMSTART_APP_VERSION`
   (from `WARMSTART_VERSION` or `git describe --tags --match 'v*' --long --dirty`, matching
   `scripts/version.mjs`) for `get_app_info` and `/health`, while `toTauriSemver()` supplies the
@@ -193,7 +199,8 @@ date the step last really ran. On macOS use `scripts/build-mac.sh`, on Windows u
 | `--help` (`-h`) / `-Help` (`-?`) | the options, grouped by the question being asked |
 | `--restart` / `-Restart` | ⭐ the inner loop: stop what this repo has running, build, start the result |
 | `--quick` / `-Quick` | typecheck, lint, unit, bundle. No packaging |
-| `--installer` / `-Installer` | also the installer (macOS DMG or Windows NSIS) |
+| `--installer` / `-Installer` | also the installer(s) into `release/` (Tauri default, or Electron with `--electron`/`-Electron`) |
+| `--electron` / `-Electron` | build and test the backup Electron runtime instead of the default Tauri 2 app |
 | `--skip-tests` / `-SkipTests` | bundle and package with no suites. ⚠️ `test:pack` is the only asar check |
 | `--fresh` / `-Fresh` (`-NoCache`) | ignore every cached step |
 | `--stop-daemon` / `-StopDaemon` | stop this repo's app and daemon first. ⛔ Refuses while agent processes are under it |
@@ -564,7 +571,9 @@ Agent sessions on this repository run in a pooled git worktree, not the trunk.
 
 - `check` (ubuntu): typecheck · lint · build · unit. Runs first, and populates the Electron cache the
   matrix jobs restore.
-- `daemon`, `ui`, `pack`: Linux + Windows on push and PR.
+- `daemon`, `ui`, `pack` (Electron backup): Linux + Windows on push and PR (`pack` on push only).
+- `rust`, `tauri` (default): Linux + Windows on push and PR; `tauri` builds `pack:tauri` and runs
+  `npm run test:pack` on push.
 - ⛔ **macOS runs on demand or on a tag only.** GitHub bills macOS at 10× and Windows at 2×; measured
   2026-08-26 → 2026-08-30, **103 runs in five days** exhausted the account's allowance. Coverage is
   not dropped, it is made deliberate — `workflow_dispatch` and any tag run the full three-platform

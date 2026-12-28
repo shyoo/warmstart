@@ -802,6 +802,7 @@ fn discover_bundled_costmodels_dirs() -> Vec<PathBuf> {
             let Some(dir) = cursor else { break };
             push_unique(dir.join("costmodels"));
             push_unique(dir.join("resources").join("costmodels"));
+            push_unique(dir.join("Resources").join("costmodels"));
             cursor = dir.parent();
         }
     }

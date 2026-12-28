@@ -75,6 +75,11 @@ try {
   magick('-background', 'none', BIG, '-resize', '1024x1024', '-depth', '8', '-strip',
          'resources/icon.png')
 
+  const tauriIcons = join(repo, 'src-tauri', 'icons')
+  mkdirSync(tauriIcons, { recursive: true })
+  copyFileSync(join(repo, 'resources', 'icon.ico'), join(tauriIcons, 'icon.ico'))
+  copyFileSync(join(repo, 'resources', 'icon.png'), join(tauriIcons, 'icon.png'))
+
   // Vite copies `public/` to the renderer root verbatim.
   const pub = join(repo, 'src', 'renderer', 'public')
   mkdirSync(pub, { recursive: true })
@@ -88,6 +93,7 @@ try {
 
   console.log(`resources/icon.ico             ${ICO_SIZES.join(', ')}`)
   console.log('resources/icon.png             1024x1024')
+  console.log('src-tauri/icons/icon.{ico,png}')
   console.log('src/renderer/public/favicon.svg')
   console.log('src/mobile/public/favicon.svg, icon-1024.png')
 } finally {

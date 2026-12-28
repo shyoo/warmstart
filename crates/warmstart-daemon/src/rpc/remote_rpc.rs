@@ -242,19 +242,34 @@ impl RemoteRpcState {
 
 fn mobile_dir(data_dir: &Path) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
-    let out = exe.as_deref().and_then(Path::parent).and_then(Path::parent);
-    let packaged = out.map(|dir| dir.join("mobile"));
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|dir| dir.join("out/mobile"));
-    let development = exe
-        .iter()
-        .flat_map(|exe| exe.ancestors().skip(1).map(|dir| dir.join("out/mobile")));
+    let cwd = std::env::current_dir().ok();
+    mobile_dir_from(data_dir, exe.as_deref(), cwd.as_deref())
+}
+
+fn mobile_dir_from(data_dir: &Path, exe: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(exe) = exe {
+        if let Some(parent) = exe.parent() {
+            // Windows Tauri installs bundled resources beside warmstart-daemon.exe.
+            candidates.push(parent.join("mobile"));
+            candidates.push(parent.join("resources").join("mobile"));
+            if let Some(grandparent) = parent.parent() {
+                // macOS Tauri bundle: Contents/MacOS/warmstart-daemon -> Contents/Resources/mobile.
+                candidates.push(grandparent.join("Resources").join("mobile"));
+                candidates.push(grandparent.join("resources").join("mobile"));
+                candidates.push(grandparent.join("mobile"));
+            }
+        }
+    }
+    if let Some(cwd) = cwd {
+        candidates.push(cwd.join("out/mobile"));
+    }
+    if let Some(exe) = exe {
+        candidates.extend(exe.ancestors().skip(1).map(|dir| dir.join("out/mobile")));
+    }
     let data_dir = data_dir.canonicalize().ok()?;
-    packaged
+    candidates
         .into_iter()
-        .chain(cwd)
-        .chain(development)
         .filter_map(|path| path.canonicalize().ok())
         .find(|path| {
             !warmstart_os::fspath::within_path(&data_dir, path)
@@ -487,4 +502,52 @@ fn set_ephemeral_bind(db: &Db, bind: RemoteBind, now: i64) -> Result<(), String>
         )?;
         Ok(())
     }).map_err(err_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_dir_discovers_windows_and_macos_tauri_bundles_and_rejects_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "warmstart-mobile-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Windows Tauri layout: <install>/warmstart-daemon.exe + <install>/mobile/index.html
+        let win_app = root.join("win-app");
+        let win_mobile = win_app.join("mobile");
+        std::fs::create_dir_all(&win_mobile).unwrap();
+        std::fs::write(win_mobile.join("index.html"), "<html>win</html>").unwrap();
+        let win_exe = win_app.join("warmstart-daemon.exe");
+        let found_win = mobile_dir_from(&data_dir, Some(&win_exe), None).unwrap();
+        assert!(warmstart_os::fspath::same_path(
+            &found_win,
+            win_mobile.canonicalize().unwrap()
+        ));
+
+        // macOS Tauri layout: Contents/MacOS/warmstart-daemon + Contents/Resources/mobile/index.html
+        let mac_contents = root.join("Warmstart.app").join("Contents");
+        let mac_mobile = mac_contents.join("Resources").join("mobile");
+        std::fs::create_dir_all(&mac_mobile).unwrap();
+        std::fs::write(mac_mobile.join("index.html"), "<html>mac</html>").unwrap();
+        let mac_exe = mac_contents.join("MacOS").join("warmstart-daemon");
+        let found_mac = mobile_dir_from(&data_dir, Some(&mac_exe), None).unwrap();
+        assert!(warmstart_os::fspath::same_path(
+            &found_mac,
+            mac_mobile.canonicalize().unwrap()
+        ));
+
+        // A mobile/ folder inside data_dir must be rejected.
+        let unsafe_mobile = data_dir.join("mobile");
+        std::fs::create_dir_all(&unsafe_mobile).unwrap();
+        std::fs::write(unsafe_mobile.join("index.html"), "<html>bad</html>").unwrap();
+        let unsafe_exe = data_dir.join("warmstart-daemon.exe");
+        assert!(mobile_dir_from(&data_dir, Some(&unsafe_exe), None).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

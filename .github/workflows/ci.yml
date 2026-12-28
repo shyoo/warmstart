@@ -144,7 +144,7 @@ jobs:
   # ⛔ The only job that can catch what packaging breaks: a native left inside the asar, an app that
   # cannot start its own daemon, a PTY that will not open. Slow, so it is not a pull-request gate.
   pack:
-    name: packaged app · ${{ matrix.os }}
+    name: packaged app (electron backup) · ${{ matrix.os }}
     needs: check
     if: github.event_name != 'pull_request'
     strategy:
@@ -176,14 +176,14 @@ jobs:
       - name: Let Chromium open its sandbox (Linux runners restrict user namespaces)
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Build an unpacked app
-        run: npm run pack
+      - name: Build an unpacked app (Electron backup)
+        run: npm run pack:electron
       - name: Drive the packaged app (Linux, under a virtual display)
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum npm run test:pack
+        run: xvfb-run --auto-servernum npm run test:pack:electron
       - name: Drive the packaged app
         if: runner.os != 'Linux'
-        run: npm run test:pack
+        run: npm run test:pack:electron
 
   # Rust workspace daemon, CLI crates, clippy, and L2 daemon parity against `orchestratord`.
   # Spends zero tokens — no agent CLI or signed-in account required.
@@ -264,13 +264,20 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
+            target
             src-tauri/target
-          key: tauri-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: tauri-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
           restore-keys: |
             tauri-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: node test/tauri-pack.test.mjs
-      - name: Build Tauri 2 sidecars and desktop bundle (manual / tag)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+      - run: npm run test:tauri:pack
+      - name: Build Tauri 2 sidecars and desktop binary
+        if: github.event_name != 'pull_request'
         run: npm run pack:tauri
+      - name: Smoke-test packaged Tauri app (Linux, under a virtual display)
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:pack
+      - name: Smoke-test packaged Tauri app
+        if: github.event_name != 'pull_request' && runner.os != 'Linux'
+        run: npm run test:pack

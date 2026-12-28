@@ -27,6 +27,7 @@ TARGET_APP="$TARGET_DIR/$APP_NAME"
 
 STOP_APP=0
 START_APP=0
+ELECTRON=0
 BUILD_ARGS=()
 
 for arg in "$@"; do
@@ -37,6 +38,10 @@ for arg in "$@"; do
     -start|--start)
       START_APP=1
       ;;
+    -electron|--electron)
+      ELECTRON=1
+      BUILD_ARGS+=("--electron")
+      ;;
     -skip-tests|--skip-tests)
       BUILD_ARGS+=("--skip-tests")
       ;;
@@ -46,11 +51,12 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: ./deploy-local.sh [options]"
       echo ""
-      echo "Builds Warmstart and copies Warmstart.app directly into /Applications/."
+      echo "Builds Warmstart (Tauri 2 by default) and copies Warmstart.app directly into /Applications/."
       echo ""
       echo "Options:"
       echo "  -stopapp, --stopapp, -s    Ask the running Warmstart app to quit first"
       echo "  -start, --start            Open /Applications/Warmstart.app after deployment"
+      echo "  --electron                 Build and deploy the backup Electron app"
       echo "  -skip-tests, --skip-tests  Pass --skip-tests to scripts/build-mac.sh"
       echo "  -fresh, --fresh            Pass --fresh to scripts/build-mac.sh"
       echo "  -h, --help                 Show this help message"
@@ -108,16 +114,26 @@ fi
 
 # 2. Locate built application
 BUILT_APP=""
-if [[ "$(uname -m)" == "arm64" && -d "$REPO/release/mac-arm64/$APP_NAME" ]]; then
-  BUILT_APP="$REPO/release/mac-arm64/$APP_NAME"
-elif [[ -d "$REPO/release/mac/$APP_NAME" ]]; then
-  BUILT_APP="$REPO/release/mac/$APP_NAME"
-elif [[ -d "$REPO/release/mac-arm64/$APP_NAME" ]]; then
-  BUILT_APP="$REPO/release/mac-arm64/$APP_NAME"
+if [[ "$ELECTRON" -eq 1 ]]; then
+  if [[ "$(uname -m)" == "arm64" && -d "$REPO/release/mac-arm64/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/release/mac-arm64/$APP_NAME"
+  elif [[ -d "$REPO/release/mac/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/release/mac/$APP_NAME"
+  elif [[ -d "$REPO/release/mac-arm64/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/release/mac-arm64/$APP_NAME"
+  fi
+else
+  if [[ -d "$REPO/src-tauri/target/release/bundle/macos/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/src-tauri/target/release/bundle/macos/$APP_NAME"
+  elif [[ -d "$REPO/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/$APP_NAME"
+  elif [[ -d "$REPO/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/$APP_NAME" ]]; then
+    BUILT_APP="$REPO/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/$APP_NAME"
+  fi
 fi
 
 if [[ -z "$BUILT_APP" || ! -d "$BUILT_APP" ]]; then
-  echo "Error: Built application not found in release/ directory." >&2
+  echo "Error: Built application not found for selected runtime (ELECTRON=$ELECTRON)." >&2
   exit 1
 fi
 

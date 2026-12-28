@@ -30,8 +30,11 @@
 
   It never runs `npm run test:e2e`: that is the only suite that spends tokens.
 
+.PARAMETER Electron
+  Build the backup Electron app instead of the default Tauri 2 desktop app.
+
 .PARAMETER Installer
-  Also build the NSIS installer (x64 + arm64) into `release\`. Adds several minutes.
+  Also build the Windows installer(s) into `release\`. Adds several minutes.
 
 .PARAMETER SkipTests
   Bundle and package without running the suites. For a quick loop only - `test:pack` is the only
@@ -114,6 +117,7 @@
 #>
 [CmdletBinding()]
 param(
+  [switch]$Electron,
   [switch]$Installer,
   [switch]$SkipTests,
   [switch]$Quick,
@@ -144,10 +148,11 @@ if ($Help) {
   Write-Host ""
   Write-Host "  HOW MUCH TO BUILD" -ForegroundColor Cyan
   Write-Host "    (none)         types, lint, unit, bundle, suites, package, drive the package"
+  Write-Host "    -Electron      build the backup Electron app instead of the default Tauri 2 app"
   Write-Host "    -Quick         types, lint, unit, bundle. Packages nothing"
   Write-Host "    -SkipTests     bundle and package, no suites. ⛔ test:pack is the only check that"
-  Write-Host "                   catches a native module left inside the asar"
-  Write-Host "    -Installer     also build the NSIS installer into release\. Adds several minutes"
+  Write-Host "                   catches packaging or sidecar startup failures"
+  Write-Host "    -Installer     also build the Windows installer(s) into release\. Adds several minutes"
   Write-Host ""
   Write-Host "  THE STEP CACHE" -ForegroundColor Cyan
   Write-Host "    (default)      each step is skipped when a SHA-256 of the files it reads is"
@@ -215,7 +220,7 @@ function Run($command) {
 # a step that starts producing something else. Old stamps are then ignored rather than believed,
 # which is the difference between a cache and a trap.
 $cacheDir = Join-Path $repo '.build-cache'
-$cacheSchema = 1
+$cacheSchema = 2
 
 if ($Fresh -and (Test-Path $cacheDir)) {
   Remove-Item $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -323,17 +328,24 @@ New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 $VERSION_IN = '.build-cache/version.txt'
 $version = (node scripts/version.mjs).Trim()
 Set-Content -LiteralPath (Join-Path $repo $VERSION_IN) -Value $version -NoNewline
-$BUNDLE_IN = @('src', 'costmodels', 'electron.vite.config.ts', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', $LOCK) + $TSCONFIGS
-$PACK_IN = @('out', 'costmodels', 'benchmarks', 'electron-builder.yml', 'scripts/pack.mjs', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', 'resources', $LOCK)
+$BUNDLE_IN = @('src', 'costmodels', 'electron.vite.config.ts', 'vite.mobile.config.ts', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', $LOCK) + $TSCONFIGS
+$RUST_IN = @('Cargo.toml', 'Cargo.lock', 'crates', 'src-tauri/Cargo.toml', 'src-tauri/Cargo.lock', 'src-tauri/tauri.conf.json', 'src-tauri/build.rs', 'src-tauri/capabilities', 'src-tauri/icons', 'src-tauri/src', 'scripts/pack-tauri.mjs', 'scripts/version.mjs', $VERSION_IN)
+$PACK_IN = if ($Electron) {
+  @('out', 'costmodels', 'benchmarks', 'electron-builder.yml', 'scripts/pack.mjs', 'scripts/version.mjs', $VERSION_IN, 'version.json', 'package.json', 'resources', $LOCK)
+} else {
+  @('out/renderer', 'out/mobile', 'costmodels', 'benchmarks') + $RUST_IN
+}
 
-# What `electron-vite build` is expected to leave behind. Hash-suffixed chunk names are deliberately
-# not listed - these five are the entry points, and their absence is what a half-written out\ looks
-# like. `orchestratord.js` is the daemon; `agentyard-mcp.js` keeps the internal name (AGENTS.md).
+# What `npm run build` is expected to leave behind.
 $BUNDLE_OUT = @(
   'out/main/index.js', 'out/main/orchestratord.js', 'out/main/agentyard-mcp.js',
-  'out/preload/index.cjs', 'out/renderer/index.html'
+  'out/preload/index.cjs', 'out/renderer/index.html', 'out/mobile/index.html'
 )
-$PACKED_APP = 'release/win-unpacked/Warmstart.exe'
+$PACKED_APP = if ($Electron) {
+  'release/win-unpacked/Warmstart.exe'
+} else {
+  'src-tauri/target/release/warmstart-tauri.exe'
+}
 
 # ================================================================ stopping what is running
 #
@@ -346,12 +358,16 @@ $PACKED_APP = 'release/win-unpacked/Warmstart.exe'
 function Get-RepoProcesses {
   $sep = [IO.Path]::DirectorySeparatorChar
   $releaseDir = (Join-Path $repo 'release') + $sep
+  $tauriTargetDir = (Join-Path $repo 'src-tauri\target') + $sep
+  $rustTargetDir = (Join-Path $repo 'target') + $sep
   $devElectron = (Join-Path $repo 'node_modules\electron\dist') + $sep
   $outBundle = (Join-Path $repo 'out') + $sep
 
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     ($_.ExecutablePath -and (
         $_.ExecutablePath.StartsWith($releaseDir, 'OrdinalIgnoreCase') -or
+        $_.ExecutablePath.StartsWith($tauriTargetDir, 'OrdinalIgnoreCase') -or
+        $_.ExecutablePath.StartsWith($rustTargetDir, 'OrdinalIgnoreCase') -or
         $_.ExecutablePath.StartsWith($devElectron, 'OrdinalIgnoreCase'))) -or
     ($_.CommandLine -and $_.CommandLine.IndexOf($outBundle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
   }
@@ -517,7 +533,8 @@ function Assert-BundleIsCurrent {
 }
 
 # ================================================================ the build
-Write-Host "Warmstart - Windows build" -ForegroundColor Green
+$runtimeLabel = if ($Electron) { 'Electron backup' } else { 'Tauri 2 (default)' }
+Write-Host "Warmstart - Windows build ($runtimeLabel)" -ForegroundColor Green
 Write-Host "repo: $repo" -ForegroundColor DarkGray
 if ($Fresh) { Write-Host "cache: ignored (-Fresh)" -ForegroundColor DarkGray }
 
@@ -530,10 +547,11 @@ if ($StopDaemon) {
 Step "Dependencies (sync node_modules if package-lock.json moved)"
 Run "node scripts/ensure-deps.mjs"
 
-# Not cached: 0.2s when the dist is already there, and it is the one check whose whole job is to
-# notice that something outside this repo changed underneath it.
-Step "Electron runtime (it does not download itself)"
-Run "node scripts/ensure-electron.mjs"
+# Electron is needed for the backup runtime and for L2/L3 suites (`test:daemon`, `test:ui`).
+if ($Electron -or (-not $SkipTests -and -not $Quick)) {
+  Step "Electron runtime (it does not download itself)"
+  Run "node scripts/ensure-electron.mjs"
+}
 
 if (-not $SkipTests) {
   Invoke-Step -Name 'typecheck' -Title 'Types' -Inputs (@('src') + $TSCONFIGS + @($LOCK)) -Body {
@@ -573,27 +591,51 @@ if (-not $SkipTests) {
   }
 }
 
-Invoke-Step -Name 'pack' -Title 'Packaged app' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
-  Assert-BundleIsCurrent
-  Assert-OutputIsFree 'release'
-  # ⛔ scripts/pack.mjs --dir directly (not `npm run pack`, which re-runs `npm run build`) so
-  # `out/rust-bin/` sidecars are staged and `-c.extraMetadata.version` is passed consistently.
-  Run "node scripts/pack.mjs --dir"
-}
-
-if (-not $SkipTests) {
-  # ⛔ The only suite that can catch a native left inside the asar, an app that cannot start its own
-  # daemon, or a PTY that will not open. Everything above passes in all three of those cases.
-  Invoke-Step -Name 'test-pack' -Title 'Drive the packaged app' -Inputs @('out', 'test', 'electron-builder.yml', $LOCK) -Body {
-    Run "npm run test:pack"
-  }
-}
-
-if ($Installer) {
-  Invoke-Step -Name 'installer' -Title 'Installer' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
+if ($Electron) {
+  Invoke-Step -Name 'pack-electron' -Title 'Packaged app (Electron backup)' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
     Assert-BundleIsCurrent
     Assert-OutputIsFree 'release'
-    Run "node scripts/pack.mjs --win"
+    # ⛔ scripts/pack.mjs --dir directly (not `npm run pack:electron`, which re-runs `npm run build`).
+    Run "node scripts/pack.mjs --dir"
+  }
+
+  if (-not $SkipTests) {
+    # ⛔ The only suite that can catch a native left inside the asar, an app that cannot start its own
+    # daemon, or a PTY that will not open.
+    Invoke-Step -Name 'test-pack-electron' -Title 'Drive the packaged Electron app' -Inputs @('out', 'test', 'electron-builder.yml', $LOCK) -Body {
+      Run "npm run test:pack:electron"
+    }
+  }
+
+  if ($Installer) {
+    Invoke-Step -Name 'installer-electron' -Title 'Installer (Electron backup)' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
+      Assert-BundleIsCurrent
+      Assert-OutputIsFree 'release'
+      Run "node scripts/pack.mjs --win"
+    }
+  }
+}
+else {
+  Invoke-Step -Name 'pack-tauri' -Title 'Packaged app (Tauri 2)' -Inputs $PACK_IN -Outputs @($PACKED_APP) -Body {
+    Assert-BundleIsCurrent
+    Assert-OutputIsFree 'src-tauri\target'
+    Assert-OutputIsFree 'target'
+    Run "node scripts/pack-tauri.mjs --no-bundle"
+  }
+
+  if (-not $SkipTests) {
+    Invoke-Step -Name 'test-pack-tauri' -Title 'Drive the packaged Tauri app' -Inputs @('out/renderer', 'test/tauri-smoke.test.mjs', $PACKED_APP) -Body {
+      Run "npm run test:pack"
+    }
+  }
+
+  if ($Installer) {
+    Invoke-Step -Name 'installer-tauri' -Title 'Installer (Tauri 2)' -Inputs $PACK_IN -Outputs @('release/warmstart-*.exe') -Body {
+      Assert-BundleIsCurrent
+      Assert-OutputIsFree 'src-tauri\target'
+      Assert-OutputIsFree 'target'
+      Run "node scripts/pack-tauri.mjs --win"
+    }
   }
 }
 
@@ -608,15 +650,15 @@ if ($skippedCount -gt 0) {
 }
 
 $packed = Join-Path $repo ($PACKED_APP -replace '/', '\')
+$newApp = $packed
 if (Test-Path $packed) {
   $i = Get-Item $packed
   Write-Host ("  app        {0}  ({1:n1} MB, {2})" -f $i.FullName, ($i.Length / 1MB), $i.LastWriteTime)
 }
 
-Get-ChildItem (Join-Path $repo 'release') -Filter '*.exe' -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -like '*Setup*' } |
+Get-ChildItem (Join-Path $repo 'release') -Filter 'warmstart-*.exe' -ErrorAction SilentlyContinue |
   ForEach-Object {
-    Write-Host ("  installer  {0}  ({1:n0} MB, {2})" -f $_.FullName, ($_.Length / 1MB), $_.LastWriteTime)
+    Write-Host ("  installer  {0}  ({1:n1} MB, {2})" -f $_.FullName, ($_.Length / 1MB), $_.LastWriteTime)
   }
 
 Write-Host ""

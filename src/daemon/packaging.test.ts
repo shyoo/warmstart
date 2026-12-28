@@ -47,13 +47,13 @@ describe('the packaging entry points', () => {
     expect(yml).not.toMatch(/^extraMetadata:/m)
   })
 
-  it('routes Electron and Tauri packaging scripts through their wrappers', () => {
+  it('routes Tauri (default) and Electron (backup) packaging scripts through their wrappers', () => {
     const scripts = packagingScripts()
     expect(scripts.map(([name]) => name)).toEqual(
-      expect.arrayContaining(['pack', 'dist', 'pack:tauri', 'dist:tauri'])
+      expect.arrayContaining(['pack', 'dist', 'pack:tauri', 'dist:tauri', 'pack:electron', 'dist:electron'])
     )
     for (const [name, body] of scripts) {
-      const wrapper = name.endsWith(':tauri') ? 'scripts/pack-tauri.mjs' : 'scripts/pack.mjs'
+      const wrapper = /(^|:)electron(:|$)/.test(name) ? 'scripts/pack.mjs' : 'scripts/pack-tauri.mjs'
       expect(body, `${name} goes through ${wrapper}`).toContain(`node ${wrapper}`)
       // ⛔ Not `electron-builder` by name: on Windows that is a batch shim, and one fewer shim
       // between an npm script and the packager is the point of the wrapper.

@@ -15,19 +15,19 @@ not preferences. Read this before touching any code.
 
 ```
 ┌──────────────────────────────┐
-│ Electron main  src/main      │  window host + tray + OS notifications + the ONLY daemon client
-│  └ preload  src/preload      │  contextBridge → window.agentyard (sandbox: true, CommonJS)
+│ Tauri 2 shell  src-tauri/    │  default desktop shell + tray + OS notifications + ONLY daemon client
+│  (Electron backup: src/main) │  window.agentyard bridge (tauri-bridge.ts; preload CJS on Electron)
 │      └ renderer src/renderer │  React 19 UI. No port, no token, displays untrusted agent output
 └──────────────┬───────────────┘
-               │ Electron IPC (src/shared/ipc.ts)
+               │ Tauri IPC (or Electron IPC on backup; src/shared/ipc.ts)
 ┌──────────────▼───────────────┐
-│ orchestratord  src/daemon    │  detached; Electron binary with ELECTRON_RUN_AS_NODE=1
+│ warmstart-daemon  crates/    │  default detached Rust daemon (Node backup: src/daemon)
 │   HTTP + WS on 127.0.0.1:<random>, bearer token in <dataDir>/orchestratord.json (0600)
-│   scheduler · cache clock · controller · quota poller · PTYs · node:sqlite store
+│   scheduler · cache clock · controller · quota poller · PTYs · SQLite store
 └──────────────┬───────────────┘
                │ spawns agent CLIs (pty or stream), and writes each one an MCP config
 ┌──────────────▼───────────────┐
-│ MCP server  src/mcp          │  spawned BY the agent CLI, not by us. Two tiers. Talks back over RPC
+│ warmstart-mcp / agent        │  spawned BY the agent CLI. Two tiers. Talks back over RPC
 └──────────────────────────────┘
 ```
 

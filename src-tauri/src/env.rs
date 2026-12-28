@@ -145,6 +145,17 @@ pub fn resolve_daemon_binary(
     current_exe: Option<&Path>,
     resource_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    resolve_daemon_binary_with_profile(override_env, current_exe, resource_dir, !cfg!(debug_assertions))
+}
+
+/// Profile-parameterized variant of [`resolve_daemon_binary`] that prefers `target/release` when
+/// `prefer_release` is `true` and `target/debug` otherwise.
+pub fn resolve_daemon_binary_with_profile(
+    override_env: Option<&str>,
+    current_exe: Option<&Path>,
+    resource_dir: Option<&Path>,
+    prefer_release: bool,
+) -> Result<PathBuf, String> {
     let bin_name = daemon_binary_name();
 
     if let Some(raw) = override_env {
@@ -174,12 +185,18 @@ pub fn resolve_daemon_binary(
     }
     if let Some(exe) = current_exe {
         let mut cursor = exe.parent();
+        let profiles = if prefer_release {
+            ["release", "debug"]
+        } else {
+            ["debug", "release"]
+        };
         for _ in 0..4 {
             let Some(dir) = cursor else {
                 break;
             };
-            candidates.push(dir.join("target").join("debug").join(bin_name));
-            candidates.push(dir.join("target").join("release").join(bin_name));
+            for profile in profiles {
+                candidates.push(dir.join("target").join(profile).join(bin_name));
+            }
             cursor = dir.parent();
         }
     }
@@ -341,6 +358,27 @@ mod tests {
                 .expect_err("missing binary must error");
         assert!(err_none.contains("WARMSTART_DAEMON_BIN"));
         assert!(err_none.contains(bin_name));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_daemon_binary_respects_profile_preference() {
+        let dir = make_temp_dir("resolve-profile");
+        let bin_name = daemon_binary_name();
+        let debug_bin = dir.join("target").join("debug").join(bin_name);
+        let release_bin = dir.join("target").join("release").join(bin_name);
+        std::fs::create_dir_all(debug_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(release_bin.parent().unwrap()).unwrap();
+        std::fs::write(&debug_bin, b"debug").unwrap();
+        std::fs::write(&release_bin, b"release").unwrap();
+
+        let fake_exe = dir.join("src-tauri").join("target").join("release").join("warmstart-tauri");
+        let rel = resolve_daemon_binary_with_profile(None, Some(&fake_exe), None, true).unwrap();
+        assert_eq!(rel, release_bin);
+
+        let dbg = resolve_daemon_binary_with_profile(None, Some(&fake_exe), None, false).unwrap();
+        assert_eq!(dbg, debug_bin);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -184,8 +184,9 @@ npm run test:ui
 ## 4. Build the release artifact
 
 ```bash
-npm run pack        # electron-builder --dir → release/win-unpacked
-npm run test:pack   # the only suite that runs against a real package
+npm run pack        # build + Tauri --no-bundle → src-tauri/target/release/warmstart-tauri(.exe)
+npm run test:pack   # headless Tauri smoke check (--require-bin)
+# Electron backup: npm run pack:electron && npm run test:pack:electron
 ```
 
 ⛔ **`test:pack` is not optional and nothing above covers it.** It is the only thing that catches a
@@ -209,7 +210,8 @@ artefact predates `src/` — but the order above is still the order: build, then
 Then the installer, when the user wants an artifact rather than a check:
 
 ```bash
-npm run dist:win    # → release/warmstart-<version>-win-{x64,arm64}.exe
+npm run dist:win    # → release/warmstart-<version>-win-{x64}.exe (Tauri default)
+# Electron backup: npm run dist:electron:win
 ```
 
 - `release/` is **gitignored**. The artifact is a build product; it is never committed and step 6

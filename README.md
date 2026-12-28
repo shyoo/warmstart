@@ -114,19 +114,23 @@ Installers are on the [Releases page](https://github.com/shyoo/warmstart/release
 - **macOS** — `warmstart-<version>-mac-arm64.dmg` (Apple Silicon) or `-mac-x64.dmg` (Intel). Signed with a Developer ID and notarised, so Gatekeeper opens it without ceremony.
 - **Windows** — `warmstart-<version>-win-x64.exe` (or `-win-arm64.exe`). Per-user install, no administrator prompt. The build is **unsigned**, so SmartScreen shows *Windows protected your PC* on first run: click *More info* → *Run anyway*, and verify against `SHA256SUMS.txt` if you prefer.
 
+Standard installers ship the default **Tauri 2** desktop app; matching `warmstart-<version>-electron-<os>-<arch>.*` artifacts are provided as a backup Electron build.
+
 Warmstart never installs an update on its own. It notifies you when a newer release is available and downloads the verified installer; launching it is always your choice.
 
 ### Build from source
+
+Requires **Rust** (`rustc`/`cargo`, `cargo-tauri`, and platform WebView prerequisites) plus Node.js 22+:
 
 ```bash
 git clone https://github.com/shyoo/warmstart.git
 cd warmstart
 npm install
-node scripts/ensure-electron.mjs
-npm run dev
+npm run dev              # Tauri 2 + Rust daemon (default)
+# npm run dev:electron   # Electron backup (run `node scripts/ensure-electron.mjs` first)
 ```
 
-`npm run dist` builds an installer for the current platform. Then follow [Getting started](docs/getting-started.md): add an account, add a project, and file a task. Muse and the local-LLM bridge are also available; see [the adapter reference](docs/adapters.md).
+`npm run dist` builds the default Tauri installer for the current platform (`npm run dist:electron` builds the Electron backup). Then follow [Getting started](docs/getting-started.md): add an account, add a project, and file a task. Muse and the local-LLM bridge are also available; see [the adapter reference](docs/adapters.md).
 
 ## Providers are not interchangeable
 
@@ -197,9 +201,10 @@ After `npm run build`, `node scripts/generate-readme-assets.mjs [scene …]` cap
 
 | Path | What it holds |
 |---|---|
-| `src/main`, `src/preload` | Electron shell. |
+| `src-tauri`, `crates` | Default Tauri 2 desktop shell and Rust daemon, CLI, and MCP crates. |
+| `src/main`, `src/preload` | Electron backup shell. |
 | `src/renderer` | React UI. |
-| `src/daemon` | Scheduler, cache clock, controller, PTYs, store, and MCP server. |
+| `src/daemon` | Node daemon backup and L1–L3 test oracle. |
 | `src/shared` | Types crossing a process boundary. |
 | `costmodels/` | Versioned pricing data. |
 | `docs/` | Maintained reference. |

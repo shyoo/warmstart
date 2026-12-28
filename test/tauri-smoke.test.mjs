@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -14,15 +14,31 @@ import {
   writeProbeAdapter
 } from './lib/harness.mjs'
 
+const requireBin = process.argv.includes('--require-bin')
 const EXT = process.platform === 'win32' ? '.exe' : ''
 const BIN_NAME = `warmstart-tauri${EXT}`
-const RELEASE_BIN = join(REPO, 'src-tauri', 'target', 'release', BIN_NAME)
-const DEBUG_BIN = join(REPO, 'src-tauri', 'target', 'debug', BIN_NAME)
-const BIN = existsSync(RELEASE_BIN) ? RELEASE_BIN : existsSync(DEBUG_BIN) ? DEBUG_BIN : null
+const CANDIDATE_BINS = [
+  join(REPO, 'src-tauri', 'target', 'release', BIN_NAME),
+  join(REPO, 'src-tauri', 'target', 'debug', BIN_NAME),
+  ...(process.platform === 'darwin'
+    ? [
+        join(REPO, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'Warmstart.app', 'Contents', 'MacOS', 'warmstart-tauri'),
+        join(REPO, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'Warmstart.app', 'Contents', 'MacOS', 'Warmstart')
+      ]
+    : [])
+]
+const existingBins = CANDIDATE_BINS.filter((p) => existsSync(p))
+  .map((p) => ({ path: p, mtimeMs: statSync(p).mtimeMs }))
+  .sort((a, b) => b.mtimeMs - a.mtimeMs)
+const BIN = existingBins[0]?.path ?? null
 
 if (!BIN) {
   section('tauri smoke')
-  skip('warmstart-tauri binary exists', 'run npm run pack:tauri or npm run dist:tauri first')
+  if (requireBin) {
+    check('warmstart-tauri binary exists', false, 'run npm run pack or npm run pack:tauri first')
+    process.exit(1)
+  }
+  skip('warmstart-tauri binary exists', 'run npm run pack or npm run pack:tauri first')
   process.exit(summary('tauri-smoke') === 0 ? 0 : 1)
 }
 

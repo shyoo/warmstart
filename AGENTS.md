@@ -61,14 +61,13 @@ mapping each kind of change to the page it invalidates, and `HANDOFF.md` is owed
 ## Layout
 
 ```
-src/main, src/preload   Electron shell. A window host and nothing more.
+src-tauri/, crates/     Default Tauri 2 shell and Rust daemon/CLI/MCP binaries.
+src/main, src/preload   Electron backup shell. A window host and nothing more.
 src/renderer            React UI. Tokens in src/renderer/src/styles/tokens.css.
-src/daemon              orchestratord: scheduler, PTYs, store, MCP server
+src/daemon              Node orchestratord backup & L1–L3 test oracle.
 src/shared              types crossing a process boundary
-costmodels/             versioned pricing data
-docs/                   the maintained reference — start at docs/README.md
-.claude/skills/         project skills. /commit commits locally, /push publishes
-                        ⛔ .codex → .claude is made locally, never committed (link-agent-skills.mjs)
+costmodels/, docs/      versioned pricing data, and maintained reference (docs/README.md)
+.claude/skills/         /commit, /push, /release (.codex → .claude local only, link-agent-skills.mjs)
 ```
 
 ## The invariants

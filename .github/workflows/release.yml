@@ -43,6 +43,14 @@ on:
         description: 'Publish as a draft release'
         type: boolean
         default: true
+      runtime:
+        description: 'Runtime to build (tags always build tauri+electron backup)'
+        type: choice
+        default: 'tauri'
+        options:
+          - tauri
+          - electron
+          - tauri+electron
 
 permissions:
   contents: write        # create the release
@@ -104,26 +112,109 @@ jobs:
           conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
           test "$conclusion" = success || { echo "CI on $GITHUB_SHA concluded '$conclusion', not success" >&2; exit 1; }
           echo "$TAG: annotated, on main, CI green. Building as $(node scripts/version.mjs)."
+      - name: Decide runtimes to build
+        id: runtimes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "tauri=true" >> "$GITHUB_OUTPUT"
+            echo "electron=true" >> "$GITHUB_OUTPUT"
+          else
+            mode="${{ inputs.runtime || 'tauri' }}"
+            if [ "$mode" = "tauri" ] || [ "$mode" = "tauri+electron" ]; then
+              echo "tauri=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "tauri=false" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "$mode" = "electron" ] || [ "$mode" = "tauri+electron" ]; then
+              echo "electron=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "electron=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - run: npm ci
+      - name: Build frontend and mobile bundles
+        run: npm run build
+      - name: Install Linux WebKitGTK / GTK system dependencies (Tauri)
+        if: steps.runtimes.outputs.tauri == 'true' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.runtimes.outputs.tauri == 'true'
       - uses: actions/cache@v4
+        if: steps.runtimes.outputs.tauri == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+            src-tauri/target
+          key: release-tauri-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            release-tauri-${{ runner.os }}-${{ runner.arch }}-
+      - uses: taiki-e/install-action@cargo-tauri
+        if: steps.runtimes.outputs.tauri == 'true'
+      - name: Add macOS Rust targets (Tauri)
+        if: steps.runtimes.outputs.tauri == 'true' && runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build Tauri installers (default)
+        if: steps.runtimes.outputs.tauri == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.MAC_CSC_LINK }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir -p dist-out
+          rm -rf release
+          case "${{ runner.os }}" in
+            Windows) node scripts/pack-tauri.mjs --win ;;
+            Linux)   node scripts/pack-tauri.mjs --linux ;;
+            macOS)
+              EXTRA_FLAGS=()
+              if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+                echo "Apple credentials present — building signed and notarised Tauri bundles."
+                EXTRA_FLAGS+=(--notarize)
+              else
+                echo "::warning::APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID not all set."
+                echo "::warning::Building Tauri without notarisation. Gatekeeper will refuse these .dmg files."
+              fi
+              node scripts/pack-tauri.mjs --mac --target aarch64-apple-darwin "${EXTRA_FLAGS[@]}"
+              node scripts/pack-tauri.mjs --mac --target x86_64-apple-darwin "${EXTRA_FLAGS[@]}"
+              ;;
+          esac
+          find release -maxdepth 1 -type f \
+            \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) \
+            -exec cp {} dist-out/ \;
+          ls -la dist-out
+
+      - name: What did the Tauri macOS signing actually do?
+        if: steps.runtimes.outputs.tauri == 'true' && runner.os == 'macOS'
+        shell: bash
+        continue-on-error: true
+        run: |
+          for app in $(find src-tauri/target -maxdepth 5 -path '*/bundle/macos/Warmstart.app' -type d); do
+            echo "== $app"
+            codesign --display --verbose=2 "$app" 2>&1 || true
+            echo "== gatekeeper assessment"
+            spctl --assess --type execute --verbose=2 "$app" 2>&1 || true
+          done
+
+      - uses: actions/cache@v4
+        if: steps.runtimes.outputs.electron == 'true'
         with:
           path: .electron-cache
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
-      - name: Ensure the Electron binary is present
+      - name: Ensure the Electron binary is present (Electron backup)
+        if: steps.runtimes.outputs.electron == 'true'
         run: node scripts/ensure-electron.mjs
 
-      # ⚠️ macOS signing is opt-in on the presence of secrets, so this workflow still produces an
-      # (unsigned) build before the certificate is wired up. electron-builder reads these env names
-      # directly. ⛔ But an unsigned build proves nothing about the hardened runtime, because the
-      # hardened runtime is a *signing* flag — `electron-builder.yml` now asks for it, and a runner
-      # with no certificate silently produces a bundle that never had it applied. The real test is
-      # the Mac (`docs/development.md` §3), not this job.
-      #
-      # ⛔ Notarisation is enabled here and nowhere else. `electron-builder.yml` pins `notarize:
-      # false` so a local build is fast and deterministic; `dist:mac:release` overrides it, and is
-      # chosen only when the credentials to do it are actually present — otherwise app-builder-lib
-      # throws `InvalidConfigurationError` on a partially configured secret set rather than skipping.
-      - name: Build installers
+      # Backup Electron installers. Same signing & notarisation guardrails as before.
+      - name: Build Electron backup installers
+        if: steps.runtimes.outputs.electron == 'true'
         shell: bash
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
@@ -132,27 +223,38 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          mkdir -p dist-out
+          rm -rf release
           case "${{ runner.os }}" in
-            Windows) npm run dist:win ;;
-            Linux)   npm run dist:linux ;;
+            Windows) node scripts/pack.mjs --win ;;
+            Linux)   node scripts/pack.mjs --linux ;;
             macOS)
               if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
-                echo "Apple credentials present — building signed and notarised."
-                npm run dist:mac:release
+                echo "Apple credentials present — building signed and notarised Electron backup."
+                node scripts/pack.mjs --mac -c.mac.notarize=true
               else
                 echo "::warning::APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID not all set."
-                echo "::warning::Building without notarisation. Gatekeeper will refuse this .dmg."
-                npm run dist:mac
+                echo "::warning::Building Electron backup without notarisation. Gatekeeper will refuse this .dmg."
+                node scripts/pack.mjs --mac
               fi
               ;;
           esac
+          version=$(node scripts/version.mjs)
+          prefix="warmstart-${version}-"
+          find release -maxdepth 1 -type f \
+            \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) | while IFS= read -r file; do
+            base=$(basename "$file")
+            if [[ "$base" == "$prefix"* ]]; then
+              target_name="${prefix}electron-${base#$prefix}"
+            else
+              target_name="electron-${base}"
+            fi
+            cp "$file" "dist-out/${target_name}"
+          done
+          ls -la dist-out
 
-      # ⛔ Say what was actually produced, rather than what the config asked for. `hardenedRuntime:
-      # true` is a request; whether it was applied depends on a certificate having been found, and
-      # the difference is invisible in the installer's filename. A `flags=0x10000(runtime)` line here
-      # is the only thing in this workflow that proves the hardened runtime shipped.
-      - name: What did the signing actually do?
-        if: runner.os == 'macOS'
+      - name: What did the Electron macOS signing actually do?
+        if: steps.runtimes.outputs.electron == 'true' && runner.os == 'macOS'
         shell: bash
         continue-on-error: true
         run: |
@@ -162,17 +264,6 @@ jobs:
           codesign --display --verbose=2 "$app" 2>&1 || true
           echo "== gatekeeper assessment"
           spctl --assess --type execute --verbose=2 "$app" 2>&1 || true
-
-      # Only the installers. electron-builder leaves unpacked trees and blockmaps in release/ that
-      # nobody should download.
-      - name: Collect installers
-        shell: bash
-        run: |
-          mkdir -p dist-out
-          find release -maxdepth 1 -type f \
-            \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) \
-            -exec cp {} dist-out/ \;
-          ls -la dist-out
 
       - uses: actions/upload-artifact@v4
         with:
@@ -331,6 +422,15 @@ jobs:
           ## Linux
 
           ⚠️ Built, and **never run against a real agent CLI**. Unsupported.
+          NOTES
+          fi
+          if ls staging/*-electron-* >/dev/null 2>&1; then
+            cat >> notes.md <<NOTES
+
+          ## Electron backup
+
+          Standard \`warmstart-<version>-<os>-<arch>.*\` installers ship the default **Tauri 2** app.
+          Matching \`*-electron-*\` installers are provided as a backup build.
           NOTES
           fi
           cat >> notes.md <<NOTES

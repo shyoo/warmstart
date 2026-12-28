@@ -13,6 +13,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 # ---------------------------------------------------------------- Parameters
+ELECTRON=0
 INSTALLER=0
 SKIP_TESTS=0
 QUICK=0
@@ -24,6 +25,10 @@ HELP=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --electron)
+      ELECTRON=1
+      shift
+      ;;
     --installer|-i)
       INSTALLER=1
       shift
@@ -83,10 +88,11 @@ if [[ "$HELP" -eq 1 ]]; then
   echo ""
   echo -e "  ${COLOR_CYAN}HOW MUCH TO BUILD${COLOR_RESET}"
   echo "    (none)         types, lint, unit, bundle, suites, package, drive the package"
+  echo "    --electron     build the backup Electron app instead of the default Tauri 2 app"
   echo "    -q, --quick    types, lint, unit, bundle. Packages nothing"
   echo "    -s, --skip-tests"
   echo "                   bundle and package, no suites. ⛔ test:pack is the only check that"
-  echo "                   catches a native module left inside the asar"
+  echo "                   catches packaging or sidecar startup failures"
   echo "    -i, --installer"
   echo "                   also build the DMG installer into release/. Adds several minutes"
   echo ""
@@ -141,7 +147,7 @@ run_cmd() {
 
 # ================================================================ Step Cache
 CACHE_DIR="$REPO/.build-cache"
-CACHE_SCHEMA=1
+CACHE_SCHEMA=2
 
 if [[ "$FRESH" -eq 1 && -d "$CACHE_DIR" ]]; then
   rm -rf "$CACHE_DIR"
@@ -310,6 +316,8 @@ if (action === 'get-repo-processes') {
   const stopDaemon = process.argv[3] === '1';
   const stopAgents = process.argv[4] === '1';
   const releasePrefix = path.join(repo, 'release') + path.sep;
+  const tauriTargetPrefix = path.join(repo, 'src-tauri', 'target') + path.sep;
+  const rustTargetPrefix = path.join(repo, 'target') + path.sep;
   const devElectronPrefix = path.join(repo, 'node_modules', 'electron', 'dist') + path.sep;
   const outBundleSubstr = path.join(repo, 'out') + path.sep;
 
@@ -339,6 +347,8 @@ if (action === 'get-repo-processes') {
 
   const isRepoProc = (p) => {
     if (p.cmd.startsWith(releasePrefix)) return true;
+    if (p.cmd.startsWith(tauriTargetPrefix)) return true;
+    if (p.cmd.startsWith(rustTargetPrefix)) return true;
     if (p.cmd.startsWith(devElectronPrefix)) return true;
     if (p.cmd.includes(outBundleSubstr)) return true;
     return false;
@@ -447,17 +457,28 @@ TSCONFIGS="tsconfig.json tsconfig.node.json tsconfig.web.json"
 VERSION_IN=".build-cache/version.txt"
 VERSION=$(node scripts/version.mjs)
 printf '%s' "$VERSION" > "$REPO/$VERSION_IN"
-BUNDLE_IN="src costmodels electron.vite.config.ts scripts/version.mjs $VERSION_IN version.json package.json $LOCK $TSCONFIGS"
-PACK_IN="out costmodels benchmarks electron-builder.yml scripts/pack.mjs scripts/version.mjs $VERSION_IN version.json package.json resources $LOCK"
-BUNDLE_OUT="out/main/index.js;out/main/orchestratord.js;out/main/agentyard-mcp.js;out/preload/index.cjs;out/renderer/index.html"
-if [[ "$(uname -m)" == "arm64" ]]; then
-  PACKED_APP="release/mac-arm64/Warmstart.app"
+BUNDLE_IN="src costmodels electron.vite.config.ts vite.mobile.config.ts scripts/version.mjs $VERSION_IN version.json package.json $LOCK $TSCONFIGS"
+RUST_IN="Cargo.toml Cargo.lock crates src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json src-tauri/build.rs src-tauri/capabilities src-tauri/icons src-tauri/src scripts/pack-tauri.mjs scripts/version.mjs $VERSION_IN"
+BUNDLE_OUT="out/main/index.js;out/main/orchestratord.js;out/main/agentyard-mcp.js;out/preload/index.cjs;out/renderer/index.html;out/mobile/index.html"
+if [[ "$ELECTRON" -eq 1 ]]; then
+  PACK_IN="out costmodels benchmarks electron-builder.yml scripts/pack.mjs scripts/version.mjs $VERSION_IN version.json package.json resources $LOCK"
+  if [[ "$(uname -m)" == "arm64" ]]; then
+    PACKED_APP="release/mac-arm64/Warmstart.app"
+  else
+    PACKED_APP="release/mac/Warmstart.app"
+  fi
 else
-  PACKED_APP="release/mac/Warmstart.app"
+  PACK_IN="out/renderer out/mobile costmodels benchmarks $RUST_IN"
+  PACKED_APP="src-tauri/target/release/bundle/macos/Warmstart.app"
 fi
 
 # ================================================================ Build Pipeline
-echo -e "${COLOR_GREEN}Warmstart - macOS build${COLOR_RESET}"
+if [[ "$ELECTRON" -eq 1 ]]; then
+  RUNTIME_LABEL="Electron backup"
+else
+  RUNTIME_LABEL="Tauri 2 (default)"
+fi
+echo -e "${COLOR_GREEN}Warmstart - macOS build (${RUNTIME_LABEL})${COLOR_RESET}"
 echo -e "${COLOR_GRAY}repo: $REPO${COLOR_RESET}"
 if [[ "$FRESH" -eq 1 ]]; then
   echo -e "${COLOR_GRAY}cache: ignored (--fresh)${COLOR_RESET}"
@@ -472,8 +493,10 @@ fi
 step_header "Dependencies (sync node_modules if package-lock.json moved)"
 run_cmd node scripts/ensure-deps.mjs
 
-step_header "Electron runtime (it does not download itself)"
-run_cmd node scripts/ensure-electron.mjs
+if [[ "$ELECTRON" -eq 1 || ( "$SKIP_TESTS" -eq 0 && "$QUICK" -eq 0 ) ]]; then
+  step_header "Electron runtime (it does not download itself)"
+  run_cmd node scripts/ensure-electron.mjs
+fi
 
 # 2. Checks (Types, Lint, Unit)
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
@@ -500,27 +523,47 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
   invoke_step 'test-ui' 'UI suite' "out test $LOCK" "" run_cmd npm run test:ui
 fi
 
-# 5. Packaged app
-run_pack() {
-  node "$CACHE_HELPER" assert-bundle-current
-  node "$CACHE_HELPER" get-repo-processes 0 0
-  node scripts/pack.mjs --dir
-}
-invoke_step 'pack' 'Packaged app' "$PACK_IN" "$PACKED_APP" run_pack
-
-# 6. Drive the packaged app (if not skipping tests)
-if [[ "$SKIP_TESTS" -eq 0 ]]; then
-  invoke_step 'test-pack' 'Drive the packaged app' "out test electron-builder.yml $LOCK" "" run_cmd npm run test:pack
-fi
-
-# 7. Installer (if requested)
-if [[ "$INSTALLER" -eq 1 ]]; then
-  run_installer() {
+# 5. Packaged app & 6. Drive it & 7. Installer
+if [[ "$ELECTRON" -eq 1 ]]; then
+  run_pack() {
     node "$CACHE_HELPER" assert-bundle-current
     node "$CACHE_HELPER" get-repo-processes 0 0
-    node scripts/pack.mjs --mac
+    node scripts/pack.mjs --dir
   }
-  invoke_step 'installer' 'Installer' "$PACK_IN" "release/warmstart-*.dmg" run_installer
+  invoke_step 'pack-electron' 'Packaged app (Electron backup)' "$PACK_IN" "$PACKED_APP" run_pack
+
+  if [[ "$SKIP_TESTS" -eq 0 ]]; then
+    invoke_step 'test-pack-electron' 'Drive the packaged Electron app' "out test electron-builder.yml $LOCK" "" run_cmd npm run test:pack:electron
+  fi
+
+  if [[ "$INSTALLER" -eq 1 ]]; then
+    run_installer() {
+      node "$CACHE_HELPER" assert-bundle-current
+      node "$CACHE_HELPER" get-repo-processes 0 0
+      node scripts/pack.mjs --mac
+    }
+    invoke_step 'installer-electron' 'Installer (Electron backup)' "$PACK_IN" "release/warmstart-*.dmg" run_installer
+  fi
+else
+  run_pack() {
+    node "$CACHE_HELPER" assert-bundle-current
+    node "$CACHE_HELPER" get-repo-processes 0 0
+    node scripts/pack-tauri.mjs --mac --bundles app
+  }
+  invoke_step 'pack-tauri' 'Packaged app (Tauri 2)' "$PACK_IN" "$PACKED_APP" run_pack
+
+  if [[ "$SKIP_TESTS" -eq 0 ]]; then
+    invoke_step 'test-pack-tauri' 'Drive the packaged Tauri app' "out/renderer test/tauri-smoke.test.mjs $PACKED_APP" "" run_cmd npm run test:pack
+  fi
+
+  if [[ "$INSTALLER" -eq 1 ]]; then
+    run_installer() {
+      node "$CACHE_HELPER" assert-bundle-current
+      node "$CACHE_HELPER" get-repo-processes 0 0
+      node scripts/pack-tauri.mjs --mac
+    }
+    invoke_step 'installer-tauri' 'Installer (Tauri 2)' "$PACK_IN" "release/warmstart-*.dmg" run_installer
+  fi
 fi
 
 # Clean up helper
@@ -537,10 +580,16 @@ fi
 
 # Find the unpacked .app bundle
 TARGET_APP=""
-if [[ -d "release/mac-arm64/Warmstart.app" ]]; then
-  TARGET_APP="release/mac-arm64/Warmstart.app"
-elif [[ -d "release/mac/Warmstart.app" ]]; then
-  TARGET_APP="release/mac/Warmstart.app"
+if [[ "$ELECTRON" -eq 1 ]]; then
+  if [[ -d "release/mac-arm64/Warmstart.app" ]]; then
+    TARGET_APP="release/mac-arm64/Warmstart.app"
+  elif [[ -d "release/mac/Warmstart.app" ]]; then
+    TARGET_APP="release/mac/Warmstart.app"
+  fi
+else
+  if [[ -d "src-tauri/target/release/bundle/macos/Warmstart.app" ]]; then
+    TARGET_APP="src-tauri/target/release/bundle/macos/Warmstart.app"
+  fi
 fi
 
 if [[ -n "$TARGET_APP" ]]; then
@@ -548,7 +597,7 @@ if [[ -n "$TARGET_APP" ]]; then
   echo -e "  app        ${REPO}/${TARGET_APP}  (${APP_SIZE})"
 fi
 
-for dmg in release/Warmstart-*.dmg; do
+for dmg in release/warmstart-*.dmg release/Warmstart-*.dmg; do
   if [[ -f "$dmg" ]]; then
     DMG_SIZE=$(du -sh "$dmg" 2>/dev/null | cut -f1)
     echo -e "  installer  ${REPO}/${dmg}  (${DMG_SIZE})"

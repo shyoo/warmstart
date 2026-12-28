@@ -17,7 +17,9 @@ a suite in this repository has reported a confident pass for code that was broke
 | **L2** | `npm run test:daemon` | a live orchestratord over its own HTTP/WS RPC | nothing |
 | **L3** | `npm run test:ui` | the built app, driven over the DevTools protocol | nothing |
 | **L4** | `npm run test:e2e` | an agent in the loop | ⛔ **real tokens** |
-| — | `npm run test:pack` | the **packaged** app in `release/win-unpacked` | nothing |
+| — | `npm run test:pack` | the **packaged** Tauri app (`test/tauri-smoke.test.mjs --require-bin`) | nothing |
+| — | `npm run test:pack:electron` | the **packaged** Electron backup app in `release/win-unpacked` | nothing |
+| — | `npm run test:tauri:pack` | Tauri packager overlay, version, icon, and script wiring checks | nothing |
 | — | `npm run coverage` | L1 again, instrumented — see §4 | nothing |
 | — | `npm run test:rust` | `cargo test --workspace` + `src-tauri/Cargo.toml` | nothing |
 | — | `npm run test:rust:phase1` | compiled `warmstart-agent` + `warmstart-mcp` against mock HTTP/stdio | nothing |
@@ -47,16 +49,17 @@ a suite in this repository has reported a confident pass for code that was broke
   built binary is present (`target/{release,debug}/` or `resources/bin/`); set
   `WARMSTART_RUST_DAEMON=0` to exercise the Node daemon fallback (**604/604 passed, 4 skipped** for
   viewport width < 1050px on Windows at `v0.3.18`).
-- **`npm run test:pack`** — verifies `resources/costmodels` is shipped and, when `resources/bin/`
-  contains `warmstart-daemon`, confirms `warmstart-agent` and `warmstart-mcp` are staged beside it
-  and drives the packaged native daemon (or Node fallback via `WARMSTART_RUST_DAEMON=0`). Requests
-  graceful `daemon.shutdown` before falling back to pid-verified `killTree`.
-- **`npm run test:tauri:smoke`** (`test/tauri-smoke.test.mjs`) — spawns the built
-  `src-tauri/target/{release,debug}/warmstart-tauri(.exe)` headlessly (`WARMSTART_HEADLESS=1`) with an
-  isolated `WARMSTART_DATA_DIR`, confirming it starts its co-bundled `warmstart-daemon` sidecar,
-  answers `/health`, serves all 5 cost models and all 5 built-in adapters (+ declarative probe), and
-  reports the temp `dbPath` in `doctor.run` (**5/5** on Windows 11 release binary, `2026-12-26`). Skips
-  visibly if no `warmstart-tauri` binary is built.
+- **`npm run test:pack:electron`** (`test/pack.test.mjs`) — verifies Electron backup packaging:
+  `resources/costmodels` is shipped and, when `resources/bin/` contains `warmstart-daemon`, confirms
+  `warmstart-agent` and `warmstart-mcp` are staged beside it and drives the packaged daemon.
+  Requests graceful `daemon.shutdown` before falling back to pid-verified `killTree`.
+- **`npm run test:pack`** / **`npm run test:tauri:smoke`** (`test/tauri-smoke.test.mjs`) — spawns
+  the newest built `src-tauri/target/{release,debug}/warmstart-tauri(.exe)` headlessly
+  (`WARMSTART_HEADLESS=1`) with an isolated `WARMSTART_DATA_DIR`, confirming it starts its co-bundled
+  `warmstart-daemon` sidecar, answers `/health`, serves all 5 cost models and all 5 built-in
+  adapters (+ declarative probe), and reports the temp `dbPath` in `doctor.run` (**5/5** on Windows
+  11 release binary, `2026-12-26`). `test:pack` passes `--require-bin` and fails if unbuilt;
+  `test:tauri:smoke` skips visibly.
 - **Tauri 2 headless smoke & idle memory benchmark (`src-tauri`, Windows 11, `2026-12-26`)** —
   `WARMSTART_HEADLESS=1` keeps the `"main"` window hidden (starting `"visible": false` in
   `src-tauri/tauri.conf.json`), skips tray registration, and skips `single_instance` (also skipped
