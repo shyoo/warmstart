@@ -5,6 +5,8 @@ import type { FleetEntry } from './daemon'
 import {
   compactionChoice,
   completionChoice,
+  epochStrategyChoice,
+  formatEpochContextGauge,
   workspaceChoice,
   finishChoice,
   inheritedLabel,
@@ -233,5 +235,66 @@ describe('where a task works, as the pane offers it', () => {
     expect(workspaceChoice(task, undefined).displayLabel).toBe('worktree')
     expect(workspaceChoice(task, 'worktree').options.map((o) => o.value)).toEqual(['inherit', 'worktree', 'trunk'])
     expect(workspaceChoice({ ...task, workspaceMode: 'trunk' }, 'worktree').displayLabel).toBeUndefined()
+  })
+})
+
+describe('epoch strategy picker and context gauge (t1728)', () => {
+  it('offers inherit, epoch, compact, and off and respects task overrides', () => {
+    const inherited = {
+      strategy: 'epoch' as const,
+      strategySource: 'fleet' as const,
+      thresholdTokens: 500_000,
+      thresholdPct: 0.65,
+      effectiveThresholdTokens: 500_000,
+      contextWindow: 1_000_000,
+      thresholdBasis: 'min(500k, 65% of 1M) = 500k',
+      rolloutOnVendorCompact: true,
+      briefMode: 'hybrid' as const,
+      instructions: '',
+      instructionsSource: 'none' as const
+    }
+    const def = epochStrategyChoice(task(), inherited)
+    expect(def.value).toBe('inherit')
+    expect(def.options.map((o) => o.value)).toEqual(['inherit', 'epoch', 'compact', 'off'])
+    expect(def.displayLabel).toBe('roll out into epochs')
+
+    const explicit = epochStrategyChoice(
+      task({ epochPolicy: { strategy: 'compact' } }),
+      inherited
+    )
+    expect(explicit.value).toBe('compact')
+    expect(explicit.displayLabel).toBeUndefined()
+
+    const legacyOff = epochStrategyChoice(task({ autoCompact: 'off' }), inherited)
+    expect(legacyOff.value).toBe('off')
+  })
+
+  it('formats context gauge honestly including when model contextWindow is null', () => {
+    const known = {
+      strategy: 'epoch' as const,
+      strategySource: 'fleet' as const,
+      thresholdTokens: 500_000,
+      thresholdPct: 0.65,
+      effectiveThresholdTokens: 500_000,
+      contextWindow: 1_000_000,
+      thresholdBasis: 'min(500k, 65% of 1M) = 500k',
+      rolloutOnVendorCompact: true,
+      briefMode: 'hybrid' as const,
+      instructions: '',
+      instructionsSource: 'none' as const
+    }
+    const g1 = formatEpochContextGauge(400_000, known)
+    expect(g1?.percent).toBe(80)
+    expect(g1?.tone).toBe('warn')
+    expect(g1?.title).toContain('model window')
+
+    const unknown = { ...known, contextWindow: null, thresholdBasis: '500k (model context window unknown)' }
+    const g2 = formatEpochContextGauge(500_000, unknown)
+    expect(g2?.percent).toBe(100)
+    expect(g2?.tone).toBe('danger')
+    expect(g2?.title).toContain('model context window unknown')
+
+    expect(formatEpochContextGauge(0, known)).toBeNull()
+    expect(formatEpochContextGauge(200_000, { ...known, strategy: 'compact' })).toBeNull()
   })
 })

@@ -303,6 +303,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         quota_after_json: Option<String>,
         on_overage: Option<bool>,
         activity_json: Option<String>,
+        epoch_id: Option<String>,
     }
 
     let raw_runs: Vec<RawRunRow> = state
@@ -313,7 +314,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
                         outcome, note, kind, task_id, prompt, input_tokens, output_tokens,
                         cache_read_tokens, cache_write_tokens, quota_unverified, cost_model_id,
                         started_warm, plan_id, plan_source, list_usd,
-                        quota_before_json, quota_after_json, on_overage, activity_json
+                        quota_before_json, quota_after_json, on_overage, activity_json, epoch_id
                    from runs
                   where task_id = ?
                   order by started_at desc",
@@ -348,6 +349,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
                     quota_after_json: r.get(23)?,
                     on_overage: r.get::<_, Option<i64>>(24)?.map(|v| v != 0),
                     activity_json: r.get(25)?,
+                    epoch_id: r.get(26)?,
                 });
             }
             Ok(out)
@@ -415,6 +417,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
         m.insert("quotaAfter".to_string(), quota_after);
         m.insert("onOverage".to_string(), json!(r.on_overage));
         m.insert("price".to_string(), price_json);
+        m.insert("epochId".to_string(), json!(r.epoch_id));
         if let Some(act_val) = run_activity_val {
             m.insert("activity".to_string(), act_val);
         }
@@ -781,8 +784,23 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         }
     }
     let (activity, activity_count) = state.sessions.peephole.activity_snapshot_for(&task.id);
+    let compactions = load_task_compactions_json(state, &task.id);
+    let epochs: Vec<Value> = state
+        .db
+        .list_task_epochs(&task.id)
+        .unwrap_or_default()
+        .iter()
+        .map(crate::runtime::epoch::epoch_to_json)
+        .collect();
+    let resolved_epoch_policy =
+        serde_json::to_value(crate::runtime::epoch::resolve_epoch_policy(state, &task))
+            .unwrap_or(Value::Null);
+    let inherited_epoch_policy = serde_json::to_value(
+        crate::runtime::epoch::resolve_inherited_epoch_policy(state, &task),
+    )
+    .unwrap_or(Value::Null);
 
-    let mut out = serde_json::Map::with_capacity(33);
+    let mut out = serde_json::Map::with_capacity(36);
     out.insert(
         "task".to_string(),
         task_to_json_with(state, &task, &prices, &hydration_map),
@@ -790,7 +808,10 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     out.insert("messages".to_string(), Value::Array(messages));
     out.insert("runs".to_string(), Value::Array(runs));
     out.insert("sessions".to_string(), Value::Array(sessions));
-    out.insert("compactions".to_string(), json!([]));
+    out.insert("compactions".to_string(), Value::Array(compactions));
+    out.insert("epochs".to_string(), Value::Array(epochs));
+    out.insert("resolvedEpochPolicy".to_string(), resolved_epoch_policy);
+    out.insert("inheritedEpochPolicy".to_string(), inherited_epoch_policy);
     out.insert("commits".to_string(), Value::Array(commits));
     out.insert("activity".to_string(), json!(activity));
     out.insert("activityCount".to_string(), json!(activity_count));
@@ -2960,6 +2981,40 @@ fn bind_attachments_to_message(
     Ok(())
 }
 
+fn load_task_compactions_json(state: &RpcState, task_id: &str) -> Vec<Value> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, session_id, task_id, trigger, reason, pre_tokens, post_tokens,
+                        duration_ms, asked_at, landed_at, ts
+                   from compactions
+                  where task_id = ?1
+                     or session_id in (select distinct session_id from runs where task_id = ?1 and session_id is not null)
+                  order by ts desc, id desc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "sessionId": r.get::<_, String>(1)?,
+                    "taskId": r.get::<_, Option<String>>(2)?,
+                    "trigger": r.get::<_, String>(3)?,
+                    "reason": r.get::<_, Option<String>>(4)?,
+                    "preTokens": r.get::<_, Option<i64>>(5)?,
+                    "postTokens": r.get::<_, Option<i64>>(6)?,
+                    "durationMs": r.get::<_, Option<i64>>(7)?,
+                    "askedAt": r.get::<_, Option<i64>>(8)?,
+                    "landedAt": r.get::<_, Option<i64>>(9)?,
+                    "ts": r.get::<_, i64>(10)?,
+                }));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Default)]
 struct TaskHydrationRow {
     depends_on: Vec<String>,
@@ -2967,6 +3022,7 @@ struct TaskHydrationRow {
     ran_model: Option<String>,
     ran_effort: Option<String>,
     quality_manual_count: i64,
+    current_epoch_num: Option<i64>,
 }
 
 #[derive(Default)]
@@ -3146,6 +3202,35 @@ fn load_task_hydration(
             }
         }
 
+        // 4. Current epoch number per task.
+        if use_filter {
+            let mut stmt = conn.prepare(
+                "select task_id, max(epoch_num)
+                   from task_epochs
+                  where task_id in (select value from json_each(?1))
+                  group by task_id",
+            )?;
+            let mut rows = stmt.query((&ids_json,))?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.current_epoch_num = r.get(1)?;
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select task_id, max(epoch_num) from task_epochs group by task_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid = warmstart_db::row_str(r, 0)?;
+                if !id_set.contains(tid) {
+                    continue;
+                }
+                let entry = hydration.rows.entry(tid.to_owned()).or_default();
+                entry.current_epoch_num = r.get(1)?;
+            }
+        }
+
         Ok(())
     });
 
@@ -3251,7 +3336,7 @@ pub(crate) fn task_to_json_with(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
 
-    let (depends_on, ran_on, ran_model, ran_effort, quality_manual_count) =
+    let (depends_on, ran_on, ran_model, ran_effort, quality_manual_count, current_epoch_num) =
         match hydration.rows.get(&t.id) {
             Some(row) => (
                 row.depends_on.as_slice(),
@@ -3259,9 +3344,15 @@ pub(crate) fn task_to_json_with(
                 row.ran_model.as_deref(),
                 row.ran_effort.as_deref(),
                 row.quality_manual_count,
+                row.current_epoch_num,
             ),
-            None => (&[][..], None, None, None, 0),
+            None => (&[][..], None, None, None, 0, None),
         };
+    let epoch_policy: Value = t
+        .epoch_policy_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
 
     let status_norm = parse_status(&t.status)
         .map(status_to_str)
@@ -3295,6 +3386,8 @@ pub(crate) fn task_to_json_with(
     map.insert("workspaceMode".to_string(), json!(t.workspace_mode));
     map.insert("objective".to_string(), objective);
     map.insert("autoCompact".to_string(), json!(t.auto_compact));
+    map.insert("epochPolicy".to_string(), epoch_policy);
+    map.insert("currentEpochNum".to_string(), json!(current_epoch_num));
     map.insert("finishAskedAt".to_string(), json!(t.finish_asked_at));
     map.insert("conflictAskedAt".to_string(), json!(t.conflict_asked_at));
     map.insert("resolveRetryAskedAt".to_string(), json!(t.resolve_retry_asked_at));

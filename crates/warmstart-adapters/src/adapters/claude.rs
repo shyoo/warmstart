@@ -36,6 +36,11 @@ impl ClaudeCode {
             ),
             manual_compact: Verified::measured(true, M, "/compact down stream-json stdin"),
             compact_transport: Verified::measured(CompactTransport::Stream, M, BASE_NOTE),
+            autocompact_ceiling: Verified::documented(
+                true,
+                "2026-12-28",
+                "claude --help documents --autocompact <auto|tokens> (100k-1M)",
+            ),
             resume_session: Verified::measured(true, M, "--resume <id> reuses the original session id"),
             fork_session: Verified::measured(
                 true,
@@ -182,6 +187,15 @@ impl Adapter for ClaudeCode {
             args.extend(strings(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]));
             if req.partial_messages {
                 args.push(s("--include-partial-messages"));
+            }
+            if let Some(tokens) = req.autocompact_ceiling_tokens {
+                let clamped = tokens.clamp(100_000, 1_000_000);
+                let val = if clamped >= 1_000_000 {
+                    s("1M")
+                } else {
+                    format!("{}k", clamped / 1_000)
+                };
+                args.extend([s("--autocompact"), val]);
             }
         }
         Ok(finish_plan(launch, args, env, req.transport))

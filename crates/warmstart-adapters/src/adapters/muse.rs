@@ -46,6 +46,11 @@ impl MuseCode {
             approval_channel: Verified::measured(ApprovalChannel::None, M, "settled by flags before start"),
             manual_compact: Verified::measured(false, M, "compacts on its own thresholds; no /compact to send"),
             compact_transport: Verified::unverified(CompactTransport::Stream, "no manual compaction"),
+            autocompact_ceiling: Verified::documented(
+                true,
+                "2026-12-28",
+                "muse exec --help documents --context-compaction-soft-threshold and --context-compaction-hard-threshold",
+            ),
             resume_session: Verified::measured(true, "2026-09-06", "same --session-id appended and logged session.resumed"),
             fork_session: Verified::unverified(false, "no fork flag measured"),
             native_worktree: Verified::measured(false, M, "-w exists and is never passed"),
@@ -231,6 +236,17 @@ impl Adapter for MuseCode {
         }
         for image in req.image_files() {
             args.extend([s("--image"), path_arg(image)]);
+        }
+        if let Some(pct) = req.autocompact_ceiling_pct {
+            let clamped = pct.clamp(50, 95);
+            let hard = clamped as f64 / 100.0;
+            let soft = (hard - 0.05).max(0.45);
+            args.extend([
+                s("--context-compaction-soft-threshold"),
+                format!("{soft:.2}"),
+                s("--context-compaction-hard-threshold"),
+                format!("{hard:.2}"),
+            ]);
         }
         let mut plan = with_prep(finish_plan(launch, args, env, req.transport));
         plan.stdin_file = Some(prompt);

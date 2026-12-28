@@ -36,7 +36,8 @@ export function RunRow({
   run,
   sessions,
   fleet,
-  now
+  now,
+  epochNum
 }: {
   index: number
   run: Run
@@ -44,6 +45,8 @@ export function RunRow({
   sessions: Session[]
   fleet: FleetEntry[]
   now: number
+  /** Optional epoch number (1, 2, ...) when this run belongs to a tracked epoch. */
+  epochNum?: number
 }): React.JSX.Element {
   const worker = fleet.find((f) => f.worker.id === run.workerId)?.worker.label
   const spent = run.inputTokens + run.outputTokens + run.cacheReadTokens + run.cacheWriteTokens
@@ -66,6 +69,12 @@ export function RunRow({
             {run.id.slice(0, 8)}
           </span>
         </div>
+        {epochNum !== undefined && (
+          <div className="side-run-fact">
+            <span className="side-run-key">epoch:</span>
+            <span className="side-run-val">Epoch {epochNum}</span>
+          </div>
+        )}
         <div className="side-run-fact">
           <span className="side-run-key">session:</span>
           <span className="side-run-val">

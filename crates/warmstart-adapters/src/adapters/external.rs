@@ -199,6 +199,7 @@ impl DeclarativeAdapter {
             native_worktree: Verified::unverified(declared.native_worktree.unwrap_or(false), note),
             image_input: Verified::unverified(declared.image_input.unwrap_or(ImageInput::None), note),
             // Non-negotiable conservative flags matching src/daemon/adapters/external.ts.
+            autocompact_ceiling: Verified::unverified(false, note),
             mcp: Verified::unverified(false, note),
             agent_cli: Verified::unverified(false, note),
             selectable_effort: Verified::unverified(false, note),

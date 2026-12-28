@@ -44,6 +44,11 @@ pub struct TurnAccumulator {
     pub closing_reply: String,
     pub settled_run_id: Option<String>,
     pub model: Option<String>,
+    pub vendor_session_id: Option<String>,
+    pub latest_context_tokens: Option<i64>,
+    pub vendor_compact_seen: bool,
+    pub last_cache_stamp_at: i64,
+    pub stream_prev_since_compact: i64,
 }
 
 /// Outcome returned by [`handle_runner_event`].
@@ -147,6 +152,84 @@ fn handle_session_stream(
         acc.model = Some(model);
     }
 
+    if kind == "init" {
+        let vendor_sid = event
+            .get("session_id")
+            .or_else(|| event.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref vsid) = vendor_sid {
+            acc.vendor_session_id = Some(vsid.clone());
+        }
+        let init_model = acc.model.clone();
+        if vendor_sid.is_some() || init_model.is_some() {
+            let _ = state.db.write(|tx| {
+                tx.execute(
+                    "update sessions
+                        set vendor_session_id = coalesce(?, vendor_session_id),
+                            model = coalesce(?, model)
+                      where id = ?",
+                    (vendor_sid.as_deref(), init_model.as_deref(), session_id),
+                )?;
+                Ok(())
+            });
+        }
+        return TurnOutcome::Updated;
+    }
+
+    let is_request_evidence = !matches!(kind, "init" | "background_tasks" | "other");
+    let should_stamp_cache = is_request_evidence
+        && (matches!(kind, "usage" | "result" | "compact")
+            || now.saturating_sub(acc.last_cache_stamp_at) >= 5_000);
+    let cache_expiry_opt = if should_stamp_cache {
+        acc.last_cache_stamp_at = now;
+        read_session_row(state, session_id)
+            .and_then(|s| state.adapters.get(&s.adapter_id).ok())
+            .and_then(|ad| state.cost_models.get(&ad.info().policy.cost_model_id))
+            .and_then(|cm| cm.cache_expiry_for(now))
+    } else {
+        None
+    };
+
+    if kind == "compact" {
+        let pre_tokens = event
+            .get("pre_tokens")
+            .or_else(|| event.get("preTokens"))
+            .and_then(Value::as_i64);
+        let duration_ms = event
+            .get("duration_ms")
+            .or_else(|| event.get("durationMs"))
+            .and_then(Value::as_i64);
+        let trigger = event
+            .get("trigger")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let task_id_opt = latest_run_for_session(state, session_id).and_then(|r| r.task_id);
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "insert into compactions (session_id, task_id, trigger, reason, pre_tokens, post_tokens, duration_ms, asked_at, landed_at, ts)
+                 values (?, ?, ?, null, ?, null, ?, null, ?, ?)",
+                (session_id, task_id_opt.as_deref(), trigger, pre_tokens, duration_ms, now, now),
+            )?;
+            tx.execute(
+                "update sessions set tokens_since_compact = 0,
+                    last_request_started_at = max(coalesce(last_request_started_at, 0), ?),
+                    cache_expires_at = coalesce(?, cache_expires_at)
+                  where id = ?",
+                (now, cache_expiry_opt, session_id),
+            )?;
+            Ok(())
+        });
+        acc.vendor_compact_seen = true;
+        acc.stream_prev_since_compact = 0;
+        broadcast_session_changed(state, session_id);
+        return TurnOutcome::Updated;
+    }
+
     let cumulative_usage = kind == "usage"
         && event
             .get("usage")
@@ -164,6 +247,73 @@ fn handle_session_stream(
             acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(usage.2);
             acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(usage.3);
         }
+
+        if kind == "usage" {
+            let is_final = event
+                .get("final")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_stream_metered = read_session_row(state, session_id)
+                .and_then(|s| state.adapters.get(&s.adapter_id).ok())
+                .is_some_and(|ad| {
+                    ad.info().capabilities.metering.value
+                        == warmstart_adapters::capabilities::Metering::Stream
+                });
+            if is_stream_metered && (!is_final || acc.latest_context_tokens.is_none()) {
+                let ctx_tokens = usage.0.saturating_add(usage.2).saturating_add(usage.3);
+                let since_total = usage.0.saturating_add(usage.1).saturating_add(usage.3);
+                let delta_since = if is_final {
+                    (since_total - acc.stream_prev_since_compact).max(0)
+                } else {
+                    since_total.max(0)
+                };
+                if is_final {
+                    acc.stream_prev_since_compact = acc.stream_prev_since_compact.max(since_total);
+                } else {
+                    acc.stream_prev_since_compact =
+                        acc.stream_prev_since_compact.saturating_add(since_total);
+                }
+                if ctx_tokens > 0 {
+                    acc.latest_context_tokens = Some(ctx_tokens);
+                }
+                let model_opt = acc.model.clone();
+                let _ = state.db.write(|tx| {
+                    tx.execute(
+                        "update sessions
+                            set context_tokens = case when ? > 0 then ? else context_tokens end,
+                                tokens_since_compact = tokens_since_compact + ?,
+                                model = coalesce(?, model),
+                                last_request_started_at = max(coalesce(last_request_started_at, 0), ?),
+                                cache_expires_at = coalesce(?, cache_expires_at)
+                          where id = ?",
+                        (
+                            ctx_tokens,
+                            ctx_tokens,
+                            delta_since,
+                            model_opt.as_deref(),
+                            now,
+                            cache_expiry_opt,
+                            session_id,
+                        ),
+                    )?;
+                    Ok(())
+                });
+                if ctx_tokens > 0 {
+                    broadcast_session_changed(state, session_id);
+                }
+            }
+        }
+    } else if should_stamp_cache {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions
+                    set last_request_started_at = max(coalesce(last_request_started_at, 0), ?),
+                        cache_expires_at = coalesce(?, cache_expires_at)
+                  where id = ?",
+                (now, cache_expiry_opt, session_id),
+            )?;
+            Ok(())
+        });
     }
 
     let is_err = event
@@ -209,6 +359,23 @@ fn settle_conversation_stream_result(
     acc: &mut TurnAccumulator,
     now: i64,
 ) -> TurnOutcome {
+    // Intercept replies to an in-flight graceful Epoch Brief wrap-up turn before normal settlement.
+    if let Some(pending) = tracker.take_epoch_wrapup(session_id) {
+        let reply = extract_reply_text(event)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| acc.closing_reply.clone());
+        acc.closing_reply = String::new();
+        return crate::runtime::epoch::complete_epoch_wrapup(
+            state,
+            tracker,
+            session_id,
+            pending,
+            &reply,
+            acc.is_error,
+            now,
+        );
+    }
+
     let Some(session_row) = read_session_row(state, session_id) else {
         return TurnOutcome::Updated;
     };
@@ -532,6 +699,20 @@ fn settle_conversation_stream_result(
     acc.closing_reply = String::new();
 
     if count_queued_followups(state, &task.id) > 0 {
+        let kept_for_wrapup = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
+            state,
+            tracker,
+            &task,
+            session_id,
+            acc.vendor_compact_seen,
+            true,
+            true,
+            now,
+        );
+        acc.vendor_compact_seen = false;
+        if kept_for_wrapup {
+            return TurnOutcome::Updated;
+        }
         if let Ok(updated) = set_status(
             &state.db,
             &task.id,
@@ -574,7 +755,20 @@ fn settle_conversation_stream_result(
         Some(note)
     };
     let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, hold_reason, now);
-    state.sessions.close_session(session_id);
+    let kept_for_wrapup = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
+        state,
+        tracker,
+        &task,
+        session_id,
+        acc.vendor_compact_seen,
+        false,
+        true,
+        now,
+    );
+    acc.vendor_compact_seen = false;
+    if !kept_for_wrapup {
+        state.sessions.close_session(session_id);
+    }
     out
 }
 
@@ -757,6 +951,19 @@ fn handle_session_exit(
 
     // Release any open resource claims held directly by this session even if no run row exists.
     release_session_claims(state, session_id, None, None, now);
+
+    // Handle exit of a dedicated or in-flight Epoch Brief wrap-up session.
+    if let Some(pending) = tracker.take_epoch_wrapup(session_id) {
+        return crate::runtime::epoch::complete_epoch_wrapup(
+            state,
+            tracker,
+            session_id,
+            pending,
+            &acc.closing_reply,
+            session_failed,
+            now,
+        );
+    }
 
     let Some(run) = latest_run_for_session(state, session_id) else {
         return TurnOutcome::Ignored;
@@ -983,6 +1190,16 @@ fn handle_session_exit(
     // Requeue when the human left queued follow-up messages while the turn was running.
     let queued_count = count_queued_followups(state, &task.id);
     if queued_count > 0 && !deliberate_close {
+        let _ = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
+            state,
+            tracker,
+            &task,
+            session_id,
+            acc.vendor_compact_seen,
+            true,
+            false,
+            now,
+        );
         if let Ok(updated) = set_status(
             &state.db,
             &task.id,
@@ -1056,7 +1273,20 @@ fn handle_session_exit(
     ) {
         crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
     }
-    park_task(state, &task.id, target_status, Some(reason), now)
+    let parked = park_task(state, &task.id, target_status, Some(reason), now);
+    if !session_failed && !deliberate_close {
+        let _ = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
+            state,
+            tracker,
+            &task,
+            session_id,
+            acc.vendor_compact_seen,
+            false,
+            false,
+            now,
+        );
+    }
+    parked
 }
 
 fn stamp_closing_plan_and_quota(state: &RpcState, run_id: &str, now: i64) {
@@ -1119,6 +1349,16 @@ fn park_task(
             }
         }
         Err(_) => TurnOutcome::Updated,
+    }
+}
+
+fn broadcast_session_changed(state: &RpcState, session_id: &str) {
+    if let Some(session) = crate::rpc::sessions::session_json_by_id(state, session_id) {
+        state.broadcast(&json!({
+            "type": "session.changed",
+            "sessionId": session_id,
+            "session": session,
+        }));
     }
 }
 

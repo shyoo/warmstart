@@ -80,6 +80,10 @@ pub struct SpawnRequest {
     pub workspace_grants: Vec<PathBuf>,
     /// ⛔ Set only when the adapter declares `streamsPartialOutput` and the operator asked.
     pub partial_messages: bool,
+    /// Optional vendor auto-compact ceiling in tokens (only read if `autocompactCeiling`).
+    pub autocompact_ceiling_tokens: Option<u64>,
+    /// Optional vendor auto-compact ceiling as a percentage (50..=95) (only read if `autocompactCeiling`).
+    pub autocompact_ceiling_pct: Option<u8>,
 }
 
 impl SpawnRequest {
@@ -109,6 +113,8 @@ impl SpawnRequest {
             grant_dirs: Vec::new(),
             workspace_grants: Vec::new(),
             partial_messages: false,
+            autocompact_ceiling_tokens: None,
+            autocompact_ceiling_pct: None,
         }
     }
 

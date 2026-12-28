@@ -17,12 +17,17 @@ import {
   SHARING_LABELS,
   verificationWarning,
   type CompletionModeChoice,
+  type EpochBriefMode,
   type FinishPolicyChoice,
   type OrientationChoice,
   type Project as ProjectRecord,
+  type ProjectEpochMode,
+  type ProjectEpochPolicy,
   type ProjectPolicyPatch,
   type ResourceAvailability,
   type SessionSharingChoice,
+  EPOCH_BRIEF_MODE_LABELS,
+  FLEET_EPOCH_MODE_LABELS,
   WORKSPACE_MODE_LABELS,
   projectTrunkOnly,
   projectWorkspaceModeChoice,
@@ -114,6 +119,7 @@ export function ProjectSettings({
         initialPoolStorage={initialPoolStorage}
       />
       <RemoteProjectAccess project={project} />
+      <EpochRolloutPanel project={project} settings={settings} setPolicy={setPolicy} />
       <ColdStartPanel project={project} setPolicy={setPolicy} />
       <ChecksPanel project={project} fleetFinish={fleetFinish} />
       <PostLandingPanel project={project} />
@@ -1397,6 +1403,203 @@ function ColdStartPanel({
               ? 'Sent verbatim after the doc line, on every cold prompt in this project.'
               : 'Your own opening instruction, sent after the doc line. Empty sends nothing.'
           }
+        />
+      </div>
+    </div>
+  )
+}
+
+function EpochRolloutPanel({
+  project,
+  settings,
+  setPolicy
+}: {
+  project: ProjectRecord
+  settings: Settings | null
+  setPolicy: (patch: ProjectPolicyPatch) => Promise<void>
+}): React.JSX.Element {
+  const [busy, setBusy] = useState(false)
+  const epoch = project.config.session?.epoch ?? {}
+  const fleetMode = settings?.epochRolloutMode ?? 'conversations'
+  const fleetThresholdK = Math.round((settings?.epochThresholdTokens ?? 500_000) / 1000)
+  const fleetPct = Math.round((settings?.epochThresholdPct ?? 0.65) * 100)
+  const [thresholdK, setThresholdK] = useState(
+    epoch.thresholdTokens ? String(Math.round(epoch.thresholdTokens / 1000)) : ''
+  )
+  const [thresholdPct, setThresholdPct] = useState(
+    epoch.thresholdPct ? String(Math.round(epoch.thresholdPct * 100)) : ''
+  )
+  useEffect(() => {
+    setThresholdK(epoch.thresholdTokens ? String(Math.round(epoch.thresholdTokens / 1000)) : '')
+    setThresholdPct(epoch.thresholdPct ? String(Math.round(epoch.thresholdPct * 100)) : '')
+  }, [epoch.thresholdTokens, epoch.thresholdPct])
+
+  const applyEpoch = (patch: Partial<ProjectEpochPolicy>): void => {
+    setBusy(true)
+    const merged: ProjectEpochPolicy = { ...epoch, ...patch }
+    void setPolicy({ epoch: merged })
+      .catch(() => undefined)
+      .finally(() => setBusy(false))
+  }
+
+  return (
+    <div className="panel">
+      <header className="panel-head">
+        <div>
+          <h2>Context rollout (Epochs)</h2>
+          <p className="panel-sub">
+            Start a fresh conversation inside the same task with a curated Epoch Brief instead of
+            relying on compaction. Written under <span className="mono">session.epoch</span> in{' '}
+            <span className="mono">project.json</span>.
+          </p>
+        </div>
+      </header>
+
+      <div className="setting-list">
+        <SettingRow
+          title="Rollout mode"
+          description={`Controls whether tasks in this project roll out into fresh epochs. Fleet default: ${FLEET_EPOCH_MODE_LABELS[fleetMode]}.`}
+          control={
+            <select
+              className="finish-picker setting-row-control-select"
+              aria-label="Project epoch rollout mode"
+              value={epoch.mode ?? 'inherit'}
+              disabled={busy}
+              onChange={(e) => applyEpoch({ mode: e.target.value as ProjectEpochMode })}
+            >
+              <option value="inherit">inherit ({FLEET_EPOCH_MODE_LABELS[fleetMode]})</option>
+              <option value="conversations">conversations only</option>
+              <option value="epoch">always roll out into epochs</option>
+              <option value="compact">compact instead of epochs</option>
+              <option value="off">off</option>
+            </select>
+          }
+        />
+
+        <SettingRow
+          title="Threshold override"
+          description={`Leave blank to inherit fleet defaults (${fleetThresholdK}k tokens, max ${fleetPct}% of model window).`}
+          control={
+            <div className="epoch-settings-inline">
+              <label className="epoch-settings-field">
+                <span>Tokens (k)</span>
+                <input
+                  type="number"
+                  className="text-input epoch-num-input"
+                  min={50}
+                  max={2000}
+                  step={50}
+                  placeholder={String(fleetThresholdK)}
+                  disabled={busy}
+                  value={thresholdK}
+                  onChange={(e) => setThresholdK(e.target.value)}
+                />
+              </label>
+              <label className="epoch-settings-field">
+                <span>Max %</span>
+                <input
+                  type="number"
+                  className="text-input epoch-num-input"
+                  min={25}
+                  max={95}
+                  step={5}
+                  placeholder={String(fleetPct)}
+                  disabled={busy}
+                  value={thresholdPct}
+                  onChange={(e) => setThresholdPct(e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn--primary"
+                disabled={busy}
+                onClick={() => {
+                  const k = thresholdK.trim() ? Number(thresholdK) : null
+                  const pct = thresholdPct.trim() ? Number(thresholdPct) : null
+                  applyEpoch({
+                    thresholdTokens:
+                      k !== null && Number.isFinite(k) && k >= 50
+                        ? Math.min(2000, Math.round(k)) * 1000
+                        : null,
+                    thresholdPct:
+                      pct !== null && Number.isFinite(pct) && pct >= 25
+                        ? Math.min(95, Math.round(pct)) / 100
+                        : null
+                  })
+                }}
+              >
+                Save
+              </button>
+            </div>
+          }
+        />
+
+        <SettingRow
+          title="Brief generation"
+          description={
+            epoch.briefMode
+              ? EPOCH_BRIEF_MODE_LABELS[epoch.briefMode]
+              : 'Inherits fleet default.'
+          }
+          control={
+            <select
+              className="finish-picker setting-row-control-select"
+              aria-label="Project epoch brief mode"
+              value={epoch.briefMode ?? 'inherit'}
+              disabled={busy}
+              onChange={(e) =>
+                applyEpoch({
+                  briefMode:
+                    e.target.value === 'inherit' ? null : (e.target.value as EpochBriefMode)
+                })
+              }
+            >
+              <option value="inherit">inherit</option>
+              <option value="hybrid">{EPOCH_BRIEF_MODE_LABELS.hybrid}</option>
+              <option value="daemon">{EPOCH_BRIEF_MODE_LABELS.daemon}</option>
+            </select>
+          }
+        />
+
+        <SettingRow
+          title="Roll out after vendor auto-compact"
+          description="When a CLI performs its own auto-compaction/checkpoint, start a fresh epoch at the next turn boundary."
+          control={
+            <select
+              className="finish-picker setting-row-control-select"
+              aria-label="Project roll out after vendor auto-compact"
+              value={
+                epoch.rolloutOnVendorCompact === undefined ||
+                epoch.rolloutOnVendorCompact === null
+                  ? 'inherit'
+                  : epoch.rolloutOnVendorCompact
+                    ? 'on'
+                    : 'off'
+              }
+              disabled={busy}
+              onChange={(e) =>
+                applyEpoch({
+                  rolloutOnVendorCompact:
+                    e.target.value === 'inherit' ? null : e.target.value === 'on'
+                })
+              }
+            >
+              <option value="inherit">inherit</option>
+              <option value="on">on</option>
+              <option value="off">off</option>
+            </select>
+          }
+        />
+
+        <TextPolicyRow
+          title="Rollout instructions"
+          value={epoch.instructions ?? ''}
+          placeholder="Read AGENTS.md and HANDOFF.md first. Keep tests green before committing."
+          multiline
+          disabled={busy}
+          ariaLabel="Project epoch rollout instructions"
+          onSave={(val) => applyEpoch({ instructions: val.trim() ? val.trim() : null })}
+          description="Optional fresh-start guidance included in every Epoch Brief in this project. Empty inherits fleet instructions."
         />
       </div>
     </div>

@@ -456,6 +456,43 @@ fn claude_passes_permission_mode_explicitly_and_resumes_or_forks_correctly() {
 }
 
 #[test]
+fn autocompact_ceiling_flags_emit_only_when_requested_and_declared() {
+    let base_claude = build("claude-code", &req(Transport::Stream));
+    assert!(!base_claude.args.contains(&"--autocompact".to_string()));
+
+    let mut c_1m = req(Transport::Stream);
+    c_1m.autocompact_ceiling_tokens = Some(1_000_000);
+    let p_1m = build("claude-code", &c_1m);
+    let idx = p_1m.args.iter().position(|a| a == "--autocompact").unwrap();
+    assert_eq!(p_1m.args[idx + 1], "1M");
+
+    let mut c_750k = req(Transport::Stream);
+    c_750k.autocompact_ceiling_tokens = Some(750_000);
+    let p_750k = build("claude-code", &c_750k);
+    let idx = p_750k.args.iter().position(|a| a == "--autocompact").unwrap();
+    assert_eq!(p_750k.args[idx + 1], "750k");
+
+    let base_muse = build("muse-code", &req(Transport::Stream));
+    assert!(!base_muse.args.contains(&"--context-compaction-hard-threshold".to_string()));
+
+    let mut m_95 = req(Transport::Stream);
+    m_95.autocompact_ceiling_pct = Some(95);
+    let pm = build("muse-code", &m_95);
+    let sidx = pm.args.iter().position(|a| a == "--context-compaction-soft-threshold").unwrap();
+    let hidx = pm.args.iter().position(|a| a == "--context-compaction-hard-threshold").unwrap();
+    assert_eq!(pm.args[sidx + 1], "0.90");
+    assert_eq!(pm.args[hidx + 1], "0.95");
+
+    // Adapters that do not declare autocompactCeiling ignore the hints.
+    let reg = AdapterRegistry::builtin();
+    assert!(reg.get("claude-code").unwrap().info().capabilities.autocompact_ceiling.value);
+    assert!(reg.get("muse-code").unwrap().info().capabilities.autocompact_ceiling.value);
+    assert!(!reg.get("openai-compatible").unwrap().info().capabilities.autocompact_ceiling.value);
+    assert!(!reg.get("antigravity-cli").unwrap().info().capabilities.autocompact_ceiling.value);
+    assert!(!reg.get("local-llm").unwrap().info().capabilities.autocompact_ceiling.value);
+}
+
+#[test]
 fn claude_encodes_prompts_and_interrupts() {
     let registry = reg();
     let a = registry.get("claude-code").unwrap();

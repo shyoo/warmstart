@@ -14,12 +14,30 @@ fn normalize_lease_path(path: &Path) -> PathBuf {
 }
 
 pub mod auto_land;
+pub mod epoch;
 pub mod helpers;
 pub mod prompt_dispatch;
 pub mod quota_poller;
 pub mod transcript_tailer;
 pub mod turn_handler;
 pub mod watchdogs;
+
+/// Active graceful Epoch Brief wrap-up waiting for a reply (or timeout fallback).
+#[derive(Debug, Clone)]
+pub struct PendingEpochWrapup {
+    pub task_id: String,
+    pub closing_epoch_id: String,
+    pub closing_epoch_num: i64,
+    pub trigger: String,
+    pub trigger_context_tokens: Option<i64>,
+    pub threshold_tokens: Option<u64>,
+    pub instructions: String,
+    pub workspace_path: PathBuf,
+    pub requested_at: i64,
+    pub requeue_after_rollout: bool,
+    pub is_dedicated_wrapup_session: bool,
+    pub original_session_id: String,
+}
 
 #[derive(Default)]
 struct TrackerInner {
@@ -33,6 +51,8 @@ struct TrackerInner {
     restarting_for_reply: HashSet<String>,
     /// Active pool-worktree leases: `(workspace_path, holder)` matched via `same_path`.
     workspace_leases: Vec<(PathBuf, String)>,
+    /// Pending graceful Epoch Brief wrap-ups keyed by the `session_id` executing the wrap-up.
+    pending_epoch_wrapups: HashMap<String, PendingEpochWrapup>,
 }
 
 /// RAII guard releasing a [`RuntimeTracker`] workspace lease on drop.
@@ -340,6 +360,55 @@ impl RuntimeTracker {
             holder,
             active: true,
         })
+    }
+
+    /// Record a pending graceful Epoch Brief wrap-up on `session_id`.
+    /// Returns `false` if a wrap-up is already pending for this task or session.
+    pub fn begin_epoch_wrapup(&self, session_id: String, wrapup: PendingEpochWrapup) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.pending_epoch_wrapups.contains_key(&session_id)
+            || inner
+                .pending_epoch_wrapups
+                .values()
+                .any(|w| w.task_id == wrapup.task_id)
+        {
+            return false;
+        }
+        inner.pending_epoch_wrapups.insert(session_id, wrapup);
+        true
+    }
+
+    /// Return a cloned pending Epoch wrap-up for `session_id`, if any.
+    pub fn get_epoch_wrapup(&self, session_id: &str) -> Option<PendingEpochWrapup> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pending_epoch_wrapups.get(session_id).cloned()
+    }
+
+    /// Remove and return the pending Epoch wrap-up for `session_id`, if any.
+    pub fn take_epoch_wrapup(&self, session_id: &str) -> Option<PendingEpochWrapup> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pending_epoch_wrapups.remove(session_id)
+    }
+
+    /// Return `true` when `task_id` currently has a graceful Epoch wrap-up in flight.
+    pub fn has_pending_epoch_wrapup_for_task(&self, task_id: &str) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .pending_epoch_wrapups
+            .values()
+            .any(|w| w.task_id == task_id)
     }
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { ThreadLoadingView } from './TaskThread'
+import { Thread, ThreadLoadingView } from './TaskThread'
 
 describe('TaskThread loading and error recovery (t1686)', () => {
   it('shows Loading… when no load error is present', () => {
@@ -39,5 +39,40 @@ describe('TaskThread loading and error recovery (t1686)', () => {
     expect(source).toContain('error={loadError?.taskId === taskId ? loadError.message : null}')
     expect(source).toContain('onRetry={() => {')
     expect(source).toContain('void refresh()')
+  })
+})
+
+describe('Thread epoch.rolled_over divider (t1728)', () => {
+  it('renders an epoch separator banner with expandable Markdown brief and escapes raw HTML', () => {
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          {
+            id: 42,
+            taskId: 't1',
+            role: 'system',
+            event: 'epoch.rolled_over',
+            text: 'Epoch 2 started — rolled over at 512k tokens (threshold 500k, agent brief)',
+            detail: '## Next steps\n- Check **t12**\n<script>alert(1)</script>',
+            runId: null,
+            ts: 1_700_000_000_000,
+            deliveredAt: 1_700_000_000_000,
+            queued: false,
+            attachments: []
+          }
+        ]}
+        runs={[]}
+        activity={[]}
+        live={false}
+        landing={false}
+        working={false}
+      />
+    )
+    expect(html).toContain('epoch-divider')
+    expect(html).toContain('role="separator"')
+    expect(html).toContain('Epoch 2 started')
+    expect(html).toContain('Epoch brief')
+    expect(html).toContain('<strong>t12</strong>')
+    expect(html).not.toContain('<script>')
   })
 })

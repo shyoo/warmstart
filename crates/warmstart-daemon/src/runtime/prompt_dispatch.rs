@@ -570,6 +570,7 @@ fn claim_worktree_workspace_with_guard(
     tracker: &RuntimeTracker,
     task: &Task,
     project: &Project,
+    preferred_slot: Option<&Path>,
 ) -> Result<(ClaimedWorkspace, WorkspaceLeaseGuard), WorkspaceHold> {
     let root = PathBuf::from(&project.root);
     let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
@@ -616,8 +617,13 @@ fn claim_worktree_workspace_with_guard(
         free_slots.push((idx + 1, slot_path.clone(), slot_branch));
     }
 
-    // Prefer a free slot already checked out on this task's branch.
-    free_slots.sort_by_key(|(_, _, b)| b.as_deref() != Some(branch.as_str()));
+    // Prefer the previous session's worktree slot (so cwd-bound resumes stay on the same path),
+    // then a free slot already checked out on this task's branch.
+    free_slots.sort_by_key(|(_, slot_path, b)| {
+        let wrong_pref = preferred_slot.is_some_and(|p| !same_path(slot_path, p));
+        let wrong_branch = b.as_deref() != Some(branch.as_str());
+        (wrong_pref, wrong_branch)
+    });
 
     let holder = format!("dispatch:{}", task.id);
     let mut chosen: Option<(usize, PathBuf, WorkspaceLeaseGuard)> = None;
@@ -686,7 +692,7 @@ pub fn claim_task_workspace(
     match mode {
         WorkspaceMode::Trunk => claim_trunk_workspace(tracker, task, project),
         WorkspaceMode::Worktree => {
-            let (ws, _guard) = claim_worktree_workspace_with_guard(state, tracker, task, project)?;
+            let (ws, _guard) = claim_worktree_workspace_with_guard(state, tracker, task, project, None)?;
             Ok(ws)
         }
     }
@@ -1005,6 +1011,136 @@ fn build_plan_context(opts: &DispatchOptions) -> PlanContext {
     }
 }
 
+/// Resumable conversation handle belonging to the active Epoch.
+#[derive(Debug, Clone)]
+struct ResumableEpochSession {
+    vendor_conversation_id: String,
+}
+
+fn find_resumable_epoch_session(
+    state: &RpcState,
+    task_id: &str,
+    epoch_id: &str,
+    worker: &warmstart_db::Worker,
+    info: &warmstart_adapters::AdapterInfo,
+    effective_model: Option<&str>,
+    effective_effort: Option<&str>,
+    workspace_path: &Path,
+) -> Option<ResumableEpochSession> {
+    if !info.capabilities.resume_session.value {
+        return None;
+    }
+    let row: Option<(String, Option<String>, String, String, String, Option<String>, Option<String>, Option<String>, Option<i64>)> =
+        state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select s.id, s.vendor_session_id, s.worker_id, s.adapter_id, s.cwd,
+                            s.model, s.effort, r.outcome, s.context_tokens
+                       from runs r
+                       join sessions s on s.id = r.session_id
+                      where r.task_id = ? and r.epoch_id = ?
+                      order by r.started_at desc
+                      limit 1",
+                )?;
+                let mut rows = stmt.query((task_id, epoch_id))?;
+                match rows.next()? {
+                    Some(r) => Ok(Some((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))),
+                    None => Ok(None),
+                }
+            })
+            .ok()
+            .flatten();
+
+    let (sid, vendor_sid, s_worker_id, s_adapter_id, s_cwd, s_model, s_effort, r_outcome, s_ctx) =
+        row?;
+    if s_worker_id != worker.id || s_adapter_id != worker.adapter_id {
+        return None;
+    }
+    if r_outcome.as_deref() == Some("failed")
+        && vendor_sid.as_deref().is_none_or(|s| s.trim().is_empty())
+        && s_ctx.unwrap_or(0) <= 0
+    {
+        return None;
+    }
+    if !same_path(&s_cwd, workspace_path) {
+        return None;
+    }
+    if let (Some(prev_m), Some(cur_m)) = (
+        s_model.as_deref().filter(|s| !s.is_empty()),
+        effective_model.filter(|s| !s.is_empty()),
+    ) {
+        if prev_m != cur_m {
+            return None;
+        }
+    }
+    if let (Some(prev_e), Some(cur_e)) = (
+        s_effort.as_deref().filter(|s| !s.is_empty()),
+        effective_effort.filter(|s| !s.is_empty()),
+    ) {
+        if prev_e != cur_e {
+            return None;
+        }
+    }
+    let conv_id = vendor_sid
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| info.capabilities.mints_session_id.value.then_some(sid))?;
+    Some(ResumableEpochSession {
+        vendor_conversation_id: conv_id,
+    })
+}
+
+fn build_epoch_prompt(
+    state: &RpcState,
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+    is_trunk: bool,
+    epoch: &warmstart_db::TaskEpoch,
+) -> String {
+    let messages = load_task_messages(state, &task.id);
+    let attachments = load_task_attachments(state, &task.id);
+    let file_attachments: Vec<(String, String, String)> = attachments
+        .iter()
+        .filter(|a| a.kind != "folder")
+        .map(|a| (a.file.clone(), a.kind.clone(), a.media_type.clone()))
+        .collect();
+    let granted_dirs = load_granted_dirs(state, &task.id, &attachments);
+    let undelivered: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == "human" && m.delivered_at.is_none())
+        .map(|m| m.text.clone())
+        .collect();
+    let human_msgs = if !undelivered.is_empty() {
+        undelivered
+    } else if let Some(last) = messages.iter().rev().find(|m| m.role == "human") {
+        vec![last.text.clone()]
+    } else {
+        vec![task.title.clone()]
+    };
+    crate::runtime::epoch::build_epoch_cold_start_prompt(
+        state,
+        task,
+        project,
+        workspace_path,
+        is_trunk,
+        epoch,
+        &human_msgs,
+        &file_attachments,
+        &granted_dirs,
+    )
+}
+
 /// Dispatch a planned task onto `worker_id` using a live piped stream session.
 ///
 /// Releases any acquired trunk lease and closes out the `runs`/`sessions` rows on spawn or write
@@ -1062,6 +1198,21 @@ pub fn dispatch_planned_task(
         None => None,
     };
 
+    // Ensure an active Epoch exists and evaluate pre-dispatch rollover before claiming workspace.
+    let active_epoch = match crate::runtime::epoch::check_pre_dispatch_rollout(
+        state,
+        tracker,
+        &task,
+        now_ms(),
+    ) {
+        crate::runtime::epoch::PreDispatchRollout::Proceed(ep) => ep,
+        crate::runtime::epoch::PreDispatchRollout::Hold(reason) => return Err(reason),
+    };
+    let preferred_slot: Option<PathBuf> =
+        crate::runtime::epoch::latest_epoch_session(state, &task.id, &active_epoch.id)
+            .filter(|s| s.worker_id == worker.id)
+            .map(|s| PathBuf::from(s.cwd));
+
     let mut acquired_trunk_project: Option<String> = None;
     let mut dispatch_ws_guard: Option<WorkspaceLeaseGuard> = None;
     let claimed = match (&project, opts.is_trunk_override) {
@@ -1074,8 +1225,14 @@ pub fn dispatch_planned_task(
         (Some(proj), Some(false)) => {
             let uses_branches = proj.vcs == "git" || proj.vcs == "jj";
             if uses_branches {
-                let (ws, guard) = claim_worktree_workspace_with_guard(state, tracker, &task, proj)
-                    .map_err(|h| format!("workspace held: {}", h.reason))?;
+                let (ws, guard) = claim_worktree_workspace_with_guard(
+                    state,
+                    tracker,
+                    &task,
+                    proj,
+                    preferred_slot.as_deref(),
+                )
+                .map_err(|h| format!("workspace held: {}", h.reason))?;
                 dispatch_ws_guard = Some(guard);
                 ws
             } else {
@@ -1108,9 +1265,14 @@ pub fn dispatch_planned_task(
                         ws
                     }
                     WorkspaceMode::Worktree => {
-                        let (ws, guard) =
-                            claim_worktree_workspace_with_guard(state, tracker, &task, proj)
-                                .map_err(|h| format!("workspace held: {}", h.reason))?;
+                        let (ws, guard) = claim_worktree_workspace_with_guard(
+                            state,
+                            tracker,
+                            &task,
+                            proj,
+                            preferred_slot.as_deref(),
+                        )
+                        .map_err(|h| format!("workspace held: {}", h.reason))?;
                         dispatch_ws_guard = Some(guard);
                         ws
                     }
@@ -1133,16 +1295,6 @@ pub fn dispatch_planned_task(
     if task_for_prompt.branch.is_none() {
         task_for_prompt.branch = claimed.branch.clone();
     }
-
-    let warm_resume = false;
-    let prompt_text = build_task_prompt(
-        state,
-        &task_for_prompt,
-        project.as_ref(),
-        &claimed.path,
-        claimed.is_trunk,
-        warm_resume,
-    );
 
     let run_id = Uuid::new_v4().to_string();
     let session_id = Uuid::new_v4().to_string();
@@ -1197,6 +1349,39 @@ pub fn dispatch_planned_task(
         }
     }
 
+    let resumable = find_resumable_epoch_session(
+        state,
+        &task.id,
+        &active_epoch.id,
+        &worker,
+        info,
+        effective_model.as_deref(),
+        effective_effort.as_deref(),
+        &claimed.path,
+    );
+    let resume_conv_id = resumable.as_ref().map(|r| r.vendor_conversation_id.clone());
+    let warm_resume = resume_conv_id.is_some();
+
+    let prompt_text = if !warm_resume && active_epoch.epoch_num > 1 {
+        build_epoch_prompt(
+            state,
+            &task_for_prompt,
+            project.as_ref(),
+            &claimed.path,
+            claimed.is_trunk,
+            &active_epoch,
+        )
+    } else {
+        build_task_prompt(
+            state,
+            &task_for_prompt,
+            project.as_ref(),
+            &claimed.path,
+            claimed.is_trunk,
+            warm_resume,
+        )
+    };
+
     let attachments_rows = load_task_attachments(state, &task.id);
     let grant_dirs = load_granted_dirs(state, &task.id, &attachments_rows);
     let adapter_attachments: Vec<AdapterAttachment> = attachments_rows
@@ -1221,6 +1406,19 @@ pub fn dispatch_planned_task(
     );
     req.model = effective_model.clone();
     req.effort = effective_effort.clone();
+    req.resume_from = resume_conv_id.clone();
+    let epoch_policy = crate::runtime::epoch::resolve_epoch_policy(state, &task);
+    if epoch_policy.strategy == crate::runtime::epoch::EpochStrategy::Epoch
+        && info.capabilities.autocompact_ceiling.value
+    {
+        req.autocompact_ceiling_tokens = Some(
+            epoch_policy
+                .context_window
+                .unwrap_or(1_000_000)
+                .min(1_000_000),
+        );
+        req.autocompact_ceiling_pct = Some(95);
+    }
     req.permission_mode = permission_mode_for(
         info,
         "work",
@@ -1330,11 +1528,22 @@ pub fn dispatch_planned_task(
         return Err(err.to_string());
     }
 
+    if let Some(ref conv_id) = resume_conv_id {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions set vendor_session_id = ? where id = ?",
+                (conv_id, &session_id),
+            )?;
+            Ok(())
+        });
+    }
+
     if info.capabilities.mints_session_id.value {
+        let transcript_id = resume_conv_id.as_deref().unwrap_or(&session_id);
         let tp = crate::rpc::sessions::compute_transcript_path(
             &worker.isolation_root,
             &claimed.path,
-            &session_id,
+            transcript_id,
         );
         let _ = state.db.write(|tx| {
             tx.execute(
@@ -1378,8 +1587,8 @@ pub fn dispatch_planned_task(
     };
     let _ = state.db.write(|tx| {
         tx.execute(
-            "update runs set prompt = ?, cost_model_id = coalesce(?, cost_model_id) where id = ?",
-            (&prompt_text, cost_model_id, &run_id),
+            "update runs set prompt = ?, cost_model_id = coalesce(?, cost_model_id), started_warm = ?, epoch_id = ? where id = ?",
+            (&prompt_text, cost_model_id, if warm_resume { 1i64 } else { 0i64 }, &active_epoch.id, &run_id),
         )?;
         Ok(())
     });
@@ -1438,6 +1647,14 @@ pub fn dispatch_planned_task(
 
     // Live session registration now protects the pool slot from competing claims.
     drop(dispatch_ws_guard.take());
+
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update task_epochs set session_id = ? where id = ?",
+            (&spawned_sid, &active_epoch.id),
+        )?;
+        Ok(())
+    });
 
     if let Err(err) = state
         .sessions

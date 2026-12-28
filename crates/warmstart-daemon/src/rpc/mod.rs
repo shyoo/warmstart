@@ -290,6 +290,8 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         | "task.setPriority"
         | "task.setSessionSharing"
         | "task.setAutoCompact"
+        | "task.setEpochPolicy"
+        | "task.rolloutEpoch"
         | "task.setStatsExcluded"
         | "task.setWorkspaceMode"
         | "task.setCompletionMode"

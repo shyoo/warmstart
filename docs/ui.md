@@ -18,6 +18,22 @@ Settings → Workers exposes **Custom subscription pricing (experimental)** in e
 A plan label and positive monthly USD amount apply to future runs and prepaid routing; clearing it
 restores automatic plan resolution. The provider's identity and quota readings remain visible.
 
+### Epochs & context policy (t1728)
+
+- **Thread divider (`epoch.rolled_over`):** renders a horizontal `.epoch-divider` separator with the
+  rollover summary pill, timestamp, and an expandable **Epoch brief** disclosure rendered via the
+  closed `Markdown` subset (never raw HTML).
+- **Task ledger:** when a task uses the `epoch` strategy, the `context` row displays an inline
+  `.epoch-meter` gauge against `effectiveThresholdTokens` (stating honestly when `contextWindow` is
+  `null`). The `epoch` row displays `Epoch N` and a content-sized **New epoch…** button that opens
+  the in-app `EpochRolloutModal` (hybrid / daemon snapshot / custom brief, disabled while running).
+  The `context policy` picker unifies `epoch` / `compact` / `off` with an inline **Configure…**
+  disclosure for per-task threshold, `%` cap, vendor-compact trigger, brief mode, and instructions.
+- **Timeline (`RunRow`):** shows `epoch: Epoch N` for runs linked to a `task_epochs` row.
+- **Settings:** Fleet settings (`FleetSettings.tsx`) and Project settings (`ProjectSettings.tsx`,
+  written under `session.epoch` in `project.json`) expose rollout mode, token/`%` thresholds, brief
+  generation mode, vendor auto-compact rollout toggle, and default rollout instructions.
+
 ## 1. What the renderer is allowed to be
 
 The shell shares one task snapshot with Attention and patches task/resource event rows. Project

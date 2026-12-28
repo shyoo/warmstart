@@ -1,33 +1,30 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Existing version-101 databases and renamed data
-directories remain supported by the Rust daemon. Older schemas need the v0.3.18 migration step
-documented in [Data model](docs/data-model.md).
+Vite builds the desktop and phone frontends. Migration 102 upgrades version-101 databases cleanly
+with `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`. Older schemas need the v0.3.18
+migration step documented in [Data model](docs/data-model.md).
 
-Auto Model now filters by saved tier and available model/effort pairs before scoring (t1726),
-and `inherit`/explicit pins ignore stale tags, keep compatible effort defaults, fold legacy route
-columns, and pair each composer pill label with its own effort (t1727). The left-bottom sidebar utility controls (`Analytics`, `History`, `Settings`) now open unified
-tabbed pages directly instead of popover menus (t1724): `Settings` holds seven flat tabs
-(`Workers`, `Auto model`, `Fleet settings`, `App behavior`, `Remote connection`, `Notice`,
-`Status`), `Analytics` nests `Statistics`, `Routing Model`, and `Quality Review`, and `History`
-holds `Conversations` and `Logs`. Light mode (explicit or `system` in OS light mode) is now
-two-tone—keeping `.sidebar` dark while the workspace, chrome, modals and popovers use the light
-palette—with one-click `Light` / `Dark` / `System` buttons (`SidebarThemeSwitcher`) below
-`SidebarFooter`, live `TerminalPane` theme sync, fixed light-mode CSS overrides/tokens, and Tauri
-`set_theme` syncing (t1725). On Windows 11 (2026-12-28, t1725), `npm run typecheck`, `npm run lint`,
-`npm test` (1,417 passed, 1 skipped, 11.50s), `npm run build`, and
-`cargo test --manifest-path src-tauri/Cargo.toml` (56 passed) passed. The earlier t1727 run passed
-`cargo test --workspace` (484 tests, 1 ignored).
+**Auto Rollout / Epochs (t1728)** is now implemented across Rust and React: Phase 1 wires
+same-epoch session resume (`vendor_session_id`, `resume_from`, `started_warm`, preferred worktree
+slot) and stream/transcript `context_tokens`, `cache_expires_at`, and `compactions` persistence
+returned by `task.get`. Phase 2 adds `epoch.rs` with three-tier policy resolution (`Task → Project
+→ Fleet`, default `500k` clamped to `65%` of `context_window`, enabled by default for
+`conversation` tasks), zero-token deterministic **Live Orchestration Snapshot** + Daemon Brief,
+hybrid warm graceful wrap-up (90s timeout, `rolling_out` anti-loop guard, startup recovery),
+turn-boundary and pre-dispatch triggers, optional `rolloutOnVendorCompact`, capability-driven
+`autocompactCeiling` flags (`claude --autocompact`, `muse exec --context-compaction-*-threshold`,
+marked `documented`), RPCs (`task.setEpochPolicy`, `task.rolloutEpoch`), thread `epoch.rolled_over`
+dividers (safe `Markdown`), ledger context meter + **New epoch…** modal, and Fleet/Project Epoch
+settings. No new worker MCP tool was added (reuses `handoff`).
 
-The earlier `npm run test:all` baseline (2026-12-28, Windows 11) passed 55 Tauri host tests,
-57 daemon integration checks,
-and 8 debug desktop smoke checks. The release build passed the same 8 smoke checks. The desktop
-and mobile builds, lint, CLI/MCP, RPC catalog, and packager configuration checks passed. In the
-release Windows WebView, a fixture thread kept the latest activity clock at 08:24 AM as t1722's
-elapsed label advanced from 2m to 3m, and the activity disclosure opened. The dedicated screenshot
-and video generators and GUI performance fixture were retired with their runtime. The published
-screenshots and demo media stay in the tree.
+Earlier baseline highlights: Auto Model tier/availability filtering (t1726–t1727), unified tabbed
+sidebar utility pages (t1724), and two-tone Light/Dark/System theme switcher (t1725). On Windows 11
+(2026-12-28, t1728), `npm run typecheck`, `npm run lint`, `npm test` (1,420 passed, 1 skipped),
+`npm run build`, `node test/rust-rpc-coverage.test.mjs` (190 RPCs), `cargo test --workspace`
+(including `warmstart-db` store 5/5 + lib 3/3, `warmstart-adapters` 48/48, `t1728_epoch_rollout`
+3/3), `npm run build:rust`, `cargo test --manifest-path src-tauri/Cargo.toml` (56 passed), and
+`npm run test:daemon` (57 checks) all passed.
 
 ## Remaining work — ordered by payoff
 

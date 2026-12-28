@@ -81,6 +81,8 @@ pub(crate) fn dispatch(
         "task.setPriority" => rpc_task_set_priority(state, params),
         "task.setSessionSharing" => rpc_task_set_session_sharing(state, params),
         "task.setAutoCompact" => rpc_task_set_auto_compact(state, params),
+        "task.setEpochPolicy" => rpc_task_set_epoch_policy(state, params),
+        "task.rolloutEpoch" => rpc_task_rollout_epoch(state, params),
         "task.setStatsExcluded" => rpc_task_set_stats_excluded(state, params),
         "task.setWorkspaceMode" => rpc_task_set_workspace_mode(state, params),
         "task.setCompletionMode" => rpc_task_set_completion_mode(state, params),
@@ -2039,6 +2041,45 @@ pub(crate) fn rpc_task_set_auto_compact(state: &RpcState, params: Option<&Value>
     task.updated_at = now_ms();
     state.db.update_task(&task).map_err(err_str)?;
     Ok(broadcast_task(state, &task))
+}
+
+fn rpc_task_set_epoch_policy(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let raw_policy = params
+        .and_then(|p| p.get("policy"))
+        .unwrap_or(&Value::Null);
+    let cleaned = crate::runtime::epoch::sanitize_task_epoch_policy_patch(raw_policy)?;
+    let mut task = resolve_task(state, id)?;
+    task.epoch_policy_json = cleaned
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(err_str)?;
+    task.updated_at = now_ms();
+    state.db.update_task(&task).map_err(err_str)?;
+    Ok(broadcast_task(state, &task))
+}
+
+fn rpc_task_rollout_epoch(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let task = resolve_task(state, id)?;
+    let custom_brief = opt_str(params, "brief");
+    let extra_instructions = opt_str(params, "instructions");
+    let brief_mode_override = match opt_str(params, "briefMode") {
+        Some("daemon") => Some(crate::runtime::epoch::EpochBriefMode::Daemon),
+        Some("hybrid") => Some(crate::runtime::epoch::EpochBriefMode::Hybrid),
+        Some(other) => return Err(format!("invalid briefMode '{other}'")),
+        None => None,
+    };
+    crate::runtime::epoch::manual_rollout_epoch(
+        state,
+        &state.runtime_tracker,
+        &task,
+        custom_brief,
+        extra_instructions,
+        brief_mode_override,
+        now_ms(),
+    )
 }
 
 fn rpc_task_set_stats_excluded(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

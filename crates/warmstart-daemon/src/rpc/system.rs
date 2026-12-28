@@ -93,6 +93,12 @@ fn default_settings_map() -> BTreeMap<String, Value> {
     map.insert("modelExplorationRate".to_string(), json!(0.1));
     map.insert("liveNarration".to_string(), json!("summary"));
     map.insert("autoModelTiers".to_string(), Value::Null);
+    map.insert("epochRolloutMode".to_string(), json!("conversations"));
+    map.insert("epochThresholdTokens".to_string(), json!(500_000));
+    map.insert("epochThresholdPct".to_string(), json!(0.65));
+    map.insert("epochRolloutOnVendorCompact".to_string(), json!(true));
+    map.insert("epochBriefMode".to_string(), json!("hybrid"));
+    map.insert("epochInstructions".to_string(), json!(""));
     map
 }
 
@@ -155,6 +161,29 @@ fn rpc_settings_set(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             } else {
                 json!("confirm")
             }
+        } else if k == "epochRolloutMode" {
+            match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("all") => json!("all"),
+                Some("off") => json!("off"),
+                _ => json!("conversations"),
+            }
+        } else if k == "epochThresholdTokens" {
+            let n = v
+                .as_u64()
+                .unwrap_or(crate::runtime::epoch::DEFAULT_EPOCH_THRESHOLD_TOKENS);
+            json!(crate::runtime::epoch::clamp_threshold_tokens(n))
+        } else if k == "epochThresholdPct" {
+            let f = v
+                .as_f64()
+                .unwrap_or(crate::runtime::epoch::DEFAULT_EPOCH_THRESHOLD_PCT);
+            json!(crate::runtime::epoch::clamp_threshold_pct(f))
+        } else if k == "epochBriefMode" {
+            match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("daemon") => json!("daemon"),
+                _ => json!("hybrid"),
+            }
+        } else if k == "epochInstructions" {
+            json!(v.as_str().unwrap_or("").trim())
         } else {
             v.clone()
         };
@@ -191,6 +220,7 @@ fn adapter_to_json(ad: &dyn warmstart_adapters::Adapter) -> Value {
             "approvalChannel": caps.approval_channel.value,
             "manualCompact": caps.manual_compact.value,
             "compactTransport": caps.compact_transport.value,
+            "autocompactCeiling": caps.autocompact_ceiling.value,
             "resumeSession": caps.resume_session.value,
             "forkSession": caps.fork_session.value,
             "nativeWorktree": caps.native_worktree.value,

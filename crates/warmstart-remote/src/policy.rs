@@ -161,6 +161,8 @@ pub const ALL_KNOWN_METHODS: &[(&str, RemoteAccess)] = &[
     ("task.setPriority", RemoteAccess::Write),
     ("task.setSessionSharing", RemoteAccess::Deny),
     ("task.setAutoCompact", RemoteAccess::Deny),
+    ("task.setEpochPolicy", RemoteAccess::Write),
+    ("task.rolloutEpoch", RemoteAccess::Write),
     ("task.setStatsExcluded", RemoteAccess::Deny),
     ("task.setCompletionMode", RemoteAccess::Write),
     ("task.setWorkspaceMode", RemoteAccess::Deny),
@@ -306,6 +308,8 @@ pub fn remote_scope_of(method: &str) -> Option<RemoteScope> {
         | "task.resolveRetry"
         | "task.resolveChecks"
         | "task.resolveCommit"
+        | "task.setEpochPolicy"
+        | "task.rolloutEpoch"
         | "task.commitConversation" => RemoteScope::Task { param: "id" },
         _ => return None,
     };
@@ -338,6 +342,7 @@ pub fn remote_event_class(event_type: &str) -> RemoteEventClass {
         | "question.parked"
         | "turn"
         | "consult.changed"
+        | "epoch.changed"
         | "task.activity" => RemoteEventClass::Task,
         _ => RemoteEventClass::Never,
     }
@@ -353,7 +358,7 @@ pub fn remote_event_task_id(event: &Value) -> Option<&str> {
         "question.opened" | "question.answered" | "question.parked" => {
             event.get("question")?.get("taskId")?.as_str()
         }
-        "task.activity" => event.get("taskId")?.as_str(),
+        "task.activity" | "epoch.changed" => event.get("taskId")?.as_str(),
         "consult.changed" => event.get("consult")?.get("subjectId")?.as_str(),
         _ => None,
     }

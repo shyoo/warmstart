@@ -31,6 +31,7 @@ impl LocalLlm {
             approval_channel: Verified::measured(ApprovalChannel::None, M, NOTE),
             manual_compact: Verified::measured(false, M, "no session state to compact"),
             compact_transport: Verified::unverified(CompactTransport::Stream, "no manual compaction"),
+            autocompact_ceiling: Verified::unverified(false, "no session state to compact"),
             resume_session: Verified::measured(false, M, "each dispatch is a fresh conversation"),
             fork_session: Verified::measured(false, M, "no session state to fork"),
             native_worktree: Verified::measured(false, M, "no shell or filesystem tools"),

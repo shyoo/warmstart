@@ -327,6 +327,39 @@ pub fn poll_session(
                 let TranscriptEvent::Turn {
                     request_id, model, effort, totals, ts_ms, ..
                 } = event else {
+                    let TranscriptEvent::CompactBoundary {
+                        trigger,
+                        pre_tokens,
+                        duration_ms,
+                        ts_ms,
+                    } = event
+                    else {
+                        continue;
+                    };
+                    let cts = ts_ms.unwrap_or(now);
+                    let trig = trigger.as_deref().unwrap_or("auto");
+                    let task_id_opt: Option<String> = {
+                        let mut q = tx.prepare_cached(
+                            "select task_id from runs where session_id = ? and task_id is not null order by started_at desc limit 1",
+                        )?;
+                        let mut rs = q.query([session_id])?;
+                        match rs.next()? {
+                            Some(r) => r.get(0)?,
+                            None => None,
+                        }
+                    };
+                    let exists: bool = tx.query_row(
+                        "select exists(select 1 from compactions where session_id = ? and landed_at = ? and trigger = ?)",
+                        (session_id, cts, trig),
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        tx.execute(
+                            "insert into compactions (session_id, task_id, trigger, reason, pre_tokens, post_tokens, duration_ms, asked_at, landed_at, ts)
+                             values (?, ?, ?, null, ?, null, ?, null, ?, ?)",
+                            (session_id, task_id_opt.as_deref(), trig, pre_tokens, duration_ms, cts, cts),
+                        )?;
+                    }
                     tx.execute(
                         "update sessions set tokens_since_compact = 0 where id = ?",
                         [session_id],
@@ -395,10 +428,27 @@ pub fn poll_session(
                      high_water.cache_write_1h, high_water.cache_write_5m, context_tokens, tokenizer,
                      cost_model.map(CostModel::id)),
                 )?;
+                let turn_ts = ts_ms.unwrap_or(now);
+                let cache_exp = cost_model.and_then(|cm| cm.cache_expiry_for(turn_ts));
                 tx.execute(
                     "update sessions set context_tokens = ?, tokens_since_compact = tokens_since_compact + ?,
-                        model = coalesce(?, model), effort = coalesce(?, effort) where id = ?",
-                    (context_tokens, delta.tokens_since_compact(), model, effort, session_id),
+                        model = coalesce(?, model), effort = coalesce(?, effort),
+                        last_request_started_at = max(coalesce(last_request_started_at, 0), ?),
+                        cache_expires_at = case
+                            when ? is not null then max(coalesce(cache_expires_at, 0), ?)
+                            else cache_expires_at
+                        end
+                      where id = ?",
+                    (
+                        context_tokens,
+                        delta.tokens_since_compact(),
+                        model,
+                        effort,
+                        turn_ts,
+                        cache_exp,
+                        cache_exp,
+                        session_id,
+                    ),
                 )?;
                 session_model = model.as_deref().or(session_model);
                 result.context_tokens = Some(context_tokens);

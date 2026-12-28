@@ -32,6 +32,22 @@ prepaid routing pressure. It does not change the provider's reported identity, q
 limits, or usage credits. New runs snapshot the override; changing or clearing it does not rewrite
 earlier runs. The pricing basis identifies the amount as an experimental override.
 
+## Epoch rollout economics (t1728)
+
+Rolling an overgrown conversation into a fresh Epoch trades one cold prefix rebuild on Epoch N+1
+against unbounded `0.1·C` re-reads (or repeated uncontrolled compactions) on Epoch N:
+
+- **Warm graceful wrap-up (`hybrid` + warm cache):** reads Epoch N at `0.1·C` plus one concise
+  ≤400-word summary output (`5.0·output`). Only attempted when `cache_expires_at > now + 15s` (as
+  computed by `CostModel::cache_expiry_for`).
+- **Cold / expired cache (`daemon` fallback):** skips the LLM wrap-up turn entirely (**0 tokens**)
+  so Warmstart never pays a `2.0·C` cold cache rebuild just to summarize an old conversation. The
+  Epoch N+1 brief is built deterministically from SQLite (thread tail, `handoff_note`, orientation
+  docs, children/delegations, brief alarms, recent `task_commits`, open questions).
+- **Vendor auto-compact ceiling alignment:** when running under `epoch` strategy on an adapter that
+  declares `autocompactCeiling: true`, Warmstart raises the CLI's auto-compact ceiling so vendor
+  auto-compaction does not preempt the configured Epoch threshold prematurely.
+
 ## 1. Prompt caching (Anthropic)
 
 Source: Claude docs, *Prompt caching* / *Context windows* / *Compaction* / *Context editing* /

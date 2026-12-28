@@ -167,6 +167,7 @@ entity! {
         debate_json: Option<String>,
         workspace_mode: String,
         land_after_turn: Option<String>,
+        epoch_policy_json: Option<String>,
     }
 }
 
@@ -207,6 +208,7 @@ entity! {
         activity_json: Option<String>,
         trunk_dirty_before_json: Option<String>,
         pricing_override_json: Option<String>,
+        epoch_id: Option<String>,
     }
 }
 
@@ -279,6 +281,26 @@ entity! {
         clock_move_context: Option<i64>,
         vendor_session_id: Option<String>,
         current_branch: Option<String>,
+    }
+}
+
+entity! {
+    TaskEpoch, NewTaskEpoch, task_epochs, get_task_epoch, insert_task_epoch, update_task_epoch,
+    required {
+        task_id: String,
+        epoch_num: i64,
+        status: String,
+        trigger: String,
+        started_at: i64,
+    }
+    stored {
+        session_id: Option<String>,
+        trigger_context_tokens: Option<i64>,
+        threshold_tokens: Option<i64>,
+        handoff_brief: Option<String>,
+        handoff_source: Option<String>,
+        rollout_requested_at: Option<i64>,
+        ended_at: Option<i64>,
     }
 }
 
@@ -400,6 +422,44 @@ impl Db {
 
     pub fn delete_setting(&self, key: &str) -> Result<bool, DbError> {
         self.write(|tx| Ok(tx.execute("delete from settings where key = ?", [key])? != 0))
+    }
+
+    pub fn list_task_epochs(&self, task_id: &str) -> Result<Vec<TaskEpoch>, DbError> {
+        self.read(|connection| {
+            let mut query = connection.prepare_cached(
+                "select * from task_epochs where task_id = ? order by epoch_num asc",
+            )?;
+            let mut rows = query.query_map([task_id], TaskEpoch::from_row)?;
+            let mut out = Vec::new();
+            for row in &mut rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn active_task_epoch(&self, task_id: &str) -> Result<Option<TaskEpoch>, DbError> {
+        self.read(|connection| {
+            let mut query = connection.prepare_cached(
+                "select * from task_epochs
+                  where task_id = ? and status in ('active', 'rolling_out')
+                  order by epoch_num desc
+                  limit 1",
+            )?;
+            Ok(query.query_row([task_id], TaskEpoch::from_row).optional()?)
+        })
+    }
+
+    pub fn latest_task_epoch(&self, task_id: &str) -> Result<Option<TaskEpoch>, DbError> {
+        self.read(|connection| {
+            let mut query = connection.prepare_cached(
+                "select * from task_epochs
+                  where task_id = ?
+                  order by epoch_num desc
+                  limit 1",
+            )?;
+            Ok(query.query_row([task_id], TaskEpoch::from_row).optional()?)
+        })
     }
 }
 

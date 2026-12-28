@@ -459,6 +459,16 @@ pub fn reconcile_tasks_on_startup(db: &Db, now: i64) -> ReconcileTasksReport {
         }
     }
 
+    // Reset any task epochs left in 'rolling_out' by a crashed/restarted daemon so pre-dispatch
+    // can cleanly complete or re-evaluate rollover on the next turn.
+    let _ = db.write(|tx| {
+        tx.execute(
+            "update task_epochs set status = 'active', rollout_requested_at = null where status = 'rolling_out'",
+            (),
+        )?;
+        Ok(())
+    });
+
     report
 }
 
@@ -751,11 +761,13 @@ async fn start_daemon_inner(
                                 warmstart_runner::RunnerEvent::SessionChanged { .. }
                                 | warmstart_runner::RunnerEvent::SessionExit { .. } => true,
                                 warmstart_runner::RunnerEvent::SessionStream { event: payload, .. } => {
-                                    payload
-                                        .get("kind")
-                                        .or_else(|| payload.get("type"))
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some("result")
+                                    matches!(
+                                        payload
+                                            .get("kind")
+                                            .or_else(|| payload.get("type"))
+                                            .and_then(serde_json::Value::as_str),
+                                        Some("result" | "compact")
+                                    )
                                 }
                                 _ => false,
                             };
@@ -1094,6 +1106,28 @@ fn process_runner_event(
         state.broadcast(&payload);
     } else if let Ok(value) = serde_json::to_value(event) {
         state.broadcast(&value);
+    }
+
+    // Ensure transcript-metered context_tokens & compactions are up to date before turn-end
+    // epoch threshold evaluation runs on StreamEvent::Result or SessionExit.
+    if let warmstart_runner::RunnerEvent::SessionStream {
+        session_id,
+        event: payload,
+    } = event
+    {
+        if payload
+            .get("kind")
+            .or_else(|| payload.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("result")
+        {
+            let _ = crate::runtime::transcript_tailer::poll_session(
+                state,
+                &state.transcript_tailer,
+                session_id,
+                crate::performance::now_ms(),
+            );
+        }
     }
 
     let exit_session_id = match event {

@@ -30,6 +30,12 @@ import type {
   CompletionMode,
   ResolvedCompletionMode,
   CompletionModeChoice,
+  EpochBriefMode,
+  FleetEpochRolloutMode,
+  ResolvedEpochPolicy,
+  TaskEpoch,
+  TaskEpochPolicy,
+  TaskRolloutEpochResult,
   Consult,
   DebateExchange,
   DebateSeat,
@@ -297,6 +303,18 @@ export interface Settings {
    * `null` / absent means no explicit tier list has been saved yet (derived from worker routes).
    */
   autoModelTiers?: AutoModelTier[] | null
+  /** Which task kinds default to Epoch rollout (`conversations` | `all` | `off`). */
+  epochRolloutMode?: FleetEpochRolloutMode
+  /** Default token threshold for Epoch rollout (50k–2M, default 500k). */
+  epochThresholdTokens?: number
+  /** Default cap as a fraction of the model's context window (0.25–0.95, default 0.65). */
+  epochThresholdPct?: number
+  /** Roll out into a new epoch after observing a vendor auto-compaction event. */
+  epochRolloutOnVendorCompact?: boolean
+  /** Brief generation mode: `hybrid` (warm wrap-up else daemon) or `daemon` (0 tokens). */
+  epochBriefMode?: EpochBriefMode
+  /** Default operator instructions included in every Epoch Brief. */
+  epochInstructions?: string
 }
 
 /** The per-agent cost scale, as the Cost screen shows it. Mirrors `estimator.ts`'s own types. */
@@ -1313,6 +1331,8 @@ export interface AdapterCapabilities {
    *    never inject it mid-run.
    */
   compactTransport?: 'stream' | 'print'
+  /** Whether the CLI exposes flags to raise/set its vendor auto-compact ceiling. */
+  autocompactCeiling?: boolean
   /**
    * This adapter's `plan` honours `SpawnRequest.resumeFrom`, so a session that has exited can be
    * started again holding the conversation it already had.
@@ -2278,6 +2298,12 @@ export interface RpcMap {
        * A pane that showed runs and hid compactions was showing the spending and not the saving.
        */
       compactions: Compaction[]
+      /** Ordered epochs for this task (Epoch 1, Epoch 2, ...). */
+      epochs?: TaskEpoch[]
+      /** Effective resolved epoch policy (task → project → fleet). */
+      resolvedEpochPolicy?: ResolvedEpochPolicy
+      /** Inherited epoch policy (project → fleet, ignoring task overrides). */
+      inheritedEpochPolicy?: ResolvedEpochPolicy
       /**
        * Every commit this task landed, oldest first.
        *
@@ -2856,6 +2882,16 @@ export interface RpcMap {
    * silently does nothing.
    */
   'task.setAutoCompact': { params: { id: string; autoCompact: AutoCompactChoice }; result: Task }
+  'task.setEpochPolicy': { params: { id: string; policy: TaskEpochPolicy | null }; result: Task }
+  'task.rolloutEpoch': {
+    params: {
+      id: string
+      brief?: string | null
+      instructions?: string | null
+      briefMode?: EpochBriefMode
+    }
+    result: TaskRolloutEpochResult
+  }
   /**
    * Leave this task out of Statistics, the pace factor and every quality aggregate — or put it back.
    *

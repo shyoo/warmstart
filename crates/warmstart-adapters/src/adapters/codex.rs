@@ -34,6 +34,7 @@ impl OpenAiCompatible {
             approval_channel: Verified::measured(ApprovalChannel::SettingsRules, M, NOTE),
             manual_compact: Verified::unverified(false, "headless compaction undocumented; conservative"),
             compact_transport: Verified::unverified(CompactTransport::Stream, "no manual compaction"),
+            autocompact_ceiling: Verified::unverified(false, "no vendor auto-compact ceiling flag declared"),
             resume_session: Verified::measured(
                 true,
                 "2026-09-02",

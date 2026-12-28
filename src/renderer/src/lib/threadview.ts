@@ -2,6 +2,7 @@ import { canWork } from '@shared/protocol'
 import {
   AUTO_COMPACT_LABELS,
   COMPLETION_LABELS,
+  EPOCH_STRATEGY_LABELS,
   FINISH_LABELS,
   FINISH_ORDER,
   OBJECTIVE_PRESET_ORDER,
@@ -11,13 +12,14 @@ import {
   type Objective,
   type ResolvedAutoCompact,
   type ResolvedCompletionMode,
+  type ResolvedEpochPolicy,
   type ResolvedFinishPolicy,
   type ResolvedSessionSharing,
   type Run,
   type Task,
   type WorkspaceMode
 } from '@shared/tasks'
-import { duration } from './format'
+import { duration, tokens } from './format'
 import type { FleetEntry } from './daemon'
 import type { SettingOption } from '../components/SettingButtonSelect'
 
@@ -155,6 +157,54 @@ export function compactionChoice(task: Task, inherited: ResolvedAutoCompact | un
       { value: 'off', label: AUTO_COMPACT_LABELS.off }
     ]
   )
+}
+
+/** Unified context strategy picker (Epoch rollout / Compact / Off) for a task. */
+export function epochStrategyChoice(
+  task: Task,
+  inherited: ResolvedEpochPolicy | undefined
+): SettingChoice {
+  const current =
+    task.epochPolicy?.strategy && task.epochPolicy.strategy !== 'inherit'
+      ? task.epochPolicy.strategy
+      : task.autoCompact === 'on'
+        ? 'compact'
+        : task.autoCompact === 'off'
+          ? 'off'
+          : 'inherit'
+  return tieredChoice(
+    current,
+    inheritedLabel(EPOCH_STRATEGY_LABELS, inherited?.strategy, EPOCH_STRATEGY_LABELS.compact),
+    [
+      { value: 'epoch', label: EPOCH_STRATEGY_LABELS.epoch },
+      { value: 'compact', label: EPOCH_STRATEGY_LABELS.compact },
+      { value: 'off', label: EPOCH_STRATEGY_LABELS.off }
+    ]
+  )
+}
+
+/** Pure formatting for the Epoch context meter in the task ledger. */
+export function formatEpochContextGauge(
+  contextTokens: number | null | undefined,
+  policy: ResolvedEpochPolicy | undefined
+): { label: string; percent: number; tone: 'ok' | 'warn' | 'danger'; title: string } | null {
+  if (!contextTokens || contextTokens <= 0 || !policy || policy.strategy !== 'epoch') {
+    return null
+  }
+  const threshold = Math.max(1, policy.effectiveThresholdTokens)
+  const rawPct = (contextTokens / threshold) * 100
+  const percent = Math.min(100, Math.max(0, Math.round(rawPct)))
+  const tone: 'ok' | 'warn' | 'danger' = rawPct >= 95 ? 'danger' : rawPct >= 75 ? 'warn' : 'ok'
+  const winNote =
+    policy.contextWindow !== null
+      ? `model window ${tokens(policy.contextWindow)}`
+      : 'model context window unknown'
+  return {
+    label: `${tokens(contextTokens)} / ${tokens(threshold)}`,
+    percent,
+    tone,
+    title: `Context vs epoch rollout threshold (${policy.thresholdBasis}; ${winNote}).`
+  }
 }
 
 /** The queue order. ⚠️ Four fixed levels and no `inherit`: every task has a priority of its own. */

@@ -303,6 +303,15 @@ fn rpc_project_set_policy(state: &RpcState, params: Option<&Value>) -> Result<Va
                 "completion" => {
                     ensure_obj(obj, "session").insert("completion".to_string(), v.clone());
                 }
+                "epoch" => {
+                    let cleaned = crate::runtime::epoch::sanitize_project_epoch_policy(v)?;
+                    let session = ensure_obj(obj, "session");
+                    if let Some(val) = cleaned {
+                        session.insert("epoch".to_string(), val);
+                    } else {
+                        session.remove("epoch");
+                    }
+                }
                 "workspaceMode" => {
                     let ws = ensure_obj(obj, "workspaces");
                     if v.as_str() == Some("worktree") {

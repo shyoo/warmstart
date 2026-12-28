@@ -219,6 +219,8 @@ pub struct AdapterCapabilities {
     pub approval_channel: Verified<ApprovalChannel>,
     pub manual_compact: Verified<bool>,
     pub compact_transport: Verified<CompactTransport>,
+    /// Whether the CLI exposes flags to raise/set its vendor auto-compact ceiling.
+    pub autocompact_ceiling: Verified<bool>,
     pub resume_session: Verified<bool>,
     pub fork_session: Verified<bool>,
     pub native_worktree: Verified<bool>,
@@ -250,6 +252,7 @@ impl Default for AdapterCapabilities {
             approval_channel: Verified::default(),
             manual_compact: Verified::default(),
             compact_transport: Verified::default(),
+            autocompact_ceiling: Verified::default(),
             resume_session: Verified::default(),
             fork_session: Verified::default(),
             native_worktree: Verified::default(),
@@ -292,6 +295,7 @@ impl AdapterCapabilities {
             ("approvalChannel", &self.approval_channel.verification),
             ("manualCompact", &self.manual_compact.verification),
             ("compactTransport", &self.compact_transport.verification),
+            ("autocompactCeiling", &self.autocompact_ceiling.verification),
             ("resumeSession", &self.resume_session.verification),
             ("forkSession", &self.fork_session.verification),
             ("nativeWorktree", &self.native_worktree.verification),
@@ -328,6 +332,7 @@ mod tests {
         assert!(!caps.fork_session.value);
         assert!(!caps.selectable_effort.value);
         assert!(!caps.manual_compact.value);
+        assert!(!caps.autocompact_ceiling.value);
         assert!(!caps.streams_partial_output.value);
         assert!(!caps.mints_session_id.value);
         assert!(!caps.classifier_backed_auto.value);
@@ -340,7 +345,7 @@ mod tests {
         assert_eq!(caps.prompt_during_turn.value, PromptDuringTurn::Unmeasured);
         assert_eq!(caps.max_accounts.value, Some(1));
         let all = caps.verifications();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         for (name, v) in all {
             assert_eq!(v.level, VerificationLevel::Unverified, "{name}");
             assert!(v.as_of.is_none(), "{name}");

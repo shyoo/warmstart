@@ -42,6 +42,7 @@ impl AntigravityCli {
                 "2026-11-23",
                 "stream-json stdin sends /compact to the model as text; --print=/compact with stream-json input exits 2",
             ),
+            autocompact_ceiling: Verified::unverified(false, "no vendor auto-compact ceiling flag declared"),
             resume_session: Verified::measured(true, M, "--conversation <uuid>; --continue picks the latest and is never used"),
             fork_session: Verified::unverified(false, "no fork flag measured"),
             native_worktree: Verified::measured(false, M, NOTE),

@@ -118,6 +118,42 @@ A quota handoff that will close a session also removes it from the cache clock's
 passes the in-flight closing session to the clock after the persisted preemption warning is cleared;
 neither the warning minute nor the wrap-up gap may send a cache-clock prompt that races the handoff.
 If the same conversation resumes later, the resume path decides whether it needs compaction.
+
+## Epochs — auto rollout for long-running tasks (t1728)
+
+Long orchestration conversations can degrade from context rot and uncontrolled vendor
+auto-compaction. **Epochs** start a fresh vendor conversation inside the *same* task — keeping
+`task.id`, `t<seq>`, branch, workspace/trunk lease, mandate, children, delegations, brief alarms,
+and the continuous `task_messages` thread intact.
+
+- **Same-epoch resume vs cross-epoch cold start.** Within an active Epoch N, `prompt_dispatch.rs`
+  reuses the previous session via `SpawnRequest.resume_from` when the adapter declares
+  `resumeSession`, worker/adapter/model/effort match, and `cwd` matches (preferring the previous
+  worktree slot). Rolling over to Epoch N+1 starts cold (`resume_from = None`, `started_warm = false`)
+  with a curated **Epoch Brief**.
+- **Stream & transcript metering.** `turn_handler.rs` records `StreamEvent::Init`
+  (`vendor_session_id`), stream-metered `context_tokens` (step-level non-final usage where emitted,
+  falling back to final usage), `last_request_started_at` / `cache_expires_at` (from
+  `CostModel::cache_expiry_for`), and `StreamEvent::Compact` rows in `compactions`.
+  `transcript_tailer.rs` likewise stamps cache expiry and idempotently records `CompactBoundary`
+  rows. `task.get` returns real `compactions`, `epochs`, `resolvedEpochPolicy`, and
+  `inheritedEpochPolicy`.
+- **Policy resolution (`Task → Project → Fleet`).** Unified context strategy (`epoch` · `compact` ·
+  `off`), enabled by default for `conversation` tasks (`epochRolloutMode: "conversations"`). Default
+  threshold is **500k tokens**, clamped to **65%** of the model's `context_window` when known
+  (`null` windows are never invented). Optional `rolloutOnVendorCompact` triggers rollout at the
+  next turn boundary after observing a vendor auto-compaction/checkpoint (for example Antigravity
+  around ~260k).
+- **Hybrid brief generation & anti-loop guard.** When Epoch N's cache is still warm
+  (`cache_expires_at > now + 15s`) and `briefMode` is `hybrid`, Warmstart marks the epoch
+  `rolling_out` before sending one bounded graceful wrap-up turn (90s timeout, preferring a fresh
+  `handoff_note` or closing reply), then merges it with a zero-token **Live Orchestration Snapshot**
+  (children, delegations, brief alarms, recent commits, open questions). If the cache has lapsed,
+  `daemon` mode is selected, or wrap-up fails/times out, Warmstart falls back immediately to a
+  zero-token deterministic Daemon Brief.
+- **No mid-flight interruption.** Automatic rollouts run at turn boundaries (`turn_handler.rs`)
+  and pre-dispatch (`prompt_dispatch.rs`). Manual rollout (`task.rolloutEpoch`) refuses while a task
+  is `running`. Startup recovery resets orphaned `rolling_out` epochs back to `active`.
 Claude's stream control interrupt can end the active turn with `aborted_tools` or
 `aborted_streaming`; while that interrupt is pending, neither result is a work failure. The queued
 `/compact` gets its chance to land. If the session instead exits or fails before a compaction

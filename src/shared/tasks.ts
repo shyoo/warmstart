@@ -132,6 +132,7 @@ export interface ProjectConfig {
   session?: {
     share?: SessionSharingChoice
     completion?: CompletionModeChoice
+    epoch?: ProjectEpochPolicy
   }
   /**
    * What this project says to an agent that is starting **cold**.
@@ -189,6 +190,7 @@ export interface ProjectPolicyPatch {
   finishInstruction?: string | null
   sessionShare?: SessionSharingChoice
   completion?: CompletionModeChoice
+  epoch?: ProjectEpochPolicy | null
   poolSize?: number
   /** See `ProjectConfig.workspaces.mode`. */
   workspaceMode?: WorkspaceMode
@@ -1142,6 +1144,7 @@ export type MessageEvent =
   | 'worker.assigned'
   | 'worker.switched'
   | 'conversation.joined'
+  | 'epoch.rolled_over'
   /**
    * A resting conversation whose agent started speaking again without being prompted.
    *
@@ -1422,6 +1425,10 @@ export interface Task {
    * is the mirror of the rule `settings.autoCompact` already carries.
    */
   autoCompact: AutoCompactChoice
+  /** Per-task epoch rollout policy override, or null when inheriting. */
+  epochPolicy?: TaskEpochPolicy | null
+  /** Current highest epoch number recorded for this task, or null before first epoch. */
+  currentEpochNum?: number | null
   /**
    * When the finish instruction was sent to the agent, if it has been.
    *
@@ -1852,6 +1859,8 @@ export interface Run {
   id: string
   taskId: string
   sessionId: string | null
+  /** Epoch row this run belongs to (`task_epochs.id`), or null on pre-epoch rows. */
+  epochId?: string | null
   workerId: string
   /** ⚠️ `'work'` on every row written before the column existed, which is what they all were. */
   kind: RunKind
@@ -3150,6 +3159,90 @@ export interface ResolvedAutoCompact {
 export const AUTO_COMPACT_LABELS: Record<AutoCompact, string> = {
   on: 'compact when it is worth it',
   off: 'never compact'
+}
+
+// ---------------------------------------------------------------------------- epochs (t1728)
+
+export type EpochStrategy = 'epoch' | 'compact' | 'off'
+export type EpochStrategyChoice = EpochStrategy | 'inherit'
+export type EpochBriefMode = 'hybrid' | 'daemon'
+export type FleetEpochRolloutMode = 'conversations' | 'all' | 'off'
+export type ProjectEpochMode = 'inherit' | 'conversations' | 'epoch' | 'compact' | 'off'
+export type TaskEpochStatus = 'active' | 'rolling_out' | 'closed'
+export type EpochTrigger = 'initial' | 'threshold' | 'vendor_compact' | 'manual'
+export type EpochBriefSource = 'agent' | 'daemon' | 'human' | 'none'
+
+export const EPOCH_STRATEGY_LABELS: Record<EpochStrategy, string> = {
+  epoch: 'roll out into epochs',
+  compact: 'compact when it is worth it',
+  off: 'never compact or roll out'
+}
+
+export const EPOCH_BRIEF_MODE_LABELS: Record<EpochBriefMode, string> = {
+  hybrid: 'hybrid (graceful wrap-up if warm, else daemon)',
+  daemon: 'daemon snapshot (0 tokens)'
+}
+
+export const FLEET_EPOCH_MODE_LABELS: Record<FleetEpochRolloutMode, string> = {
+  conversations: 'conversations only',
+  all: 'all tasks',
+  off: 'off'
+}
+
+export interface TaskEpoch {
+  id: string
+  taskId: string
+  epochNum: number
+  status: TaskEpochStatus
+  sessionId: string | null
+  trigger: EpochTrigger
+  triggerContextTokens: number | null
+  thresholdTokens: number | null
+  handoffBrief: string | null
+  handoffSource: EpochBriefSource | null
+  rolloutRequestedAt: number | null
+  startedAt: number
+  endedAt: number | null
+}
+
+export interface TaskEpochPolicy {
+  strategy?: EpochStrategyChoice
+  thresholdTokens?: number | null
+  thresholdPct?: number | null
+  rolloutOnVendorCompact?: boolean | null
+  briefMode?: EpochBriefMode | null
+  instructions?: string | null
+}
+
+export interface ProjectEpochPolicy {
+  mode?: ProjectEpochMode
+  thresholdTokens?: number | null
+  thresholdPct?: number | null
+  rolloutOnVendorCompact?: boolean | null
+  briefMode?: EpochBriefMode | null
+  instructions?: string | null
+}
+
+export interface ResolvedEpochPolicy {
+  strategy: EpochStrategy
+  strategySource: 'task' | 'project' | 'fleet'
+  thresholdTokens: number
+  thresholdPct: number
+  effectiveThresholdTokens: number
+  contextWindow: number | null
+  thresholdBasis: string
+  rolloutOnVendorCompact: boolean
+  briefMode: EpochBriefMode
+  instructions: string
+  instructionsSource: 'task' | 'project' | 'fleet' | 'none'
+}
+
+export interface TaskRolloutEpochResult {
+  task: Task
+  epoch: TaskEpoch
+  started: boolean
+  pendingWrapUp: boolean
+  reason: string | null
 }
 
 /**

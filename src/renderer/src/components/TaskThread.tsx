@@ -2,12 +2,14 @@ import { ModelEffortPicker } from './ModelEffortPicker'
 import { sessionEnded } from '@shared/protocol'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
+  EPOCH_BRIEF_MODE_LABELS,
   formatLandingProgress,
   resolveModelChoice,
   SHARING_LABELS,
-  type AutoCompactChoice,
   type Compaction,
   type CompletionModeChoice,
+  type EpochBriefMode,
+  type EpochStrategyChoice,
   type WorkspaceMode,
   type WorkspaceModeChoice,
   type FinishPolicyChoice,
@@ -17,6 +19,7 @@ import {
   type ObjectiveChoice,
   type ResolvedAutoCompact,
   type ResolvedCompletionMode,
+  type ResolvedEpochPolicy,
   type ResolvedFinishPolicy,
   type ResolvedSessionSharing,
   type Run,
@@ -24,6 +27,8 @@ import {
   type Task,
   type TaskCommit,
   type TaskDiffSummary,
+  type TaskEpoch,
+  type TaskEpochPolicy,
   type TaskMessage,
   hasPendingSchedule
 } from '@shared/tasks'
@@ -105,8 +110,9 @@ import { SideToggle } from './thread/SideToggle'
 import { effectiveSide, readThreadSide, toggleSide, writeThreadSide, type ThreadSide } from '../lib/threadside'
 import { FoldedMarkdown, Markdown } from './thread/Markdown'
 import {
-  compactionChoice,
   completionChoice,
+  epochStrategyChoice,
+  formatEpochContextGauge,
   workspaceChoice,
   finishChoice,
   objectiveChoice,
@@ -124,6 +130,12 @@ export interface TaskDetailData {
   sessions: Session[]
   /** Optional so a cached detail from a previous build renders rather than crashing. */
   compactions?: Compaction[]
+  /** Ordered epochs for this task (Epoch 1, Epoch 2, ...). */
+  epochs?: TaskEpoch[]
+  /** Effective resolved epoch policy (task → project → fleet). */
+  resolvedEpochPolicy?: ResolvedEpochPolicy
+  /** Inherited epoch policy (project → fleet, ignoring task overrides). */
+  inheritedEpochPolicy?: ResolvedEpochPolicy
   /** Every quality review of this task, newest first. Optional for the same reason as above. */
   reviews?: QualityReview[]
   /** Direct operator ratings, kept separately because they have no peer-review rubric. */
@@ -382,9 +394,17 @@ function TaskDetail({
     children = [],
     reviews = [],
     manualReviews = [],
-    commits = []
+    commits = [],
+    epochs = []
   } = detail
   const timeline = chronologicalTimeline(runs, compactions, reviews)
+  const epochNumById = useMemo(
+    () => new Map(epochs.map((e) => [e.id, e.epochNum])),
+    [epochs]
+  )
+  const activeEpoch = epochs.find((e) => e.status === 'active' || e.status === 'rolling_out')
+  const currentEpochNum = activeEpoch?.epochNum ?? task.currentEpochNum ?? 1
+  const [epochModalOpen, setEpochModalOpen] = useState(false)
   // The two boxes the peek stands in for, once each has scrolled off the top. State rather than
   // refs: the timeline box is rendered only once there is a run, and `useScrolledPast` has to
   // re-observe when the node arrives. See `LedgerPeek`.
@@ -1061,24 +1081,68 @@ function TaskDetail({
               ⛔ Context and tokens are different *kinds* of number and were shown side by side with
               nothing saying so — "52k ctx" beside "1.2M tokens" reads as a contradiction until you
               know one is a level and the other a total. Context is how full the window is *right now*
-              and goes down when a session compacts; tokens are everything this task has ever spent and
-              only ever go up.
+              and goes down when a session compacts or rolls into a new epoch; tokens are everything
+              this task has ever spent and only ever go up.
             */}
-            {/* ⚠️ Only when there is a number. `0 in the window now` is a measurement of nothing — the
-                same reason the session chip draws an empty context as an absence. */}
-            {liveSession?.contextTokens ? (
-            <Fact label="context" className="fact--context">
-                <span
-                  className="num"
-                  title={
-                    'How full this session’s context window is at the moment — a level, not a total. ' +
-                    'It falls when the session compacts. It is not the number below it.'
-                  }
-                >
-                  {tokens(liveSession.contextTokens)} in the window now
-                </span>
-              </Fact>
-            ) : null}
+            {(() => {
+              const latestEpochSession = liveSession ?? lastSession
+              const epochGauge = formatEpochContextGauge(
+                latestEpochSession?.contextTokens,
+                detail.resolvedEpochPolicy
+              )
+              if (epochGauge) {
+                return (
+                  <Fact label="context" className="fact--context">
+                    <span className="epoch-context-wrap" title={epochGauge.title}>
+                      <span className="num">{epochGauge.label}</span>
+                      <span className="epoch-meter" aria-hidden="true">
+                        <span
+                          className={`epoch-meter-fill epoch-meter-fill--${epochGauge.tone}`}
+                          style={{ width: `${epochGauge.percent}%` }}
+                        />
+                      </span>
+                    </span>
+                  </Fact>
+                )
+              }
+              return liveSession?.contextTokens ? (
+                <Fact label="context" className="fact--context">
+                  <span
+                    className="num"
+                    title={
+                      'How full this session’s context window is at the moment — a level, not a total. ' +
+                      'It falls when the session compacts. It is not the number below it.'
+                    }
+                  >
+                    {tokens(liveSession.contextTokens)} in the window now
+                  </span>
+                </Fact>
+              ) : null
+            })()}
+            <Fact label="epoch" className="fact--epoch">
+              <span className="epoch-fact-row">
+                <span className="num">Epoch {currentEpochNum}</span>
+                {!['completed', 'cancelled', 'failed'].includes(task.status) && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--xs"
+                    disabled={
+                      task.status === 'running' || activeEpoch?.status === 'rolling_out'
+                    }
+                    title={
+                      activeEpoch?.status === 'rolling_out'
+                        ? 'Wrapping up the current epoch before starting the next one.'
+                        : task.status === 'running'
+                          ? 'Wait for the current turn to finish before starting a new epoch.'
+                          : `Start Epoch ${currentEpochNum + 1} with a fresh conversation and curated Epoch Brief.`
+                    }
+                    onClick={() => setEpochModalOpen(true)}
+                  >
+                    {activeEpoch?.status === 'rolling_out' ? 'Rolling out…' : 'New epoch…'}
+                  </button>
+                )}
+              </span>
+            </Fact>
             {/* ⛔ Settable while the task is running, and settable after it has finished — which is
                 the point. Switching a task resting in `awaiting_human` to a landing policy *is* the
                 decision to land it, and the same bar a first completion faced is applied again. */}
@@ -1233,29 +1297,38 @@ function TaskDetail({
                 daemon that does not send the field, and disabling a working control because the
                 answer is missing is the worse of the two mistakes. Nothing here branches on an
                 adapter name; the daemon read `capabilities.manualCompact` and sent the answer. */}
-            <Fact label="compaction" className="fact--compaction">
-              <TaskSettingPicker
-                choice={compactionChoice(task, detail.inheritedAutoCompact)}
-                ariaLabel="Automatic compaction"
-                disabled={detail.compactionCapable === false}
-                title={
-                  detail.compactionCapable === false
-                    ? 'This task’s agent cannot be asked to compact — the capability is ' +
-                      'declared by the adapter, and only Claude Code declares it today. The ' +
-                      'setting is recorded either way and takes effect if this task moves to a ' +
-                      'worker that can.'
-                    : 'Whether the cache clock may compact this conversation, overriding Settings ' +
-                      '> Global. It is permission, not an instruction: the clock still decides on ' +
-                      'its own terms — context past the ~2h break-even, enough growth since the ' +
-                      'last compaction, and a prefix worth reading while it is still warm. Unlike ' +
-                      'the settings above it applies to the conversation this task is in now, from ' +
-                      'the next tick.'
-                }
-                save={(value) =>
-                  rpc('task.setAutoCompact', { id: task.id, autoCompact: value as AutoCompactChoice })
-                }
-                onChanged={refresh}
-              />
+            <Fact label="context policy" className="fact--compaction">
+              <div className="epoch-policy-cell">
+                <TaskSettingPicker
+                  choice={epochStrategyChoice(task, detail.inheritedEpochPolicy)}
+                  ariaLabel="Context policy"
+                  title="Choose whether this task rolls out into fresh Epochs, compacts in place, or never compacts/rolls out."
+                  save={(value) =>
+                    rpc('task.setEpochPolicy', {
+                      id: task.id,
+                      policy: {
+                        ...(task.epochPolicy ?? {}),
+                        strategy: value as EpochStrategyChoice
+                      }
+                    })
+                  }
+                  onChanged={refresh}
+                />
+                {detail.resolvedEpochPolicy?.strategy === 'compact' &&
+                  detail.compactionCapable === false && (
+                    <span className="dim epoch-policy-hint">
+                      This adapter does not declare manual compaction.
+                    </span>
+                  )}
+                {(detail.resolvedEpochPolicy?.strategy === 'epoch' ||
+                  Boolean(task.epochPolicy)) && (
+                  <EpochConfigDisclosure
+                    task={task}
+                    resolved={detail.resolvedEpochPolicy}
+                    onChanged={refresh}
+                  />
+                )}
+              </div>
             </Fact>
             <Fact label="objective" className="fact--objective">
               <TaskSettingPicker
@@ -1450,6 +1523,7 @@ function TaskDetail({
                     sessions={sessions}
                     fleet={fleet}
                     now={now}
+                    epochNum={item.run.epochId ? epochNumById.get(item.run.epochId) : undefined}
                   />
                 ) : item.kind === 'compaction' ? (
                   <CompactionRow
@@ -1482,6 +1556,20 @@ function TaskDetail({
           </aside>
         )}
       </div>
+      {epochModalOpen && (
+        <EpochRolloutModal
+          task={task}
+          currentEpochNum={currentEpochNum}
+          resolvedPolicy={detail.resolvedEpochPolicy}
+          latestSession={liveSession ?? lastSession}
+          now={now}
+          onClose={() => setEpochModalOpen(false)}
+          onRolledOut={async () => {
+            setEpochModalOpen(false)
+            await refresh()
+          }}
+        />
+      )}
     </section>
   )
 }
@@ -1719,6 +1807,28 @@ export const Thread = memo(function Thread({
       {items.map((item) => {
         if (item.kind === 'message') {
           const m = item.message
+          if (m.event === 'epoch.rolled_over') {
+            return (
+              <div key={m.id} className="epoch-divider" role="separator">
+                <div className="epoch-divider-head">
+                  <span className="epoch-divider-line" aria-hidden="true" />
+                  <span className="epoch-divider-badge">{m.text}</span>
+                  <span className="msg-when" title={new Date(m.ts).toLocaleString()}>
+                    {when(m.ts)}
+                  </span>
+                  <span className="epoch-divider-line" aria-hidden="true" />
+                </div>
+                {m.detail && (
+                  <details className="epoch-divider-brief">
+                    <summary>Epoch brief</summary>
+                    <div className="epoch-divider-brief-body">
+                      <Markdown text={m.detail} onOpenFile={onOpenFile} />
+                    </div>
+                  </details>
+                )}
+              </div>
+            )
+          }
           // The run whose prompt hangs under *this* bubble — the request that caused it, which is
           // almost never a message the run itself wrote. See `promptAnchors`.
           const anchoredRun = runs.find((r) => r.id === anchors.get(m.id))
@@ -2929,6 +3039,310 @@ function StatsExclusionToggle({
         onToggle={() => void toggle()}
       />
       {note && <div className="note">{note}</div>}
+    </div>
+  )
+}
+
+function EpochConfigDisclosure({
+  task,
+  resolved,
+  onChanged
+}: {
+  task: Task
+  resolved?: ResolvedEpochPolicy
+  onChanged: () => Promise<void>
+}): React.JSX.Element {
+  const existing = task.epochPolicy ?? {}
+  const [thresholdK, setThresholdK] = useState(
+    String(Math.round((existing.thresholdTokens ?? resolved?.thresholdTokens ?? 500_000) / 1000))
+  )
+  const [thresholdPct, setThresholdPct] = useState(
+    String(Math.round((existing.thresholdPct ?? resolved?.thresholdPct ?? 0.65) * 100))
+  )
+  const [briefMode, setBriefMode] = useState<EpochBriefMode>(
+    existing.briefMode ?? resolved?.briefMode ?? 'hybrid'
+  )
+  const [onCompact, setOnCompact] = useState<boolean>(
+    existing.rolloutOnVendorCompact ?? resolved?.rolloutOnVendorCompact ?? true
+  )
+  const [instructions, setInstructions] = useState(existing.instructions ?? '')
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+
+  const save = async (): Promise<void> => {
+    setBusy(true)
+    setNote(null)
+    try {
+      const k = Number(thresholdK)
+      const pct = Number(thresholdPct)
+      const policy: TaskEpochPolicy = {
+        ...existing,
+        thresholdTokens: Number.isFinite(k) && k >= 50 ? Math.min(2000, Math.round(k)) * 1000 : null,
+        thresholdPct:
+          Number.isFinite(pct) && pct >= 25 ? Math.min(95, Math.round(pct)) / 100 : null,
+        briefMode,
+        rolloutOnVendorCompact: onCompact,
+        instructions: instructions.trim() ? instructions.trim() : null
+      }
+      await rpc('task.setEpochPolicy', { id: task.id, policy })
+      setNote('Saved')
+      await onChanged()
+    } catch (err) {
+      setNote(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const reset = async (): Promise<void> => {
+    setBusy(true)
+    setNote(null)
+    try {
+      await rpc('task.setEpochPolicy', { id: task.id, policy: null })
+      setNote('Reset to inherited')
+      await onChanged()
+    } catch (err) {
+      setNote(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <details className="epoch-config-disclosure">
+      <summary>Configure…</summary>
+      <div className="epoch-config-body">
+        <div className="epoch-settings-inline">
+          <label className="epoch-settings-field">
+            <span>Threshold (k)</span>
+            <input
+              type="number"
+              className="text-input epoch-num-input"
+              min={50}
+              max={2000}
+              step={50}
+              disabled={busy}
+              value={thresholdK}
+              onChange={(e) => setThresholdK(e.target.value)}
+            />
+          </label>
+          <label className="epoch-settings-field">
+            <span>Max %</span>
+            <input
+              type="number"
+              className="text-input epoch-num-input"
+              min={25}
+              max={95}
+              step={5}
+              disabled={busy}
+              value={thresholdPct}
+              onChange={(e) => setThresholdPct(e.target.value)}
+            />
+          </label>
+        </div>
+        <label className="epoch-settings-field">
+          <span>Brief mode</span>
+          <select
+            className="finish-picker"
+            value={briefMode}
+            disabled={busy}
+            onChange={(e) => setBriefMode(e.target.value as EpochBriefMode)}
+          >
+            <option value="hybrid">{EPOCH_BRIEF_MODE_LABELS.hybrid}</option>
+            <option value="daemon">{EPOCH_BRIEF_MODE_LABELS.daemon}</option>
+          </select>
+        </label>
+        <label className="epoch-settings-check">
+          <input
+            type="checkbox"
+            checked={onCompact}
+            disabled={busy}
+            onChange={(e) => setOnCompact(e.target.checked)}
+          />
+          <span>Roll out after vendor auto-compact</span>
+        </label>
+        <label className="epoch-settings-field">
+          <span>Rollout instructions</span>
+          <textarea
+            className="text-input"
+            rows={2}
+            disabled={busy}
+            value={instructions}
+            placeholder="Optional task-specific fresh-start instructions…"
+            onChange={(e) => setInstructions(e.target.value)}
+          />
+        </label>
+        <div className="tbl-actions">
+          <button type="button" className="btn btn--primary btn--xs" disabled={busy} onClick={() => void save()}>
+            Save
+          </button>
+          <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => void reset()}>
+            Reset
+          </button>
+          {note && <span className="dim">{note}</span>}
+        </div>
+      </div>
+    </details>
+  )
+}
+
+function EpochRolloutModal({
+  task,
+  currentEpochNum,
+  resolvedPolicy,
+  latestSession,
+  now,
+  onClose,
+  onRolledOut
+}: {
+  task: Task
+  currentEpochNum: number
+  resolvedPolicy?: ResolvedEpochPolicy
+  latestSession: Session | null
+  now: number
+  onClose: () => void
+  onRolledOut: () => Promise<void>
+}): React.JSX.Element {
+  const [mode, setMode] = useState<'hybrid' | 'daemon' | 'custom'>(
+    resolvedPolicy?.briefMode ?? 'hybrid'
+  )
+  const [brief, setBrief] = useState('')
+  const [instructions, setInstructions] = useState(resolvedPolicy?.instructions ?? '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const cacheWarm = Boolean(
+    latestSession?.cacheExpiresAt && latestSession.cacheExpiresAt > now + 15_000
+  )
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, onClose])
+
+  const submit = async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      await rpc('task.rolloutEpoch', {
+        id: task.id,
+        brief: mode === 'custom' ? brief.trim() : null,
+        instructions: instructions.trim() ? instructions.trim() : null,
+        briefMode: mode === 'daemon' ? 'daemon' : 'hybrid'
+      })
+      await onRolledOut()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="confirm-shade"
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose()
+      }}
+    >
+      <section
+        className="task-composer-modal epoch-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="epoch-rollout-title"
+      >
+        <header className="wizard-head">
+          <div>
+            <h3 id="epoch-rollout-title">Start Epoch {currentEpochNum + 1}</h3>
+            <p className="wizard-sub">
+              Closes Epoch {currentEpochNum} and starts a fresh conversation inside t{task.seq}.
+              Branch, children, delegations, and thread history stay intact.
+            </p>
+          </div>
+          <button type="button" className="btn btn--ghost" aria-label="Close" disabled={busy} onClick={onClose}>
+            ✕
+          </button>
+        </header>
+
+        <div className="epoch-modal-body">
+          <div className="dim">
+            {latestSession?.contextTokens
+              ? `Current context: ${tokens(latestSession.contextTokens)}`
+              : 'Current context: unknown'}
+            {resolvedPolicy
+              ? ` · Threshold: ${tokens(resolvedPolicy.effectiveThresholdTokens)}`
+              : ''}
+            {` · Cache: ${cacheWarm ? 'warm' : 'cold / expired'}`}
+          </div>
+
+          <div className="epoch-mode-options" role="radiogroup" aria-label="Epoch brief mode">
+            {(
+              [
+                ['hybrid', 'Hybrid (graceful wrap-up if warm, else daemon)'],
+                ['daemon', 'Daemon snapshot (0 tokens)'],
+                ['custom', 'Custom brief']
+              ] as const
+            ).map(([val, label]) => (
+              <label key={val} className="wizard-check">
+                <input
+                  type="radio"
+                  name="epoch-brief-mode"
+                  value={val}
+                  checked={mode === val}
+                  disabled={busy}
+                  onChange={() => setMode(val)}
+                />
+                <span className="wizard-check-label">{label}</span>
+              </label>
+            ))}
+          </div>
+
+          {mode === 'custom' ? (
+            <label className="epoch-settings-field">
+              <span>Epoch {currentEpochNum + 1} brief</span>
+              <textarea
+                className="text-input"
+                rows={5}
+                disabled={busy}
+                value={brief}
+                placeholder="Summarize objective, settled decisions, files to read, and next steps…"
+                onChange={(e) => setBrief(e.target.value)}
+              />
+            </label>
+          ) : (
+            <label className="epoch-settings-field">
+              <span>Extra rollout instructions (optional)</span>
+              <textarea
+                className="text-input"
+                rows={3}
+                disabled={busy}
+                value={instructions}
+                placeholder="Optional guidance included in the Epoch Brief…"
+                onChange={(e) => setInstructions(e.target.value)}
+              />
+            </label>
+          )}
+
+          {error && <div className="alert">{error}</div>}
+        </div>
+
+        <footer className="tbl-actions epoch-modal-foot">
+          <button type="button" className="btn btn--ghost" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={busy || (mode === 'custom' && !brief.trim())}
+            onClick={() => void submit()}
+          >
+            {busy ? 'Starting…' : `Start Epoch ${currentEpochNum + 1}`}
+          </button>
+        </footer>
+      </section>
     </div>
   )
 }
