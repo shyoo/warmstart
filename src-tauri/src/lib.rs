@@ -1983,6 +1983,147 @@ pub fn isolated_webview_data_dir(
     data_dir.map(|dir| dir.join("ui").join("EBWebView"))
 }
 
+#[cfg(target_os = "windows")]
+mod win_geometry {
+    use std::ffi::c_void;
+
+    use crate::windowstate::{
+        OuterRect, WindowBounds, WindowFrameOffsets, WindowGeometryOps, WindowSnapshot,
+    };
+
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    struct Win32WindowOps<'a> {
+        hwnd: *mut c_void,
+        win: &'a tauri::WebviewWindow,
+    }
+
+    impl<'a> Win32WindowOps<'a> {
+        fn new(win: &'a tauri::WebviewWindow) -> Result<Self, String> {
+            let hwnd = win.hwnd().map_err(|e| format!("failed to read hwnd: {e}"))?;
+            Ok(Self { hwnd: hwnd.0, win })
+        }
+    }
+
+    impl WindowGeometryOps for Win32WindowOps<'_> {
+        fn snapshot(&self) -> Option<WindowSnapshot> {
+            let mut wr = Rect::default();
+            let mut cr = Rect::default();
+            // SAFETY: `self.hwnd` is a live top-level window handle for the duration of `setup`.
+            let ok_wr = unsafe { GetWindowRect(self.hwnd, &mut wr) } != 0;
+            let ok_cr = unsafe { GetClientRect(self.hwnd, &mut cr) } != 0;
+            if !ok_wr || !ok_cr {
+                return None;
+            }
+            let outer_w = wr.right - wr.left;
+            let outer_h = wr.bottom - wr.top;
+            let inner_w = cr.right - cr.left;
+            let inner_h = cr.bottom - cr.top;
+            if inner_w <= 0 || inner_h <= 0 {
+                return None;
+            }
+            Some(WindowSnapshot {
+                outer_x: wr.left,
+                outer_y: wr.top,
+                inner_width: inner_w as u32,
+                inner_height: inner_h as u32,
+                offsets: WindowFrameOffsets {
+                    width: (outer_w - inner_w).max(0),
+                    height: (outer_h - inner_h).max(0),
+                },
+            })
+        }
+
+        fn set_outer_rect(&mut self, rect: OuterRect) {
+            // Synchronous SetWindowPos (no SWP_ASYNCWINDOWPOS) ensures WM_DPICHANGED
+            // settles before the next pass measures frame offsets or maximize() captures
+            // rcNormalPosition.
+            // SAFETY: `self.hwnd` is a live top-level window handle owned by this thread.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        fn maximize(&mut self) {
+            let _ = self.win.maximize();
+        }
+    }
+
+    pub fn restore(win: &tauri::WebviewWindow, saved: WindowBounds) {
+        match Win32WindowOps::new(win) {
+            Ok(mut ops) => {
+                crate::windowstate::restore_window_bounds(saved, &mut ops);
+            }
+            Err(_) => {
+                let _ = win.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(saved.x, saved.y),
+                ));
+                let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    saved.width,
+                    saved.height,
+                )));
+                if saved.maximized {
+                    let _ = win.maximize();
+                }
+            }
+        }
+    }
+}
+
+fn restore_main_window_bounds(win: &tauri::WebviewWindow, saved: windowstate::WindowBounds) {
+    #[cfg(target_os = "windows")]
+    {
+        win_geometry::restore(win, saved);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Move to the target monitor first so any cross-DPI scale change settles before sizing.
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            saved.x, saved.y,
+        )));
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            saved.width,
+            saved.height,
+        )));
+        if saved.maximized {
+            let _ = win.maximize();
+        }
+    }
+}
+
 pub fn run() {
     let headless = is_headless();
     let isolated_profile = has_data_dir_override();
@@ -2056,17 +2197,8 @@ pub fn run() {
                             })
                             .collect();
                         if let Some(saved) = windowstate::read_window_bounds(dir, &monitors) {
-                            let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-                                saved.width,
-                                saved.height,
-                            )));
-                            let _ = win.set_position(tauri::Position::Physical(
-                                tauri::PhysicalPosition::new(saved.x, saved.y),
-                            ));
+                            restore_main_window_bounds(&win, saved);
                             state.seed_window_bounds(Some(saved));
-                            if saved.maximized {
-                                let _ = win.maximize();
-                            }
                         } else if let (Ok(pos), Ok(size)) =
                             (win.outer_position(), win.inner_size())
                         {

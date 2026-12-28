@@ -21,6 +21,44 @@ static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const MIN_WINDOW_WIDTH: u32 = 960;
 pub const MIN_WINDOW_HEIGHT: u32 = 600;
 
+/// Maximum synchronous restore passes when settling cross-DPI transitions.
+pub const MAX_RESTORE_PASSES: usize = 3;
+
+/// Difference between a window's outer rect and client (inner) rect in physical pixels.
+/// On Windows 11 with `decorations: false` and shadow borders, these vary by monitor DPI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowFrameOffsets {
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Outer window rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OuterRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Live geometry snapshot read from the OS window during startup restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSnapshot {
+    pub outer_x: i32,
+    pub outer_y: i32,
+    pub inner_width: u32,
+    pub inner_height: u32,
+    pub offsets: WindowFrameOffsets,
+}
+
+/// Platform hooks used by [`restore_window_bounds`] so cross-DPI restore logic is testable
+/// without spawning native windows.
+pub trait WindowGeometryOps {
+    fn snapshot(&self) -> Option<WindowSnapshot>;
+    fn set_outer_rect(&mut self, rect: OuterRect);
+    fn maximize(&mut self);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorRect {
@@ -72,6 +110,55 @@ pub fn rectangles_overlap(a: MonitorRect, b: MonitorRect) -> bool {
 
 pub fn is_valid_window_size(width: u32, height: u32) -> bool {
     width >= MIN_WINDOW_WIDTH && height >= MIN_WINDOW_HEIGHT
+}
+
+/// Compute the outer window rectangle whose client area equals `bounds.width × bounds.height`
+/// given the window's current frame offsets.
+pub fn outer_rect_for_inner_bounds(bounds: WindowBounds, offsets: WindowFrameOffsets) -> OuterRect {
+    let width = (i64::from(bounds.width) + i64::from(offsets.width.max(0)))
+        .clamp(1, i64::from(i32::MAX)) as i32;
+    let height = (i64::from(bounds.height) + i64::from(offsets.height.max(0)))
+        .clamp(1, i64::from(i32::MAX)) as i32;
+    OuterRect {
+        x: bounds.x,
+        y: bounds.y,
+        width,
+        height,
+    }
+}
+
+pub fn snapshot_matches_bounds(snapshot: WindowSnapshot, saved: WindowBounds) -> bool {
+    snapshot.outer_x == saved.x
+        && snapshot.outer_y == saved.y
+        && snapshot.inner_width == saved.width
+        && snapshot.inner_height == saved.height
+}
+
+/// Restore persisted window bounds synchronously across monitor DPI boundaries.
+///
+/// On Windows, moving a window onto a monitor with a different scale factor (e.g. 150% → 100%,
+/// 110% → 100%, or 100% → 110%) fires `WM_DPICHANGED`, which lets `tao` rescale the window by
+/// `new_dpi / old_dpi` and changes hidden frame offsets on undecorated shadow windows. Applying
+/// the outer rect in bounded passes lets the DPI change and frame offsets settle before the
+/// final exact rect is written, and before `maximize()` captures `rcNormalPosition`.
+///
+/// Returns the number of `set_outer_rect` calls issued.
+pub fn restore_window_bounds<O: WindowGeometryOps>(saved: WindowBounds, ops: &mut O) -> usize {
+    let mut passes = 0;
+    while passes < MAX_RESTORE_PASSES {
+        let Some(snap) = ops.snapshot() else {
+            break;
+        };
+        if snapshot_matches_bounds(snap, saved) {
+            break;
+        }
+        ops.set_outer_rect(outer_rect_for_inner_bounds(saved, snap.offsets));
+        passes += 1;
+    }
+    if saved.maximized {
+        ops.maximize();
+    }
+    passes
 }
 
 pub fn is_bounds_visible(bounds: WindowBounds, monitors: &[MonitorRect]) -> bool {
@@ -303,5 +390,502 @@ mod tests {
                 maximized: false,
             })
         );
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockMonitor {
+        rect: MonitorRect,
+        scale: f64,
+        offsets: WindowFrameOffsets,
+    }
+
+    /// Simulates Win32 + `tao` behavior during startup restore:
+    /// - Window is created on the primary monitor with its DPI and frame offsets.
+    /// - Moving the window onto a monitor with a different DPI triggers `WM_DPICHANGED`,
+    ///   rescaling the outer rect by `new_scale / old_scale` and updating frame offsets.
+    /// - `WM_GETMINMAXINFO` clamps the requested inner size to `MIN_WINDOW * current_scale`
+    ///   *before* `WM_DPICHANGED` updates `current_scale`.
+    /// - `maximize()` records the current outer rect as `normal_rect`.
+    struct FakeDpiWindow {
+        monitors: Vec<MockMonitor>,
+        scale: f64,
+        offsets: WindowFrameOffsets,
+        outer_x: i32,
+        outer_y: i32,
+        outer_w: i32,
+        outer_h: i32,
+        maximized: bool,
+        normal_rect: Option<OuterRect>,
+        calls: Vec<OuterRect>,
+        maximize_saw_rect: Option<OuterRect>,
+        ignore_next_dpi_triggers: usize,
+        always_corrupt: bool,
+    }
+
+    impl FakeDpiWindow {
+        fn new(monitors: Vec<MockMonitor>, x: i32, y: i32, inner_w: i32, inner_h: i32) -> Self {
+            let primary = &monitors[0];
+            Self {
+                scale: primary.scale,
+                offsets: primary.offsets,
+                outer_x: x,
+                outer_y: y,
+                outer_w: inner_w + primary.offsets.width,
+                outer_h: inner_h + primary.offsets.height,
+                monitors,
+                maximized: false,
+                normal_rect: None,
+                calls: Vec::new(),
+                maximize_saw_rect: None,
+                ignore_next_dpi_triggers: 0,
+                always_corrupt: false,
+            }
+        }
+
+        fn monitor_for_rect(&self, x: i32, y: i32, w: i32, h: i32) -> &MockMonitor {
+            let x2 = i64::from(x) + i64::from(w);
+            let y2 = i64::from(y) + i64::from(h);
+            self.monitors
+                .iter()
+                .max_by_key(|m| {
+                    let mx2 = i64::from(m.rect.x) + i64::from(m.rect.width);
+                    let my2 = i64::from(m.rect.y) + i64::from(m.rect.height);
+                    let ox = (x2.min(mx2) - i64::from(x).max(i64::from(m.rect.x))).max(0);
+                    let oy = (y2.min(my2) - i64::from(y).max(i64::from(m.rect.y))).max(0);
+                    ox * oy
+                })
+                .unwrap_or(&self.monitors[0])
+        }
+
+        fn current_rect(&self) -> OuterRect {
+            OuterRect {
+                x: self.outer_x,
+                y: self.outer_y,
+                width: self.outer_w,
+                height: self.outer_h,
+            }
+        }
+    }
+
+    impl WindowGeometryOps for FakeDpiWindow {
+        fn snapshot(&self) -> Option<WindowSnapshot> {
+            Some(WindowSnapshot {
+                outer_x: self.outer_x,
+                outer_y: self.outer_y,
+                inner_width: (self.outer_w - self.offsets.width).max(0) as u32,
+                inner_height: (self.outer_h - self.offsets.height).max(0) as u32,
+                offsets: self.offsets,
+            })
+        }
+
+        fn set_outer_rect(&mut self, rect: OuterRect) {
+            self.calls.push(rect);
+            if self.always_corrupt {
+                self.outer_x = rect.x + 1;
+                self.outer_y = rect.y;
+                self.outer_w = rect.width;
+                self.outer_h = rect.height;
+                return;
+            }
+
+            // WM_GETMINMAXINFO enforces min inner size at the current scale factor.
+            let min_outer_w =
+                (f64::from(MIN_WINDOW_WIDTH) * self.scale).round() as i32 + self.offsets.width;
+            let min_outer_h =
+                (f64::from(MIN_WINDOW_HEIGHT) * self.scale).round() as i32 + self.offsets.height;
+            let mut next_w = rect.width.max(min_outer_w);
+            let mut next_h = rect.height.max(min_outer_h);
+
+            self.outer_x = rect.x;
+            self.outer_y = rect.y;
+
+            let target = self.monitor_for_rect(rect.x, rect.y, next_w, next_h).clone();
+            let dpi_changed = (target.scale - self.scale).abs() > f64::EPSILON;
+            if dpi_changed && self.ignore_next_dpi_triggers == 0 {
+                // Simulate Windows 11 WM_DPICHANGED suggested_rect rescaling by new_scale / old_scale.
+                let ratio = target.scale / self.scale;
+                next_w = (f64::from(next_w) * ratio).round() as i32;
+                next_h = (f64::from(next_h) * ratio).round() as i32;
+                self.scale = target.scale;
+                self.offsets = target.offsets;
+            } else if self.ignore_next_dpi_triggers > 0 {
+                self.ignore_next_dpi_triggers -= 1;
+            }
+
+            self.outer_w = next_w;
+            self.outer_h = next_h;
+        }
+
+        fn maximize(&mut self) {
+            self.maximized = true;
+            self.maximize_saw_rect = Some(self.current_rect());
+            self.normal_rect = Some(self.current_rect());
+        }
+    }
+
+    fn offsets_for_scale(scale: f64) -> WindowFrameOffsets {
+        if scale >= 1.5 {
+            WindowFrameOffsets {
+                width: 22,
+                height: 13,
+            }
+        } else if scale >= 1.25 {
+            WindowFrameOffsets {
+                width: 18,
+                height: 10,
+            }
+        } else {
+            // 100% (96 dpi) and 110% (106 dpi) on Windows 11.
+            WindowFrameOffsets {
+                width: 16,
+                height: 9,
+            }
+        }
+    }
+
+    #[test]
+    fn restores_exact_bounds_across_mixed_dpi_monitors() {
+        let cases: &[(&str, f64, f64, WindowBounds)] = &[
+            (
+                "150% primary -> 100% secondary (reproduces t1731 shrink)",
+                1.5,
+                1.0,
+                WindowBounds {
+                    x: -1426,
+                    y: 1257,
+                    width: 1410,
+                    height: 1215,
+                    maximized: false,
+                },
+            ),
+            (
+                "150% primary -> 100% secondary wide",
+                1.5,
+                1.0,
+                WindowBounds {
+                    x: -1430,
+                    y: 100,
+                    width: 1420,
+                    height: 1800,
+                    maximized: false,
+                },
+            ),
+            (
+                "110% primary -> 100% secondary",
+                1.1,
+                1.0,
+                WindowBounds {
+                    x: -1420,
+                    y: 200,
+                    width: 1300,
+                    height: 980,
+                    maximized: false,
+                },
+            ),
+            (
+                "100% primary -> 110% secondary (prevents grow)",
+                1.0,
+                1.1,
+                WindowBounds {
+                    x: -1420,
+                    y: 200,
+                    width: 1300,
+                    height: 980,
+                    maximized: false,
+                },
+            ),
+            (
+                "150% primary -> 110% secondary",
+                1.5,
+                1.1,
+                WindowBounds {
+                    x: -1400,
+                    y: 300,
+                    width: 1280,
+                    height: 900,
+                    maximized: false,
+                },
+            ),
+            (
+                "100% primary -> 150% secondary",
+                1.0,
+                1.5,
+                WindowBounds {
+                    x: -1400,
+                    y: 100,
+                    width: 1450,
+                    height: 1100,
+                    maximized: false,
+                },
+            ),
+            (
+                "200% primary -> 125% secondary",
+                2.0,
+                1.25,
+                WindowBounds {
+                    x: -1420,
+                    y: 150,
+                    width: 1320,
+                    height: 1000,
+                    maximized: false,
+                },
+            ),
+        ];
+
+        for (label, primary_scale, secondary_scale, saved) in cases {
+            let monitors = vec![
+                MockMonitor {
+                    rect: MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 3840,
+                        height: 2160,
+                    },
+                    scale: *primary_scale,
+                    offsets: offsets_for_scale(*primary_scale),
+                },
+                MockMonitor {
+                    rect: MonitorRect {
+                        x: -1440,
+                        y: 0,
+                        width: 1440,
+                        height: 2560,
+                    },
+                    scale: *secondary_scale,
+                    offsets: offsets_for_scale(*secondary_scale),
+                },
+            ];
+            let mut win = FakeDpiWindow::new(monitors, 380, 380, 2160, 1350);
+            let passes = restore_window_bounds(*saved, &mut win);
+            let snap = win.snapshot().unwrap();
+            assert!(
+                snapshot_matches_bounds(snap, *saved),
+                "{label}: expected {saved:?}, got {snap:?} after {passes} passes ({:?})",
+                win.calls
+            );
+            assert!(
+                (win.scale - *secondary_scale).abs() < f64::EPSILON,
+                "{label}: expected scale {secondary_scale}, got {}",
+                win.scale
+            );
+            assert_eq!(passes, 2, "{label}: should settle in exactly 2 passes");
+            assert!(!win.maximized, "{label}");
+        }
+    }
+
+    #[test]
+    fn restores_same_dpi_in_single_pass_and_skips_when_already_matching() {
+        for scale in [1.0, 1.1, 1.5] {
+            let monitors = vec![MockMonitor {
+                rect: MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale,
+                offsets: offsets_for_scale(scale),
+            }];
+            let saved = WindowBounds {
+                x: 691,
+                y: 137,
+                width: 2601,
+                height: 1866,
+                maximized: false,
+            };
+            let mut win = FakeDpiWindow::new(monitors, 380, 380, 2160, 1350);
+            assert_eq!(restore_window_bounds(saved, &mut win), 1);
+            assert!(snapshot_matches_bounds(win.snapshot().unwrap(), saved));
+            // Restoring again is a zero-write no-op.
+            assert_eq!(restore_window_bounds(saved, &mut win), 0);
+        }
+    }
+
+    #[test]
+    fn maximizes_only_after_exact_bounds_are_settled() {
+        let monitors = vec![
+            MockMonitor {
+                rect: MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale: 1.5,
+                offsets: offsets_for_scale(1.5),
+            },
+            MockMonitor {
+                rect: MonitorRect {
+                    x: -1440,
+                    y: 0,
+                    width: 1440,
+                    height: 2560,
+                },
+                scale: 1.0,
+                offsets: offsets_for_scale(1.0),
+            },
+        ];
+
+        // Maximized on secondary (100%) monitor.
+        let saved_secondary = WindowBounds {
+            x: -1426,
+            y: 1257,
+            width: 1410,
+            height: 1215,
+            maximized: true,
+        };
+        let mut win_secondary = FakeDpiWindow::new(monitors.clone(), 380, 380, 2160, 1350);
+        restore_window_bounds(saved_secondary, &mut win_secondary);
+        assert!(win_secondary.maximized);
+        assert_eq!(
+            win_secondary.maximize_saw_rect,
+            Some(OuterRect {
+                x: -1426,
+                y: 1257,
+                width: 1426,
+                height: 1224,
+            })
+        );
+
+        // Maximized on primary (150%) monitor preserves exact normal position (not default 380,380).
+        let saved_primary = WindowBounds {
+            x: 691,
+            y: 137,
+            width: 2601,
+            height: 1866,
+            maximized: true,
+        };
+        let mut win_primary = FakeDpiWindow::new(monitors, 380, 380, 2160, 1350);
+        restore_window_bounds(saved_primary, &mut win_primary);
+        assert!(win_primary.maximized);
+        assert_eq!(
+            win_primary.maximize_saw_rect,
+            Some(OuterRect {
+                x: 691,
+                y: 137,
+                width: 2623,
+                height: 1879,
+            })
+        );
+    }
+
+    #[test]
+    fn restore_handles_delayed_dpi_transition_and_bounds_retries() {
+        let monitors = vec![
+            MockMonitor {
+                rect: MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale: 1.5,
+                offsets: offsets_for_scale(1.5),
+            },
+            MockMonitor {
+                rect: MonitorRect {
+                    x: -1440,
+                    y: 0,
+                    width: 1440,
+                    height: 2560,
+                },
+                scale: 1.0,
+                offsets: offsets_for_scale(1.0),
+            },
+        ];
+        let saved = WindowBounds {
+            x: -1426,
+            y: 1257,
+            width: 1410,
+            height: 1215,
+            maximized: false,
+        };
+        // DPI change arrives on pass 2 instead of pass 1; pass 3 still settles it exactly.
+        let mut delayed = FakeDpiWindow::new(monitors.clone(), 380, 380, 2160, 1350);
+        delayed.ignore_next_dpi_triggers = 1;
+        assert_eq!(restore_window_bounds(saved, &mut delayed), MAX_RESTORE_PASSES);
+        assert!(snapshot_matches_bounds(delayed.snapshot().unwrap(), saved));
+
+        // A misbehaving window manager cannot cause an infinite loop.
+        let mut stuck = FakeDpiWindow::new(monitors, 380, 380, 2160, 1350);
+        stuck.always_corrupt = true;
+        assert_eq!(restore_window_bounds(saved, &mut stuck), MAX_RESTORE_PASSES);
+    }
+
+    #[test]
+    fn outer_rect_computation_clamps_negative_offsets_and_prevents_overflow() {
+        let bounds = WindowBounds {
+            x: -100,
+            y: 50,
+            width: u32::MAX,
+            height: 800,
+            maximized: false,
+        };
+        let rect = outer_rect_for_inner_bounds(
+            bounds,
+            WindowFrameOffsets {
+                width: 22,
+                height: -5,
+            },
+        );
+        assert_eq!(
+            rect,
+            OuterRect {
+                x: -100,
+                y: 50,
+                width: i32::MAX,
+                height: 800,
+            }
+        );
+    }
+
+    #[test]
+    fn repeated_restarts_never_drift_bounds() {
+        let monitors = vec![
+            MockMonitor {
+                rect: MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale: 1.5,
+                offsets: offsets_for_scale(1.5),
+            },
+            MockMonitor {
+                rect: MonitorRect {
+                    x: -1440,
+                    y: 0,
+                    width: 1440,
+                    height: 2560,
+                },
+                scale: 1.0,
+                offsets: offsets_for_scale(1.0),
+            },
+        ];
+        let mut persisted = WindowBounds {
+            x: -1400,
+            y: 200,
+            width: 1400,
+            height: 1200,
+            maximized: false,
+        };
+        for restart in 0..5 {
+            let mut win = FakeDpiWindow::new(monitors.clone(), 380, 380, 2160, 1350);
+            restore_window_bounds(persisted, &mut win);
+            let snap = win.snapshot().unwrap();
+            let merged = merge_window_bounds(
+                Some(persisted),
+                snap.outer_x,
+                snap.outer_y,
+                snap.inner_width,
+                snap.inner_height,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(merged, persisted, "drift detected on restart {restart}");
+            persisted = merged;
+        }
     }
 }

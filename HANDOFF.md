@@ -6,6 +6,14 @@ with `workers.quota_pacing_json` (after Migration 102's `task_epochs`, `runs.epo
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Window bounds restore (t1731)** now restores persisted `window-state.json` bounds synchronously
+across mixed-DPI monitors via `windowstate::restore_window_bounds` and Win32 `SetWindowPos` (no
+`SWP_ASYNCWINDOWPOS`), preventing `WM_DPICHANGED` from rescaling the window on restart and keeping
+`rcNormalPosition` accurate when restoring maximized windows. On Windows 11 (2026-12-28),
+`cargo test --manifest-path src-tauri/Cargo.toml` passed 62 checks (including 6 new cross-DPI /
+maximized / retry / drift tests), and a live 6-case probe across 150% primary and 100% secondary
+monitors restored every window pixel-for-pixel.
+
 **Conversation history (t1730)** now returns work sessions and their run timelines through
 `conversation.list`, fixing the render crash in both History and the project Conversations tab.
 On Windows (2026-12-28), `npm test` passed 1,422 checks with 1 skipped, and
