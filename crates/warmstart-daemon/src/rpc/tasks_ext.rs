@@ -440,12 +440,10 @@ fn asked_tags(params: Option<&Value>) -> Result<Option<Vec<String>>, String> {
             }
             if let Some(s) = v.as_str() {
                 let tag = match s {
-                    "high" => "tier:high",
-                    "med" | "medium" => "tier:med",
-                    "low" => "tier:low",
-                    other => other,
+                    "high" | "med" | "medium" | "low" => warmstart_core::modeltags::as_tier_tag(s),
+                    other => other.to_string(),
                 };
-                return Ok(Some(vec![tag.to_string()]));
+                return Ok(Some(vec![tag]));
             }
         }
     }
@@ -1687,7 +1685,7 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
                 if matches!(tier, "high" | "med" | "low") {
                     model = None;
                     model_policy = Some("auto".to_string());
-                    model_tags = Some(vec![format!("tier:{tier}")]);
+                    model_tags = Some(vec![warmstart_core::modeltags::as_tier_tag(tier)]);
                 } else {
                     return Err(format!("invalid auto model tier '{tier}'"));
                 }

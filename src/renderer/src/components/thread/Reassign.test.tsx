@@ -880,4 +880,126 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       expect(html).not.toContain('· Med')
     }
   })
+
+  it('never mixes current.model with inherit pin effort (t1727)', () => {
+    const codexFleet: FleetEntry[] = [
+      {
+        worker: {
+          ...makeFleet()[1]!.worker,
+          id: 'w-codex',
+          label: 'CodexFirst',
+          adapterId: 'openai-compatible',
+          defaultModel: 'gpt-6.2-sol',
+          defaultEffort: 'high',
+          modelRoutes: [
+            { model: 'gpt-6.2-sol', effort: 'high', tags: ['High'], auto: true },
+            { model: 'gpt-6.2-sol', effort: 'medium', tags: ['Med'], auto: true }
+          ]
+        },
+        quota: null,
+        sessions: []
+      }
+    ]
+    const codexOptions: ModelOptions[] = [
+      {
+        adapterId: 'openai-compatible',
+        workerId: 'w-codex',
+        costModelId: 'openai.codex.2026-08',
+        selectableEffort: true,
+        models: [
+          { id: 'gpt-6.3-astra', label: 'GPT 6.3 Astra', contextWindow: 400000, effortLevels: ['low', 'medium', 'high'] },
+          { id: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', contextWindow: 400000, effortLevels: ['low', 'medium', 'high'] }
+        ]
+      }
+    ]
+
+    // 1. Exact t1726 screenshot case: inherit + effort medium while running session is gpt-6.3-astra · high.
+    let captured!: ReassignChoice
+    const html = renderToStaticMarkup(
+      <Harness
+        task={makeTask({ workerId: 'w-codex', modelPolicy: 'inherit', effort: 'medium' })}
+        fleet={codexFleet}
+        options={codexOptions}
+        current={{ workerId: 'w-codex', model: 'gpt-6.3-astra', effort: 'high' }}
+        onChoice={(c) => {
+          captured = c
+        }}
+      />
+    )
+    expect(captured.modelLabel).toBe('GPT 6.2 Sol')
+    expect(captured.effortLabel).toBe('Med')
+    expect(captured.showEffort).toBe(true)
+    expect(html).toContain('GPT 6.2 Sol · Med')
+    expect(html).not.toContain('GPT 6.3 Astra · Med')
+
+    // 2. Inherit with no explicit effort when running model differs must not borrow running effort.
+    const diffHtml = renderToStaticMarkup(
+      <Harness
+        task={makeTask({ workerId: 'w-codex', modelPolicy: 'inherit' })}
+        fleet={codexFleet}
+        options={codexOptions}
+        current={{ workerId: 'w-codex', model: 'gpt-6.3-astra', effort: 'high' }}
+        onChoice={(c) => {
+          captured = c
+        }}
+      />
+    )
+    expect(captured.modelLabel).toBe('GPT 6.2 Sol')
+    expect(captured.currentEffort).toBe(false)
+    expect(captured.showEffort).toBe(false)
+    expect(diffHtml).toContain('GPT 6.2 Sol')
+    expect(diffHtml).not.toContain('· High')
+
+    // 3. Inherit with no explicit effort when running model matches shows running effort.
+    const sameHtml = renderToStaticMarkup(
+      <Harness
+        task={makeTask({ workerId: 'w-codex', modelPolicy: 'inherit' })}
+        fleet={codexFleet}
+        options={codexOptions}
+        current={{ workerId: 'w-codex', model: 'gpt-6.2-sol', effort: 'high' }}
+        onChoice={(c) => {
+          captured = c
+        }}
+      />
+    )
+    expect(captured.modelLabel).toBe('GPT 6.2 Sol')
+    expect(captured.currentEffort).toBe(true)
+    expect(captured.showEffort).toBe(true)
+    expect(sameHtml).toContain('GPT 6.2 Sol · High')
+
+    // 4. Auto Model with stale effort: 'medium' shows the running session's paired (model, effort).
+    const autoHtml = renderToStaticMarkup(
+      <Harness
+        task={makeTask({ workerId: 'w-codex', modelPolicy: 'auto', effort: 'medium' })}
+        fleet={codexFleet}
+        options={codexOptions}
+        current={{ workerId: 'w-codex', model: 'gpt-6.3-astra', effort: 'high' }}
+        onChoice={(c) => {
+          captured = c
+        }}
+      />
+    )
+    expect(captured.modelLabel).toBe('GPT 6.3 Astra')
+    expect(captured.effortLabel).toBe('High')
+    expect(captured.showEffort).toBe(true)
+    expect(autoHtml).toContain('GPT 6.3 Astra · High')
+    expect(autoHtml).not.toContain('GPT 6.3 Astra · Med')
+
+    // 5. Auto Model with stale effort: 'medium' on an orchestrator run hides effort suffix.
+    const orchLabels = pillLabels({
+      ...base,
+      workerId: 'w-agy',
+      model: '__auto__',
+      effort: 'medium',
+      worker: { label: 'Antigravity', defaultEffort: 'medium' },
+      inheritedLabel: 'Gemini 4 Neon',
+      inheritedModel: 'gemini-4-neon',
+      current: { workerId: 'w-agy', model: 'orchestrator:neon-high-orchestrator', effort: null },
+      currentWorkerLabel: 'Antigravity',
+      modelName: (id) => (id === 'orchestrator:neon-high-orchestrator' ? 'Neon High Orchestrator' : null)
+    })
+    expect(orchLabels.modelLabel).toBe('Neon High Orchestrator')
+    expect(orchLabels.noEffort).toBe(true)
+    expect(orchLabels.showEffort).toBe(false)
+  })
 })

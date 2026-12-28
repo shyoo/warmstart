@@ -5,10 +5,13 @@ Vite builds the desktop and phone frontends. Existing version-101 databases and 
 directories remain supported by the Rust daemon. Older schemas need the v0.3.18 migration step
 documented in [Data model](docs/data-model.md).
 
-Auto Model now filters by saved tier and available model/effort pairs before scoring. The t1724
-fixture dispatched Neon without a top-level effort when the Claude pool was full. It used a mock
-CLI and left the original task untouched. On Windows 11 (2026-12-28, t1726), `cargo test --workspace`
-passed 478 tests (1 ignored) and `npm test` passed 1,410 (1 skipped, 14.83s).
+Auto Model now filters by saved tier and available model/effort pairs before scoring (t1726),
+and `inherit`/explicit pins ignore stale tags, keep compatible effort defaults, fold legacy route
+columns, and pair each composer pill label with its own effort (t1727). The t1724, t1726, and t1722
+fixtures used mock CLIs and left live tasks untouched. On Windows 11 (2026-12-28, t1727),
+`cargo test --workspace` passed 484 tests (1 ignored), `npm test` passed 1,411 (1 skipped,
+19.47s), and `Reassign.test.tsx` (25), `npm run typecheck`, `npm run lint`, and `npm run build`
+passed after removing two unnecessary assertions.
 
 The earlier `npm run test:all` baseline (2026-12-28, Windows 11) passed 55 Tauri host tests,
 57 daemon integration checks,

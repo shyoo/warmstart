@@ -316,13 +316,14 @@ fn routable_slots(task: &TaskCandidate, worker: &WorkerCandidate) -> Result<Vec<
         if !slot.offered {
             return Err(format!("{label} does not offer model '{name}'"));
         }
-        let effort = if pin.is_none() && !tags.is_empty() {
+        // Only enforce tags when no model was explicitly pinned and the task is not `inherit`.
+        let enforce_tags = pin.is_none() && !task.inherit_model && !tags.is_empty();
+        let effort = if enforce_tags {
             // No Auto rows: test the inherited pair itself, including its effort.
-            slot.effort.as_ref()
-        } else {
-            asked.or(slot.effort.as_ref())
-        };
-        if let Some(eff) = effort {
+            slot.effort
+                .as_ref()
+                .filter(|e| selectable && slot.supports_effort(e))
+        } else if let Some(eff) = asked {
             if !selectable {
                 return Err(format!(
                     "{label} takes no effort flag, so '{name}' cannot run at effort '{eff}'"
@@ -331,8 +332,14 @@ fn routable_slots(task: &TaskCandidate, worker: &WorkerCandidate) -> Result<Vec<
             if !slot.supports_effort(eff) {
                 return Err(format!("{label} cannot run '{name}' at effort '{eff}'"));
             }
-        }
-        let matches = tags.is_empty()
+            Some(eff)
+        } else {
+            // An unpinned effort inherits the slot default only when the adapter/model supports it.
+            slot.effort
+                .as_ref()
+                .filter(|e| selectable && slot.supports_effort(e))
+        };
+        let matches = !enforce_tags
             || model.is_some_and(|m| {
                 if routes.iter().any(|r| &r.model == m) {
                     routes.iter().any(|r| {

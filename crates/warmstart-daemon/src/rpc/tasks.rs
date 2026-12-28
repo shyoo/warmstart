@@ -3565,6 +3565,175 @@ mod tests {
         panic!("mock CLI did not record argv");
     }
 
+    #[tokio::test]
+    async fn inherit_and_pin_effort_dispatch_exact_pair_t1726_t1722() {
+        use crate::runtime::prompt_dispatch::DispatchOptions;
+        use crate::scheduler_loop::run_tick_once;
+        use warmstart_scheduler::TickAction;
+
+        let t = TestState::new();
+        let state = &t.state;
+        let db = &state.db;
+        t.insert_worker("w-codex", "openai-compatible", Some("gpt-6.2-sol"));
+        let mut worker = db.get_worker("w-codex").unwrap().unwrap();
+        worker.enabled = true;
+        worker.default_effort = Some("high".into());
+        worker.identity_json = Some(
+            json!({
+                "loggedIn": true,
+                "availableModels": [
+                    "gpt-6.3-astra",
+                    "gpt-6.2-astra",
+                    "gpt-6.2-sol",
+                    "gpt-6.1-sol"
+                ],
+                "discoveredModels": [
+                    {"id":"gpt-6.3-astra", "effortLevels":["low","medium","high"]},
+                    {"id":"gpt-6.2-astra", "effortLevels":["low","medium","high"]},
+                    {"id":"gpt-6.2-sol", "effortLevels":["low","medium","high"]},
+                    {"id":"gpt-6.1-sol", "effortLevels":["low","medium","high"]}
+                ]
+            })
+            .to_string(),
+        );
+        worker.model_routes_json = Some(
+            json!([
+                {"model":"gpt-6.2-sol", "effort":"high", "tags":["High"], "auto":true},
+                {"model":"gpt-6.2-sol", "effort":"medium", "tags":["Med"], "auto":true}
+            ])
+            .to_string(),
+        );
+        db.update_worker(&worker).unwrap();
+        db.put_setting(
+            "autoModelTiers",
+            &json!([
+                {"tag":"High", "entries":[{"model":"gpt-6.2-sol", "effort":"high"}]},
+                {"tag":"Med", "entries":[{"model":"gpt-6.2-sol", "effort":"medium"}]}
+            ]),
+            now_ms(),
+        )
+        .unwrap();
+
+        let capture = t.dir.join("codex-argv.json");
+        *state.dispatch_override.lock().unwrap() = Some(DispatchOptions {
+            binary_override: Some(warmstart_os::which("node").expect("node fixture")),
+            extra_args: vec![
+                "-e".into(),
+                "require('fs').writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))".into(),
+                "--".into(),
+                capture.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        });
+
+        // Case 1 (t1726): inherit + explicit effort medium must dispatch gpt-6.2-sol · medium,
+        // NOT gpt-6.3-astra · high.
+        let task = rpc_task_create(
+            state,
+            Some(&json!({
+                "title": "t1726 inherit medium",
+                "constraints": {
+                    "workerId": "w-codex",
+                    "adapterId": "openai-compatible",
+                    "modelPolicy": "inherit",
+                    "effort": "medium"
+                }
+            })),
+            "work",
+        )
+        .unwrap();
+        let tid = task["id"].as_str().unwrap();
+
+        let tick = run_tick_once(state).unwrap();
+        assert_eq!(tick.dispatched, 1, "{}", tick.note);
+        let [TickAction::Dispatch { choice, .. }] = tick.plan.actions.as_slice() else {
+            panic!("expected one dispatch");
+        };
+        assert_eq!(choice.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(choice.effort.as_deref(), Some("medium"));
+        assert_eq!(choice.scored.len(), 1);
+
+        let (sess_model, sess_effort, run_model, cands_json): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "select s.model, s.effort, r.model, rd.candidates_json
+                       from runs r
+                       join sessions s on s.id = r.session_id
+                       join routing_decisions rd on rd.task_id = r.task_id
+                      where r.task_id = ?
+                      limit 1",
+                    [tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(sess_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(sess_effort.as_deref(), Some("medium"));
+        assert_eq!(run_model.as_deref(), Some("gpt-6.2-sol"));
+        let cands: Value = serde_json::from_str(&cands_json).unwrap();
+        assert_eq!(cands.as_array().unwrap().len(), 1);
+
+        let mut saw_argv = false;
+        for _ in 0..100 {
+            if let Ok(args) = std::fs::read(&capture) {
+                if let Ok(argv) = serde_json::from_slice::<Vec<String>>(&args) {
+                    assert!(
+                        argv.iter().any(|s| s == "gpt-6.2-sol"),
+                        "expected gpt-6.2-sol in argv: {argv:?}"
+                    );
+                    assert!(
+                        argv.iter().any(|s| s.contains("medium")),
+                        "expected medium effort in argv: {argv:?}"
+                    );
+                    saw_argv = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(saw_argv, "mock CLI did not record argv for t1726");
+
+        // Case 2 (t1722): explicit pin gpt-6.2-sol · medium overrides worker default_effort high.
+        let _ = std::fs::remove_file(&capture);
+        let task2 = rpc_task_create(
+            state,
+            Some(&json!({
+                "title": "t1722 explicit pin medium",
+                "constraints": {
+                    "workerId": "w-codex",
+                    "adapterId": "openai-compatible",
+                    "model": "gpt-6.2-sol",
+                    "effort": "medium"
+                }
+            })),
+            "work",
+        )
+        .unwrap();
+        let mut w2 = db.get_worker("w-codex").unwrap().unwrap();
+        w2.max_concurrent = 2;
+        db.update_worker(&w2).unwrap();
+        let tid2 = task2["id"].as_str().unwrap();
+
+        let tick2 = run_tick_once(state).unwrap();
+        assert_eq!(tick2.dispatched, 1, "{}", tick2.note);
+        let (s2_model, s2_effort): (Option<String>, Option<String>) = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "select s.model, s.effort from runs r join sessions s on s.id = r.session_id where r.task_id = ?",
+                    [tid2],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(s2_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(s2_effort.as_deref(), Some("medium"));
+    }
+
     #[test]
     fn effort_without_model_checks_inherited_and_refuses_missing_or_unsupported() {
         let t = TestState::new();

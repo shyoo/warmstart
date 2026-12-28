@@ -19,7 +19,8 @@ use uuid::Uuid;
 use warmstart_adapters::{AdapterRegistry, HeadlessAuthority, Transport};
 use warmstart_core::credits::CreditStatus;
 use warmstart_core::modelroutes::{
-    read_auto_model_tiers, read_routes, routes_from_auto_model_tiers, AutoModelTier, ModelRoute,
+    read_auto_model_tiers, read_routes, route_effort_for, routes_from_auto_model_tiers,
+    routes_from_legacy, AutoModelTier, ModelRoute, WorkerRouteView,
 };
 use warmstart_core::modeltags::{clean_tags_json, upgrade_legacy_class};
 use warmstart_core::orchestrator::{is_orchestrator_model_id, read_orchestrator_presets};
@@ -506,7 +507,9 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
     let settings = SchedulerSettings {
         default_objective,
         spend_credits_past_limit,
-        model_routing_active: false,
+        model_routing_active: worker_candidates
+            .iter()
+            .any(|wc| wc.model_routes.iter().any(|r| r.auto)),
     };
 
     let plan = plan_tick(&task_candidates, &worker_candidates, &settings, now);
@@ -729,12 +732,36 @@ fn worker_models(
         }
     }
 
-    let stored = w
+    let stored = match w
         .model_routes_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .map(|v| read_routes(&v))
-        .unwrap_or_default();
+        .filter(|rows| !rows.is_empty())
+    {
+        Some(rows) => rows,
+        None => {
+            let legacy_routable: Option<Vec<String>> = w
+                .routable_models_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let legacy_efforts: Option<std::collections::BTreeMap<String, Option<String>>> = w
+                .model_efforts_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let legacy_classes: Option<
+                std::collections::BTreeMap<String, warmstart_core::modelclass::ModelClass>,
+            > = w
+                .model_classes_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            routes_from_legacy(
+                legacy_routable.as_deref(),
+                legacy_efforts.as_ref(),
+                legacy_classes.as_ref(),
+            )
+        }
+    };
     let routes = if let Some(tiers) = tiers {
         // Settings can be newer than the worker table. Retain feature tags on the same pair.
         let known = slots.iter().filter_map(|s| s.model.clone()).collect();
@@ -743,7 +770,7 @@ fn worker_models(
         stored
     };
     let worker = ModelChoiceWorker {
-        identity: plan,
+        identity: plan.clone(),
         default_model: w.default_model.clone(),
         default_effort: w.default_effort.clone(),
         default_models: w
@@ -755,19 +782,38 @@ fn worker_models(
         ..Default::default()
     };
     let inherited = resolve_model_choice(None, Some(&worker), selectable_effort, quota);
+    let route_view = WorkerRouteView {
+        label: Some(w.label.clone()),
+        model_routes: worker.model_routes.clone(),
+        default_model: worker.default_model.clone(),
+        default_effort: worker.default_effort.clone(),
+        default_models: worker.default_models.clone(),
+        identity: worker.identity.clone(),
+        orchestrator_presets: worker.orchestrator_presets.clone(),
+    };
+    if let Some(ref inh_model) = inherited.model {
+        if !slots.iter().any(|s| s.model.as_deref() == Some(inh_model.as_str())) {
+            let mut slot = model_slot(Some(inh_model.clone()));
+            slot.offered = offered(inh_model);
+            slots.push(slot);
+        }
+    }
     if slots.is_empty() || inherited.model.is_none() {
         slots.push(model_slot(inherited.model.clone()));
     }
     for slot in &mut slots {
         if slot.model.is_some()
             && selectable_effort
+            && !is_orchestrator_model_id(slot.model.as_deref())
             && slot.supported_efforts.as_ref().is_none_or(|v| !v.is_empty())
         {
-            slot.effort = if slot.model == inherited.model {
+            let candidate_effort = if slot.model == inherited.model {
                 inherited.effort.clone()
             } else {
-                w.default_effort.clone()
+                route_effort_for(Some(&route_view), slot.model.as_deref())
+                    .or_else(|| w.default_effort.clone())
             };
+            slot.effort = candidate_effort.filter(|e| slot.supports_effort(e));
         }
     }
     (slots, worker.model_routes.unwrap_or_default(), inherited.model)
@@ -948,7 +994,58 @@ mod tests {
         assert!(!slot(Some("gemini-4-argon")).offered);
         assert!(!slot(Some("gemini-4-hydrogen")).supports_effort("medium"));
         assert!(slot(Some("gemini-4-hydrogen")).supports_effort("high"));
+        assert_eq!(slot(Some("gemini-4-hydrogen")).effort.as_deref(), Some("high"));
         assert_eq!(slot(None).effort, None);
+    }
+
+    #[test]
+    fn worker_models_sanitizes_default_effort_folds_legacy_routes_and_keeps_custom_default() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../costmodels");
+        let catalog = warmstart_cost::CostModelCatalog::load_from_dir(&dir).unwrap();
+        let cm = catalog.get("google.antigravity.2026-08").unwrap();
+        let identity = json!({
+            "availableModels": ["gemini-4-hydrogen", "custom-local-default"],
+            "discoveredModels": [
+                {"id": "gemini-4-hydrogen", "effortLevels": ["high"]}
+            ]
+        });
+        let mut worker = sample_worker("antigravity-cli", true, Some(&identity.to_string()));
+        worker.default_model = Some("custom-local-default".into());
+        worker.default_effort = Some("medium".into());
+        worker.routable_models_json = Some(json!(["gemini-4-hydrogen"]).to_string());
+        worker.model_efforts_json =
+            Some(json!({"gemini-4-hydrogen": "high"}).to_string());
+        worker.model_classes_json =
+            Some(json!({"gemini-4-hydrogen": "low"}).to_string());
+
+        let (slots, routes, inherited) = worker_models(&worker, Some(cm), None, true, true, None);
+        assert_eq!(inherited.as_deref(), Some("custom-local-default"));
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model, "gemini-4-hydrogen");
+        assert!(routes[0].auto);
+        assert_eq!(routes[0].effort.as_deref(), Some("high"));
+        assert_eq!(routes[0].tags, vec!["Low"]);
+        let custom = slots
+            .iter()
+            .find(|s| s.model.as_deref() == Some("custom-local-default"))
+            .expect("custom default model slot preserved");
+        assert!(custom.offered);
+        let hydrogen = slots
+            .iter()
+            .find(|s| s.model.as_deref() == Some("gemini-4-hydrogen"))
+            .unwrap();
+        assert_eq!(hydrogen.effort.as_deref(), Some("high"));
+
+        // Without any route effort, an incompatible worker.default_effort must drop to None.
+        worker.routable_models_json = None;
+        worker.model_efforts_json = None;
+        worker.model_classes_json = None;
+        let (slots_no_routes, _, _) = worker_models(&worker, Some(cm), None, true, true, None);
+        let h2 = slots_no_routes
+            .iter()
+            .find(|s| s.model.as_deref() == Some("gemini-4-hydrogen"))
+            .unwrap();
+        assert_eq!(h2.effort, None);
     }
 
     #[test]

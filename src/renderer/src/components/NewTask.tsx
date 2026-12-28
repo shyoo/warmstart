@@ -40,6 +40,7 @@ import { statusLabel, STATUS_TONE, taskLabelShort } from '../lib/taskview'
 import { Pill, PillOptions, PillSelect, SegmentedControl, type PillOption } from './Pill'
 import { DelegateSplitPill } from './thread/DelegatePill'
 import { routableTags, tagsRoutable } from '@shared/modelroutes'
+import { isOrchestratorModelId } from '@shared/orchestrator'
 import { cleanTags, fleetTags, tagsLabel } from '@shared/modeltags'
 import {
   DEFAULT_DELEGATION_PREFS,
@@ -639,9 +640,13 @@ export function NewTask({
    */
   const modelPolicy: ModelPolicy = model ? 'auto' : remembered.policy
   const modelTags: string[] = model || modelPolicy !== 'auto' ? [] : (remembered.modelTags ?? [])
-  const resolved = resolveModelChoice({ model: model || undefined }, pinned, canSetEffort)
+  const pinnedQuota = fleet.find((e) => e.worker.id === pinned?.id)?.quota
+  const inheritedResolved = resolveModelChoice(null, pinned, canSetEffort, pinnedQuota)
+  const resolved = resolveModelChoice({ model: model || undefined }, pinned, canSetEffort, pinnedQuota)
   const effectiveModel = forAdapter?.models.find((m) => m.id === (resolved.model ?? '')) ?? null
-  const efforts = canSetEffort ? (effectiveModel?.effortLevels ?? []) : []
+  const efforts = canSetEffort && !isOrchestratorModelId(resolved.model)
+    ? (effectiveModel?.effortLevels ?? [])
+    : []
   const effort = efforts.includes(remembered.effort) ? remembered.effort : ''
   // ⛔ Auto Model (with any tags) has no one model to pick an effort for — see
   // `showsEffortPicker`. Without this, the pill offered a level against the account's plain default
@@ -680,9 +685,9 @@ export function NewTask({
       ? inheritedModelLabel
       : 'Auto Model'
   const autoTagOptions = pinned
-    ? routableTags(pinned, resolved.model ?? null)
+    ? routableTags(pinned, inheritedResolved.model ?? null)
     : fleetTags(pinnable)
-  const tagsUnroutable = pinned !== null && modelTags.length > 0 && !tagsRoutable(pinned, modelTags, resolved.model ?? null)
+  const tagsUnroutable = pinned !== null && modelTags.length > 0 && !tagsRoutable(pinned, modelTags, inheritedResolved.model ?? null)
   const chooseTags = (next: string[]): void => {
     setPrefs(rememberModelChoice(prefs, pinId, { model: '', effort: '', policy: 'auto', modelTags: next }))
   }
@@ -702,7 +707,10 @@ export function NewTask({
     {
       value: MODEL_INHERIT,
       label: `Inherit — ${inheritedModelLabel}`,
-      effortLevels: canSetEffort ? forAdapter?.models.find((m) => m.id === resolved.model)?.effortLevels : [],
+      effortLevels:
+        canSetEffort && !isOrchestratorModelId(inheritedResolved.model)
+          ? forAdapter?.models.find((m) => m.id === inheritedResolved.model)?.effortLevels
+          : [],
       hint: pinned
         ? 'Use this account’s configured default model'
         : 'Use default model of the dispatched account'

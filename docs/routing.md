@@ -137,24 +137,35 @@ in `routable_slots` before evaluating quota or score.
   the rows. Only rows marked `auto` participate. With no Auto rows, test the worker's inherited
   pair alone. A model without a row carries only its built-in class tag.
 - **Inherit** (`constraints.modelPolicy: 'inherit'`) uses the worker's default resolved against
-  live quota by `resolve_model_choice`. A pin (`model` or `modelsByWorker`) restricts the choice
-  to that model even when the worker has an Auto table. A worker pin alone still allows Auto.
+  live quota by `resolve_model_choice`, preserving an explicit task effort and ignoring stale
+  `modelTags`. A pin (`model` or `modelsByWorker`) restricts the choice to that model even when the
+  worker has an Auto table, and ignores stale `modelTags`. A worker pin alone still allows Auto.
 - **Model tags** belong to a specific (model, effort) pair. A task can request one tier
   (`Low`, `Med`, `High`, or a custom `Tier:<name>`) and additional feature tags such as
   `Audio` or `ZDR`. A pair can belong to several tiers. The operator supplies feature tags.
   Warmstart infers none from the provider. An empty tag list on a row serves plain Auto only.
   The scheduler accepts legacy `modelClass` as one tag and treats `Med` and `tier:med` alike.
+  `task.setModel` normalizes legacy `modelClass` and `__auto__:<tier>` shorthands to `High`, `Med`,
+  or `Low`, while preserving explicit `modelTags` values verbatim.
   Plan pieces carry the executor's policy and tags through `childDefaults`.
 - **Availability and effort** apply before deduplication and the cap of eight models per worker.
-  A nonempty `identity.availableModels` limits the catalog. An explicit discovered effort list
-  supersedes the bundled list, including when empty. A custom orchestrator needs both roles
-  available at their configured efforts and takes no top-level effort. The first eligible row
-  per model wins unless another matching row also satisfies a requested effort. A hidden task
-  effort cannot override a tagged pair. A missing match holds with the requested tags and is
-  re-evaluated on subsequent ticks.
+  A nonempty `identity.availableModels` limits the catalog; an uncataloged `defaultModel` stays
+  available when offered. An explicit discovered effort list supersedes the bundled list, including
+  when empty. Without `modelRoutes`, the tick folds legacy `routableModels`, `modelEfforts`, and
+  `modelClasses` through `routes_from_legacy`. A custom orchestrator needs both roles available at
+  their configured efforts and takes no top-level effort. For non-inherited catalog slots, the tick
+  checks `route_effort_for` before `defaultEffort` and drops incompatible inherited defaults instead
+  of refusing an unpinned-effort task; an explicit unsupported effort still refuses. The first
+  eligible row per model wins unless another matching row also satisfies a requested effort. A
+  hidden task effort cannot override a tagged pair. A missing match holds with the requested tags
+  and is re-evaluated on subsequent ticks.
 - In the [t1724 regression test](../crates/warmstart-daemon/src/rpc/tasks.rs), the **Med** tier
   contains Opus medium and a Neon orchestrator. The exhausted Claude pool leaves the Neon
   preset. The bundled catalog lists Argon, but the worker's plan and Med tier both exclude it.
+  The [t1726/t1722 tests](../crates/warmstart-daemon/src/rpc/tasks.rs) verify `inherit` and explicit
+  pins honor `gpt-6.2-sol` at `medium` over `gpt-6.3-astra` and a `high` worker default, and
+  `Reassign` pairs each displayed model with its own effort instead of mixing the running model with
+  the next-run effort (t1727).
 - **Session reuse** must respect the exact (model, effort) pair. A session fixed at Opus medium
   cannot satisfy an Auto Low task targeting Hydrogen high (t1398).
 

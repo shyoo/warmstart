@@ -96,6 +96,8 @@ export function pillLabels(input: {
   changed: boolean
   worker: { label: string; defaultEffort?: string | null } | null
   inheritedLabel: string
+  /** The resolved account default model when a concrete worker is pinned with `inherit`. */
+  inheritedModel?: string | null
   current: CurrentAssignment | null
   currentWorkerLabel: string | null
   invalidConcreteModel?: boolean
@@ -111,6 +113,7 @@ export function pillLabels(input: {
   modelLabel: string
   effortLabel: string
   currentEffort: boolean
+  showEffort: boolean
   noEffort: boolean
   selectedWorkerId: string
 } {
@@ -118,19 +121,27 @@ export function pillLabels(input: {
   const formatModel = (id: string): string => (input.modelName ?? modelLabel)(id) ?? id
   const onCurrent =
     !input.changed && !!current && (!workerId || workerId === current.workerId)
-  const autoModel = !model || model === '__inherit__' || model.startsWith('__auto__')
-  const displayedModel =
-    onCurrent && autoModel && current?.model
-      ? current.model
-      : !autoModel
-        ? model
+  const isConcretePin = Boolean(model) && model !== '__inherit__' && !model.startsWith('__auto__')
+  const isInheritWithDefault =
+    Boolean(workerId) && !isConcretePin && !model.startsWith('__auto__') && Boolean(input.inheritedModel)
+  const schedulerChosenModel = !isConcretePin && !isInheritWithDefault
+  const showingCurrentRunModel = onCurrent && schedulerChosenModel && Boolean(current?.model)
+  const displayedModel = showingCurrentRunModel
+    ? (current?.model ?? null)
+    : isConcretePin
+      ? model
+      : isInheritWithDefault
+        ? (input.inheritedModel ?? null)
         : null
   const noEffort = Boolean(input.modelHasNoEffort || isOrchestratorModelId(displayedModel))
   const defaultEffort = worker?.defaultEffort
     ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
     : 'Auto effort'
-  const onCurrentModel = onCurrent && (autoModel || !current?.model || model === current.model)
-  const currentEffort = !noEffort && onCurrentModel && !effort && !!current?.effort
+  const onCurrentModel =
+    onCurrent && (!current?.model || (displayedModel !== null && displayedModel === current.model))
+  const currentEffort = showingCurrentRunModel
+    ? !noEffort && Boolean(current?.effort)
+    : !noEffort && onCurrentModel && !effort && Boolean(current?.effort)
   const selectedWorkerId =
     onCurrent && !workerId && current?.workerId ? current.workerId : workerId
   return {
@@ -140,7 +151,7 @@ export function pillLabels(input: {
         ? input.currentWorkerLabel
         : 'Auto worker',
     modelLabel:
-      onCurrent && autoModel && current?.model
+      showingCurrentRunModel && current?.model
         ? formatModel(current.model)
         : input.invalidAutoTags
           ? 'Choose another model'
@@ -159,12 +170,17 @@ export function pillLabels(input: {
             : formatModel(model),
     effortLabel: noEffort
       ? defaultEffort
-      : effort
-        ? (effortLabel(effort) ?? effort)
-        : currentEffort && current?.effort
+      : showingCurrentRunModel
+        ? current?.effort
           ? (effortLabel(current.effort) ?? current.effort)
-          : defaultEffort,
+          : defaultEffort
+        : effort
+          ? (effortLabel(effort) ?? effort)
+          : currentEffort && current?.effort
+            ? (effortLabel(current.effort) ?? current.effort)
+            : defaultEffort,
     currentEffort,
+    showEffort: showingCurrentRunModel ? currentEffort : !noEffort && Boolean(effort || currentEffort),
     noEffort,
     selectedWorkerId
   }
@@ -242,6 +258,8 @@ export interface ReassignChoice {
   effortLabel: string
   /** The effort pill names the latest run's effort, which is worth showing even with no list to pick from. */
   currentEffort: boolean
+  /** True when the closed model pill should show an effort suffix paired with its displayed model. */
+  showEffort: boolean
   /** True when the displayed model has no effort levels (or is an orchestrator model). */
   noEffort: boolean
   /** A previously selected Auto tag requirement cannot run on the newly picked account. */
@@ -392,15 +410,18 @@ export function useReassignChoice(
     ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
     : 'Auto effort'
   const onCurrent = !changed && !!current && (!workerId || workerId === current.workerId)
-  const autoModel = !model || model === '__inherit__' || model.startsWith('__auto__')
-  const displayedModel =
-    onCurrent && autoModel && current?.model
-      ? current.model
-      : !autoModel
-        ? model
-        : model.startsWith('__auto__')
-          ? null
-          : inheritedModel
+  const isConcretePin = Boolean(model) && model !== '__inherit__' && !model.startsWith('__auto__')
+  const isInheritWithDefault =
+    Boolean(workerId) && !isConcretePin && !model.startsWith('__auto__') && Boolean(inheritedModel)
+  const showingCurrentRunModel =
+    onCurrent && !isConcretePin && !isInheritWithDefault && Boolean(current?.model)
+  const displayedModel = showingCurrentRunModel
+    ? (current?.model ?? null)
+    : isConcretePin
+      ? model
+      : !model.startsWith('__auto__')
+        ? inheritedModel
+        : null
   const displayedSpec = displayedModel
     ? (offeredModels.find((m) => m.id === displayedModel) ?? null)
     : null
@@ -414,6 +435,7 @@ export function useReassignChoice(
     changed,
     worker,
     inheritedLabel,
+    inheritedModel,
     current,
     currentWorkerLabel: current
       ? (fleet.find((e) => e.worker.id === current.workerId)?.worker.label ?? current.workerId.slice(0, 8))
@@ -664,7 +686,7 @@ export function AssignPills({
         <Pill
           className={cls}
           menuClassName="model-effort-popover"
-          label={`${choice.modelLabel}${!choice.noEffort && (choice.effort || choice.currentEffort) ? ` · ${choice.effortLabel}` : ''}`}
+          label={`${choice.modelLabel}${choice.showEffort ? ` · ${choice.effortLabel}` : ''}`}
           ariaLabel="Reassign model"
           title={hint}
           muted={!choice.model || choice.model.startsWith('__auto__')}

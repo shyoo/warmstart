@@ -432,3 +432,125 @@ fn capability_and_sandbox_gates_never_branch_on_adapter_name() {
     let ok = select_target(&needs_task, &[w], &settings(false), NOW);
     assert_eq!(ok.worker_id.as_deref(), Some("w1"));
 }
+
+#[test]
+fn inherit_model_honors_default_model_and_explicit_effort_over_auto_routes() {
+    let mut w = base_worker("w-codex", "CodexFirst", "openai-compatible");
+    let mut astra = model_slot("gpt-6.3-astra", None, None, None);
+    astra.effort = Some("high".into());
+    let mut sol = model_slot("gpt-6.2-sol", None, None, None);
+    sol.effort = Some("high".into());
+    w.models = vec![astra, sol];
+    w.inherited_model = Some("gpt-6.2-sol".into());
+    w.model_routes = read_routes(&serde_json::json!([
+        {"model": "gpt-6.2-sol", "effort": "high", "tags": ["High"], "auto": true},
+        {"model": "gpt-6.2-sol", "effort": "medium", "tags": ["Med"], "auto": true}
+    ]));
+
+    let mut task = base_task("t1726", 1726, Priority::P2);
+    task.pinned_worker_id = Some("w-codex".into());
+    task.inherit_model = true;
+    task.pinned_effort = Some("medium".into());
+
+    let choice = select_target(&task, &[w], &settings(true), NOW);
+    assert_eq!(choice.worker_id.as_deref(), Some("w-codex"));
+    assert_eq!(choice.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(choice.effort.as_deref(), Some("medium"));
+    assert_eq!(choice.scored.len(), 1);
+}
+
+#[test]
+fn stale_model_tags_never_veto_inherit_or_explicit_model_pin() {
+    let mut w = base_worker("w1", "CodexFirst", "openai-compatible");
+    let mut sol = model_slot("gpt-6.2-sol", None, None, None);
+    sol.effort = Some("high".into());
+    let mut luna = model_slot("gpt-6-luna", None, None, None);
+    luna.effort = Some("low".into());
+    w.models = vec![sol, luna];
+    w.inherited_model = Some("gpt-6.2-sol".into());
+    w.model_routes = read_routes(&serde_json::json!([
+        {"model": "gpt-6.2-sol", "effort": "high", "tags": ["Med"], "auto": false}
+    ]));
+
+    let mut inherit_task = base_task("t-inh", 1, Priority::P2);
+    inherit_task.inherit_model = true;
+    inherit_task.model_tags = vec!["High".into()];
+    inherit_task.pinned_effort = Some("medium".into());
+    let inh = select_target(&inherit_task, &[w.clone()], &settings(false), NOW);
+    assert_eq!(inh.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(inh.effort.as_deref(), Some("medium"));
+
+    let mut pin_task = base_task("t-pin", 2, Priority::P2);
+    pin_task.pinned_model = Some("gpt-6-luna".into());
+    pin_task.pinned_effort = Some("low".into());
+    pin_task.model_tags = vec!["High".into()];
+    let pinned = select_target(&pin_task, &[w], &settings(false), NOW);
+    assert_eq!(pinned.model.as_deref(), Some("gpt-6-luna"));
+    assert_eq!(pinned.effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn unpinned_effort_drops_incompatible_slot_default_while_explicit_effort_refuses() {
+    let mut w = base_worker("w1", "Antigravity", "antigravity-cli");
+    let mut hydrogen = model_slot("gemini-4-hydrogen", None, None, None);
+    hydrogen.supported_efforts = Some(vec!["high".into()]);
+    hydrogen.effort = Some("medium".into()); // incompatible default
+    let mut orch = model_slot("orchestrator:neon", None, None, None);
+    orch.supported_efforts = Some(vec![]);
+    orch.effort = Some("medium".into());
+    w.models = vec![hydrogen, orch];
+    w.inherited_model = Some("gemini-4-hydrogen".into());
+
+    let mut unpinned = base_task("t-unpinned", 1, Priority::P2);
+    unpinned.pinned_model = Some("gemini-4-hydrogen".into());
+    let ok = select_target(&unpinned, &[w.clone()], &settings(false), NOW);
+    assert_eq!(ok.model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(ok.effort, None);
+
+    let mut bad_effort = base_task("t-bad", 2, Priority::P2);
+    bad_effort.pinned_model = Some("gemini-4-hydrogen".into());
+    bad_effort.pinned_effort = Some("medium".into());
+    let refused = select_target(&bad_effort, &[w.clone()], &settings(false), NOW);
+    assert!(refused.worker_id.is_none());
+    assert!(refused.standing);
+    assert!(refused.reason.contains("cannot run 'gemini-4-hydrogen' at effort 'medium'"));
+
+    let mut bad_orch = base_task("t-orch", 3, Priority::P2);
+    bad_orch.pinned_model = Some("orchestrator:neon".into());
+    bad_orch.pinned_effort = Some("medium".into());
+    let orch_refused = select_target(&bad_orch, &[w], &settings(false), NOW);
+    assert!(orch_refused.worker_id.is_none());
+    assert!(orch_refused.standing);
+    assert!(orch_refused.reason.contains("cannot run 'orchestrator:neon' at effort 'medium'"));
+
+    // Non-selectable effort adapter refuses explicit effort pin.
+    let mut no_eff = base_worker("w-no-eff", "NoEffort", "ad-no-eff");
+    no_eff.account.adapter.selectable_effort = false;
+    no_eff.inherited_model = Some("m-std".into());
+    let mut ask_eff = base_task("t-ask", 4, Priority::P2);
+    ask_eff.pinned_effort = Some("low".into());
+    let no_eff_refused = select_target(&ask_eff, &[no_eff], &settings(false), NOW);
+    assert!(no_eff_refused.worker_id.is_none());
+    assert!(no_eff_refused.standing);
+    assert!(no_eff_refused.reason.contains("takes no effort flag"));
+}
+
+#[test]
+fn allowed_worker_ids_models_by_worker_and_efforts_by_worker_are_enforced() {
+    let mut w1 = base_worker("w1", "First", "ad-a");
+    w1.models = vec![model_slot("m-a", None, None, None)];
+    w1.inherited_model = Some("m-a".into());
+    let mut w2 = base_worker("w2", "Second", "ad-b");
+    w2.models = vec![model_slot("m-b1", None, None, None), model_slot("m-b2", None, None, None)];
+    w2.inherited_model = Some("m-b1".into());
+
+    let mut task = base_task("t-split", 10, Priority::P2);
+    task.allowed_worker_ids = vec!["w2".into()];
+    task.models_by_worker.insert("w2".into(), "m-b2".into());
+    task.efforts_by_worker.insert("w2".into(), "low".into());
+
+    let choice = select_target(&task, &[w1, w2], &settings(false), NOW);
+    assert_eq!(choice.worker_id.as_deref(), Some("w2"));
+    assert_eq!(choice.model.as_deref(), Some("m-b2"));
+    assert_eq!(choice.effort.as_deref(), Some("low"));
+}

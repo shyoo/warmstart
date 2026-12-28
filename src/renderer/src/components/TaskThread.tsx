@@ -575,11 +575,13 @@ function TaskDetail({
   // worker with more than one model pool picks the emptier one at spawn time (`resolveModelChoice`),
   // so predicting without the reading here does not predict the same model the scheduler will run —
   // it silently returns the first pool's default and the ledger disagrees with its own run list.
+  const assignedQuota = fleet.find((e) => e.worker.id === assigned?.id)?.quota
+  const inheritedResolved = resolveModelChoice(null, assigned, canSetEffort, assignedQuota)
   const resolved = resolveModelChoice(
     task.constraints,
     assigned,
     canSetEffort,
-    fleet.find((e) => e.worker.id === assigned?.id)?.quota
+    assignedQuota
   )
   const offered = assignedOptions?.models ?? []
   const resolvedSpec = offered.find((m) => m.id === (resolved.model ?? '')) ?? null
@@ -996,7 +998,10 @@ function TaskDetail({
                       : []),
                     {
                       value: '',
-                      effortLevels: canSetEffort ? offered.find((m) => m.id === assigned?.defaultModel)?.effortLevels : [],
+                      effortLevels:
+                        canSetEffort && !isOrchestratorModelId(inheritedResolved.model)
+                          ? offered.find((m) => m.id === inheritedResolved.model)?.effortLevels
+                          : [],
                       label:
                         assigned?.defaultModels && Object.values(assigned.defaultModels).filter(Boolean).length > 1
                           ? 'account default (Auto-balance across pools)'
