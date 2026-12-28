@@ -9,7 +9,7 @@ mod pool;
 use std::path::{Path, PathBuf};
 
 pub use git::{git, GitBackend, StatusEntry};
-pub use jj::JjBackend;
+pub use jj::{ensure_git_info_excludes, prepare_windows_junction_excludes, JjBackend};
 pub use origin::{
     guard_origin, origin_refusal, push_to_target, OriginAction, OriginApproval, PushOutcome,
     RepoTrust,

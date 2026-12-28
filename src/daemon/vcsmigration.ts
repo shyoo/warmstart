@@ -10,7 +10,7 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { errorMessage } from '@shared/errors.js'
 import {
   sessionEnded,
@@ -35,7 +35,8 @@ import {
   assertJjVersionSupported,
   isPureLineEndingDiff,
   jjConflicted,
-  jjDriver
+  jjDriver,
+  prepareWindowsJunctionExcludes
 } from './vcs/jj.js'
 import { launchArgs, spawnEnv, which } from './which.js'
 import { trunkBaseRef } from './worktrees.js'
@@ -265,6 +266,61 @@ function insertMigrationRow(record: VcsMigrationRecord): void {
     )
 }
 
+function extractFailedReadPath(raw: string): string | null {
+  const marker = 'Failed to read file '
+  const idx = raw.indexOf(marker)
+  if (idx < 0) return null
+  const rest = raw.slice(idx + marker.length).trimStart()
+  const line = rest.split(/\r?\n/, 1)[0]?.trim() ?? ''
+  const colonIdx = line.lastIndexOf(': ')
+  const candidate =
+    colonIdx > 0 && /access is denied|os error|permission denied/i.test(line.slice(colonIdx + 2))
+      ? line.slice(0, colonIdx).trim()
+      : line
+  const cleaned = candidate.replace(/^['"]|['"]$/g, '')
+  return cleaned || null
+}
+
+/** Convert raw `jj` / `git` migration failures into actionable, user-facing diagnostics. */
+export function formatMigrationError(raw: string, toVcs: MigratableVcs): string {
+  const lower = raw.toLowerCase()
+  if (lower.includes('failed to snapshot the working copy')) {
+    const failedPath = extractFailedReadPath(raw)
+    const pathNote = failedPath ? `'${failedPath}'` : 'a path in the working copy'
+    if (
+      lower.includes('access is denied') ||
+      lower.includes('os error 5') ||
+      lower.includes('eacces') ||
+      lower.includes('eperm') ||
+      lower.includes('permission denied')
+    ) {
+      const leaf = failedPath ? basename(failedPath) : null
+      const excludeHint = leaf
+        ? `add '/${leaf}' (without a trailing slash) to .git/info/exclude or remove the broken link`
+        : 'add the path (without a trailing slash) to .git/info/exclude or remove the broken link'
+      return (
+        `${toVcs} could not read ${pathNote} while snapshotting the working copy (access denied). ` +
+        `On Windows this is usually a directory junction/symlink ignored with a trailing slash (e.g. \`.agent/\`) or a file locked by another process. ` +
+        `Close any app holding it, or ${excludeHint}, then retry. (${raw})`
+      )
+    }
+    if (lower.includes('os error 32') || lower.includes('being used by another process')) {
+      return (
+        `${toVcs} could not snapshot ${pathNote} because another process has it open. ` +
+        `Close editors, terminals, or file watchers using that path and retry. (${raw})`
+      )
+    }
+    return `${toVcs} failed to snapshot ${pathNote}. Check permissions, symlinks/junctions, and open handles, then retry. (${raw})`
+  }
+  if (lower.includes('index.lock') || lower.includes('failed to lock')) {
+    return (
+      `Another git or jj process is holding a repository lock (or a stale .git/index.lock exists). ` +
+      `Wait for it to finish or remove the stale lock file and retry. (${raw})`
+    )
+  }
+  return raw
+}
+
 async function assertPreconditions(
   project: Project,
   to: MigratableVcs,
@@ -356,8 +412,11 @@ async function assertPreconditions(
     const dirtyCount = wsState.dirtyFiles.length + wsState.untrackedFiles.length
     if (dirtyCount > 0) {
       const label = isTrunk ? 'trunk' : dir
+      const hint = isTrunk
+        ? 'commit or clean them first, or enable "Allow uncommitted changes in the trunk" and retry'
+        : 'commit or clean them before migrating VCS'
       throw new Error(
-        `${project.name} ${label} has ${dirtyCount} uncommitted or untracked ${dirtyCount === 1 ? 'file' : 'files'}; commit or clean them before migrating VCS`
+        `${project.name} ${label} has ${dirtyCount} uncommitted or untracked ${dirtyCount === 1 ? 'file' : 'files'}; ${hint}`
       )
     }
   }
@@ -544,6 +603,7 @@ async function migrateGitToJj(
   const warnings: string[] = []
   const branchSnapshot = await snapshotGitBranches(project.root)
   const branchSnapshotRecord = Object.fromEntries(branchSnapshot)
+  const trunkWasCleanInGit = (await git(project.root, ['status', '--porcelain'])).trim().length === 0
   const gitSnapshot = captureGitDirSnapshot(gitDir)
 
   const rollback = (reason: string, extra?: Record<string, unknown>): never => {
@@ -571,10 +631,18 @@ async function migrateGitToJj(
       }
     }
     insertMigrationRow(record)
-    throw new Error(`Aborted git -> jj migration for ${project.name} and rolled back cleanly: ${reason}`)
+    throw new Error(
+      `Aborted git -> jj migration for ${project.name} and rolled back cleanly: ${formatMigrationError(reason, 'jj')}`
+    )
   }
 
   try {
+    const excluded = await prepareWindowsJunctionExcludes(project.root)
+    if (excluded.length > 0) {
+      warnings.push(
+        `Excluded ${excluded.length} Windows directory junction(s) (${excluded.join(', ')}) in .git/info/exclude so jj can snapshot the working copy.`
+      )
+    }
     if (!hadJjDirBefore) {
       await execJjRaw(jjBinary, project.root, ['git', 'init', '--colocate', project.root], {
         ignoreWorkingCopy: false
@@ -622,9 +690,9 @@ async function migrateGitToJj(
   }
 
   // Bookmarks match git refs 100%; normalize any pure CRLF-only drift on clean trunks before rebuilding workspaces.
-  const lineEndingSync = opts.allowDirtyTrunk
-    ? { normalizedFiles: 0, disabledAutocrlf: false }
-    : await normalizeAutocrlfAfterJjInit(project.root, jjBinary, warnings)
+  const lineEndingSync = trunkWasCleanInGit
+    ? await normalizeAutocrlfAfterJjInit(project.root, jjBinary, warnings)
+    : { normalizedFiles: 0, disabledAutocrlf: false }
 
   // Safe to replace git worktrees with jj workspaces.
   for (const wsPath of poolDirs) {

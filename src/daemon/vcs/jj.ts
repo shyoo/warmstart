@@ -1,7 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { errorMessage } from '@shared/errors.js'
 import type { Project } from '@shared/tasks.js'
 import { canonicalPath, samePath } from '../fspath.js'
@@ -220,10 +228,181 @@ export function probeJjBlockerSync(root: string): string | null {
   }
 }
 
+const JUNCTION_EXCLUDE_HEADER =
+  '# Warmstart: exclude Windows directory junctions so jj can snapshot the working copy'
+
+/**
+ * Append missing `/<rel>` patterns (without trailing slashes) to `<gitCommonDir>/info/exclude`.
+ * Returns the newly added patterns; repeated calls are idempotent.
+ */
+export function ensureGitInfoExcludes(gitCommonDir: string, relPaths: string[]): string[] {
+  if (relPaths.length === 0) return []
+  const infoDir = join(gitCommonDir, 'info')
+  const excludePath = join(infoDir, 'exclude')
+  const existingRaw = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : ''
+  const existingLines = new Set(
+    existingRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#'))
+  )
+  const seen = new Set<string>()
+  const added: string[] = []
+  for (const raw of relPaths) {
+    const normalized = raw
+      .replace(/\\/g, '/')
+      .trim()
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '')
+    if (!normalized || seen.has(normalized)) continue
+    seen.add(normalized)
+    const anchored = `/${normalized}`
+    if (existingLines.has(anchored) || existingLines.has(normalized)) continue
+    added.push(anchored)
+  }
+  if (added.length === 0) return []
+
+  mkdirSync(infoDir, { recursive: true })
+  let updated = existingRaw
+  if (updated.length > 0 && !updated.endsWith('\n')) updated += '\n'
+  if (!updated.includes(JUNCTION_EXCLUDE_HEADER)) {
+    if (updated.length > 0) updated += '\n'
+    updated += `${JUNCTION_EXCLUDE_HEADER}\n`
+  }
+  for (const pattern of added) {
+    updated += `${pattern}\n`
+  }
+  writeFileSync(excludePath, updated, 'utf8')
+  return added
+}
+
+function gitCheckIgnored(root: string, relPaths: string[]): Set<string> {
+  if (relPaths.length === 0) return new Set()
+  const gitBin = which('git')
+  if (!gitBin) return new Set()
+  let stdout: string
+  try {
+    stdout = execFileSync(gitBin, ['check-ignore', '--stdin', '-z'], {
+      cwd: root,
+      input: `${relPaths.join('\0')}\0`,
+      encoding: 'utf8',
+      env: spawnEnv(),
+      maxBuffer: JJ_MAX_BUFFER,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+  } catch (err: unknown) {
+    const status = (err as { status?: number; stdout?: string })?.status
+    if (status === 1) {
+      stdout = String((err as { stdout?: string }).stdout ?? '')
+    } else {
+      throw err
+    }
+  }
+  const ignored = new Set<string>()
+  for (const chunk of stdout.split('\0')) {
+    if (!chunk) continue
+    ignored.add(chunk.replace(/\\/g, '/').replace(/\/+$/, ''))
+  }
+  return ignored
+}
+
+async function gitTrackedPaths(root: string, relPaths: string[]): Promise<Set<string>> {
+  if (relPaths.length === 0) return new Set()
+  const raw = await git(root, ['ls-files', '-z', '--', ...relPaths])
+  const tracked = new Set<string>()
+  for (const chunk of raw.split('\0')) {
+    if (!chunk) continue
+    tracked.add(chunk.replace(/\\/g, '/').replace(/\/+$/, ''))
+  }
+  return tracked
+}
+
+function isWindowsDirectoryJunction(fullPath: string): boolean {
+  let lst
+  try {
+    lst = lstatSync(fullPath)
+  } catch {
+    return false
+  }
+  if (!lst.isSymbolicLink()) return false
+  // Distinguish directory junctions / broken links from regular file symlinks.
+  try {
+    const st = statSync(fullPath)
+    return st.isDirectory()
+  } catch {
+    // Broken link/junction: safe to treat as junction candidate on Windows so jj does not crash.
+    return true
+  }
+}
+
+/**
+ * Detect untracked Windows NTFS directory junctions inside `root` (depth <= 8, skipping `.git`,
+ * `.jj`, and gitignored regular directories) and exclude them without trailing slashes in
+ * `<git-common-dir>/info/exclude` so `jj 0.46+` does not crash snapshotting them (t1699).
+ */
+export async function prepareWindowsJunctionExcludes(root: string): Promise<string[]> {
+  if (process.platform !== 'win32') return []
+  const MAX_DEPTH = 8
+  const rawCommon = (await git(root, ['rev-parse', '--git-common-dir'])).trim()
+  const gitCommonDir = isAbsolute(rawCommon) ? rawCommon : resolve(root, rawCommon)
+
+  const candidates: string[] = []
+  const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [
+    { dir: root, relPrefix: '', depth: 0 }
+  ]
+  while (queue.length > 0) {
+    const current = queue.pop()!
+    let entries: string[]
+    try {
+      entries = readdirSync(current.dir)
+    } catch {
+      continue
+    }
+    const regularSubdirs: Array<{ full: string; rel: string }> = []
+    for (const name of entries) {
+      if (name === '.git' || name === '.jj') continue
+      const full = join(current.dir, name)
+      const rel = current.relPrefix ? `${current.relPrefix}/${name}` : name
+      if (isWindowsDirectoryJunction(full)) {
+        candidates.push(rel)
+        continue
+      }
+      if (current.depth + 1 <= MAX_DEPTH) {
+        try {
+          if (lstatSync(full).isDirectory()) {
+            regularSubdirs.push({ full, rel })
+          }
+        } catch {
+          // Ignore unreadable entries.
+        }
+      }
+    }
+    if (regularSubdirs.length > 0) {
+      const ignored = gitCheckIgnored(
+        root,
+        regularSubdirs.map((s) => s.rel)
+      )
+      for (const sub of regularSubdirs) {
+        if (!ignored.has(sub.rel)) {
+          queue.push({ dir: sub.full, relPrefix: sub.rel, depth: current.depth + 1 })
+        }
+      }
+    }
+  }
+  if (candidates.length === 0) return []
+  const unique = [...new Set(candidates)].sort()
+  const tracked = await gitTrackedPaths(root, unique)
+  const untracked = unique.filter((rel) => !tracked.has(rel))
+  return ensureGitInfoExcludes(gitCommonDir, untracked)
+}
+
 /** Initialize a colocated `jj` store inside an existing git repository at `root` and configure `trunk()`. */
 export async function initColocatedJj(root: string, landingTarget: string): Promise<void> {
   assertJjRootLength(root)
   const binary = await ensureJjBinary()
+  await prepareWindowsJunctionExcludes(root)
   const initArgs = existsSync(join(root, '.jj'))
     ? ['-R', root, '--no-pager', 'git', 'import']
     : ['--no-pager', 'git', 'init', '--colocate', root]

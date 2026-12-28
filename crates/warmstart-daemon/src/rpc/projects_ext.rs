@@ -349,7 +349,7 @@ fn project_default_workspace_mode(project: &Project) -> String {
         .to_string()
 }
 
-fn project_workspace_root(project: &Project) -> PathBuf {
+pub(crate) fn project_workspace_root(project: &Project) -> PathBuf {
     let cfg = parse_config_json(project);
     let configured = cfg
         .get("workspaces")
@@ -1195,13 +1195,26 @@ fn rpc_project_create(state: &RpcState, params: Option<&Value>) -> Result<Value,
         if which("jj").is_none() {
             warnings.push("jj executable not found on PATH; initialized git only".to_string());
         } else {
-            let status = std::process::Command::new("jj")
-                .args(["git", "init", "--colocate"])
-                .current_dir(&canonical)
-                .status();
-            match status {
-                Ok(s) if s.success() => {}
-                Ok(s) => warnings.push(format!("jj git init --colocate exited {s}")),
+            if let Ok(excluded) = warmstart_vcs::prepare_windows_junction_excludes(&canonical) {
+                if !excluded.is_empty() {
+                    warnings.push(format!(
+                        "Excluded {} Windows directory junction(s) ({}) in .git/info/exclude so jj can snapshot the working copy.",
+                        excluded.len(),
+                        excluded.join(", ")
+                    ));
+                }
+            }
+            let mut cmd = std::process::Command::new("jj");
+            cmd.args(["--no-pager", "git", "init", "--colocate", "."])
+                .current_dir(&canonical);
+            warmstart_os::hide_window(&mut cmd);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let detail = super::projects::format_migration_error(stderr.trim(), "jj");
+                    warnings.push(format!("jj git init --colocate exited {}: {detail}", out.status));
+                }
                 Err(e) => warnings.push(format!("jj git init failed: {e}")),
             }
         }

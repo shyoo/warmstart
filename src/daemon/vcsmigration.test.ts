@@ -24,12 +24,13 @@ import { gitDriver } from './vcs/git.js'
 import {
   _resetJjDriverCachesForTest,
   compareSemver,
+  ensureGitInfoExcludes,
   JJ_MAX_ROOT_LENGTH,
   JJ_MIN_VERSION,
   jjDriver,
   parseJjVersion
 } from './vcs/jj.js'
-import { listVcsMigrations, migrateProjectVcs } from './vcsmigration.js'
+import { formatMigrationError, listVcsMigrations, migrateProjectVcs } from './vcsmigration.js'
 import { launchArgs, spawnEnv, which } from './which.js'
 import { ensurePool } from './worktrees.js'
 
@@ -232,6 +233,34 @@ describe('VCS migration schema & preconditions', () => {
       process.env.PATH = prevPath
       _resetJjDriverCachesForTest()
     }
+  })
+
+  it('normalizes and deduplicates .git/info/exclude entries and formats actionable migration errors (t1699)', () => {
+    const project = makeProject({ dir: workDir, name: 'excl-unit', config: { vcs: 'git' } })
+    const gitDir = join(project.root, '.git')
+    expect(ensureGitInfoExcludes(gitDir, ['.agent/', '.agents\\', './.codex/', '.agent'])).toEqual([
+      '/.agent',
+      '/.agents',
+      '/.codex'
+    ])
+    expect(ensureGitInfoExcludes(gitDir, ['.agent', '/.agents', '.codex/'])).toEqual([])
+    const content = readFileSync(join(gitDir, 'info', 'exclude'), 'utf8')
+    expect(content).toContain('/.agent\n')
+    expect(content).toContain('/.agents\n')
+    expect(content).toContain('/.codex\n')
+
+    const snapErr = formatMigrationError(
+      'Internal error: Failed to snapshot the working copy Caused by: 1: Failed to read file C:\\Dev\\warmstart\\.agent: Access is denied. (os error 5)',
+      'jj'
+    )
+    expect(snapErr).toContain("could not read 'C:\\Dev\\warmstart\\.agent'")
+    expect(snapErr).toContain('.git/info/exclude')
+    expect(snapErr).toContain("'/.agent'")
+    expect(snapErr).toContain('without a trailing slash')
+
+    expect(formatMigrationError('Unable to create .git/index.lock: file exists', 'jj')).toContain(
+      'repository lock'
+    )
   })
 })
 
@@ -538,4 +567,50 @@ describe.skipIf(!jjHost.available)(`VCS colocated migration integration (${jjHos
     expect(realRefusal).toMatch(/uncommitted file/i)
     expect(realRefusal).not.toMatch(/line-ending-only diff/i)
   }, 60_000)
+
+  it.skipIf(process.platform !== 'win32')(
+    'auto-excludes valid and broken Windows NTFS junctions on git -> jj migration (t1699)',
+    async () => {
+      const juncProj = makeProject({
+        dir: shortDir,
+        name: 'junc-jj',
+        config: { vcs: 'git', workspaces: { poolSize: 1 } },
+        files: {
+          '.gitignore': '.agent/\n.agents/\n',
+          '.claude/skill.md': 'skill\n'
+        }
+      })
+      const deadTarget = join(shortDir, `dead-${Date.now()}`)
+      mkdirSync(deadTarget, { recursive: true })
+      const mkJunction = (link: string, target: string): void => {
+        execFileSync('cmd', ['/d', '/c', 'mklink', '/J', link, target], { windowsHide: true })
+      }
+      mkJunction(join(juncProj.root, '.agent'), join(juncProj.root, '.claude'))
+      mkJunction(join(juncProj.root, '.agents'), deadTarget)
+      rmSync(deadTarget, { recursive: true, force: true })
+
+      try {
+        const migrated = await migrateProjectVcs(juncProj.id, 'jj')
+        expect(migrated.project.vcs).toBe('jj')
+        expect(migrated.warnings.some((w) => /directory junction/i.test(w))).toBe(true)
+        const exclude = readFileSync(join(juncProj.root, '.git', 'info', 'exclude'), 'utf8')
+        expect(exclude).toContain('/.agent')
+        expect(exclude).toContain('/.agents')
+        expect(git(juncProj.root, 'status', '--porcelain')).toBe('')
+        expect(runJjSync(juncProj.root, '-R', juncProj.root, 'status')).toContain('Working copy')
+      } finally {
+        try {
+          execFileSync('cmd', ['/d', '/c', 'rmdir', join(juncProj.root, '.agent')], { windowsHide: true })
+        } catch {
+          // ignore
+        }
+        try {
+          execFileSync('cmd', ['/d', '/c', 'rmdir', join(juncProj.root, '.agents')], { windowsHide: true })
+        } catch {
+          // ignore
+        }
+      }
+    },
+    60_000
+  )
 })

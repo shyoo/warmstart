@@ -52,8 +52,10 @@ src-tauri/target/
 !.env.example
 
 # Editors / OS / Agent Aliases
-.agent/
-.agents/
+# ⛔ No trailing slash: on Windows NTFS directory junctions report as reparse points rather than
+# directories, so `jj` ignores trailing-slash patterns and crashes snapshotting them (t1699).
+.agent
+.agents
 # ⛔ `.codex` points at `.claude` so codex finds the same skills, and it is **made locally, never
 # committed** — git with core.symlinks=false (most Windows checkouts) writes a symlink out as a
 # seven-byte text file, and Muse Code refuses to start when <workspace>/.codex is not a directory

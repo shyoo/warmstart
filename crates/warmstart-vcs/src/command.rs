@@ -26,7 +26,7 @@ pub(crate) fn checked(
     run(program, cwd, args, None).map(Option::unwrap_or_default)
 }
 
-fn command(program: &'static str, cwd: &Path) -> Result<Command> {
+pub(crate) fn command(program: &'static str, cwd: &Path) -> Result<Command> {
     // Use native executables on Windows so arguments cannot be reinterpreted by cmd.exe.
     let binary = if cfg!(windows) {
         which(format!("{program}.exe"))
@@ -71,6 +71,35 @@ fn command(program: &'static str, cwd: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+fn extract_operation(args: &[impl AsRef<OsStr>]) -> String {
+    let mut skip_next = false;
+    let mut parts: Vec<String> = Vec::new();
+    for arg in args {
+        let s = arg.as_ref().to_string_lossy();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if s == "-R" || s == "--repository" {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        parts.push(s.into_owned());
+        if parts.len() == 2 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        args.first()
+            .map_or_else(String::new, |arg| arg.as_ref().to_string_lossy().into_owned())
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn check_output(
     program: &'static str,
     args: &[impl AsRef<OsStr>],
@@ -85,9 +114,7 @@ fn check_output(
     }
     Err(VcsError::Command {
         program,
-        operation: args.first().map_or_else(String::new, |arg| {
-            arg.as_ref().to_string_lossy().into_owned()
-        }),
+        operation: extract_operation(args),
         status: output.status,
         stderr: String::from_utf8_lossy(&output.stderr).trim_end().into(),
     })
@@ -108,4 +135,29 @@ pub(crate) fn text_line(bytes: Vec<u8>) -> Result<String> {
     Ok(String::from_utf8(bytes)?
         .trim_end_matches(['\r', '\n'])
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_operation;
+
+    #[test]
+    fn extract_operation_skips_global_flags_and_repo_arg() {
+        assert_eq!(
+            extract_operation(&["--no-pager", "--color=never", "git", "init", "--colocate", "."]),
+            "git init"
+        );
+        assert_eq!(
+            extract_operation(&[
+                "--no-pager",
+                "--ignore-working-copy",
+                "-R",
+                "C:\\repo",
+                "bookmark",
+                "list"
+            ]),
+            "bookmark list"
+        );
+        assert_eq!(extract_operation(&["--no-pager", "status"]), "status");
+    }
 }

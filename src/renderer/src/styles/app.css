@@ -10368,6 +10368,10 @@ select:focus-visible,
   flex-direction: column;
   gap: var(--sp-2);
 }
+.vcs-migration-modal .alert {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Scratchpad (t994): a project's prompt drafts as cards over one markdown file. */
 .scratchpad {

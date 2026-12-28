@@ -417,3 +417,94 @@ fn jj_bookmark_carries_snapshotted_edits_and_empty_change_counts_as_zero() {
         1
     );
 }
+
+#[test]
+fn ensure_git_info_excludes_is_idempotent_and_normalizes_slashes() {
+    let fixture = Fixture::new();
+    let git_dir = fixture.repo.join(".git");
+    let first = warmstart_vcs::ensure_git_info_excludes(
+        &git_dir,
+        &[
+            ".agent/".into(),
+            ".agents\\".into(),
+            "./.codex/".into(),
+            ".agent".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(first, vec!["/.agent", "/.agents", "/.codex"]);
+
+    let second = warmstart_vcs::ensure_git_info_excludes(
+        &git_dir,
+        &[".agent".into(), "/.agents".into(), ".codex/".into()],
+    )
+    .unwrap();
+    assert!(second.is_empty());
+
+    let content = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
+    assert!(content.contains("/.agent\n"));
+    assert!(content.contains("/.agents\n"));
+    assert!(content.contains("/.codex\n"));
+    assert_eq!(content.matches("/.agent").count(), 2); // /.agent and /.agents
+}
+
+#[cfg(windows)]
+#[test]
+fn jj_init_colocated_excludes_valid_and_broken_windows_junctions() {
+    if warmstart_os::which("jj.exe").is_none() {
+        eprintln!("skipping live jj test: jj 0.46+ is required");
+        return;
+    }
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let claude_dir = repo.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(claude_dir.join("skill.md"), "skill\n").unwrap();
+    // Trailing-slash patterns reproduce jj 0.46 os error 5 on NTFS junctions (t1699).
+    fs::write(repo.join(".gitignore"), ".agent/\n.agents/\n").unwrap();
+    git_text(repo, &["add", ".claude/skill.md", ".gitignore"]);
+    git_text(repo, &["commit", "-m", "add trailing-slash gitignore"]);
+
+    let dead_target = fixture.sandbox.join("deleted-target");
+    fs::create_dir_all(&dead_target).unwrap();
+    let mk_junction = |link: &Path, target: &Path| {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J");
+        assert!(out.status.success(), "mklink failed: {:?}", out);
+    };
+    mk_junction(&repo.join(".agent"), &claude_dir);
+    mk_junction(&repo.join(".agents"), &dead_target);
+    fs::remove_dir(&dead_target).unwrap();
+
+    let backend = JjBackend;
+    backend.init_colocated(repo, "main").unwrap();
+
+    let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("/.agent"), "missing /.agent in {exclude}");
+    assert!(exclude.contains("/.agents"), "missing /.agents in {exclude}");
+
+    let status = std::process::Command::new("jj.exe")
+        .args(["--no-pager", "--color=never", "status"])
+        .current_dir(repo)
+        .output()
+        .expect("jj status");
+    assert!(
+        status.status.success(),
+        "jj status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(git_text(repo, &["status", "--porcelain"]).is_empty());
+
+    // Remove junctions cleanly before Fixture::drop removes temp dir.
+    let _ = fs::remove_dir(repo.join(".agent"));
+    let _ = fs::remove_dir(repo.join(".agents"));
+}
