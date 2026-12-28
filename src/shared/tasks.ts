@@ -3975,6 +3975,7 @@ export function resolveModelChoice(
         defaultModel: string | null
         defaultEffort: string | null
         defaultModels?: Record<string, string | null> | null
+        defaultEfforts?: Record<string, string | null> | null
         modelRoutes?: ModelRoute[] | null
         identity?: { availableModels?: string[] | null } | null
       }
@@ -3989,12 +3990,14 @@ export function resolveModelChoice(
       : undefined
   const model = workerSpecificModel || constraints?.model || null
   let workerModel: string | null = null
+  let selectedPool: string | null = null
 
   if (worker?.defaultModels && Object.keys(worker.defaultModels).length > 0) {
     const poolEntries = Object.entries(worker.defaultModels).filter(
       (entry): entry is [string, string] => entry[1] != null && entry[1].trim() !== ''
     )
     if (poolEntries.length === 1) {
+      selectedPool = poolEntries[0]![0]
       workerModel = poolEntries[0]![1]
     } else if (poolEntries.length > 1) {
       if (quota && quota.windows && quota.windows.length > 0) {
@@ -4016,10 +4019,21 @@ export function resolveModelChoice(
             bestCandidate = { pool, model: m, percent, blocked }
           }
         }
+        selectedPool = bestCandidate?.pool ?? poolEntries[0]![0]
         workerModel = bestCandidate?.model ?? poolEntries[0]![1]
       } else {
         // No quota reading available: fallback to worker.defaultModel if set, otherwise first pool default
-        workerModel = worker.defaultModel ?? poolEntries[0]![1]
+        const fallbackModel = worker.defaultModel
+        const matched = fallbackModel ? poolEntries.find(([, m]) => m === fallbackModel) : undefined
+        if (matched) {
+          selectedPool = matched[0]
+          workerModel = matched[1]
+        } else if (fallbackModel) {
+          workerModel = fallbackModel
+        } else {
+          selectedPool = poolEntries[0]![0]
+          workerModel = poolEntries[0]![1]
+        }
       }
     }
   }
@@ -4050,10 +4064,27 @@ export function resolveModelChoice(
   // ⛔ A task effort that takes the model out of its requested tags is not the task's answer: the
   // matching row's effort is (t811, `tagBoundEffort`).
   const effort = classPair?.effort && asked !== classPair.effort ? null : asked
-  // ⛔ The default row's effort for the default model; otherwise the effort the model's own row in
-  // the worker's table carries; otherwise the account's default effort, as before there was a table.
+  // ⛔ Per-pool default effort first on multi-pool workers; then the default row's effort for the
+  // default model; otherwise the model's own route effort; otherwise the account's default effort.
+  const poolEffort = (() => {
+    const efforts = worker?.defaultEfforts
+    if (!efforts) return null
+    if (!model && selectedPool) {
+      const e = efforts[selectedPool]?.trim()
+      if (e) return e
+    }
+    if (!resolvedModel || !worker?.defaultModels) return null
+    for (const [pool, m] of Object.entries(worker.defaultModels)) {
+      if (m?.trim() === resolvedModel.trim()) {
+        const e = efforts[pool]?.trim()
+        if (e) return e
+      }
+    }
+    return null
+  })()
   const workerEffort =
     classPair?.effort ??
+    poolEffort ??
     (resolvedModel && resolvedModel === worker?.defaultModel ? worker.defaultEffort : null) ??
     routeEffortFor(worker, resolvedModel) ??
     worker?.defaultEffort ??

@@ -24,7 +24,7 @@ use warmstart_core::modelroutes::{
 };
 use warmstart_core::modeltags::{clean_tags_json, upgrade_legacy_class};
 use warmstart_core::orchestrator::{is_orchestrator_model_id, read_orchestrator_presets};
-use warmstart_core::tasks::{resolve_model_choice, ModelChoiceWorker};
+use warmstart_core::tasks::{pool_default_effort, resolve_model_choice, ModelChoiceWorker};
 use warmstart_cost::{stamp_quota_freshness, CostModel};
 use warmstart_db::{Db, Worker};
 use warmstart_protocol::{Objective, TaskStatus};
@@ -780,6 +780,10 @@ fn worker_models(
             .default_models_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok()),
+        default_efforts: w
+            .default_efforts_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok()),
         model_routes: Some(routes),
         orchestrator_presets: Some(presets),
         ..Default::default()
@@ -813,8 +817,14 @@ fn worker_models(
             let candidate_effort = if slot.model == inherited.model {
                 inherited.effort.clone()
             } else {
-                route_effort_for(Some(&route_view), slot.model.as_deref())
-                    .or_else(|| w.default_effort.clone())
+                pool_default_effort(
+                    worker.default_models.as_ref(),
+                    worker.default_efforts.as_ref(),
+                    None,
+                    slot.model.as_deref(),
+                )
+                .or_else(|| route_effort_for(Some(&route_view), slot.model.as_deref()))
+                .or_else(|| w.default_effort.clone())
             };
             slot.effort = candidate_effort.filter(|e| slot.supports_effort(e));
         }
@@ -953,6 +963,7 @@ mod tests {
             default_model: None,
             default_effort: None,
             default_models_json: None,
+            default_efforts_json: None,
             sort_order: 0,
             grading_model: None,
             grading_enabled: true,

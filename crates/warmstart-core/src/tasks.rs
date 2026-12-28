@@ -306,11 +306,49 @@ pub struct ModelChoiceWorker {
     #[serde(default)]
     pub default_models: Option<BTreeMap<String, Option<String>>>,
     #[serde(default)]
+    pub default_efforts: Option<BTreeMap<String, Option<String>>>,
+    #[serde(default)]
     pub model_routes: Option<Vec<ModelRoute>>,
     #[serde(default)]
     pub identity: Option<crate::modelroutes::WorkerRouteIdentity>,
     #[serde(default)]
     pub orchestrator_presets: Option<Vec<crate::orchestrator::OrchestratorPreset>>,
+}
+
+/// Look up the per-pool default effort configured for `model` on a multi-pool worker.
+pub fn pool_default_effort(
+    default_models: Option<&BTreeMap<String, Option<String>>>,
+    default_efforts: Option<&BTreeMap<String, Option<String>>>,
+    selected_pool: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    let efforts = default_efforts?;
+    if let Some(pool) = selected_pool {
+        if let Some(e) = efforts
+            .get(pool)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(e.to_string());
+        }
+    }
+    let model = model.map(str::trim).filter(|s| !s.is_empty())?;
+    let models = default_models?;
+    for (pool, m) in models {
+        if m.as_deref().map(str::trim) != Some(model) {
+            continue;
+        }
+        if let Some(e) = efforts
+            .get(pool)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(e.to_string());
+        }
+    }
+    None
 }
 
 /// Task, then worker (with budget-aware balance across pools when configured), then whatever the CLI does on its own.
@@ -342,6 +380,7 @@ pub fn resolve_model_choice(
     });
 
     let mut worker_model: Option<String> = None;
+    let mut selected_pool: Option<&str> = None;
     if let Some(dm) = worker.and_then(|w| w.default_models.as_ref()) {
         let pool_entries: Vec<(&str, &str)> = dm
             .iter()
@@ -355,10 +394,11 @@ pub fn resolve_model_choice(
             })
             .collect();
         if pool_entries.len() == 1 {
+            selected_pool = Some(pool_entries[0].0);
             worker_model = Some(pool_entries[0].1.to_string());
         } else if pool_entries.len() > 1 {
             if let Some(q) = quota.filter(|q| !q.windows.is_empty()) {
-                let mut best: Option<(f64, bool, &str)> = None;
+                let mut best: Option<(&str, f64, bool, &str)> = None;
                 for &(pool, m) in &pool_entries {
                     let wins = windows_for_pool(&q.windows, Some(pool));
                     let worst_win = wins.iter().fold(None::<&QuotaWindow>, |worst, w| {
@@ -373,8 +413,8 @@ pub fn resolve_model_choice(
                         worst_win.is_some_and(|w| w.percent >= window_high_water_of(Some(w)));
                     let replace = match best {
                         None => true,
-                        Some((_, prev_blocked, _)) if prev_blocked && !blocked => true,
-                        Some((prev_pct, prev_blocked, _))
+                        Some((_, _, prev_blocked, _)) if prev_blocked && !blocked => true,
+                        Some((_, prev_pct, prev_blocked, _))
                             if prev_blocked == blocked && percent < prev_pct =>
                         {
                             true
@@ -382,18 +422,29 @@ pub fn resolve_model_choice(
                         _ => false,
                     };
                     if replace {
-                        best = Some((percent, blocked, m));
+                        best = Some((pool, percent, blocked, m));
                     }
                 }
-                worker_model = Some(
-                    best.map(|(_, _, m)| m)
-                        .unwrap_or(pool_entries[0].1)
-                        .to_string(),
-                );
+                if let Some((pool, _, _, m)) = best {
+                    selected_pool = Some(pool);
+                    worker_model = Some(m.to_string());
+                } else {
+                    selected_pool = Some(pool_entries[0].0);
+                    worker_model = Some(pool_entries[0].1.to_string());
+                }
             } else {
-                worker_model = worker
-                    .and_then(|w| w.default_model.clone())
-                    .or_else(|| Some(pool_entries[0].1.to_string()));
+                let fallback_model = worker.and_then(|w| w.default_model.as_deref());
+                if let Some((pool, m)) = fallback_model
+                    .and_then(|fm| pool_entries.iter().copied().find(|&(_, m)| m == fm))
+                {
+                    selected_pool = Some(pool);
+                    worker_model = Some(m.to_string());
+                } else if let Some(fm) = fallback_model {
+                    worker_model = Some(fm.to_string());
+                } else {
+                    selected_pool = Some(pool_entries[0].0);
+                    worker_model = Some(pool_entries[0].1.to_string());
+                }
             }
         }
     }
@@ -458,6 +509,14 @@ pub fn resolve_model_choice(
 
     let worker_effort = class_pair
         .and_then(|p| p.effort)
+        .or_else(|| {
+            pool_default_effort(
+                worker.and_then(|w| w.default_models.as_ref()),
+                worker.and_then(|w| w.default_efforts.as_ref()),
+                if model.is_none() { selected_pool } else { None },
+                resolved_model.as_deref(),
+            )
+        })
         .or_else(|| {
             if resolved_model.is_some()
                 && resolved_model == worker.and_then(|w| w.default_model.clone())
@@ -654,5 +713,92 @@ mod tests {
             assert_eq!(r2.effort, None, "worker default effort must not leak onto {model}");
             assert_eq!(r2.effort_source, ModelSource::Cli);
         }
+    }
+
+    #[test]
+    fn resolve_model_choice_uses_independent_default_efforts_per_pool() {
+        let mut default_models = BTreeMap::new();
+        default_models.insert("gemini".into(), Some("gemini-4-helium".into()));
+        default_models.insert("claude".into(), Some("claude-opus-5-5".into()));
+        let mut default_efforts = BTreeMap::new();
+        default_efforts.insert("gemini".into(), Some("high".into()));
+        default_efforts.insert("claude".into(), Some("medium".into()));
+        let worker = ModelChoiceWorker {
+            id: Some("w-agy".into()),
+            default_model: Some("gemini-4-helium".into()),
+            default_effort: Some("high".into()),
+            default_models: Some(default_models),
+            default_efforts: Some(default_efforts),
+            ..Default::default()
+        };
+
+        // Quota prefers Gemini -> high effort.
+        let q_gemini = QuotaSnapshot {
+            worker_id: "w-agy".into(),
+            windows: vec![
+                QuotaWindow {
+                    id: "gemini_7d".into(),
+                    label: "Gemini 7d".into(),
+                    percent: 10.0,
+                    resets_at: None,
+                    group: Some("gemini".into()),
+                    duration_ms: None,
+                },
+                QuotaWindow {
+                    id: "claude_7d".into(),
+                    label: "Claude 7d".into(),
+                    percent: 80.0,
+                    resets_at: None,
+                    group: Some("claude".into()),
+                    duration_ms: None,
+                },
+            ],
+            sampled_at: NOW,
+            source: warmstart_protocol::QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+        };
+        let r_gemini = resolve_model_choice(None, Some(&worker), true, Some(&q_gemini));
+        assert_eq!(r_gemini.model.as_deref(), Some("gemini-4-helium"));
+        assert_eq!(r_gemini.effort.as_deref(), Some("high"));
+
+        // Quota prefers Claude -> medium effort (not Gemini's high).
+        let q_claude = QuotaSnapshot {
+            worker_id: "w-agy".into(),
+            windows: vec![
+                QuotaWindow {
+                    id: "gemini_7d".into(),
+                    label: "Gemini 7d".into(),
+                    percent: 90.0,
+                    resets_at: None,
+                    group: Some("gemini".into()),
+                    duration_ms: None,
+                },
+                QuotaWindow {
+                    id: "claude_7d".into(),
+                    label: "Claude 7d".into(),
+                    percent: 10.0,
+                    resets_at: None,
+                    group: Some("claude".into()),
+                    duration_ms: None,
+                },
+            ],
+            sampled_at: NOW,
+            source: warmstart_protocol::QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+        };
+        let r_claude = resolve_model_choice(None, Some(&worker), true, Some(&q_claude));
+        assert_eq!(r_claude.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(r_claude.effort.as_deref(), Some("medium"));
+
+        // Explicit pin to Claude pool default with no effort -> medium effort.
+        let pin_claude = ModelChoiceConstraints {
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        let r_pin = resolve_model_choice(Some(&pin_claude), Some(&worker), true, None);
+        assert_eq!(r_pin.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(r_pin.effort.as_deref(), Some("medium"));
     }
 }

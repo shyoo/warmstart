@@ -58,6 +58,13 @@ fn migrate_103_worker_quota_pacing(tx: &Transaction<'_>) -> rusqlite::Result<()>
     Ok(())
 }
 
+fn migrate_104_worker_default_efforts(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "workers", "default_efforts_json")? {
+        tx.execute_batch("alter table workers add column default_efforts_json text;")?;
+    }
+    Ok(())
+}
+
 // Append replay-safe migrations here, beginning with version 102. Each migration and its
 // version bump commit together. Never change the baseline or an already released migration.
 const MIGRATIONS: &[Migration] = &[
@@ -68,6 +75,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 103,
         apply: migrate_103_worker_quota_pacing,
+    },
+    Migration {
+        version: 104,
+        apply: migrate_104_worker_default_efforts,
     },
 ];
 
@@ -187,15 +198,15 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 103);
+        assert_eq!(version, 104);
 
-        // Rewind to 101 and replay to prove Migrations 102 and 103 are idempotent.
+        // Rewind to 101 and replay to prove Migrations 102-104 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
         migrate_with(&mut connection, MIGRATIONS).unwrap();
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 103);
+        assert_eq!(version_after, 104);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -262,7 +273,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 103);
+        assert_eq!(version_after, 104);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m103_test_{}",
@@ -286,6 +297,58 @@ mod tests {
         assert_eq!(
             db.get_worker("w-pace").unwrap().unwrap().quota_pacing_json.as_deref(),
             Some(r#"{"mode":"front_loaded"}"#)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_104_worker_default_efforts_is_replay_safe() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate_with(&mut connection, MIGRATIONS).unwrap();
+        assert!(connection
+            .query_row(
+                "select exists(select 1 from pragma_table_info('workers') where name = 'default_efforts_json')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap());
+
+        // Rewind to 103 and replay to prove Migration 104 is idempotent.
+        connection.pragma_update(None, "user_version", 103).unwrap();
+        migrate_with(&mut connection, MIGRATIONS).unwrap();
+        let version_after: u32 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, 104);
+
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart_db_m104_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::Db::open(dir.join("test.db")).unwrap();
+        let mut worker = db
+            .insert_worker(&crate::NewWorker {
+                id: "w-efforts".into(),
+                adapter_id: "antigravity-cli".into(),
+                label: "Antigravity".into(),
+                isolation_root: dir.to_string_lossy().into_owned(),
+                created_at: 1000,
+            })
+            .unwrap();
+        assert_eq!(worker.default_efforts_json, None);
+        worker.default_efforts_json = Some(r#"{"claude":"medium","gemini":"high"}"#.into());
+        assert!(db.update_worker(&worker).unwrap());
+        assert_eq!(
+            db.get_worker("w-efforts")
+                .unwrap()
+                .unwrap()
+                .default_efforts_json
+                .as_deref(),
+            Some(r#"{"claude":"medium","gemini":"high"}"#)
         );
 
         drop(db);

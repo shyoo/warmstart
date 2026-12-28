@@ -1,10 +1,16 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Migration 103 upgrades version-102 databases cleanly
-with `workers.quota_pacing_json` (after Migration 102's `task_epochs`, `runs.epoch_id`, and
+Vite builds the desktop and phone frontends. Migration 104 upgrades version-103 databases cleanly with `workers.default_efforts_json` (after
+Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `runs.epoch_id`, and
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
+
+**Per-pool default efforts (t1732)** now persist independently in `workers.default_efforts_json`
+(matching `default_models_json`) across DB, `worker.create`/`worker.update`, `resolve_model_choice`
+(Rust & TS), `scheduler_loop`, `modeltable.ts`, and `ModelTable.tsx`. Changing one quota pool's
+effort (e.g. Gemini `med → high`) no longer leaks onto another pool (e.g. Claude/GPT `Opus 5.5`),
+and legacy scalar `defaultEffort` values only apply to the matching `defaultModel` pool.
 
 **Window bounds restore (t1731)** now restores persisted `window-state.json` bounds synchronously
 across mixed-DPI monitors via `windowstate::restore_window_bounds` and Win32 `SetWindowPos` (no

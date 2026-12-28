@@ -529,6 +529,11 @@ export interface Worker {
    */
   defaultModels?: Record<string, string | null> | null
   /**
+   * Default reasoning efforts per quota pool (e.g. { gemini: 'high', claude: 'medium' }).
+   * Stored independently of `defaultEffort` so changing one pool's effort never overwrites another's.
+   */
+  defaultEfforts?: Record<string, string | null> | null
+  /**
    * This account's model table: every (model, effort) pairing it lists, each with its class and
    * whether Auto Model may route to it. See `ModelRoute` (`shared/modelroutes.ts`).
    *
@@ -2056,6 +2061,7 @@ export interface RpcMap {
         | 'gradingEnabled'
         | 'defaultEffort'
         | 'defaultModels'
+        | 'defaultEfforts'
         | 'modelRoutes'
         | 'orchestratorPresets'
         | 'judgmentModel'

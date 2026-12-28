@@ -240,6 +240,10 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
                 "gemini": "gemini-4-neon",
                 "claude": "claude-opus-5-5"
             },
+            "defaultEfforts": {
+                "gemini": "high",
+                "claude": "medium"
+            },
             "modelRoutes": [
                 { "model": "gemini-4-neon", "effort": "medium", "tags": ["tier:high"], "auto": true }
             ],
@@ -261,6 +265,10 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
         updated["defaultModels"],
         json!({ "gemini": "gemini-4-neon", "claude": "claude-opus-5-5" })
     );
+    assert_eq!(
+        updated["defaultEfforts"],
+        json!({ "gemini": "high", "claude": "medium" })
+    );
     assert_eq!(updated["modelRoutes"].as_array().unwrap().len(), 1);
     assert_eq!(updated["gradingModel"], "claude-opus-5-5");
     assert_eq!(updated["gradingEffort"], "medium");
@@ -278,6 +286,10 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
     assert_eq!(
         fetched["defaultModels"],
         json!({ "gemini": "gemini-4-neon", "claude": "claude-opus-5-5" })
+    );
+    assert_eq!(
+        fetched["defaultEfforts"],
+        json!({ "gemini": "high", "claude": "medium" })
     );
     let events = env.drain_events();
     assert!(events.iter().any(|e| {
@@ -309,6 +321,7 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
             "defaultModel": preset_id,
             "defaultEffort": "high",
             "defaultModels": { "gemini": preset_id, "claude": "claude-opus-5-5" },
+            "defaultEfforts": { "gemini": "high", "claude": "medium" },
             "modelRoutes": [
                 { "model": preset_id, "effort": null, "tags": ["tier:high"], "auto": true },
                 { "model": "claude-opus-5-5", "effort": "medium", "tags": ["tier:high"], "auto": true }
@@ -331,6 +344,7 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
     assert!(pruned["defaultModel"].is_null());
     assert!(pruned["defaultEffort"].is_null());
     assert_eq!(pruned["defaultModels"], json!({ "claude": "claude-opus-5-5" }));
+    assert_eq!(pruned["defaultEfforts"], json!({ "claude": "medium" }));
     assert_eq!(pruned["modelRoutes"].as_array().unwrap().len(), 1);
     assert_eq!(pruned["modelRoutes"][0]["model"], "claude-opus-5-5");
     assert!(pruned["gradingModel"].is_null());
@@ -340,14 +354,15 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
     assert!(pruned["summarisingModel"].is_null());
     assert!(pruned["summarisingEffort"].is_null());
 
-    // Clearing defaultModels with null removes the remaining pool entry.
+    // Clearing defaultModels/defaultEfforts with null removes the remaining pool entries.
     let cleared = env.call(
         "worker.update",
-        Some(json!({ "id": "agy-1", "defaultModels": null })),
+        Some(json!({ "id": "agy-1", "defaultModels": null, "defaultEfforts": null })),
     );
     assert!(cleared["defaultModels"].is_null());
+    assert!(cleared["defaultEfforts"].is_null());
 
-    // Retire agy-1 (antigravity-cli allows 1 active account) and test worker.create with defaultModels.
+    // Retire agy-1 (antigravity-cli allows 1 active account) and test worker.create with defaultModels/defaultEfforts.
     env.call("worker.retire", Some(json!({ "id": "agy-1" })));
     let created = env.call(
         "worker.create",
@@ -357,10 +372,12 @@ fn worker_update_persists_default_models_and_prunes_removed_presets() {
             "label": "Agy 2",
             "defaultModel": "gemini-4-neon",
             "defaultEffort": "medium",
-            "defaultModels": { "gemini": "gemini-4-neon", "claude": null }
+            "defaultModels": { "gemini": "gemini-4-neon", "claude": null },
+            "defaultEfforts": { "gemini": "high", "claude": null }
         })),
     );
     assert_eq!(created["defaultModels"], json!({ "gemini": "gemini-4-neon" }));
+    assert_eq!(created["defaultEfforts"], json!({ "gemini": "high" }));
 }
 
 #[tokio::test]

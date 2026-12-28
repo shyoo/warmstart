@@ -5,7 +5,7 @@ import { modelOffered, notOffered } from '@shared/modelroutes'
 import { isLocalModelId, localModelLabel } from '@shared/localmodel'
 import { isOrchestratorModelId, makeOrchestratorPresetId } from '@shared/orchestrator'
 import { modelLabel } from '../lib/modelname'
-import { defaultSelectionPatch, effectiveEffort, effortLevelsFor, seedEffort } from '../lib/modeltable'
+import { defaultSelectionPatch, effectiveEffort, effortLevelsFor, poolDefaultEffort, seedEffort } from '../lib/modeltable'
 
 /**
  * The line under a worker's default model control in Settings → Workers (t1322).
@@ -111,11 +111,7 @@ export function ModelTable({
         <div className="worker-models-pools">
           {pools.map((pool) => {
             const poolModel = worker.defaultModels?.[pool.id] ?? ''
-            const poolLevels = poolModel ? effortLevelsFor(options, poolModel) : []
-            const poolEffort =
-              poolModel && worker.defaultModel === poolModel
-                ? (effectiveEffort(options, poolModel, worker.defaultEffort) ?? '')
-                : (seedEffort(poolLevels, worker.defaultEffort) ?? '')
+            const poolEffort = poolModel ? (poolDefaultEffort(worker, options, pool.id, poolModel) ?? '') : ''
             return (
               <div key={pool.id} className="worker-models-default-row">
                 <span className="dim">{pool.label}</span>
@@ -127,8 +123,13 @@ export function ModelTable({
                     if (!model) {
                       const nextMap = { ...(worker.defaultModels ?? {}) }
                       delete nextMap[pool.id]
-                      onPatch({ defaultModels: Object.keys(nextMap).length ? nextMap : null,
-                        ...(worker.defaultModel === poolModel ? { defaultModel: null, defaultEffort: null } : {}) })
+                      const nextEfforts = { ...(worker.defaultEfforts ?? {}) }
+                      delete nextEfforts[pool.id]
+                      onPatch({
+                        defaultModels: Object.keys(nextMap).length ? nextMap : null,
+                        defaultEfforts: Object.keys(nextEfforts).length ? nextEfforts : null,
+                        ...(worker.defaultModel === poolModel ? { defaultModel: null, defaultEffort: null } : {})
+                      })
                     } else onPatch(defaultSelectionPatch(worker, options, { model, effort, tags: [], auto: false }))
                   }}
                 />

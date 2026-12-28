@@ -344,3 +344,44 @@ describe('sessionMatchesTags (t1398)', () => {
     expect(sessionMatchesTags(w, 'claude-haiku-4-5', 'low', ['High'])).toBe(false)
   })
 })
+
+describe('resolveModelChoice per-pool defaultEfforts (t1732)', () => {
+  const agy = {
+    defaultModel: 'gemini-4-helium',
+    defaultEffort: 'high',
+    defaultModels: { gemini: 'gemini-4-helium', claude: 'claude-opus-5-5' },
+    defaultEfforts: { gemini: 'high', claude: 'medium' }
+  }
+
+  it('resolves independent effort per pool under quota balance and explicit model pin', () => {
+    const qGemini = {
+      workerId: 'w-agy',
+      windows: [
+        { id: 'gemini_7d', label: 'Gemini 7d', percent: 10, resetsAt: null, group: 'gemini' },
+        { id: 'claude_7d', label: 'Claude 7d', percent: 80, resetsAt: null, group: 'claude' }
+      ],
+      sampledAt: 0,
+      source: 'cli' as const
+    }
+    const rGemini = resolveModelChoice(null, agy, true, qGemini)
+    expect(rGemini.model).toBe('gemini-4-helium')
+    expect(rGemini.effort).toBe('high')
+
+    const qClaude = {
+      workerId: 'w-agy',
+      windows: [
+        { id: 'gemini_7d', label: 'Gemini 7d', percent: 90, resetsAt: null, group: 'gemini' },
+        { id: 'claude_7d', label: 'Claude 7d', percent: 10, resetsAt: null, group: 'claude' }
+      ],
+      sampledAt: 0,
+      source: 'cli' as const
+    }
+    const rClaude = resolveModelChoice(null, agy, true, qClaude)
+    expect(rClaude.model).toBe('claude-opus-5-5')
+    expect(rClaude.effort).toBe('medium')
+
+    const rPin = resolveModelChoice({ model: 'claude-opus-5-5' }, agy, true, null)
+    expect(rPin.model).toBe('claude-opus-5-5')
+    expect(rPin.effort).toBe('medium')
+  })
+})

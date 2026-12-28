@@ -232,6 +232,7 @@ entity! {
         default_model: Option<String>,
         default_effort: Option<String>,
         default_models_json: Option<String>,
+        default_efforts_json: Option<String>,
         sort_order: i64,
         grading_model: Option<String>,
         grading_enabled: bool,

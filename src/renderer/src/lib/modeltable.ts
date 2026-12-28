@@ -22,6 +22,7 @@ type TableWorker = Pick<
   | 'defaultModel'
   | 'defaultEffort'
   | 'defaultModels'
+  | 'defaultEfforts'
   | 'gradingModel'
   | 'gradingEffort'
   | 'judgmentModel'
@@ -81,17 +82,36 @@ export function poolOf(options: ModelOptions | null, model: string): string | nu
   return options.pools.find((p) => p.models.includes(model))?.id ?? null
 }
 
+/**
+ * The effective default effort for one quota pool's default model.
+ *
+ * Per-pool `defaultEfforts[poolId]` takes precedence; legacy rows that only stored scalar
+ * `defaultModel` / `defaultEffort` apply that scalar only to the matching pool model so one
+ * pool's effort never leaks onto another pool.
+ */
+export function poolDefaultEffort(
+  worker: TableWorker,
+  options: ModelOptions | null,
+  poolId: string,
+  poolModel: string
+): string | null {
+  if (!poolModel) return null
+  const perPool = worker.defaultEfforts?.[poolId]
+  const raw =
+    perPool !== undefined && perPool !== null
+      ? perPool
+      : worker.defaultModel === poolModel
+        ? worker.defaultEffort
+        : null
+  return effectiveEffort(options, poolModel, raw)
+}
+
 /** Is this line the account's default? Per pool on a multi-pool adapter. */
 export function isDefaultRow(worker: TableWorker, options: ModelOptions | null, row: ModelRoute): boolean {
   const pool = poolOf(options, row.model)
   if (pool) {
     if (worker.defaultModels?.[pool] !== row.model) return false
-    // A pool default names a model, while the scalar fallback retains its effort.  Do not mark
-    // every effort row for that model as Default: radios must describe one pair, and the other
-    // pairs must remain removable. Older rows that have no scalar pair deliberately select the
-    // visible "not set" line until the operator chooses an effort.
-    const effort = worker.defaultModel === row.model ? worker.defaultEffort : null
-    return samePair(row, { model: row.model, effort: effectiveEffort(options, row.model, effort) })
+    return samePair(row, { model: row.model, effort: poolDefaultEffort(worker, options, pool, row.model) })
   }
   const pair = pairOf(options, worker.defaultModel, worker.defaultEffort)
   return pair !== null && samePair(row, pair)
@@ -100,21 +120,39 @@ export function isDefaultRow(worker: TableWorker, options: ModelOptions | null, 
 /**
  * Persist a Default click as a complete model/effort pair.
  *
- * Multi-pool adapters still retain one model per quota pool, but `defaultModel` is their
- * no-quota fallback and `defaultEffort` is the only persisted effort. Keeping it in step with
- * the clicked pair makes the radio move immediately and prevents a stale fallback from choosing
- * the prior Gemini model.
+ * Multi-pool adapters retain one model and one effort per quota pool (`defaultModels` and
+ * `defaultEfforts`) while keeping `defaultModel` / `defaultEffort` in step as the no-quota
+ * fallback. Preserving sibling pools' effective efforts prevents editing one pool from flipping
+ * another pool's effort.
  */
 export function defaultSelectionPatch(
   worker: TableWorker,
   options: ModelOptions | null,
   row: ModelRoute
-): Pick<Worker, 'defaultModel' | 'defaultEffort' | 'defaultModels'> {
+): Pick<Worker, 'defaultModel' | 'defaultEffort' | 'defaultModels' | 'defaultEfforts'> {
   const pool = poolOf(options, row.model)
+  if (!pool) {
+    return {
+      defaultModel: row.model,
+      defaultEffort: row.effort
+    }
+  }
+  const nextModels: Record<string, string | null> = { ...(worker.defaultModels ?? {}), [pool]: row.model }
+  const nextEfforts: Record<string, string | null> = { ...(worker.defaultEfforts ?? {}) }
+  for (const [otherPool, otherModel] of Object.entries(nextModels)) {
+    if (otherPool === pool || !otherModel) continue
+    if (nextEfforts[otherPool] == null) {
+      const existing = poolDefaultEffort(worker, options, otherPool, otherModel)
+      if (existing) nextEfforts[otherPool] = existing
+    }
+  }
+  if (row.effort) nextEfforts[pool] = row.effort
+  else delete nextEfforts[pool]
   return {
     defaultModel: row.model,
     defaultEffort: row.effort,
-    ...(pool ? { defaultModels: { ...(worker.defaultModels ?? {}), [pool]: row.model } } : {})
+    defaultModels: nextModels,
+    defaultEfforts: Object.keys(nextEfforts).length > 0 ? nextEfforts : null
   }
 }
 
@@ -157,7 +195,9 @@ export function modelTableRows(worker: TableWorker, options: ModelOptions | null
     rows.push({ ...pair, tags: inferredTags(pair.model), auto: false, stored: false })
   }
   ensure(worker.defaultModel, worker.defaultEffort)
-  for (const model of Object.values(worker.defaultModels ?? {})) ensure(model, null)
+  for (const [poolId, model] of Object.entries(worker.defaultModels ?? {})) {
+    ensure(model, model ? (worker.defaultEfforts?.[poolId] ?? null) : null)
+  }
   ensure(worker.gradingModel, worker.gradingEffort)
   ensure(worker.judgmentModel, worker.judgmentEffort)
   ensure(worker.summarisingModel, worker.summarisingEffort)

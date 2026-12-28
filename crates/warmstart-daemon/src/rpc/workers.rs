@@ -139,7 +139,11 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     let default_model = opt_str(params, "defaultModel").map(ToOwned::to_owned);
     let default_effort = opt_str(params, "defaultEffort").map(ToOwned::to_owned);
     let default_models_json = match params.and_then(|p| p.get("defaultModels")) {
-        Some(v) => parse_default_models_json(v)?,
+        Some(v) => parse_default_string_map_json(v, "defaultModels")?,
+        None => None,
+    };
+    let default_efforts_json = match params.and_then(|p| p.get("defaultEfforts")) {
+        Some(v) => parse_default_string_map_json(v, "defaultEfforts")?,
         None => None,
     };
     let now = now_ms();
@@ -175,6 +179,9 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     if default_models_json.is_some() {
         worker.default_models_json = default_models_json;
     }
+    if default_efforts_json.is_some() {
+        worker.default_efforts_json = default_efforts_json;
+    }
     let identity = probe_identity_for_worker(state, &worker, None);
     worker.identity_json = Some(identity.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
@@ -184,7 +191,7 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     Ok(out)
 }
 
-fn parse_default_models_json(v: &Value) -> Result<Option<String>, String> {
+fn parse_default_string_map_json(v: &Value, field: &str) -> Result<Option<String>, String> {
     match v {
         Value::Null => Ok(None),
         Value::Object(obj) => {
@@ -200,7 +207,7 @@ fn parse_default_models_json(v: &Value) -> Result<Option<String>, String> {
                     }
                     _ => {
                         return Err(format!(
-                            "defaultModels.{pool} must be a string or null"
+                            "{field}.{pool} must be a string or null"
                         ));
                     }
                 }
@@ -211,7 +218,7 @@ fn parse_default_models_json(v: &Value) -> Result<Option<String>, String> {
                 serde_json::to_string(&cleaned).map(Some).map_err(err_str)
             }
         }
-        _ => Err("defaultModels must be an object or null".to_string()),
+        _ => Err(format!("{field} must be an object or null")),
     }
 }
 
@@ -302,7 +309,10 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         worker.default_effort = opt_nullable_trimmed(v);
     }
     if let Some(v) = params.and_then(|p| p.get("defaultModels")) {
-        worker.default_models_json = parse_default_models_json(v)?;
+        worker.default_models_json = parse_default_string_map_json(v, "defaultModels")?;
+    }
+    if let Some(v) = params.and_then(|p| p.get("defaultEfforts")) {
+        worker.default_efforts_json = parse_default_string_map_json(v, "defaultEfforts")?;
     }
     if let Some(v) = params.and_then(|p| p.get("modelRoutes")) {
         match v {
@@ -417,11 +427,27 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
                 worker.default_model = None;
                 worker.default_effort = None;
             }
+            let mut removed_pools = std::collections::HashSet::new();
             if let Some(raw) = worker.default_models_json.take() {
                 if let Ok(mut map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                    for (pool, m) in &map {
+                        if removed_preset_ids.contains(m.as_str()) {
+                            removed_pools.insert(pool.clone());
+                        }
+                    }
                     map.retain(|_, m| !removed_preset_ids.contains(m.as_str()));
                     if !map.is_empty() {
                         worker.default_models_json = serde_json::to_string(&map).ok();
+                    }
+                }
+            }
+            if !removed_pools.is_empty() {
+                if let Some(raw) = worker.default_efforts_json.take() {
+                    if let Ok(mut map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                        map.retain(|pool, _| !removed_pools.contains(pool));
+                        if !map.is_empty() {
+                            worker.default_efforts_json = serde_json::to_string(&map).ok();
+                        }
                     }
                 }
             }
@@ -1612,6 +1638,7 @@ pub(crate) fn worker_to_json(w: &Worker) -> Value {
     map.insert("defaultModel".to_string(), json!(w.default_model));
     map.insert("defaultEffort".to_string(), json!(w.default_effort));
     map.insert("defaultModels".to_string(), parse_opt(&w.default_models_json));
+    map.insert("defaultEfforts".to_string(), parse_opt(&w.default_efforts_json));
     map.insert("role".to_string(), json!(w.role));
     map.insert("identity".to_string(), parse_opt(&w.identity_json));
     map.insert("health".to_string(), parse_opt(&w.health_json));

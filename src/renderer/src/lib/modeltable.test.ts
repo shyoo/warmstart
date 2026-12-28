@@ -9,6 +9,7 @@ import {
   isJudgmentRow,
   isSummaryRow,
   modelTableRows,
+  poolDefaultEffort,
   routesToStore,
   seedEffort,
   setRowTags
@@ -33,6 +34,7 @@ const worker = (over: Partial<Worker> = {}): TableWorker => ({
   defaultModel: null,
   defaultEffort: null,
   defaultModels: null,
+  defaultEfforts: null,
   gradingModel: 'claude-haiku-4-5',
   gradingEffort: null,
   judgmentModel: null,
@@ -163,8 +165,62 @@ describe('the model table (t638)', () => {
       ]
     }
     expect(defaultSelectionPatch(worker({ defaultModels: { gemini: 'gemini-3.8-flash' } }), agy, row('gemini-3.8-flash', 'high'))).toEqual({
-      defaultModel: 'gemini-3.8-flash', defaultEffort: 'high', defaultModels: { gemini: 'gemini-3.8-flash' }
+      defaultModel: 'gemini-3.8-flash',
+      defaultEffort: 'high',
+      defaultModels: { gemini: 'gemini-3.8-flash' },
+      defaultEfforts: { gemini: 'high' }
     })
+  })
+
+  it('keeps multi-pool default efforts independent when editing one pool (t1732)', () => {
+    const agy: ModelOptions = {
+      adapterId: 'antigravity-cli',
+      costModelId: 'google',
+      selectableEffort: true,
+      models: [
+        { id: 'gemini-4-helium', contextWindow: null, effortLevels: ['low', 'medium', 'high'], pool: 'gemini' },
+        { id: 'claude-opus-5-5', contextWindow: null, effortLevels: ['low', 'medium', 'high'], pool: 'claude' }
+      ],
+      pools: [
+        { id: 'gemini', label: 'Gemini', models: ['gemini-4-helium'] },
+        { id: 'claude', label: 'Claude/GPT', models: ['claude-opus-5-5'] }
+      ]
+    }
+    const legacy = worker({
+      defaultModel: 'gemini-4-helium',
+      defaultEffort: 'high',
+      defaultModels: { gemini: 'gemini-4-helium', claude: 'claude-opus-5-5' },
+      defaultEfforts: null
+    })
+    // Legacy scalar effort belongs only to Gemini; Claude/GPT must not inherit Gemini's high.
+    expect(poolDefaultEffort(legacy, agy, 'gemini', 'gemini-4-helium')).toBe('high')
+    expect(poolDefaultEffort(legacy, agy, 'claude', 'claude-opus-5-5')).toBe('medium')
+
+    // Changing Gemini med -> high keeps Opus at medium.
+    const geminiMed = worker({
+      defaultModel: 'gemini-4-helium',
+      defaultEffort: 'medium',
+      defaultModels: { gemini: 'gemini-4-helium', claude: 'claude-opus-5-5' },
+      defaultEfforts: { gemini: 'medium', claude: 'medium' }
+    })
+    const patchGeminiHigh = defaultSelectionPatch(geminiMed, agy, row('gemini-4-helium', 'high'))
+    expect(patchGeminiHigh.defaultEfforts).toEqual({ gemini: 'high', claude: 'medium' })
+    const afterGemini = { ...geminiMed, ...patchGeminiHigh }
+    expect(poolDefaultEffort(afterGemini, agy, 'gemini', 'gemini-4-helium')).toBe('high')
+    expect(poolDefaultEffort(afterGemini, agy, 'claude', 'claude-opus-5-5')).toBe('medium')
+
+    // Changing Opus on a legacy worker preserves Gemini's existing scalar effort in defaultEfforts.
+    const legacyLow = worker({
+      defaultModel: 'gemini-4-helium',
+      defaultEffort: 'low',
+      defaultModels: { gemini: 'gemini-4-helium', claude: 'claude-opus-5-5' },
+      defaultEfforts: null
+    })
+    const patchOpusHigh = defaultSelectionPatch(legacyLow, agy, row('claude-opus-5-5', 'high'))
+    expect(patchOpusHigh.defaultEfforts).toEqual({ gemini: 'low', claude: 'high' })
+    const afterOpus = { ...legacyLow, ...patchOpusHigh }
+    expect(poolDefaultEffort(afterOpus, agy, 'gemini', 'gemini-4-helium')).toBe('low')
+    expect(poolDefaultEffort(afterOpus, agy, 'claude', 'claude-opus-5-5')).toBe('high')
   })
 
   it('keeps a stored line for a model the adapter no longer lists, at the end', () => {
