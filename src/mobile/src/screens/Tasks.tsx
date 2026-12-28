@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { RemoteError, rpc } from '../api.js'
 import { useNow } from '../hooks.js'
-import type { Task } from '@shared/tasks'
+import { effectiveTaskUpdatedAt, type Task } from '@shared/tasks'
 import { duration, price, relTime, shortTitle, statusTone } from '../lib/format.js'
 
 /**
@@ -27,7 +27,7 @@ export function TasksScreen({ refreshKey, projectId, openTask, newTask }: { refr
       .then(([all, fleet]) => {
         setTasks(
           [...all]
-            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .sort((a, b) => effectiveTaskUpdatedAt(b) - effectiveTaskUpdatedAt(a))
         )
         setWorkerLabels(Object.fromEntries(fleet.map((entry) => [entry.worker.id, entry.worker.label])))
         setPage((current) => Math.min(current, Math.max(0, Math.ceil(all.length / TASKS_PER_PAGE) - 1)))
@@ -70,7 +70,7 @@ export function TasksScreen({ refreshKey, projectId, openTask, newTask }: { refr
             <span><small>Took</small>{duration(t.activeMs, t.activeSince, now)}</span>
             <span><small>Price</small>{price(t.budget.spentUsd, t.budget.spentUsdEstimated, t.budget.spentUsdPartial)}</span>
           </span>
-          <span className="m-task-foot"><span>Updated {relTime(t.updatedAt, now)}</span><span className={`m-status m-status--${statusTone(t.landing ? 'landing' : t.status)}`}>{t.landing ? 'landing' : t.status.replace('_', ' ')}</span></span>
+          <span className="m-task-foot"><span>Updated {relTime(effectiveTaskUpdatedAt(t), now)}</span><span className={`m-status m-status--${statusTone(t.landing ? 'landing' : t.status)}`}>{t.landing ? 'landing' : t.status.replace('_', ' ')}</span></span>
         </button>
       ))}
       {tasks.length === 0 && <p className="m-empty">No tasks in this project.</p>}

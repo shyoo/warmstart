@@ -32,6 +32,7 @@ import {
   DERIVED_TASK_SORTS,
   TASK_STATUS_SORT_RANK,
   hasPendingSchedule,
+  isLiveActivityStatus,
   projectTrunkOnly,
   projectUsesGitBranches,
   type TaskSort,
@@ -52,7 +53,7 @@ import { emit } from './events.js'
 import { log } from './log.js'
 import { getProject } from './projects.js'
 import { branchNameFor, branchTitleFor } from './worktrees.js'
-import { consumeRunActivity, markThreadMessage } from './activity.js'
+import { consumeRunActivity, hasTrackedActivity, lastActivityAt, markThreadMessage } from './activity.js'
 
 /**
  * Tasks.
@@ -294,7 +295,8 @@ function toTask(r: TaskRow, timing: ActiveTiming = ZERO_TIMING): Task {
     ranEffort: isOrchestratorModelId(r.last_run_model) ? null : (r.last_run_effort ?? null),
     deletedAt: r.deleted_at,
     createdAt: r.created_at,
-    updatedAt: r.updated_at
+    updatedAt: r.updated_at,
+    lastActivityAt: isLiveActivityStatus(r.status as TaskStatus) ? lastActivityAt(r.id) : null
   }
 }
 
@@ -518,7 +520,25 @@ export function pageTasks(
   const sort: TaskSort =
     asked in column || DERIVED_TASK_SORTS.includes(asked) ? asked : 'updated'
   const dir = opts.asc ? 'asc' : 'desc'
-  const sql = column[sort]
+  let sql = column[sort]
+  const orderArgs: Array<string | number> = []
+  if (sort === 'updated' && hasTrackedActivity()) {
+    const activeIds = rows<{ id: string }>(
+      db().prepare("select id from tasks where status in ('running', 'assigned')").all()
+    )
+    const live: Array<[string, number]> = []
+    for (const { id } of activeIds) {
+      const ts = lastActivityAt(id)
+      if (ts !== null) live.push([id, ts])
+    }
+    if (live.length > 0) {
+      const branches = live.map(([id, ts]) => {
+        orderArgs.push(id, ts, ts)
+        return 'when ? then case when ? > t.updated_at then ? else t.updated_at end'
+      })
+      sql = `case when t.status in ('running', 'assigned') then case t.id ${branches.join(' ')} else t.updated_at end else t.updated_at end`
+    }
+  }
   // ⛔ `seq` is the tie-break in the same direction as the column, never the clock alone — see above.
   const order = sql
     ? `order by ${sql} ${dir}${sort === 'quality' ? ' nulls last' : ''}, t.seq ${dir}`
@@ -540,7 +560,7 @@ export function pageTasks(
   const tasks = sql
     ? toTasks(
         rows<TaskRow>(
-          db().prepare(`${TASK_SELECT} ${where} ${order} limit ? offset ?`).all(...args, limit, offset)
+          db().prepare(`${TASK_SELECT} ${where} ${order} limit ? offset ?`).all(...args, ...orderArgs, limit, offset)
         )
       )
     : sortDerived(

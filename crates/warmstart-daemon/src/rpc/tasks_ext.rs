@@ -844,6 +844,8 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         let ids: Vec<&str> = filtered.iter().map(|task| task.id.as_str()).collect();
         timing_for_tasks(state, &ids, now)
     });
+    let live_activity = (sort == "updated")
+        .then(|| state.sessions.peephole.last_activity_timestamps());
 
     filtered.sort_by(|a, b| {
         if let Some(timings) = &timings {
@@ -902,7 +904,19 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
                 .unwrap_or(-1.0)
                 .total_cmp(&b.quality_review_score.unwrap_or(-1.0)),
             "created" => a.created_at.cmp(&b.created_at),
-            "updated" => a.updated_at.cmp(&b.updated_at),
+            "updated" => {
+                let eff = |t: &Task| -> i64 {
+                    if matches!(t.status.as_str(), "running" | "assigned") {
+                        if let Some(ts) =
+                            live_activity.as_ref().and_then(|m| m.get(&t.id)).copied()
+                        {
+                            return t.updated_at.max(ts);
+                        }
+                    }
+                    t.updated_at
+                };
+                eff(a).cmp(&eff(b))
+            }
             "status" => status_sort_rank(&a.status).cmp(&status_sort_rank(&b.status)),
             _ => a.seq.cmp(&b.seq),
         };

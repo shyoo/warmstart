@@ -5,6 +5,8 @@ import {
   clearActivity,
   closingProse,
   consumeRunActivity,
+  hasTrackedActivity,
+  lastActivityAt,
   noteActivity,
   markThreadMessage,
   proseOf,
@@ -415,5 +417,29 @@ describe('the closing prose of a report-only run', () => {
     )
     expect(withClosingProse('Position: X.', 'Position: X.')).toBe('Position: X.')
     expect(withClosingProse('Position: X.', '')).toBe('Position: X.')
+  })
+
+  it('tracks lastActivityAt across message lines, open deltas, settled deltas, and reset (t1711)', () => {
+    const id = 't-last-activity'
+    clearActivity(id)
+    expect(lastActivityAt(id)).toBeNull()
+
+    noteActivity(id, '[run: cargo test]', undefined, 'message')
+    const firstTs = lastActivityAt(id)
+    expect(firstTs).not.toBeNull()
+    expect(hasTrackedActivity()).toBe(true)
+
+    noteActivity(id, 'partial', undefined, 'delta')
+    const openTs = lastActivityAt(id)
+    expect(openTs).not.toBeNull()
+    expect(openTs!).toBeGreaterThanOrEqual(firstTs!)
+
+    noteActivity(id, ' done\n', undefined, 'delta')
+    const settledTs = lastActivityAt(id)
+    expect(settledTs).not.toBeNull()
+    expect(settledTs!).toBeGreaterThanOrEqual(openTs!)
+
+    clearActivity(id)
+    expect(lastActivityAt(id)).toBeNull()
   })
 })

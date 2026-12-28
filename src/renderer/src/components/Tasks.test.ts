@@ -152,5 +152,15 @@ describe('TaskTitleContent', () => {
     expect(source).toContain("{shown.has('title') && <td className=\"tbl-title-cell\">")
     expect(source).toContain('<TaskTitleContent task={task} taskPr={taskPr} />')
   })
+
+  it('wires Updated column to taskUpdatedAt(task, liveLines) (t1711)', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('./Tasks.tsx', import.meta.url)),
+      'utf8'
+    )
+    expect(source).toContain('const updatedAt = taskUpdatedAt(task, liveLines)')
+    expect(source).toContain('title={new Date(updatedAt).toLocaleString()}')
+    expect(source).toContain('<Stamp ts={updatedAt} />')
+  })
 })
 

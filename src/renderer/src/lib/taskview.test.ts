@@ -58,6 +58,7 @@ import {
   STOPPABLE,
   CANCELLABLE,
   taskLabel,
+  taskUpdatedAt,
   taskLabelShort,
   WORKING_STATUSES,
   workspacePathFor,
@@ -1885,5 +1886,55 @@ describe('a running task whose turn has ended', () => {
         now
       )
     ).toBe('Queued for checks behind 1 other landing (koland) · 1m')
+  })
+})
+
+describe('taskUpdatedAt (t1711)', () => {
+  it('advances running and assigned tasks from daemon lastActivityAt and newer liveLines', () => {
+    const base = 1_000_000
+    expect(taskUpdatedAt({ status: 'running', updatedAt: base, lastActivityAt: base + 5_000 })).toBe(
+      base + 5_000
+    )
+    expect(
+      taskUpdatedAt(
+        { status: 'running', updatedAt: base, lastActivityAt: base + 5_000 },
+        [{ ts: base + 12_000 }]
+      )
+    ).toBe(base + 12_000)
+    expect(
+      taskUpdatedAt(
+        { status: 'assigned', updatedAt: base, lastActivityAt: null },
+        [{ ts: base + 8_000 }]
+      )
+    ).toBe(base + 8_000)
+  })
+
+  it('never regresses below task.updatedAt when activity timestamps are older', () => {
+    const base = 1_000_000
+    expect(
+      taskUpdatedAt(
+        { status: 'running', updatedAt: base, lastActivityAt: base - 10_000 },
+        [{ ts: base - 5_000 }]
+      )
+    ).toBe(base)
+  })
+
+  it('ignores lastActivityAt and leftover liveLines for non-live statuses', () => {
+    const base = 1_000_000
+    for (const status of [
+      'completed',
+      'awaiting_human',
+      'paused_user',
+      'ready',
+      'failed',
+      'cancelled'
+    ] as const) {
+      expect(
+        taskUpdatedAt(
+          { status, updatedAt: base, lastActivityAt: base + 60_000 },
+          [{ ts: base + 120_000 }]
+        )
+      ).toBe(base)
+    }
   })
 })

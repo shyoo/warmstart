@@ -1,4 +1,4 @@
-import type { TaskStatus } from '@shared/tasks'
+import { isLiveActivityStatus, type TaskStatus } from '@shared/tasks'
 
 /**
  * Is there a running process to look through the window at?
@@ -17,5 +17,5 @@ import type { TaskStatus } from '@shared/tasks'
  * agent is about to speak and an empty bubble is the honest state to be in.
  */
 export function showsLiveOutput(status: TaskStatus): boolean {
-  return status === 'running' || status === 'assigned'
+  return isLiveActivityStatus(status)
 }

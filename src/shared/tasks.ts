@@ -1715,6 +1715,32 @@ export interface Task {
   deletedAt: number | null
   createdAt: number
   updatedAt: number
+  /**
+   * Timestamp of the latest in-memory live agent activity (peephole / `task.activity`) while the
+   * task is actively running or dispatching, or `null` otherwise.
+   *
+   * ⛔ Derived on read from the daemon's peephole, never persisted to `tasks.updated_at` — high-
+   * frequency steps must not hammer SQLite or re-trigger `updatedAt`-gated workspace/diff reads.
+   */
+  lastActivityAt?: number | null
+}
+
+/** Whether a task status has an active agent/dispatch process whose live activity belongs to the current run. */
+export function isLiveActivityStatus(status: TaskStatus): boolean {
+  return status === 'running' || status === 'assigned'
+}
+
+/**
+ * Effective "Updated" timestamp for display and sorting: `task.updatedAt`, advanced by live
+ * in-memory agent progress (`task.lastActivityAt` and any newer `liveActivityAt` from the
+ * event stream) while the task is actively running or dispatching.
+ */
+export function effectiveTaskUpdatedAt(
+  task: Pick<Task, 'status' | 'updatedAt' | 'lastActivityAt'>,
+  liveActivityAt?: number | null
+): number {
+  if (!isLiveActivityStatus(task.status)) return task.updatedAt
+  return Math.max(task.updatedAt, task.lastActivityAt ?? 0, liveActivityAt ?? 0)
 }
 
 /**

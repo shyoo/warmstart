@@ -78,6 +78,15 @@ impl Tail {
         }
         out
     }
+
+    fn last_ts(&self) -> Option<i64> {
+        if let Some(open) = &self.open {
+            if !open.text.trim().is_empty() {
+                return Some(open.ts);
+            }
+        }
+        self.lines.back().map(|e| e.ts)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +436,20 @@ impl PeepholeBuffer {
             .unwrap_or_default()
     }
 
+    pub fn last_activity_at(&self, task_id: &str) -> Option<i64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tails.get(task_id).and_then(Tail::last_ts)
+    }
+
+    pub fn last_activity_timestamps(&self) -> BTreeMap<String, i64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tails
+            .iter()
+            .filter_map(|(id, tail)| tail.last_ts().map(|ts| (id.clone(), ts)))
+            .collect()
+    }
+
     pub fn run_activity_for(&self, run_id: &str) -> Vec<ActivityEntry> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -708,5 +731,33 @@ mod tests {
             inner.message_anchors.get(&format!("anc-{}", MAX_MESSAGE_ANCHORS + 3)),
             Some(&((MAX_MESSAGE_ANCHORS + 4) as i64))
         );
+    }
+
+    #[test]
+    fn tracks_last_activity_timestamps_across_framing_and_reset() {
+        let buf = PeepholeBuffer::default();
+        assert_eq!(buf.last_activity_at("t1"), None);
+        assert!(buf.last_activity_timestamps().is_empty());
+
+        buf.note_activity("t1", "first message", Some("r1"), OutputFraming::Message, 100);
+        assert_eq!(buf.last_activity_at("t1"), Some(100));
+
+        // Open delta fragment advances last_activity_at even before newline settles it.
+        buf.note_activity("t1", "working", Some("r1"), OutputFraming::Delta, 250);
+        assert_eq!(buf.last_activity_at("t1"), Some(250));
+
+        // Settling newline advances last_activity_at again.
+        buf.note_activity("t1", " now\n", Some("r1"), OutputFraming::Delta, 320);
+        assert_eq!(buf.last_activity_at("t1"), Some(320));
+
+        buf.note_activity("t2", "other task", Some("r2"), OutputFraming::Message, 400);
+        let all = buf.last_activity_timestamps();
+        assert_eq!(all.get("t1"), Some(&320));
+        assert_eq!(all.get("t2"), Some(&400));
+
+        buf.clear_activity("t1", 500);
+        assert_eq!(buf.last_activity_at("t1"), None);
+        assert!(!buf.last_activity_timestamps().contains_key("t1"));
+        assert_eq!(buf.last_activity_at("t2"), Some(400));
     }
 }

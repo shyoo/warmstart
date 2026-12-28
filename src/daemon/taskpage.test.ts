@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   statusesForViews,
   TASK_VIEWS,
@@ -31,6 +31,7 @@ import {
 let dir: string
 let db: typeof import('./db.js')
 let tasks: typeof import('./tasks.js')
+let activity: typeof import('./activity.js')
 
 const OTHER_PROJECT = 'other-project'
 
@@ -55,6 +56,7 @@ beforeAll(async () => {
   process.env.WARMSTART_DATA_DIR = dir
   db = await import('./db.js')
   tasks = await import('./tasks.js')
+  activity = await import('./activity.js')
   db.openDb(join(dir, 'taskpage.db'))
   // A real row, because `tasks.project_id` is a foreign key. Filtering by a project that does not
   // exist is not the case under test here.
@@ -529,5 +531,57 @@ describe('searching tasks', () => {
     const page = tasks.pageTasks({ query: 'payment-v2' })
     expect(page.tasks).toHaveLength(1)
     expect(page.tasks[0]?.id).toBe(tId)
+  })
+})
+
+describe('live activity in Updated column and sort (t1711)', () => {
+  const createdIds: string[] = []
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    createdIds.length = 0
+  })
+
+  it('surfaces lastActivityAt on running/assigned tasks and sorts updated by it without bumping DB updated_at', () => {
+    const base = 1_700_000_000_000
+    vi.setSystemTime(base)
+    const runId = at('running task', 'running')
+    const assignedId = at('assigned task', 'assigned')
+    const midId = at('mid task', 'ready')
+    createdIds.push(runId, assignedId, midId)
+
+    try {
+      db.db().prepare('update tasks set updated_at = ? where id = ?').run(base, runId)
+      db.db().prepare('update tasks set updated_at = ? where id = ?').run(base + 1_000, assignedId)
+      db.db().prepare('update tasks set updated_at = ? where id = ?').run(base + 60_000, midId)
+
+      vi.setSystemTime(base + 120_000)
+      activity.noteActivity(runId, '[run: cargo test]', undefined, 'message')
+      vi.setSystemTime(base + 90_000)
+      activity.noteActivity(assignedId, 'claiming workspace', undefined, 'message')
+
+      const got = tasks.getTask(runId)
+      expect(got?.updatedAt).toBe(base)
+      expect(got?.lastActivityAt).toBe(base + 120_000)
+
+      const desc = tasks.pageTasks({ sort: 'updated', asc: false })
+      expect(desc.tasks.map((t) => t.id)).toEqual([runId, assignedId, midId])
+      expect(desc.tasks[0]?.updatedAt).toBe(base)
+      expect(desc.tasks[0]?.lastActivityAt).toBe(base + 120_000)
+      expect(desc.tasks[1]?.lastActivityAt).toBe(base + 90_000)
+      expect(desc.tasks[2]?.lastActivityAt).toBeNull()
+
+      const asc = tasks.pageTasks({ sort: 'updated', asc: true })
+      expect(asc.tasks.map((t) => t.id)).toEqual([midId, assignedId, runId])
+
+      // Once settled (peephole tail still retained), lastActivityAt is null and updated_at governs order.
+      db.db().prepare("update tasks set status = 'completed', updated_at = ? where id = ?").run(base, runId)
+      const after = tasks.pageTasks({ sort: 'updated', asc: false })
+      expect(after.tasks.map((t) => t.id)).toEqual([assignedId, midId, runId])
+      expect(after.tasks[2]?.lastActivityAt).toBeNull()
+    } finally {
+      for (const id of createdIds) activity.clearActivity(id)
+      vi.useRealTimers()
+    }
   })
 })

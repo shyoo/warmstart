@@ -1429,3 +1429,164 @@ async fn task_debate_state_and_estimate_preview() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn task_page_and_get_surface_live_activity_without_bumping_updated_at() {
+    let tmp = TempDir::new("live-activity");
+    let daemon = start_test_daemon(&tmp).await;
+    let client = reqwest::Client::new();
+    let (port, tok) = (daemon.port, daemon.token.clone());
+
+    let proj_dir = tmp.0.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "project.add",
+        Some(json!({ "root": proj_dir.to_string_lossy(), "name": "LiveActProj" })),
+    )
+    .await;
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    let t_run = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.create",
+        Some(json!({ "title": "Running task", "projectId": pid })),
+    )
+    .await;
+    let t_mid = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.create",
+        Some(json!({ "title": "Mid task", "projectId": pid })),
+    )
+    .await;
+    let run_id = t_run["id"].as_str().unwrap().to_string();
+    let mid_id = t_mid["id"].as_str().unwrap().to_string();
+
+    let base = 1_700_000_000_000_i64;
+    let mid_ts = base + 60_000;
+    let act_ts = base + 120_000;
+
+    daemon
+        .db
+        .write(|conn| {
+            conn.execute(
+                "update tasks set status = 'running', updated_at = ? where id = ?",
+                (base, &run_id),
+            )?;
+            conn.execute(
+                "update tasks set status = 'ready', updated_at = ? where id = ?",
+                (mid_ts, &mid_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Without live activity, mid_task (newer updated_at) sorts ahead of running task.
+    let before = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "updated", "asc": false })),
+    )
+    .await;
+    let before_ids: Vec<&str> = before["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(before_ids, vec![mid_id.as_str(), run_id.as_str()]);
+    assert!(before["tasks"][1]["lastActivityAt"].is_null());
+
+    // Record live peephole step on the running task without mutating SQLite updated_at.
+    daemon.rpc_state.sessions.peephole.note_activity(
+        &run_id,
+        "[run: cargo test -p warmstart-daemon]",
+        Some("r-1"),
+        warmstart_runner::OutputFraming::Message,
+        act_ts,
+    );
+
+    let got = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.get",
+        Some(json!({ "id": run_id })),
+    )
+    .await;
+    assert_eq!(got["task"]["updatedAt"].as_i64(), Some(base));
+    assert_eq!(got["task"]["lastActivityAt"].as_i64(), Some(act_ts));
+
+    let desc = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "updated", "asc": false })),
+    )
+    .await;
+    let desc_ids: Vec<&str> = desc["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(desc_ids, vec![run_id.as_str(), mid_id.as_str()]);
+    assert_eq!(desc["tasks"][0]["updatedAt"].as_i64(), Some(base));
+    assert_eq!(desc["tasks"][0]["lastActivityAt"].as_i64(), Some(act_ts));
+
+    let asc = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "updated", "asc": true })),
+    )
+    .await;
+    let asc_ids: Vec<&str> = asc["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(asc_ids, vec![mid_id.as_str(), run_id.as_str()]);
+
+    // Once completed (even with peephole tail retained), lastActivityAt is null and updated_at wins.
+    daemon
+        .db
+        .write(|conn| {
+            conn.execute(
+                "update tasks set status = 'completed', updated_at = ? where id = ?",
+                (base, &run_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let after = rpc_ok(
+        &client,
+        port,
+        &tok,
+        "task.page",
+        Some(json!({ "projectId": pid, "sort": "updated", "asc": false })),
+    )
+    .await;
+    let after_ids: Vec<&str> = after["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_ids, vec![mid_id.as_str(), run_id.as_str()]);
+    assert!(after["tasks"][1]["lastActivityAt"].is_null());
+
+    daemon.shutdown().await;
+}

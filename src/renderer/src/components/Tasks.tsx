@@ -46,6 +46,7 @@ import {
   statusHintFor,
   statusToneFor,
   taskLabelShort,
+  taskUpdatedAt,
   Working
 } from '../lib/taskview'
 import { errorMessage } from '@shared/errors.js'
@@ -918,10 +919,9 @@ export function Tasks({
           </thead>
           <tbody>
             {tasks.map((task) => {
-              const liveText =
-                showsLiveOutput(task.status) && activity[task.id]?.length
-                  ? activity[task.id]![activity[task.id]!.length - 1]?.text
-                  : null
+              const liveLines = showsLiveOutput(task.status) ? activity[task.id] : undefined
+              const liveText = liveLines?.length ? liveLines[liveLines.length - 1]?.text : null
+              const updatedAt = taskUpdatedAt(task, liveLines)
 
               // ⛔ One line, in one place, for the whole time a task is being worked on. What the
               // scheduler is doing before dispatch ("reading ClaudeThird's quota first…") and what
@@ -1042,8 +1042,8 @@ export function Tasks({
                     {shown.has('created') && <td className="tbl-when dim" title={new Date(task.createdAt).toLocaleString()}>
                       <Stamp ts={task.createdAt} />
                     </td>}
-                    {shown.has('updated') && <td className="tbl-when dim" title={new Date(task.updatedAt).toLocaleString()}>
-                      <Stamp ts={task.updatedAt} />
+                    {shown.has('updated') && <td className="tbl-when dim" title={new Date(updatedAt).toLocaleString()}>
+                      <Stamp ts={updatedAt} />
                     </td>}
                     {shown.has('status') && <td>
                       <span className={`status ${statusToneFor(task)}`} title={statusHintFor(task)}>

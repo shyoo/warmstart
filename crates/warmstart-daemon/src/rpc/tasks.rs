@@ -2357,6 +2357,7 @@ struct TaskHydrationRow {
 pub(crate) struct TaskHydration {
     rows: HashMap<String, TaskHydrationRow>,
     timings: TaskTimings,
+    live_activity: std::collections::BTreeMap<String, i64>,
 }
 
 const BULK_JSON_EACH_LIMIT: usize = 200;
@@ -2370,10 +2371,12 @@ fn load_task_hydration(
     let mut hydration = TaskHydration {
         rows: HashMap::new(),
         timings: timings.unwrap_or_else(|| timing_for_tasks(state, task_ids, now_ms())),
+        live_activity: std::collections::BTreeMap::new(),
     };
     if task_ids.is_empty() {
         return hydration;
     }
+    hydration.live_activity = state.sessions.peephole.last_activity_timestamps();
 
     let use_filter = task_ids.len() <= BULK_JSON_EACH_LIMIT;
     let id_set: HashSet<&str> = task_ids.iter().copied().collect();
@@ -2718,6 +2721,12 @@ pub(crate) fn task_to_json_with(
     map.insert("deletedAt".to_string(), json!(t.deleted_at));
     map.insert("createdAt".to_string(), json!(t.created_at));
     map.insert("updatedAt".to_string(), json!(t.updated_at));
+    let last_activity_at = if matches!(status_norm, "running" | "assigned") {
+        hydration.live_activity.get(&t.id).copied()
+    } else {
+        None
+    };
+    map.insert("lastActivityAt".to_string(), json!(last_activity_at));
     Value::Object(map)
 }
 

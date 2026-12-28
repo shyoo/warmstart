@@ -316,6 +316,20 @@ export function activityFor(taskId: string): Entry[] {
   return snapshot(tails.get(taskId))
 }
 
+/** Timestamp of the latest in-memory activity entry (open delta line if non-blank, else last settled line). */
+export function lastActivityAt(taskId: string): number | null {
+  const tail = tails.get(taskId)
+  if (!tail) return null
+  if (tail.open && tail.open.text.trim()) return tail.open.ts
+  const last = tail.lines[tail.lines.length - 1]
+  return last ? last.ts : null
+}
+
+/** Whether any task currently holds an in-memory peephole tail. */
+export function hasTrackedActivity(): boolean {
+  return tails.size > 0
+}
+
 /** Keep the next activity line on the far side of a newly saved thread message. */
 export function markThreadMessage(taskId: string, messageId: number): void {
   const tail = tails.get(taskId)

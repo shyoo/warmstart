@@ -1,6 +1,7 @@
 import {
   HOLD_GLANCE_CHARS,
   clipAtWord,
+  effectiveTaskUpdatedAt,
   formatLandingProgress,
   taskTypeLabel,
   isTrunkBlockedReason,
@@ -17,7 +18,7 @@ import type { QualityReview } from '@shared/review'
 import { autoModelCount, autoRoutes, type ModelRoute } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
 import { tagsLabel } from '@shared/modeltags'
-import type { FleetEntry } from './daemon'
+import type { ActivityLine, FleetEntry } from './daemon'
 import { duration } from './format'
 import { modelLabel } from './modelname'
 import { Fragment, type MouseEvent, type KeyboardEvent } from 'react'
@@ -956,6 +957,19 @@ export function activeTimeTitle(task: Timed, now: number): string {
     'queued, held on a workspace or a quota window, or waiting for you to answer something — ' +
     'none of which anybody worked. Dispatch, routing and the CLI starting up all count as work.'
   )
+}
+
+/**
+ * Effective "Updated" timestamp for a task table row: `task.updatedAt` advanced by live
+ * agent activity (`task.lastActivityAt` from the daemon and the newest `task.activity` line
+ * received since the last fetch) while the task is actively running or dispatching.
+ */
+export function taskUpdatedAt(
+  task: Pick<Task, 'status' | 'updatedAt' | 'lastActivityAt'>,
+  liveLines?: readonly Pick<ActivityLine, 'ts'>[]
+): number {
+  const latestEventTs = liveLines?.length ? liveLines[liveLines.length - 1]?.ts ?? null : null
+  return effectiveTaskUpdatedAt(task, latestEventTs)
 }
 
 /**

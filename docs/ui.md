@@ -943,7 +943,15 @@ some machines than others.** `Created` and `Updated` were drawn over `Status` on
 fixed` the overflow paints on the neighbour instead of widening anything. The stamp is therefore
 rendered as two nowrap spans — `whenParts` in `lib/format.ts`, `Stamp` in `Tasks.tsx` — inside a
 wrapping cell, so a narrow column costs a second line and never a collision, and neither the date nor
-`11:45 PM` is ever broken mid-value. Today's stamp has no date and stays one line. ⚠️ The L3 suite
+`11:45 PM` is ever broken mid-value. Today's stamp has no date and stays one line. While a task is
+`running` or `assigned`, the `Updated` cell (and the `updated` sort) incorporates live in-memory
+agent activity — `lastActivityAt` derived on read from the daemon's peephole plus any newer
+`task.activity` timestamp streamed since the last fetch (`effectiveTaskUpdatedAt` in
+`src/shared/tasks.ts`, `taskUpdatedAt` in `src/renderer/src/lib/taskview.tsx`) — so active progress
+moves the stamp without writing `tasks.updated_at` in SQLite on every step or re-triggering
+`updatedAt`-gated workspace/diff reads. Once a task leaves `running`/`assigned`, `lastActivityAt`
+returns `null` even while the peephole tail is retained, so settled rows show `tasks.updated_at`.
+⚠️ The L3 suite
 measures both halves of this: that nothing overflows or reaches Status as rendered, and that the cell
 still has room for the widest single line a 12-hour clock can draw, measured in the cell's own font
 rather than assumed from the machine running the test.
