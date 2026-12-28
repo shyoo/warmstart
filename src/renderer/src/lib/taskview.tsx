@@ -574,8 +574,18 @@ export interface ModelLine {
  * to say nothing — or *CLI default*, which is not what was filed. What *was* filed is the policy and
  * its tags, and those are facts even before the scheduler acts on them.
  */
-export function autoModelLabel(constraints: Pick<Task['constraints'], 'modelPolicy' | 'modelTags'>): string {
+export function autoModelLabel(
+  constraints: Pick<Task['constraints'], 'modelPolicy' | 'modelTags' | 'smartRoute'>
+): string {
   if (constraints.modelPolicy === 'inherit') return 'account default'
+  if (constraints.modelPolicy === 'smart') {
+    const sr = constraints.smartRoute
+    if (sr?.tier) {
+      const extras = sr.featureTags?.length ? ` + ${tagsLabel(sr.featureTags)}` : ''
+      return `Smart Route · ${sr.tier}${extras}`
+    }
+    return 'Smart Route (choosing tier…)'
+  }
   return constraints.modelTags?.length ? `Auto Model (${tagsLabel(constraints.modelTags)})` : 'Auto Model'
 }
 
@@ -593,7 +603,7 @@ export function routerChoosesModel(
   constraints: Pick<Task['constraints'], 'model' | 'modelPolicy' | 'modelTags'>
 ): boolean {
   if (constraints.model || constraints.modelPolicy === 'inherit') return false
-  return constraints.modelPolicy === 'auto' || Boolean(constraints.modelTags?.length)
+  return constraints.modelPolicy === 'auto' || constraints.modelPolicy === 'smart' || Boolean(constraints.modelTags?.length)
 }
 
 /**

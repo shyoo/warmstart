@@ -12,17 +12,29 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
   const [models, setModels] = useState<ModelOptions[]>([])
   const [projectId, setProjectId] = useState('')
   const [prompt, setPrompt] = useState('')
+  const [smartRouteEnabled, setSmartRouteEnabled] = useState(false)
   const [route, setRoute] = useState<WorkerModelChoice>({ workerId: '', model: '__auto__' })
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P2')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    void Promise.all([rpc('project.list', undefined), rpc('model.options', undefined), rpc('fleet.list', undefined)])
-      .then(([p, m, f]) => {
+    void Promise.all([
+      rpc('project.list', undefined),
+      rpc('model.options', undefined),
+      rpc('fleet.list', undefined),
+      rpc('cost.report', undefined).catch(() => null)
+    ])
+      .then(([p, m, f, cost]) => {
         setProjects(p)
         setModels(m)
         setFleet(f)
+        if (cost?.settings?.smartRouteEnabled) {
+          setSmartRouteEnabled(true)
+          setRoute((prev) =>
+            !prev.workerId && prev.model === '__auto__' ? { workerId: '', model: '__smart__' } : prev
+          )
+        }
         if (p[0]) setProjectId(p[0].id)
         setError(null)
       })
@@ -44,7 +56,13 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
         priority,
         constraints: {
           ...(route.workerId ? { workerId: route.workerId } : {}),
-          ...(route.model === '__auto__' ? {} : route.model ? { model: route.model } : { modelPolicy: 'inherit' }),
+          ...(route.model === '__smart__'
+            ? { modelPolicy: 'smart' as const }
+            : route.model === '__auto__'
+              ? {}
+              : route.model
+                ? { model: route.model }
+                : { modelPolicy: 'inherit' as const }),
           ...(route.effort ? { effort: route.effort } : {})
         }
       })
@@ -57,7 +75,7 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
   }
 
   const workers = routingWorkers(fleet)
-  const modelsFor = (id: string) => routingModels(fleet, models, id)
+  const modelsFor = (id: string) => routingModels(fleet, models, id, smartRouteEnabled)
   const routeModel = modelsFor(route.workerId).find((model) => model.value === route.model)?.label
 
   return (

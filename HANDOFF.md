@@ -6,6 +6,22 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Smart Route (t1736)** adds an opt-in (`smartRouteEnabled`, default `false`) two-stage routing
+layer with zero schema migration: before a task's first dispatch with `modelPolicy: 'smart'`, the
+tool-less Judgment & summary model receives editable per-tier and general rules
+(`smartRoutePolicy`), task kind/attachments, and a catalog-filtered live per-tier bucket/pace
+snapshot, then returns a closed-set `{ tier, featureTags, delegationTiers, why, summary? }`
+verdict while the zero-token scheduler still selects the exact `(worker, model, effort)`.
+Includes immediate `controller_notify` wakeup, separate `60/hr` cap and `45s` timeout, zero-token
+`complexity.rs` fallback, soft `[tier:low]` delegation prompt hints on `Med`/`High` tasks,
+**Smart Route** rules UI in Settings → Auto model, `WorkerModelPicker` / Reassign (with
+**Re-route (Smart)** dirty tracking) / mobile New integration, and `smart_route` rows in the
+Controller ledger. On Windows (2026-12-28): `typecheck`, `lint`, `npm run build`, Vitest
+(1,433 passed, 1 skipped), `cargo test --workspace` (516 passed across 76 binaries, including
+`t1736_smart_route`), `npm run build:rust`, and `rust-rpc-coverage` (6/6, 191 RPCs) all passed;
+`npm run test:daemon` stopped at a pre-existing t1734 `send_chat` assertion (`chat.history` expects
+a `human` row when no controller is available, untouched by t1736).
+
 **Assignment and visual refresh (t1735)** brings worker, model and effort into one panel on
 desktop and phone, including the thread ledger, next reply, quota handoff and debate seats.
 Plan executors keep a multi-worker allowlist and per-account overrides in one panel. The sidebar

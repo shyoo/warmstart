@@ -1002,3 +1002,16 @@ the same amount and never the ranking.
     - Score: $+0.810 + 1.0 \times 1.680 - 1.0 \times 0.700 = \mathbf{+1.790}$.
 - **Outcome:**
   Score gap: $+1.790 - (+0.810) = \mathbf{0.980} \gg 0.10$. The quality-focused objective and high complexity bar flip the routing decisively to **Opus**.
+
+---
+
+## 5. Smart Route (t1736)
+
+Smart Route is an opt-in (`settings.smartRouteEnabled`, default `false`) two-stage layer above the zero-token scheduler:
+
+1. **Stage 1 — Small Judgment Model (`smart_route` consult):** Before a task's first dispatch, when `constraints.modelPolicy === 'smart'` and no worker or model is pinned, the scheduler holds the task briefly and nudges `ControllerLoop` ([controller.rs](../crates/warmstart-daemon/src/runtime/controller.rs)). The tool-less Judgment & summary model receives the prompt, task kind/attachments, editable per-tier and general rules (`settings.smartRoutePolicy`), and a compact live per-tier bucket snapshot (ready/blocked counts, 5h/7d usage, `quotaPace` spare/hot status, reset countdowns, and fleet feature tags). It returns a closed-set JSON verdict: `{ tier, featureTags, delegationTiers, why, summary? }`.
+   - **Defaults:** `High` (complex design, 3D model / visual-spatial work, hard debugging), `Med` (long-term moderate design, multi-turn orchestration / conversations, planning), `Low` (routine dev work, bug fixes, tests, docs, and delegated subtasks).
+   - **Quota behavior:** `rule-guided` (default: borderline tasks may step down toward spare tiers; strict capability matches hold for reset), `availability-first`, or `strict-capability`.
+   - **Soft delegation guidance:** when Smart Route picks `Med`/`High` on a task whose mandate permits `spawn_tasks`, `build_task_prompt` appends a soft hint steering routine dev subtasks toward `[tier:low]` (never blocking explicit escalation).
+   - **Separate limits & immediate fallback:** `smart_route` has its own hourly cap (`60/hr`, clamped `1..=500`) and timeout (`45s`, clamped `15..=180s`), keeping the `20/hr` cap free for other consults. When disabled, unavailable, capped, timed out, or invalid, `deterministic_smart_route` applies immediately using zero-token prompt complexity (`crates/warmstart-scheduler/src/complexity.rs`) and task kind (`conversation`/`plan` → `Med`, high → `High`, else `Low`/fallback tier).
+2. **Stage 2 — Zero-Token Scheduler:** The chosen tier and feature tags are stored on `task.constraints_json` (`modelTags` + `smartRoute` provenance), and `select_target` deterministically scores all matching `(worker, model, effort)` pairs. Follow-up turns never re-run Smart Route unless the operator picks **Re-route (Smart)** in Reassign/Ledger.

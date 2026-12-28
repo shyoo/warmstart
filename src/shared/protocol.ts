@@ -3,10 +3,16 @@ import type { ModelClass } from './modelclass.js'
 import type { ThreadCommandId } from './commands.js'
 import type { AutoModelTier, ModelRoute } from './modelroutes.js'
 import type { OrchestratorPreset } from './orchestrator.js'
+import type { SmartRoutePolicy } from './smartroute.js'
 import type { WorkerBilling } from './billing.js'
 import type { WorkerStatusFacts } from './workerstatus.js'
 export type { AutoModelTier, AutoModelTierEntry, ModelRoute } from './modelroutes.js'
 export type { OrchestratorPreset } from './orchestrator.js'
+export type {
+  SmartRouteDecision,
+  SmartRoutePolicy,
+  SmartRouteQuotaPolicy
+} from './smartroute.js'
 
 export type { ModelClass } from './modelclass.js'
 import type {
@@ -315,6 +321,10 @@ export interface Settings {
   epochBriefMode?: EpochBriefMode
   /** Default operator instructions included in every Epoch Brief. */
   epochInstructions?: string
+  /** Enable Smart Route (small judgment model chooses the Auto tier before first dispatch). */
+  smartRouteEnabled?: boolean
+  /** Editable rules, quota behavior, fallback tier, cap, and timeout for Smart Route. */
+  smartRoutePolicy?: SmartRoutePolicy
 }
 
 /** The per-agent cost scale, as the Cost screen shows it. Mirrors `estimator.ts`'s own types. */
@@ -1971,6 +1981,9 @@ export interface ControllerReport {
   /** Consults started in the last hour, against the fleet-wide cap. */
   usedThisHour: number
   hourlyCap: number
+  /** Smart Route consults started in the last hour, against the separate Smart Route cap. */
+  smartRouteUsedThisHour?: number
+  smartRouteHourlyCap?: number
   recent: Consult[]
   /** Total ledger rows, before the requested page is applied. */
   total: number
@@ -2643,7 +2656,7 @@ export interface RpcMap {
        */
       reassignWorkerId?: string | null
       reassignModel?: string | null
-      reassignModelPolicy?: 'auto' | 'inherit' | null
+      reassignModelPolicy?: 'auto' | 'inherit' | 'smart' | null
       reassignModelTags?: string[] | null
       reassignEffort?: string | null
     }
@@ -2882,7 +2895,7 @@ export interface RpcMap {
       id: string
       model: string | null
       effort: string | null
-      modelPolicy?: 'auto' | 'inherit' | null
+      modelPolicy?: 'auto' | 'inherit' | 'smart' | null
       modelTags?: string[] | null
       /** @deprecated Read for old callers and turned into `modelTags: [tag]`; never written back. */
       modelClass?: ModelClass | null
@@ -2902,7 +2915,7 @@ export interface RpcMap {
       workerId: string | null
       model?: string | null
       effort?: string | null
-      modelPolicy?: 'auto' | 'inherit' | null
+      modelPolicy?: 'auto' | 'inherit' | 'smart' | null
       modelTags?: string[] | null
       /** @deprecated Read for old callers and turned into `modelTags: [tag]`; never written back. */
       modelClass?: ModelClass | null
@@ -2999,7 +3012,7 @@ export interface RpcMap {
       id: string
       workerId?: string | null
       model?: string | null
-      modelPolicy?: 'auto' | 'inherit' | null
+      modelPolicy?: 'auto' | 'inherit' | 'smart' | null
       modelTags?: string[] | null
       /** @deprecated Read for old callers and turned into `modelTags: [tag]`; never written back. */
       modelClass?: ModelClass | null

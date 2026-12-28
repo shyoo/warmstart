@@ -499,10 +499,14 @@ function TaskDetail({
   // ⚠️ One read, beside the one above: the Delegate hint needs the next-dispatch worker's
   // adapter MCP capability, which neither the fleet entries nor the model options carry.
   const [adapters, setAdapters] = useState<AdapterInfo[]>([])
+  const [smartRouteEnabled, setSmartRouteEnabled] = useState(false)
   useEffect(() => {
     void rpc('adapter.list')
       .then(setAdapters)
       .catch(() => setAdapters([]))
+    void rpc('settings.get')
+      .then((s) => setSmartRouteEnabled(Boolean(s.smartRouteEnabled)))
+      .catch(() => setSmartRouteEnabled(false))
   }, [])
   const live = showsLiveOutput(task.status)
   const hasDiffTarget = Boolean(
@@ -546,7 +550,8 @@ function TaskDetail({
           model: liveSession?.model || task.ranModel || runs[0]?.model || null,
           effort: lastSession?.effort ?? task.ranEffort ?? null
         }
-      : null
+      : null,
+    smartRouteEnabled
   )
   const currentWorker = currentWorkerId
     ? { id: currentWorkerId, label: ranOnLabel({ ...task, ranOn: currentWorkerId }, fleet) ?? currentWorkerId }
@@ -646,7 +651,11 @@ function TaskDetail({
 
   const pinnedWorkerId = task.constraints.workerId ?? ''
   const assignment = useAction(async (next: WorkerModelChoice, tags: string[] = []) => {
-    if (next.workerId !== pinnedWorkerId) {
+    if (next.model === '__smart__') {
+      await rpc('task.setWorker', reassignApplyPayload({
+        taskId: task.id, workerId: '', model: '__smart__', tags: [], filedEffort: null
+      }))
+    } else if (next.workerId !== pinnedWorkerId) {
       await rpc('task.setWorker', reassignApplyPayload({
         taskId: task.id, workerId: next.workerId, model: next.model, tags, filedEffort: next.effort ?? null
       }))
@@ -662,7 +671,13 @@ function TaskDetail({
   })
   const ledgerRoute: WorkerModelChoice = {
     workerId: pinnedWorkerId,
-    model: task.constraints.model ?? (task.constraints.modelPolicy === 'inherit' ? '' : '__auto__'),
+    model: task.constraints.model ?? (
+      task.constraints.modelPolicy === 'smart'
+        ? '__smart__'
+        : task.constraints.modelPolicy === 'inherit'
+          ? ''
+          : '__auto__'
+    ),
     effort: task.constraints.effort
   }
   const ledgerWorkers: PillOption[] = workerChoice(task, fleet).options.map((option) =>
@@ -675,7 +690,9 @@ function TaskDetail({
     const options = taskRouteOptions({
       fleet, options: modelOptions, workerId,
       tags: workerId === pinnedWorkerId && routerChoosesModel(task.constraints) ? task.constraints.modelTags ?? [] : [],
-      onAutoTags: (tags) => void assignment.run({ workerId, model: '__auto__' }, tags)
+      onAutoTags: (tags) => void assignment.run({ workerId, model: '__auto__' }, tags),
+      smartRouteEnabled,
+      alreadySmartRouted: task.constraints.modelPolicy === 'smart'
     })
     if (!workerId && !pinnedWorkerId) options.push({ value: '', label: 'Account default', hint: 'Use the scheduled account’s default' })
     return options
@@ -686,7 +703,9 @@ function TaskDetail({
   const ledgerInvalid = pinnedWorkerId && task.constraints.model && offered.length > 0 &&
     !offered.some((model) => model.id === task.constraints.model)
   const ledgerModel = ledgerInvalid ? `Invalid model · ${ledgerModelLabel}`
-    : ledgerTags.length ? `Auto Model · ${tagsLabel(ledgerTags)}` : ledgerModelLabel
+    : ledgerRoute.model === '__smart__'
+      ? autoModelLabel(task.constraints)
+      : ledgerTags.length ? `Auto Model · ${tagsLabel(ledgerTags)}` : ledgerModelLabel
 
   return (
     <section className="detail">
@@ -995,12 +1014,17 @@ function TaskDetail({
             <Fact label={currentWorker || currentModel ? 'next assignment' : 'assignment'} className="fact--assignment">
               <div className="model-next">
                 <WorkerModelPicker ariaLabel="Task assignment" choice={ledgerRoute}
-                  label={workerModelLabel(ledgerWorkers, ledgerRoute, ledgerModel, ledgerRoute.model === '__auto__' ? null : requestedModel.effort)}
+                  label={workerModelLabel(ledgerWorkers, ledgerRoute, ledgerModel, ledgerRoute.model === '__auto__' || ledgerRoute.model === '__smart__' ? null : requestedModel.effort)}
                   workers={ledgerWorkers} optionsFor={ledgerOptions}
                   onChange={(next) => void assignment.run(next)} disabled={assignment.busy}
                   title="Save the worker and model for the next dispatch." />
                 <CacheCost session={liveSession ?? null} changing="model" />
               </div>
+              {task.constraints.smartRoute && (
+                <div className="tbl-sub dim smart-route-rationale" title={task.constraints.smartRoute.why}>
+                  Smart Route ({task.constraints.smartRoute.basis}): {task.constraints.smartRoute.why}
+                </div>
+              )}
               {assignment.note && <p role="alert" className="compose-assign-error">{assignment.note}</p>}
             </Fact>
 

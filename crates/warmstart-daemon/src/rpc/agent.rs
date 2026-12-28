@@ -471,7 +471,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         settle_overtaken_consults(
             state,
             &task_id,
-            &["decompose", "route", "gate"],
+            &["decompose", "route", "smart_route", "gate"],
             "the task is awaiting_human",
             now,
         );
@@ -504,7 +504,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     settle_overtaken_consults(
         state,
         &task_id,
-        &["decompose", "route", "gate", "title", "triage"],
+        &["decompose", "route", "smart_route", "gate", "title", "triage"],
         "the task is completed",
         now,
     );
@@ -580,7 +580,7 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
     settle_overtaken_consults(
         state,
         &task_id,
-        &["decompose", "route", "gate"],
+        &["decompose", "route", "smart_route", "gate"],
         "the task is awaiting_human",
         now,
     );
@@ -934,7 +934,7 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
     settle_overtaken_consults(
         state,
         &task_id,
-        &["decompose", "route"],
+        &["decompose", "route", "smart_route"],
         "the plan task was split",
         now,
     );
@@ -1047,7 +1047,7 @@ pub(crate) async fn rpc_agent_split_async(
     settle_overtaken_consults(
         state,
         &task_id,
-        &["decompose", "route"],
+        &["decompose", "route", "smart_route"],
         "the plan task was split",
         now,
     );

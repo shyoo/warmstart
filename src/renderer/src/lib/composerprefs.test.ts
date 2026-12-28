@@ -534,3 +534,31 @@ describe('delegation preferences persistence', () => {
     })
   })
 })
+
+describe('smart route composer policy (t1736)', () => {
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window
+  })
+
+  it('round-trips smart policy, hides effort picker, and files { modelPolicy: "smart" }', () => {
+    const store: Record<string, string> = {}
+    stub(store)
+    writeComposerPrefs({
+      ...DEFAULT_COMPOSER_PREFS,
+      workerId: '',
+      byWorker: { '': { model: '', effort: 'high', policy: 'smart' } }
+    })
+    const back = readComposerPrefs()
+    expect(modelChoiceFor(back, '').policy).toBe('smart')
+    expect(showsEffortPicker('', 'smart')).toBe(false)
+    expect(
+      filedModelChoice({
+        model: '',
+        modelPolicy: 'smart',
+        modelTags: ['High'],
+        effort: 'high',
+        efforts: ['low', 'medium', 'high']
+      })
+    ).toEqual({ modelPolicy: 'smart' })
+  })
+})

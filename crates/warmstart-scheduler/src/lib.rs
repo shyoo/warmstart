@@ -1,11 +1,14 @@
 //! Authoritative eligibility gates, objective weight vector, 12-term scoring, reserve math, and
 //! zero-token tick scheduling for Warmstart.
 
+pub mod complexity;
 pub mod eligibility;
 pub mod objective;
 pub mod reserve;
 pub mod scheduler;
 pub mod scoring;
+
+pub use complexity::{complexity_of, ComplexityInput, ComplexityResult};
 
 pub use eligibility::{
     account_refusal, account_unavailability, check_eligibility, AccountEligibilityInput,

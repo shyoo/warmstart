@@ -145,12 +145,12 @@ across replies.
 
 ### The controller loop
 
-`controller.ts` drains a queue of `consults`. Five judgment events (`judgment.ts`): routing,
+`controller.rs` drains a queue of `consults` (every 30s, or immediately when `controller_notify` is nudged for `smart_route`). Six judgment events: routing, **smart route**,
 decomposition, failure triage, agent-filed work, and title summary. Each has a **closed answer set**
 and a **deterministic fallback that fires on a timer** whether or not a controller ever replies: the
-consult's own window (`CONSULT_TTL_MS`, 90s for a route), and one started consult waits at most what
+consult's own window (`consult_ttl_ms`: 45s default for `smart_route`, 90s for `route`), and one started consult waits at most what
 is left of it, capped at `ANSWER_TIMEOUT_MS` = 4 min (`answerTimeoutFor`); the queue drains soonest
-deadline first. A consult runs in the adapter's `readOnlyPermissionMode`, never its default (t501:
+deadline first. `smart_route` tracks its own configurable hourly cap (default 60/hr) separate from the 20/hr cap on the other consults, and falls back immediately when disabled, unavailable, or capped. A consult runs in the adapter's `readOnlyPermissionMode`, never its default (t501:
 Antigravity's default skips permissions, and a route consult spent four minutes running python
 against `warmstart.db` while the task it was routing waited). With no controller account configured, the fleet behaves exactly as it would
 without one.

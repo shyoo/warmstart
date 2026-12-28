@@ -66,6 +66,7 @@ pub fn can_judge(role: &str) -> bool {
 
 pub fn consult_ttl_ms(kind: &str) -> i64 {
     match kind {
+        "smart_route" => 45 * 1000,
         "route" => 90 * 1000,
         "title" => 30 * 60 * 1000,
         // decompose, triage, gate
@@ -73,8 +74,17 @@ pub fn consult_ttl_ms(kind: &str) -> i64 {
     }
 }
 
+pub fn consult_ttl_ms_for(state: &RpcState, kind: &str) -> i64 {
+    if kind == "smart_route" {
+        let policy = crate::rpc::system::load_smart_route_policy(&state.db);
+        return policy.timeout_seconds.saturating_mul(1000);
+    }
+    consult_ttl_ms(kind)
+}
+
 pub fn consult_cooldown_ms(kind: &str) -> i64 {
     match kind {
+        "smart_route" => 30 * 1000,
         "route" => 5 * 60 * 1000,
         "title" => 24 * 60 * 60 * 1000,
         // decompose, triage, gate
@@ -86,8 +96,17 @@ pub fn consult_deadline(kind: &str, created_at: i64) -> i64 {
     created_at.saturating_add(consult_ttl_ms(kind))
 }
 
+pub fn consult_deadline_for(state: &RpcState, kind: &str, created_at: i64) -> i64 {
+    created_at.saturating_add(consult_ttl_ms_for(state, kind))
+}
+
 pub fn answer_timeout_for(kind: &str, created_at: i64, now: i64) -> i64 {
     let remaining = consult_deadline(kind, created_at).saturating_sub(now);
+    remaining.clamp(0, ANSWER_TIMEOUT_MS)
+}
+
+pub fn answer_timeout_for_state(state: &RpcState, kind: &str, created_at: i64, now: i64) -> i64 {
+    let remaining = consult_deadline_for(state, kind, created_at).saturating_sub(now);
     remaining.clamp(0, ANSWER_TIMEOUT_MS)
 }
 
@@ -152,6 +171,33 @@ pub struct RouteCandidateSpec {
     pub worker_id: String,
     pub model: Option<String>,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartRouteAnswer {
+    pub tier: String,
+    pub feature_tags: Vec<String>,
+    pub delegation_tiers: Vec<String>,
+    pub why: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartRouteTierSummary {
+    pub tag: String,
+    pub slug: String,
+    pub heading: String,
+    pub rule: String,
+    pub entries: Vec<String>,
+    pub available_count: usize,
+    pub blocked_count: usize,
+    pub bucket_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartRouteContext {
+    pub allowed_tiers: Vec<String>,
+    pub allowed_features: Vec<String>,
+    pub tier_summaries: Vec<SmartRouteTierSummary>,
 }
 
 // --------------------------------------------------------------------------- model resolution
@@ -734,6 +780,722 @@ pub fn validate_route(
     Ok((worker_id.to_string(), matching[0].model.clone(), why))
 }
 
+/// Closed-set validator for Smart Route judgment replies.
+pub fn validate_smart_route(
+    answer: &Value,
+    allowed_tiers: &[String],
+    allowed_features: &[String],
+) -> Result<SmartRouteAnswer, String> {
+    use warmstart_core::modeltags::{tag_display, tag_key};
+
+    let raw_tier = answer
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "no tier in the answer".to_string())?;
+    let tier_key = tag_key(raw_tier);
+    let tier = allowed_tiers
+        .iter()
+        .find(|t| tag_key(t) == tier_key)
+        .cloned()
+        .ok_or_else(|| format!("tier '{raw_tier}' is not one of the configured Auto tiers"))?;
+
+    let mut feature_tags: Vec<String> = Vec::new();
+    if let Some(raw_features) = answer.get("featureTags") {
+        if !raw_features.is_null() {
+            let arr = raw_features
+                .as_array()
+                .ok_or_else(|| "featureTags must be an array of strings".to_string())?;
+            for item in arr {
+                let name = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "featureTags entries must be non-empty strings".to_string())?;
+                let key = tag_key(name);
+                let canonical = allowed_features
+                    .iter()
+                    .find(|f| tag_key(f) == key)
+                    .cloned()
+                    .ok_or_else(|| format!("feature tag '{name}' is not available in the fleet"))?;
+                if !feature_tags.iter().any(|f| tag_key(f) == key) {
+                    feature_tags.push(canonical);
+                }
+            }
+        }
+    }
+
+    let mut delegation_tiers: Vec<String> = Vec::new();
+    if let Some(raw_del) = answer.get("delegationTiers") {
+        if !raw_del.is_null() {
+            let arr = raw_del
+                .as_array()
+                .ok_or_else(|| "delegationTiers must be an array of strings".to_string())?;
+            for item in arr {
+                let name = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "delegationTiers entries must be non-empty strings".to_string())?;
+                let key = tag_key(name);
+                let canonical = allowed_tiers
+                    .iter()
+                    .find(|t| tag_key(t) == key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "delegation tier '{name}' ({}) is not one of the configured Auto tiers",
+                            tag_display(name)
+                        )
+                    })?;
+                if !delegation_tiers.iter().any(|t| tag_key(t) == key) {
+                    delegation_tiers.push(canonical);
+                }
+            }
+        }
+    }
+
+    let why = answer
+        .get("why")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect();
+
+    Ok(SmartRouteAnswer {
+        tier,
+        feature_tags,
+        delegation_tiers,
+        why,
+    })
+}
+
+fn task_allows_spawn_tasks(task: &Task) -> bool {
+    serde_json::from_str::<Value>(&task.mandate_json)
+        .ok()
+        .and_then(|v| v.get("allowed").and_then(Value::as_array).cloned())
+        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some("spawn_tasks")))
+}
+
+fn count_task_attachments(state: &RpcState, task_id: &str) -> usize {
+    state
+        .db
+        .read(|conn| {
+            let n: i64 = conn.query_row(
+                "select count(*) from attachments where task_id = ?",
+                (task_id,),
+                |r| r.get(0),
+            )?;
+            Ok(n.max(0) as usize)
+        })
+        .unwrap_or(0)
+}
+
+fn count_task_dependents(state: &RpcState, task_id: &str) -> usize {
+    state
+        .db
+        .read(|conn| {
+            let n: i64 = conn.query_row(
+                "select count(*) from task_deps where depends_on = ?",
+                (task_id,),
+                |r| r.get(0),
+            )?;
+            Ok(n.max(0) as usize)
+        })
+        .unwrap_or(0)
+}
+
+fn format_reset_in(ms: i64) -> String {
+    if ms <= 0 {
+        return "now".to_string();
+    }
+    let total_mins = ((ms as f64) / 60_000.0).round().max(1.0) as i64;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        let rem_h = hours % 24;
+        if rem_h > 0 {
+            format!("{days}d{rem_h}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h{mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Build the live per-tier bucket snapshot and allowed tag sets for Smart Route.
+pub fn collect_smart_route_context(
+    state: &RpcState,
+    policy: &warmstart_core::smartroute::SmartRoutePolicy,
+    now: i64,
+) -> SmartRouteContext {
+    use warmstart_core::modelroutes::{
+        read_auto_model_tiers, read_routes, routes_from_auto_model_tiers, tiers_from_workers,
+        WorkerRouteIdentity, WorkerRouteView,
+    };
+    use warmstart_core::modeltags::{
+        as_tier_tag, clean_tags, is_tier_tag, matches_model_tags, tag_key, tier_heading,
+        tier_slug, BUILTIN_TAGS,
+    };
+    use warmstart_core::quotapace::{pool_pace_for, QuotaPacingMode};
+    use warmstart_cost::quota::{pool_verdict, windows_for_pool};
+
+    let workers = list_active_workers(state);
+    let stored_tiers = state
+        .db
+        .get_setting::<Value>("autoModelTiers")
+        .ok()
+        .flatten()
+        .filter(|(v, _)| v.is_array())
+        .map(|(v, _)| read_auto_model_tiers(&v));
+
+    let route_views: Vec<Option<WorkerRouteView>> = workers
+        .iter()
+        .map(|w| {
+            let routes = w
+                .model_routes_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|v| read_routes(&v));
+            let identity = w
+                .identity_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| serde_json::from_value::<WorkerRouteIdentity>(v).ok());
+            Some(WorkerRouteView {
+                label: Some(w.label.clone()),
+                model_routes: routes,
+                default_model: w.default_model.clone(),
+                default_effort: w.default_effort.clone(),
+                default_models: w
+                    .default_models_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                identity,
+                orchestrator_presets: None,
+            })
+        })
+        .collect();
+
+    let has_explicit_tiers = stored_tiers.as_ref().is_some_and(|ts| !ts.is_empty());
+    let mut auto_tiers = match stored_tiers {
+        Some(ts) if !ts.is_empty() => ts,
+        _ => tiers_from_workers(&route_views, &[]),
+    };
+    if auto_tiers.is_empty() {
+        for b in BUILTIN_TAGS {
+            auto_tiers.push(warmstart_core::modelroutes::AutoModelTier {
+                tag: b.to_string(),
+                entries: Vec::new(),
+            });
+        }
+    }
+
+    let allowed_tiers: Vec<String> = auto_tiers.iter().map(|t| as_tier_tag(&t.tag)).collect();
+
+    let mut feature_tags_raw = Vec::new();
+    for rv in route_views.iter().flatten() {
+        for r in rv.model_routes.as_deref().unwrap_or(&[]) {
+            if !r.auto {
+                continue;
+            }
+            for t in &r.tags {
+                if !is_tier_tag(t) {
+                    feature_tags_raw.push(t.clone());
+                }
+            }
+        }
+    }
+    let allowed_features = clean_tags(&feature_tags_raw);
+
+    let mut tier_summaries = Vec::with_capacity(auto_tiers.len());
+    for tier in &auto_tiers {
+        let tag = as_tier_tag(&tier.tag);
+        let slug = tier_slug(&tag);
+        let heading = tier_heading(&tag);
+        let rule = policy
+            .tier_rules
+            .iter()
+            .find(|(k, _)| tag_key(k) == tag_key(&tag))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+
+        let entries: Vec<String> = tier
+            .entries
+            .iter()
+            .map(|e| match e.effort.as_deref().filter(|s| !s.is_empty()) {
+                Some(eff) => format!("{} ({eff})", e.model),
+                None => e.model.clone(),
+            })
+            .collect();
+
+        let mut available_count = 0usize;
+        let mut blocked_count = 0usize;
+        let mut bucket_lines = Vec::new();
+
+        for w in &workers {
+            let account = build_dispatch_eligibility(w, &state.adapters);
+            if check_eligibility(&account, EligibilityPurpose::Work).is_some() {
+                continue;
+            }
+            let info = state.adapters.get(&w.adapter_id).ok().map(|a| a.info());
+            let cm = info
+                .as_ref()
+                .and_then(|i| state.cost_models.get(&i.policy.cost_model_id));
+            let custom_orchestrator = info
+                .as_ref()
+                .is_some_and(|i| i.capabilities.custom_orchestrator.value);
+            let identity_val = w
+                .identity_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+            let available_models: Option<Vec<String>> = identity_val
+                .get("availableModels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty());
+            let offered_for_worker = |id: &str| {
+                available_models
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|m| m == id))
+            };
+            let mut known: HashSet<String> = HashSet::new();
+            if let Some(cm) = cm {
+                for id in cm.offered_model_ids() {
+                    if offered_for_worker(id) {
+                        known.insert(id.to_string());
+                    }
+                }
+            }
+            for item in identity_val["discoveredModels"].as_array().into_iter().flatten() {
+                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                    if offered_for_worker(id) {
+                        known.insert(id.to_string());
+                    }
+                }
+            }
+            if let Some(def) = w.default_model.as_deref().filter(|s| !s.is_empty()) {
+                if offered_for_worker(def) {
+                    known.insert(def.to_string());
+                }
+            }
+            if custom_orchestrator {
+                if let Some(raw_presets) = w
+                    .orchestrator_presets_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                {
+                    for p in warmstart_core::orchestrator::read_orchestrator_presets(&raw_presets) {
+                        if offered_for_worker(&p.planner_model)
+                            && offered_for_worker(&p.executor_model)
+                        {
+                            known.insert(p.id);
+                        }
+                    }
+                }
+            }
+            let stored = w
+                .model_routes_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|v| read_routes(&v))
+                .unwrap_or_default();
+            let projected = if has_explicit_tiers && (cm.is_some() || !known.is_empty()) {
+                routes_from_auto_model_tiers(&auto_tiers, Some(&known), Some(&stored))
+            } else {
+                stored
+            };
+            let matching_rows: Vec<_> = projected
+                .iter()
+                .filter(|r| r.auto && matches_model_tags(Some(&r.tags), Some(std::slice::from_ref(&tag))))
+                .collect();
+            if matching_rows.is_empty() {
+                continue;
+            }
+            let snap = state
+                .db
+                .latest_quota_snapshot(&w.id)
+                .ok()
+                .flatten()
+                .map(|s| stamp_quota_freshness(s, false, now));
+            let pacing = QuotaPacingMode::parse_json(w.quota_pacing_json.as_deref());
+
+            for row in matching_rows.into_iter().take(2) {
+                let pool = cm
+                    .and_then(|c| c.model_spec(&row.model))
+                    .and_then(|spec| spec.pool);
+                let mut line_status = "quota unknown".to_string();
+                let mut is_blocked = false;
+
+                if let Some(ref q) = snap {
+                    if !q.snapshot.windows.is_empty() {
+                        let pool_wins: Vec<_> =
+                            windows_for_pool(&q.snapshot.windows, pool.as_deref())
+                                .into_iter()
+                                .cloned()
+                                .collect();
+                        let verdict = pool_verdict(&pool_wins, now);
+                        let pace = pool_pace_for(&verdict.active, now, pacing);
+                        let pace_label = if pace.basis.contains("no measurable") {
+                            String::new()
+                        } else if pace.value >= 0.1 {
+                            format!(" spare (+{:.0}%)", pace.value * 100.0)
+                        } else if pace.value <= -0.1 {
+                            format!(" hot ({:.0}%)", pace.value * 100.0)
+                        } else {
+                            " on pace".to_string()
+                        };
+                        let win_parts: Vec<String> = verdict
+                            .active
+                            .iter()
+                            .take(2)
+                            .map(|win| {
+                                let lbl = if win.label.is_empty() {
+                                    win.id.as_str()
+                                } else {
+                                    win.label.as_str()
+                                };
+                                format!("{lbl}:{:.0}%", win.percent)
+                            })
+                            .collect();
+                        if let Some(blocking) = verdict.blocking {
+                            is_blocked = true;
+                            let reset = blocking
+                                .window
+                                .resets_at
+                                .map(|r| format!(", resets in {}", format_reset_in(r - now)))
+                                .unwrap_or_default();
+                            line_status = format!(
+                                "BLOCKED {:.0}%{}",
+                                blocking.window.percent, reset
+                            );
+                        } else if !win_parts.is_empty() {
+                            line_status = format!("{}{pace_label}", win_parts.join(" "));
+                        }
+                    }
+                }
+                if is_blocked {
+                    blocked_count += 1;
+                } else {
+                    available_count += 1;
+                }
+                let eff_suffix = row
+                    .effort
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!("·{e}"))
+                    .unwrap_or_default();
+                let pool_suffix = pool
+                    .as_deref()
+                    .map(|p| format!(" [{p}]"))
+                    .unwrap_or_default();
+                bucket_lines.push(format!(
+                    "  - {} / {}{eff_suffix}{pool_suffix}: {line_status}",
+                    w.label, row.model
+                ));
+            }
+        }
+
+        tier_summaries.push(SmartRouteTierSummary {
+            tag,
+            slug,
+            heading,
+            rule,
+            entries,
+            available_count,
+            blocked_count,
+            bucket_lines,
+        });
+    }
+
+    SmartRouteContext {
+        allowed_tiers,
+        allowed_features,
+        tier_summaries,
+    }
+}
+
+/// Zero-token deterministic fallback used when no controller is available, the Smart Route hourly
+/// cap is reached, a consult times out, or a reply fails closed-set validation.
+pub fn deterministic_smart_route(
+    state: &RpcState,
+    task: &Task,
+    policy: &warmstart_core::smartroute::SmartRoutePolicy,
+    allowed_tiers: &[String],
+) -> SmartRouteAnswer {
+    use warmstart_core::modeltags::{as_tier_tag, tag_key, tier_slug};
+    use warmstart_scheduler::complexity::{complexity_of, ComplexityInput};
+    use warmstart_scheduler::scoring::ComplexityBand;
+
+    let requires: Vec<String> = serde_json::from_str(&task.requires_json).unwrap_or_default();
+    let att_count = count_task_attachments(state, &task.id);
+    let fan_out = count_task_dependents(state, &task.id);
+    let cx = complexity_of(&ComplexityInput {
+        title: &task.title,
+        kind: &task.kind,
+        est_tokens: task.est_tokens,
+        needs_count: requires.len(),
+        attachment_count: att_count,
+        fan_out,
+    });
+
+    let preferred = if task.kind == "conversation" || task.kind == "plan" {
+        "Med"
+    } else {
+        match cx.band {
+            ComplexityBand::High => "High",
+            ComplexityBand::Low => "Low",
+            ComplexityBand::Medium => policy.fallback_tier.as_str(),
+        }
+    };
+
+    let pick_tier = |want: &str| -> Option<String> {
+        let key = tag_key(want);
+        allowed_tiers.iter().find(|t| tag_key(t) == key).cloned()
+    };
+
+    let tier = pick_tier(preferred)
+        .or_else(|| pick_tier(&policy.fallback_tier))
+        .or_else(|| allowed_tiers.first().cloned())
+        .unwrap_or_else(|| as_tier_tag(preferred));
+
+    let mut delegation_tiers: Vec<String> = Vec::new();
+    let tier_k = tag_key(&tier);
+    if (tier_k == "high" || tier_k == "med") && task_allows_spawn_tasks(task) {
+        if let Some(ref want_del) = policy.default_delegation_tier {
+            if let Some(resolved_del) = pick_tier(want_del) {
+                delegation_tiers.push(resolved_del);
+            }
+        }
+    }
+
+    let why = if task.kind == "conversation" || task.kind == "plan" {
+        format!(
+            "Fallback ({}): {} tasks default to {}",
+            cx.basis,
+            task.kind,
+            tier_slug(&tier)
+        )
+    } else {
+        format!(
+            "Fallback: {} complexity ({}) → {}",
+            cx.band.as_str(),
+            cx.basis,
+            tier_slug(&tier)
+        )
+    };
+
+    SmartRouteAnswer {
+        tier,
+        feature_tags: Vec::new(),
+        delegation_tiers,
+        why,
+    }
+}
+
+/// Build `(question_for_llm, detail_for_human)` for a `smart_route` consult.
+pub fn smart_route_question(
+    state: &RpcState,
+    task: &Task,
+    policy: &warmstart_core::smartroute::SmartRoutePolicy,
+    ctx: &SmartRouteContext,
+) -> (String, String) {
+    use warmstart_core::smartroute::SmartRouteQuotaPolicy;
+    use warmstart_scheduler::complexity::{complexity_of, ComplexityInput};
+
+    let project_name = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten())
+        .map(|p| p.name)
+        .unwrap_or_else(|| "none".to_string());
+
+    let attachments: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select file, kind, media_type from attachments where task_id = ? order by created_at asc",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query((&task.id,))?;
+            while let Some(r) = rows.next()? {
+                let file: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let media: String = r.get(2)?;
+                out.push(format!("{file} ({kind}, {media})"));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    let requires: Vec<String> = serde_json::from_str(&task.requires_json).unwrap_or_default();
+    let fan_out = count_task_dependents(state, &task.id);
+    let cx = complexity_of(&ComplexityInput {
+        title: &task.title,
+        kind: &task.kind,
+        est_tokens: task.est_tokens,
+        needs_count: requires.len(),
+        attachment_count: attachments.len(),
+        fan_out,
+    });
+
+    let prompt_excerpt: String = if task.title.chars().count() > 4_000 {
+        let head: String = task.title.chars().take(4_000).collect();
+        format!("{head}\n…(truncated)")
+    } else {
+        task.title.clone()
+    };
+
+    let quota_guidance = match policy.quota_policy {
+        SmartRouteQuotaPolicy::RuleGuided => {
+            "Rule-guided quota policy: borderline tasks may step down toward a tier with spare quota when the preferred tier is hot or BLOCKED, but tasks that strictly require a higher capability tier (e.g. complex design or 3D modeling) must keep that tier and wait for reset."
+        }
+        SmartRouteQuotaPolicy::AvailabilityFirst => {
+            "Availability-first quota policy: prefer stepping across or down to a capable tier with spare quota so work rarely waits on a hot or BLOCKED bucket."
+        }
+        SmartRouteQuotaPolicy::StrictCapability => {
+            "Strict capability policy: choose the tier purely from task capability rules; ignore quota pressure (Warmstart balances buckets inside the chosen tier)."
+        }
+    };
+
+    let mut lines = vec![
+        "You are the Smart Route classifier for Warmstart, a multi-agent coding scheduler.".to_string(),
+        "Choose the single best Auto Model tier for this task based on the operator's rules, task metadata, and live bucket status.".to_string(),
+        "You do NOT pick a specific worker or model — Warmstart's zero-token scheduler handles exact bucket/model selection inside the tier you choose.".to_string(),
+        String::new(),
+        format!("# Task t{}", task.seq),
+        format!("Kind: {} | Priority: {} | Project: {project_name}", task.kind, task.priority),
+    ];
+    if !attachments.is_empty() {
+        lines.push(format!("Attachments: {}", attachments.join(", ")));
+    }
+    if !requires.is_empty() {
+        lines.push(format!("Required capabilities: {}", requires.join(", ")));
+    }
+    lines.push(String::new());
+    lines.push(prompt_excerpt);
+    lines.push(String::new());
+
+    lines.push("# Available Auto tiers & rules".to_string());
+    let mut detail_lines = vec![
+        format!(
+            "Complexity baseline: {} ({:.2} — {})",
+            cx.band.as_str(),
+            cx.score,
+            cx.basis
+        ),
+        format!("Quota policy: {}", policy.quota_policy.as_str()),
+        String::new(),
+        "Live tier bucket snapshot:".to_string(),
+    ];
+    for ts in &ctx.tier_summaries {
+        let rule_text = if ts.rule.trim().is_empty() {
+            "(no custom rule specified)"
+        } else {
+            ts.rule.trim()
+        };
+        let status_summary = if ts.available_count == 0 && ts.blocked_count == 0 {
+            "no eligible active worker/model".to_string()
+        } else if ts.available_count == 0 {
+            format!("0 ready, {} BLOCKED", ts.blocked_count)
+        } else {
+            format!("{} ready, {} blocked", ts.available_count, ts.blocked_count)
+        };
+        lines.push(format!("- `{}` [{}] ({status_summary}): {rule_text}", ts.tag, ts.slug));
+        detail_lines.push(format!("{} [{}] ({status_summary})", ts.heading, ts.slug));
+        if !ts.entries.is_empty() {
+            detail_lines.push(format!("  models: {}", ts.entries.join(", ")));
+        }
+        if policy.quota_policy != SmartRouteQuotaPolicy::StrictCapability {
+            for bl in &ts.bucket_lines {
+                lines.push(bl.clone());
+                detail_lines.push(bl.clone());
+            }
+        } else {
+            for bl in &ts.bucket_lines {
+                detail_lines.push(bl.clone());
+            }
+        }
+    }
+
+    if !ctx.allowed_features.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "# Optional feature tags (include ONLY when clearly required)\n{}",
+            ctx.allowed_features.join(", ")
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("# Routing policy".to_string());
+    if !policy.general_rules.trim().is_empty() {
+        lines.push(policy.general_rules.trim().to_string());
+    }
+    lines.push(quota_guidance.to_string());
+
+    if task_allows_spawn_tasks(task) {
+        if let Some(ref del_tier) = policy.default_delegation_tier {
+            lines.push(format!(
+                "Delegation is enabled on this task. If you pick a higher tier (`Med`/`High`), set `delegationTiers` (default `[\"{del_tier}\"]`) to guide routine dev subtasks."
+            ));
+        }
+    }
+
+    let allowed_tiers_str = ctx
+        .allowed_tiers
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join("|");
+    lines.extend([
+        String::new(),
+        "# How to answer".to_string(),
+        "Reply with a single JSON object and nothing else that matters:".to_string(),
+        "```json".to_string(),
+        format!(
+            "{{\"tier\":{allowed_tiers_str},\"featureTags\":[],\"delegationTiers\":[],\"why\":\"one-line rationale\"}}"
+        ),
+        "```".to_string(),
+        "Rules (strictly enforced — invalid replies fall back deterministically):".to_string(),
+        format!("- `tier` must be EXACTLY one of: {}.", ctx.allowed_tiers.join(", ")),
+        if ctx.allowed_features.is_empty() {
+            "- `featureTags` must be `[]` (no extra feature tags are configured).".to_string()
+        } else {
+            format!(
+                "- `featureTags` entries must come strictly from: {}.",
+                ctx.allowed_features.join(", ")
+            )
+        },
+        format!(
+            "- `delegationTiers` entries (if non-empty) must come strictly from: {}.",
+            ctx.allowed_tiers.join(", ")
+        ),
+        "- `why` must be a concise one-line explanation.".to_string(),
+    ]);
+    lines.extend(summary_ask(task));
+
+    (lines.join("\n"), detail_lines.join("\n"))
+}
+
 // --------------------------------------------------------------------------- question builders
 
 fn summary_ask(task: &Task) -> Vec<String> {
@@ -1026,7 +1788,21 @@ pub fn consults_started_since(state: &RpcState, since: i64) -> i64 {
         .db
         .read(|conn| {
             let n: i64 = conn.query_row(
-                "select count(*) from consults where started_at is not null and started_at >= ?",
+                "select count(*) from consults where kind != 'smart_route' and started_at is not null and started_at >= ?",
+                (since,),
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap_or(0)
+}
+
+pub fn smart_route_consults_started_since(state: &RpcState, since: i64) -> i64 {
+    state
+        .db
+        .read(|conn| {
+            let n: i64 = conn.query_row(
+                "select count(*) from consults where kind = 'smart_route' and started_at is not null and started_at >= ?",
                 (since,),
                 |r| r.get(0),
             )?;
@@ -1110,17 +1886,17 @@ pub fn enqueue_consult(
     detail: Option<&str>,
     now: i64,
 ) -> Option<String> {
-    let existing: Option<(String, String, i64, Option<i64>)> = state
+    let existing: Option<(String, String, Option<String>, i64, Option<i64>)> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, status, created_at, ended_at from consults
+                "select id, status, outcome, created_at, ended_at from consults
                   where kind = ? and subject_id is ?
                   order by created_at desc limit 1",
             )?;
             let mut rows = stmt.query((kind, subject_id))?;
             if let Some(r) = rows.next()? {
-                Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             } else {
                 Ok(None)
             }
@@ -1128,13 +1904,20 @@ pub fn enqueue_consult(
         .ok()
         .flatten();
 
-    if let Some((existing_id, status, created_at, ended_at)) = existing {
+    if let Some((existing_id, status, outcome, created_at, ended_at)) = existing {
         if status == "pending" {
             return Some(existing_id);
         }
-        let age = now.saturating_sub(ended_at.unwrap_or(created_at));
-        if age < consult_cooldown_ms(kind) {
-            return None;
+        let explicitly_dropped = kind == "smart_route"
+            && status == "failed"
+            && outcome
+                .as_deref()
+                .is_some_and(|o| o.starts_with("Dropped:"));
+        if !explicitly_dropped {
+            let age = now.saturating_sub(ended_at.unwrap_or(created_at));
+            if age < consult_cooldown_ms(kind) {
+                return None;
+            }
         }
     }
 
@@ -1292,6 +2075,28 @@ pub fn question_still_stands(state: &RpcState, consult: &ConsultRecord) -> Resul
                 Err(format!("the task is {}", task.status))
             }
         }
+        "smart_route" => {
+            if task.status != "ready" {
+                return Err(format!("the task is {}", task.status));
+            }
+            let c: Value = serde_json::from_str(&task.constraints_json).unwrap_or(Value::Null);
+            if c.get("modelPolicy").and_then(Value::as_str) != Some("smart") {
+                return Err("the task is no longer using Smart Route".to_string());
+            }
+            if c.get("workerId").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || c.get("model").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            {
+                return Err("the task was pinned manually".to_string());
+            }
+            let sr_status = c
+                .get("smartRoute")
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str);
+            if matches!(sr_status, Some("decided" | "fallback")) {
+                return Err("Smart Route already decided this task".to_string());
+            }
+            Ok(())
+        }
         "gate" => {
             if task.status == "paused_user" {
                 Ok(())
@@ -1352,6 +2157,133 @@ fn known_models_for_task(state: &RpcState, task: &Task) -> Vec<String> {
         return Vec::new();
     };
     cm.model_ids().into_iter().map(str::to_string).collect()
+}
+
+pub fn apply_smart_route_outcome(
+    state: &RpcState,
+    task: &Task,
+    answer: &SmartRouteAnswer,
+    basis: &str,
+    consult_id: Option<&str>,
+    now: i64,
+) -> String {
+    use warmstart_core::modeltags::{clean_tags, tags_label, tier_slug};
+    use warmstart_core::smartroute::SmartRouteDecision;
+
+    let mut combined_tags = Vec::with_capacity(1 + answer.feature_tags.len());
+    combined_tags.push(answer.tier.clone());
+    combined_tags.extend(answer.feature_tags.iter().cloned());
+    let model_tags = clean_tags(&combined_tags);
+
+    let status = if basis == "controller" {
+        "decided"
+    } else {
+        "fallback"
+    };
+    let decision = SmartRouteDecision {
+        status: status.to_string(),
+        tier: Some(answer.tier.clone()),
+        feature_tags: answer.feature_tags.clone(),
+        delegation_tiers: answer.delegation_tiers.clone(),
+        why: answer.why.clone(),
+        basis: basis.to_string(),
+        consult_id: consult_id.map(ToOwned::to_owned),
+        decided_at: Some(now),
+    };
+
+    let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(&task.constraints_json)
+        .unwrap_or_default();
+    map.insert("modelPolicy".to_string(), json!("smart"));
+    map.insert("modelTags".to_string(), json!(model_tags));
+    if let Ok(sr_val) = serde_json::to_value(&decision) {
+        map.insert("smartRoute".to_string(), sr_val);
+    }
+    let constraints_json = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string());
+
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update tasks
+                set constraints_json = ?,
+                    hold_reason = null,
+                    hold_until = null,
+                    updated_at = ?
+              where id = ?",
+            (&constraints_json, now, &task.id),
+        )?;
+        Ok(())
+    });
+
+    let tag_text = tags_label(&model_tags);
+    let del_note = if !answer.delegation_tiers.is_empty() {
+        let slugs: Vec<String> = answer.delegation_tiers.iter().map(|t| format!("[{}]", tier_slug(t))).collect();
+        format!(" · delegate dev subtasks to {}", slugs.join(", "))
+    } else {
+        String::new()
+    };
+    let headline = if basis == "controller" {
+        format!("Smart Route chose {tag_text}{del_note}")
+    } else {
+        format!("Smart Route fallback chose {tag_text}{del_note}")
+    };
+    let detail = if answer.why.trim().is_empty() {
+        None
+    } else {
+        Some(answer.why.trim())
+    };
+    let _ = append_task_message(
+        &state.db,
+        &task.id,
+        "system",
+        &headline,
+        None,
+        Some("smart_route.decided"),
+        detail,
+        now,
+    );
+    broadcast_task_changed(state, &task.id);
+    state.nudge_scheduler();
+    format!("t{} routed to {tag_text}", task.seq)
+}
+
+/// Immediately apply a deterministic Smart Route fallback and record an audit row in `consults`.
+pub fn apply_immediate_smart_route_fallback(
+    state: &RpcState,
+    task: &Task,
+    policy: &warmstart_core::smartroute::SmartRoutePolicy,
+    reason: &str,
+    now: i64,
+) -> SmartRouteAnswer {
+    let ctx = collect_smart_route_context(state, policy, now);
+    let ans = deterministic_smart_route(state, task, policy, &ctx.allowed_tiers);
+    let (question, detail) = smart_route_question(state, task, policy, &ctx);
+    let consult_id = format!("consult-{}", Uuid::new_v4().simple());
+    let outcome = apply_smart_route_outcome(state, task, &ans, "fallback", Some(&consult_id), now);
+    let ans_json = json!({
+        "tier": ans.tier,
+        "featureTags": ans.feature_tags,
+        "delegationTiers": ans.delegation_tiers,
+        "why": ans.why,
+    });
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "insert into consults (id, kind, subject_id, status, question, detail, answer_json, outcome, fallback_reason, created_at, ended_at)
+             values (?, 'smart_route', ?, 'fallback', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                &consult_id,
+                &task.id,
+                &question,
+                &detail,
+                ans_json.to_string(),
+                &outcome,
+                reason,
+                now,
+                now,
+            ),
+        )?;
+        Ok(())
+    });
+    broadcast_consult_changed(state, &consult_id);
+    ans
 }
 
 fn apply_consult(state: &RpcState, consult: &ConsultRecord, answer: &Value, now: i64) -> Result<String, String> {
@@ -1702,6 +2634,20 @@ fn apply_consult(state: &RpcState, consult: &ConsultRecord, answer: &Value, now:
             let suffix = model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
             Ok(format!("t{} routed to {label}{suffix}", task.seq))
         }
+        "smart_route" => {
+            let policy = crate::rpc::system::load_smart_route_policy(&state.db);
+            let ctx = collect_smart_route_context(state, &policy, now);
+            let parsed = validate_smart_route(answer, &ctx.allowed_tiers, &ctx.allowed_features)?;
+            note_title_summary(state, &task, answer, now);
+            Ok(apply_smart_route_outcome(
+                state,
+                &task,
+                &parsed,
+                "controller",
+                Some(&consult.id),
+                now,
+            ))
+        }
         other => Err(format!("unknown consult kind '{other}'")),
     }
 }
@@ -1786,6 +2732,12 @@ fn apply_fallback(state: &RpcState, consult: &ConsultRecord, reason: &str, now: 
                     "left for a person to review".to_string()
                 }
                 "route" => "the highest-scoring worker is used".to_string(),
+                "smart_route" => {
+                    let policy = crate::rpc::system::load_smart_route_policy(&state.db);
+                    let ctx = collect_smart_route_context(state, &policy, now);
+                    let ans = deterministic_smart_route(state, &task, &policy, &ctx.allowed_tiers);
+                    apply_smart_route_outcome(state, &task, &ans, "fallback", Some(&consult.id), now)
+                }
                 // Silent by design: an unlabelled task keeps showing its prompt.
                 "title" => "the task keeps showing its prompt".to_string(),
                 _ => "deterministic fallback".to_string(),
@@ -2139,14 +3091,15 @@ async fn drain_consults_inner(state: &RpcState) -> DrainResult {
     let _ = sweep_title_summaries(state, now);
 
     let mut queue = pending_consults(state);
-    queue.sort_by_key(|c| consult_deadline(&c.kind, c.created_at));
+    queue.sort_by_key(|c| consult_deadline_for(state, &c.kind, c.created_at));
 
     let mut answered = 0usize;
     let mut notes = Vec::new();
+    let smart_policy = crate::rpc::system::load_smart_route_policy(&state.db);
 
     for consult in queue {
         let now = now_ms();
-        let timeout_ms = answer_timeout_for(&consult.kind, consult.created_at, now);
+        let timeout_ms = answer_timeout_for_state(state, &consult.kind, consult.created_at, now);
         if timeout_ms < MIN_ANSWER_MS {
             let _ = apply_fallback(state, &consult, "no controller answered within the window", now);
             notes.push(format!("{} fell back on time", consult.kind));
@@ -2167,13 +3120,34 @@ async fn drain_consults_inner(state: &RpcState) -> DrainResult {
             continue;
         }
 
-        if consults_started_since(state, now - HOUR_MS) >= HOURLY_CAP {
+        if consult.kind == "smart_route" {
+            if smart_route_consults_started_since(state, now - HOUR_MS) >= smart_policy.hourly_cap {
+                let _ = apply_fallback(
+                    state,
+                    &consult,
+                    &format!("Smart Route hourly cap of {} reached", smart_policy.hourly_cap),
+                    now,
+                );
+                notes.push("smart_route fell back on hourly cap".to_string());
+                continue;
+            }
+        } else if consults_started_since(state, now - HOUR_MS) >= HOURLY_CAP {
             notes.push(format!("hourly cap of {HOURLY_CAP} reached"));
-            break;
+            continue;
         }
 
         let choice = choose_controller(state, Some(&consult.kind), now);
         let Some(worker) = choice.worker else {
+            if consult.kind == "smart_route" {
+                let _ = apply_fallback(
+                    state,
+                    &consult,
+                    &format!("no controller available: {}", choice.reason),
+                    now,
+                );
+                notes.push("smart_route fell back (no controller)".to_string());
+                continue;
+            }
             notes.push(format!("no controller available: {}", choice.reason));
             break;
         };
@@ -2224,6 +3198,11 @@ fn resolve_consult_question(state: &RpcState, consult: &ConsultRecord) -> String
         "decompose" => decompose_question(state, &task),
         "gate" => gate_question(state, &task, &consult.question),
         "title" => title_question(&task),
+        "smart_route" => {
+            let policy = crate::rpc::system::load_smart_route_policy(&state.db);
+            let ctx = collect_smart_route_context(state, &policy, now_ms());
+            smart_route_question(state, &task, &policy, &ctx).0
+        }
         _ => consult.question.clone(),
     }
 }
@@ -2751,25 +3730,27 @@ impl ControllerLoop {
         interval: Duration,
         mut shutdown: watch::Receiver<bool>,
     ) -> Self {
+        let notify = state.controller_notify.clone();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        let res = drain_consults(&state).await;
-                        if res.answered > 0 {
-                            tracing::debug!("controller loop: {} answered ({})", res.answered, res.note);
-                        }
-                    }
+                    _ = ticker.tick() => {}
+                    _ = notify.notified() => {}
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
+                        continue;
                     }
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                let res = drain_consults(&state).await;
+                if res.answered > 0 {
+                    tracing::debug!("controller loop: {} answered ({})", res.answered, res.note);
                 }
             }
         });
@@ -2868,9 +3849,63 @@ mod tests {
         let created = 1_000_000;
         // Route has a 90s TTL; 49s in, only 41s remain.
         assert_eq!(answer_timeout_for("route", created, created + 49_000), 41_000);
+        // Smart route has a 45s default TTL.
+        assert_eq!(answer_timeout_for("smart_route", created, created + 10_000), 35_000);
+        assert_eq!(consult_ttl_ms("smart_route"), 45_000);
         // Decompose has a 10m TTL; at t=0, capped to 4m ANSWER_TIMEOUT_MS.
         assert_eq!(answer_timeout_for("decompose", created, created), ANSWER_TIMEOUT_MS);
         // Expired returns 0.
         assert_eq!(answer_timeout_for("route", created, created + 120_000), 0);
+    }
+
+    #[test]
+    fn validate_smart_route_enforces_closed_sets_and_normalizes_tiers() {
+        let tiers = vec!["High".to_string(), "Med".to_string(), "Low".to_string(), "Tier:3D".to_string()];
+        let features = vec!["ZDR".to_string(), "Audio".to_string()];
+
+        let ok = validate_smart_route(
+            &json!({
+                "tier": "tier:med",
+                "featureTags": ["audio"],
+                "delegationTiers": ["tier:low"],
+                "why": "Ongoing orchestration task."
+            }),
+            &tiers,
+            &features,
+        )
+        .unwrap();
+        assert_eq!(ok.tier, "Med");
+        assert_eq!(ok.feature_tags, vec!["Audio"]);
+        assert_eq!(ok.delegation_tiers, vec!["Low"]);
+        assert_eq!(ok.why, "Ongoing orchestration task.");
+
+        let custom = validate_smart_route(
+            &json!({ "tier": "tier:3d", "why": "3D mesh work" }),
+            &tiers,
+            &features,
+        )
+        .unwrap();
+        assert_eq!(custom.tier, "Tier:3D");
+        assert!(custom.feature_tags.is_empty());
+        assert!(custom.delegation_tiers.is_empty());
+
+        // Hallucinated tier rejected
+        assert!(validate_smart_route(&json!({ "tier": "Ultra" }), &tiers, &features).is_err());
+        // Hallucinated feature tag rejected
+        assert!(validate_smart_route(
+            &json!({ "tier": "Low", "featureTags": ["Vision"] }),
+            &tiers,
+            &features
+        )
+        .is_err());
+        // Hallucinated delegation tier rejected
+        assert!(validate_smart_route(
+            &json!({ "tier": "High", "delegationTiers": ["Tiny"] }),
+            &tiers,
+            &features
+        )
+        .is_err());
+        // Missing tier rejected
+        assert!(validate_smart_route(&json!({ "why": "forgot tier" }), &tiers, &features).is_err());
     }
 }

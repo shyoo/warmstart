@@ -188,6 +188,7 @@ const FANOUT_OPTIONS: PillOption[] = Array.from({ length: MAX_PIECES - MIN_PIECE
  */
 const MODEL_AUTO = 'policy:auto'
 const MODEL_INHERIT = 'policy:inherit'
+const MODEL_SMART = 'policy:smart'
 
 const ATTACH_OPTIONS: PillOption[] = [
   { value: 'file', label: 'Add file or image' },
@@ -639,7 +640,14 @@ export function NewTask({
    * ⚠️ Only asked while `model` is empty. A pin answers the question, and a pill showing a policy
    * beside a pinned model would be reporting a setting that changes nothing.
    */
-  const modelPolicy: ModelPolicy = model ? 'auto' : remembered.policy
+  const hasStoredAutoChoice = Object.prototype.hasOwnProperty.call(prefs.byWorker, pinId)
+  const rawPolicy: ModelPolicy = model
+    ? 'auto'
+    : !pinId && !hasStoredAutoChoice && settings?.smartRouteEnabled
+      ? 'smart'
+      : remembered.policy
+  const modelPolicy: ModelPolicy =
+    rawPolicy === 'smart' && (pinId || !settings?.smartRouteEnabled) ? 'auto' : rawPolicy
   const modelTags: string[] = model || modelPolicy !== 'auto' ? [] : (remembered.modelTags ?? [])
   const pinnedQuota = fleet.find((e) => e.worker.id === pinned?.id)?.quota
   const resolved = resolveModelChoice({ model: model || undefined }, pinned, canSetEffort, pinnedQuota)
@@ -662,14 +670,18 @@ export function NewTask({
   const inheritedModelLabel = hasMultiPoolDefaults ? 'Auto-balance' : modelLabel(pinned?.defaultModel)
   const modelPillValue =
     model ||
-    (modelPolicy === 'inherit'
-      ? MODEL_INHERIT
-      : MODEL_AUTO)
+    (modelPolicy === 'smart'
+      ? MODEL_SMART
+      : modelPolicy === 'inherit'
+        ? MODEL_INHERIT
+        : MODEL_AUTO)
   const modelPillLabel = model
     ? (modelLabel(model) ?? model)
-    : modelPolicy === 'inherit'
-      ? ['Account default', inheritedModelLabel].filter(Boolean).join(' · ')
-      : 'Auto Model'
+    : modelPolicy === 'smart'
+      ? 'Smart Route'
+      : modelPolicy === 'inherit'
+        ? ['Account default', inheritedModelLabel].filter(Boolean).join(' · ')
+        : 'Auto Model'
   const tagsUnroutable = pinned !== null && modelTags.length > 0 && !tagsRoutable(pinned, modelTags, resolved.model)
   const routingWorkers: PillOption[] = [
     { value: '', label: 'Auto worker', hint: 'Scheduler chooses the account' },
@@ -684,12 +696,13 @@ export function NewTask({
   }
   const chooseRoute = ({ workerId, model, effort }: WorkerModelChoice): void => {
     const previous = modelChoiceFor(prefs, workerId)
+    const smart = model === MODEL_SMART && !workerId
     const inherit = model === MODEL_INHERIT
     rememberRoute(workerId, {
-      model: inherit || model === MODEL_AUTO ? '' : model,
-      effort: effort ?? '',
-      policy: inherit ? 'inherit' : 'auto',
-      modelTags: previous.modelTags
+      model: smart || inherit || model === MODEL_AUTO ? '' : model,
+      effort: smart ? '' : (effort ?? ''),
+      policy: smart ? 'smart' : inherit ? 'inherit' : 'auto',
+      modelTags: smart ? undefined : previous.modelTags
     })
   }
   const routeOptionsFor = (workerId: string): ModelEffortOption[] => {
@@ -702,6 +715,13 @@ export function NewTask({
       ? 'Auto-balance'
       : catalog?.models.find((candidate) => candidate.id === defaultModel)?.label ?? modelLabel(defaultModel)
     return [
+      ...(!workerId && settings?.smartRouteEnabled
+        ? [{
+            value: MODEL_SMART,
+            label: 'Smart Route',
+            hint: 'Judgment model picks the Auto tier based on rules & live quota'
+          }]
+        : []),
       {
         value: MODEL_AUTO,
         label: 'Auto Model',

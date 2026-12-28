@@ -38,7 +38,7 @@ use warmstart_scheduler::scheduler::{
     plan_tick, CandidateModelSlot, Priority, SchedulerSettings, TaskCandidate, TickAction, TickPlan,
     WorkerCandidate,
 };
-use warmstart_scheduler::scoring::{ComplexityBand, PrepaidTermInput};
+use warmstart_scheduler::scoring::PrepaidTermInput;
 use warmstart_workflow::lifecycle::{admit, admit_blocked, admit_scheduled, set_status, StatusExtra};
 
 use crate::performance::now_ms;
@@ -280,6 +280,14 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         })
         .map_err(|e| e.to_string())?;
 
+    let smart_route_enabled = crate::rpc::system::load_smart_route_enabled(&state.db);
+    let smart_route_policy = crate::rpc::system::load_smart_route_policy(&state.db);
+    let mut smart_route_controller_available: Option<bool> = None;
+    let smart_route_used_this_hour = crate::runtime::controller::smart_route_consults_started_since(
+        state,
+        now - crate::runtime::controller::HOUR_MS,
+    );
+
     let mut decomposed = 0usize;
     let mut task_candidates = Vec::new();
     let mut notes = Vec::new();
@@ -359,11 +367,196 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             continue;
         }
 
-        let constraints: Value =
+        let mut constraints: Value =
             serde_json::from_str(&task.constraints_json).unwrap_or_else(|_| json!({}));
-        let constraints = upgrade_legacy_class(constraints, "modelClass", "modelTags");
+        constraints = upgrade_legacy_class(constraints, "modelClass", "modelTags");
         let requires: Vec<String> =
             serde_json::from_str(&task.requires_json).unwrap_or_default();
+
+        // Smart Route pre-dispatch triage: runs once before first dispatch when no worker/model is pinned.
+        let is_smart = constraints.get("modelPolicy").and_then(Value::as_str) == Some("smart");
+        let has_manual_pin = constraints
+            .get("workerId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || constraints
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        let sr_status = constraints
+            .get("smartRoute")
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str);
+
+        if is_smart && !has_manual_pin && !matches!(sr_status, Some("decided" | "fallback")) {
+            let pending_sr: Option<(String, i64)> = state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select id, created_at from consults
+                          where kind = 'smart_route' and subject_id = ? and status = 'pending'
+                          order by created_at desc limit 1",
+                    )?;
+                    let mut rows = stmt.query((&task.id,))?;
+                    if let Some(r) = rows.next()? {
+                        Ok(Some((r.get(0)?, r.get(1)?)))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .ok()
+                .flatten();
+
+            if let Some((_cid, created_at)) = pending_sr {
+                let deadline = crate::runtime::controller::consult_deadline_for(
+                    state,
+                    "smart_route",
+                    created_at,
+                );
+                let hold_reason = "Smart Route: choosing tier…".to_string();
+                let changed = state
+                    .db
+                    .write(|tx| {
+                        let rows = tx.execute(
+                            "update tasks set hold_reason = ?, hold_until = ?, updated_at = ?
+                              where id = ? and (hold_reason is not ? or hold_until is not ?)",
+                            (&hold_reason, deadline, now, &task.id, &hold_reason, deadline),
+                        )?;
+                        Ok(rows > 0)
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                        let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                        state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+                    }
+                }
+                notes.push(format!("t{} held: {hold_reason}", task.seq));
+                continue;
+            }
+
+            let controller_ready = *smart_route_controller_available.get_or_insert_with(|| {
+                crate::runtime::controller::choose_controller(state, Some("smart_route"), now)
+                    .worker
+                    .is_some()
+            });
+            let fallback_reason = if !smart_route_enabled {
+                Some("Smart Route is disabled in settings")
+            } else if !controller_ready {
+                Some("no controller account is available")
+            } else if smart_route_used_this_hour >= smart_route_policy.hourly_cap {
+                Some("Smart Route hourly cap reached")
+            } else {
+                None
+            };
+
+            if let Some(reason) = fallback_reason {
+                let _ = crate::runtime::controller::apply_immediate_smart_route_fallback(
+                    state,
+                    &task,
+                    &smart_route_policy,
+                    reason,
+                    now,
+                );
+                if let Ok(Some(refreshed)) = state.db.get_task(&task.id) {
+                    constraints = serde_json::from_str(&refreshed.constraints_json)
+                        .unwrap_or_else(|_| json!({}));
+                    constraints = upgrade_legacy_class(constraints, "modelClass", "modelTags");
+                }
+            } else {
+                let ctx = crate::runtime::controller::collect_smart_route_context(
+                    state,
+                    &smart_route_policy,
+                    now,
+                );
+                let (question, detail) = crate::runtime::controller::smart_route_question(
+                    state,
+                    &task,
+                    &smart_route_policy,
+                    &ctx,
+                );
+                if let Some(consult_id) = crate::runtime::controller::enqueue_consult(
+                    state,
+                    "smart_route",
+                    Some(&task.id),
+                    &question,
+                    Some(&detail),
+                    now,
+                ) {
+                    let deadline = crate::runtime::controller::consult_deadline_for(
+                        state,
+                        "smart_route",
+                        now,
+                    );
+                    let mut map = constraints.as_object().cloned().unwrap_or_default();
+                    map.insert(
+                        "smartRoute".to_string(),
+                        json!({
+                            "status": "pending",
+                            "why": "Waiting for judgment model to select an Auto tier…",
+                            "basis": "controller",
+                            "consultId": consult_id,
+                        }),
+                    );
+                    let next_json = serde_json::to_string(&Value::Object(map))
+                        .unwrap_or_else(|_| task.constraints_json.clone());
+                    let hold_reason = "Smart Route: choosing tier…".to_string();
+                    let _ = state.db.write(|tx| {
+                        tx.execute(
+                            "update tasks
+                                set constraints_json = ?,
+                                    hold_reason = ?,
+                                    hold_until = ?,
+                                    updated_at = ?
+                              where id = ?",
+                            (&next_json, &hold_reason, deadline, now, &task.id),
+                        )?;
+                        Ok(())
+                    });
+                    if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                        let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                        state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+                    }
+                    state.nudge_controller();
+                    notes.push(format!("t{} held: {hold_reason}", task.seq));
+                    continue;
+                }
+            }
+        }
+
+        let att_count = state
+            .db
+            .read(|conn| {
+                let n: i64 = conn.query_row(
+                    "select count(*) from attachments where task_id = ?",
+                    (&task.id,),
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as usize)
+            })
+            .unwrap_or(0);
+        let fan_out = state
+            .db
+            .read(|conn| {
+                let n: i64 = conn.query_row(
+                    "select count(*) from task_deps where depends_on = ?",
+                    (&task.id,),
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as usize)
+            })
+            .unwrap_or(0);
+        let cx = warmstart_scheduler::complexity::complexity_of(
+            &warmstart_scheduler::complexity::ComplexityInput {
+                title: &task.title,
+                kind: &task.kind,
+                est_tokens: task.est_tokens,
+                needs_count: requires.len(),
+                attachment_count: att_count,
+                fan_out,
+            },
+        );
+
         let project_objective = task
             .project_id
             .as_deref()
@@ -382,7 +575,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             created_at: task.created_at,
             objective: parse_objective_opt(task.objective_json.as_deref()),
             project_objective,
-            complexity_band: ComplexityBand::Medium,
+            complexity_band: cx.band,
             quota_override_until: task.quota_override_until,
             is_landing: false,
             sticky_worker_id: None,

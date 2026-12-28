@@ -949,4 +949,103 @@ describe('Thread assignment picker', () => {
     expect(orchLabels.noEffort).toBe(true)
     expect(orchLabels.showEffort).toBe(false)
   })
+
+  it('handles Smart Route selection, decided tier label, and re-route payload (t1736)', () => {
+    expect(initialSelectedModel(undefined, 'smart', ['High'])).toBe('__smart__')
+    expect(
+      reassignApplyPayload({
+        taskId: 't1736',
+        workerId: 'w-old',
+        model: '__smart__',
+        tags: ['High'],
+        filedEffort: 'high'
+      })
+    ).toEqual({
+      id: 't1736',
+      workerId: null,
+      modelPolicy: 'smart',
+      modelTags: []
+    })
+
+    expect(
+      pillLabels({
+        ...base,
+        model: '__smart__',
+        smartRouteTier: 'Med'
+      }).modelLabel
+    ).toBe('Smart Route · Med')
+
+    expect(
+      pillLabels({
+        ...base,
+        model: '__smart__',
+        smartRouteTier: 'Med',
+        changed: true
+      }).modelLabel
+    ).toBe('Smart Route')
+
+    // Re-route (Smart) on a task with an existing smartRoute decision marks changed even before first run.
+    let captured!: ReassignChoice
+    const Harness = ({
+      task,
+      fleet,
+      options,
+      onChoice
+    }: {
+      task: Task
+      fleet: FleetEntry[]
+      options: ModelOptions[]
+      onChoice: (c: ReassignChoice) => void
+    }): React.JSX.Element => {
+      const c = useReassignChoice(task, fleet, options, null, true)
+      onChoice(c)
+      return <span />
+    }
+    const smartTask: Task = {
+      id: 't-smart',
+      seq: 1736,
+      projectId: 'p1',
+      parentTaskId: null,
+      title: 'Smart task',
+      titleSummary: null,
+      status: 'ready',
+      kind: 'work',
+      priority: 'P2',
+      assignee: null,
+      ranOn: null,
+      ranModel: null,
+      ranEffort: null,
+      branch: null,
+      landingTarget: null,
+      createdAt: 0,
+      updatedAt: 0,
+      deadline: null,
+      notBefore: null,
+      holdReason: null,
+      holdUntil: null,
+      quotaOverrideUntil: null,
+      handoffNote: null,
+      estTokens: null,
+      requires: [],
+      dependsOn: [],
+      finishPolicy: 'inherit',
+      sessionSharing: 'inherit',
+      completionMode: 'inherit',
+      workspaceMode: 'inherit',
+      autoCompact: 'inherit',
+      objective: null,
+      constraints: {
+        modelPolicy: 'smart',
+        smartRoute: { status: 'decided', tier: 'Med', why: 'orchestration', basis: 'controller' }
+      },
+      mandate: ROOT_MANDATE,
+      budget: { grantedTokens: 0, spentTokens: 0 },
+      lineageDepth: 0,
+      excludedFromStats: false
+    } as unknown as Task
+    renderToStaticMarkup(<Harness task={smartTask} fleet={[]} options={[]} onChoice={(c) => { captured = c }} />)
+    expect(captured.changed).toBe(false)
+    expect(captured.modelLabel).toBe('Smart Route · Med')
+    expect(captured.routeOptionsFor('')[0]?.label).toBe('Re-route (Smart)')
+  })
 })

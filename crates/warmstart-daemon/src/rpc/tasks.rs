@@ -1343,6 +1343,11 @@ fn rpc_task_create(
         .unwrap_or(task);
     let out = task_to_json(state, &fresh);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    if fresh.status == "ready"
+        && fresh.constraints_json.contains("\"smart\"")
+    {
+        state.nudge_scheduler();
+    }
     Ok(out)
 }
 
@@ -1405,7 +1410,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                 settle_overtaken_consults(
                     state,
                     &task.id,
-                    &["decompose", "route", "gate", "title", "triage"],
+                    &["decompose", "route", "smart_route", "gate", "title", "triage"],
                     &reason,
                     now,
                 );
@@ -1414,7 +1419,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                 settle_overtaken_consults(
                     state,
                     &task.id,
-                    &["decompose", "route", "gate", "title"],
+                    &["decompose", "route", "smart_route", "gate", "title"],
                     &reason,
                     now,
                 );
@@ -1423,7 +1428,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                 settle_overtaken_consults(
                     state,
                     &task.id,
-                    &["decompose", "route", "gate"],
+                    &["decompose", "route", "smart_route", "gate"],
                     &reason,
                     now,
                 );
@@ -1432,7 +1437,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                 settle_overtaken_consults(
                     state,
                     &task.id,
-                    &["decompose", "route", "gate", "triage"],
+                    &["decompose", "route", "smart_route", "gate", "triage"],
                     &reason,
                     now,
                 );
@@ -1490,7 +1495,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
             settle_overtaken_consults(
                 state,
                 &task.id,
-                &["decompose", "route", "gate", "title", "triage"],
+                &["decompose", "route", "smart_route", "gate", "title", "triage"],
                 "the task is cancelled",
                 now,
             );
@@ -1498,7 +1503,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
         TaskStatus::PausedUser => settle_overtaken_consults(
             state,
             &task.id,
-            &["decompose", "route", "triage"],
+            &["decompose", "route", "smart_route", "triage"],
             "the task is paused_user",
             now,
         ),
@@ -1574,7 +1579,7 @@ fn rpc_task_delete(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     settle_overtaken_consults(
         state,
         &task.id,
-        &["decompose", "route", "gate", "title", "triage"],
+        &["decompose", "route", "smart_route", "gate", "title", "triage"],
         "the task was deleted",
         now,
     );
@@ -2189,7 +2194,7 @@ fn rpc_task_resolve(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     settle_overtaken_consults(
         state,
         &task.id,
-        &["decompose", "route", "gate", "title", "triage"],
+        &["decompose", "route", "smart_route", "gate", "title", "triage"],
         "the task is completed",
         now,
     );

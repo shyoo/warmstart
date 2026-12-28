@@ -267,6 +267,39 @@ fn default_task_branch(task: &Task) -> String {
 /// Assemble the prompt delivered to an agent session for `task`.
 ///
 /// Handles cold start, cold successor (when prior runs exist and `!warm_resume`), and warm resume
+/// Soft delegation guidance appended to cold prompts when Smart Route selected delegation tiers
+/// and the task's mandate permits `spawn_tasks`.
+fn smart_route_delegation_hint(task: &Task) -> Option<String> {
+    let mandate: Value = serde_json::from_str(&task.mandate_json).ok()?;
+    let can_spawn = mandate
+        .get("allowed")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("spawn_tasks")));
+    if !can_spawn {
+        return None;
+    }
+    let constraints: Value = serde_json::from_str(&task.constraints_json).ok()?;
+    let tiers: Vec<String> = constraints
+        .get("smartRoute")
+        .and_then(|sr| sr.get("delegationTiers"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(warmstart_core::modeltags::tier_slug)
+                .map(|slug| format!("[{slug}]"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if tiers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Delegation guidance (Smart Route): prefer delegating routine implementation/dev subtasks to {} (you may still choose a higher tier if a specific piece genuinely needs it).",
+        tiers.join(" or ")
+    ))
+}
+
 /// (incremental undelivered human messages since last delivery).
 pub fn build_task_prompt(
     state: &RpcState,
@@ -387,6 +420,9 @@ pub fn build_task_prompt(
         "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
             .to_string(),
     );
+    if let Some(hint) = smart_route_delegation_hint(task) {
+        ws_lines.push(hint);
+    }
     sections.push(ws_lines.join("\n"));
 
     // Cold successor recap.

@@ -99,7 +99,31 @@ fn default_settings_map() -> BTreeMap<String, Value> {
     map.insert("epochRolloutOnVendorCompact".to_string(), json!(true));
     map.insert("epochBriefMode".to_string(), json!("hybrid"));
     map.insert("epochInstructions".to_string(), json!(""));
+    map.insert("smartRouteEnabled".to_string(), json!(false));
+    map.insert(
+        "smartRoutePolicy".to_string(),
+        serde_json::to_value(warmstart_core::smartroute::default_smart_route_policy())
+            .unwrap_or_else(|_| json!({})),
+    );
     map
+}
+
+pub(crate) fn load_smart_route_enabled(db: &warmstart_db::Db) -> bool {
+    db.get_setting::<bool>("smartRouteEnabled")
+        .ok()
+        .flatten()
+        .map(|(v, _)| v)
+        .unwrap_or(false)
+}
+
+pub(crate) fn load_smart_route_policy(
+    db: &warmstart_db::Db,
+) -> warmstart_core::smartroute::SmartRoutePolicy {
+    db.get_setting::<Value>("smartRoutePolicy")
+        .ok()
+        .flatten()
+        .map(|(v, _)| warmstart_core::smartroute::sanitize_smart_route_policy(&v))
+        .unwrap_or_else(warmstart_core::smartroute::default_smart_route_policy)
 }
 
 pub(crate) fn load_all_settings(state: &RpcState) -> Result<Value, String> {
@@ -184,6 +208,11 @@ fn rpc_settings_set(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             }
         } else if k == "epochInstructions" {
             json!(v.as_str().unwrap_or("").trim())
+        } else if k == "smartRouteEnabled" {
+            json!(v.as_bool().unwrap_or(false))
+        } else if k == "smartRoutePolicy" {
+            serde_json::to_value(warmstart_core::smartroute::sanitize_smart_route_policy(v))
+                .unwrap_or_else(|_| json!({}))
         } else {
             v.clone()
         };

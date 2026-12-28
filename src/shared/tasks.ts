@@ -16,6 +16,7 @@
  */
 
 import type { QuotaSnapshot, QuotaWindow, Worker } from './protocol.js'
+import type { SmartRouteDecision } from './smartroute.js'
 import { modelOffered, pairWithTags, routeEffortFor, type ModelRoute } from './modelroutes.js'
 import { isOrchestratorModelId } from './orchestrator.js'
 
@@ -869,7 +870,9 @@ export interface ChildDefaults {
    * composer's Executor row files where the Planner row files the same pair. Absent means the
    * scheduler scores every routable model, exactly like an absent policy on a task.
    */
-  modelPolicy?: 'auto' | 'inherit'
+  modelPolicy?: 'auto' | 'inherit' | 'smart'
+  /** Smart Route decision provenance when `modelPolicy` is `'smart'`. */
+  smartRoute?: SmartRouteDecision
   modelTags?: string[]
   /** The model each named account runs a piece with — a model id belongs to one CLI, never to a fleet. */
   modelsByWorker?: Record<string, string>
@@ -1145,6 +1148,7 @@ export type MessageEvent =
   | 'worker.switched'
   | 'conversation.joined'
   | 'epoch.rolled_over'
+  | 'smart_route.decided'
   /**
    * A resting conversation whose agent started speaking again without being prompted.
    *
@@ -1809,7 +1813,9 @@ export interface TaskConstraints {
    * ⚠️ Only meaningful while `model` is unset. A pinned model is a mandate, and a pin plus a policy
    * is one instruction, not two.
    */
-  modelPolicy?: 'auto' | 'inherit'
+  modelPolicy?: 'auto' | 'inherit' | 'smart'
+  /** Smart Route decision provenance when `modelPolicy` is `'smart'`. */
+  smartRoute?: SmartRouteDecision
   /**
    * Tags a pair must carry when the model is chosen automatically (`modeltags.ts`): every one, on
    * the same (model, effort) pair. Absent or empty is plain Auto Model. ⛔ Replaced `modelClass`
@@ -2709,7 +2715,7 @@ export interface ReserveReport {
  *                  kind that changes nothing about what runs: it writes `titleSummary`, which
  *                  nothing but the UI reads, so its fallback is to go on showing the prompt.
  */
-export type ConsultKind = 'decompose' | 'triage' | 'gate' | 'route' | 'title'
+export type ConsultKind = 'decompose' | 'triage' | 'gate' | 'route' | 'smart_route' | 'title'
 
 export type ConsultStatus = 'pending' | 'answered' | 'fallback' | 'failed'
 

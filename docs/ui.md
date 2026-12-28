@@ -2,7 +2,7 @@
 
 Settings → Auto model shows each model/effort pair as a wrapping, full-text pill without
 parentheses, with a visible × button to remove it from that tier. The **+ Add model** pill opens
-the shared model/effort menu; choosing an effort (or an effortless model) saves the pair, and Escape or an outside click dismisses it.
+the shared model/effort menu; choosing an effort (or an effortless model) saves the pair, and Escape or an outside click dismisses it. Above the tier cards, **Smart Route** exposes the opt-in enable switch with live Judgment model readiness, quota pressure behavior (`Rule-guided` / `Availability-first` / `Strict capability`), fallback & default delegation tier selects, separate hourly cap/timeout inputs, editable general rules, **Reset to defaults**, and a per-tier **When to route here** rule field on every tier card. When enabled, `WorkerModelPicker` in New Task, mobile New, and Thread/Reassign offers **Smart Route** (or **Re-route (Smart)**) under `Auto worker`, the thread ledger displays the decision rationale, and the Controller ledger shows `Smart route` consult rows with tier, feature tags, delegation guidance, and hourly cap usage.
 
 React 19 under `src/renderer`. What it may and may not do, how it is routed, and where its
 conventions live.

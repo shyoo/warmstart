@@ -87,6 +87,7 @@ pub struct RpcState {
     pub started_at: i64,
     pub shutdown_tx: watch::Sender<bool>,
     pub scheduler_notify: Arc<Notify>,
+    pub controller_notify: Arc<Notify>,
     pub question_waiters: PendingQuestionWaiters,
     pub remote_state: Arc<remote_rpc::RemoteRpcState>,
     pub agent_url: Arc<Mutex<Option<String>>>,
@@ -125,6 +126,7 @@ impl RpcState {
             started_at,
             shutdown_tx,
             scheduler_notify: Arc::new(Notify::new()),
+            controller_notify: Arc::new(Notify::new()),
             question_waiters: Arc::new(Mutex::new(HashMap::new())),
             agent_url: Arc::new(Mutex::new(None)),
             data_dir,
@@ -155,6 +157,10 @@ impl RpcState {
 
     pub fn nudge_scheduler(&self) {
         self.scheduler_notify.notify_one();
+    }
+
+    pub fn nudge_controller(&self) {
+        self.controller_notify.notify_one();
     }
 
     pub fn set_agent_url(&self, url: String) {

@@ -138,6 +138,9 @@ export function Controller(_props: { now: number }): React.JSX.Element {
         </div>
         <span className="num dim">
           {report ? `${report.usedThisHour}/${report.hourlyCap} this hour` : '—'}
+          {report && report.smartRouteHourlyCap !== undefined && (report.smartRouteUsedThisHour ?? 0) > 0
+            ? ` · Smart Route ${report.smartRouteUsedThisHour ?? 0}/${report.smartRouteHourlyCap}`
+            : ''}
           {report && report.pending > 0 ? ` · ${report.pending} waiting` : ''}
         </span>
       </header>
@@ -858,6 +861,34 @@ function ConsultAnswerBody({
       )
     }
 
+    case 'smart_route': {
+      const tier = typeof answer.tier === 'string' ? answer.tier : null
+      const featureTags = Array.isArray(answer.featureTags)
+        ? answer.featureTags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : []
+      const delegationTiers = Array.isArray(answer.delegationTiers)
+        ? answer.delegationTiers.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : []
+      return (
+        <div className="consult-why-box">
+          <div className="consult-why-title">Smart Route Decision</div>
+          {tier && <div><strong>Selected Tier:</strong> <span className="mono">{tier}</span></div>}
+          {featureTags.length > 0 && (
+            <div style={{ marginTop: '4px' }}><strong>Feature Tags:</strong> {featureTags.join(', ')}</div>
+          )}
+          {delegationTiers.length > 0 && (
+            <div style={{ marginTop: '4px' }}><strong>Delegation Guidance:</strong> {delegationTiers.join(', ')}</div>
+          )}
+          {why && <div style={{ marginTop: '4px' }}><strong>Rationale:</strong> {why}</div>}
+          {summary && (
+            <div className="dim" style={{ marginTop: '4px' }}>
+              <strong>Task label:</strong> &ldquo;{summary}&rdquo;
+            </div>
+          )}
+        </div>
+      )
+    }
+
     case 'title': {
       return (
         <div className="consult-why-box">
@@ -878,6 +909,7 @@ const KIND_LABEL: Record<string, string> = {
   triage: 'Triage',
   gate: 'Gate',
   route: 'Route',
+  smart_route: 'Smart route',
   title: 'Label'
 }
 

@@ -23,10 +23,11 @@ import type { PillOption } from '../Pill'
 
 export function initialSelectedModel(
   model?: string,
-  modelPolicy?: 'auto' | 'inherit',
+  modelPolicy?: 'auto' | 'inherit' | 'smart',
   modelTags?: readonly string[]
 ): string {
   if (model) return model
+  if (modelPolicy === 'smart') return '__smart__'
   if (modelPolicy === 'auto') return '__auto__'
   // ⛔ A tag requirement is filed without a policy (the composer never stores `'auto'`), and it is
   // still Auto — not the account's default.
@@ -98,6 +99,7 @@ export function pillLabels(input: {
   /** True when the displayed model declares no effort levels (or is an orchestrator model). */
   modelHasNoEffort?: boolean
   tags?: readonly string[]
+  smartRouteTier?: string | null
   /** Optional model label resolver (e.g. for live renamed custom orchestrator presets). */
   modelName?: (id: string) => string | null
 }): {
@@ -118,6 +120,7 @@ export function pillLabels(input: {
     Boolean(workerId) && !isConcretePin && !model.startsWith('__auto__') && Boolean(input.inheritedModel)
   const schedulerChosenModel = !isConcretePin && !isInheritWithDefault
   const showingCurrentRunModel = onCurrent && schedulerChosenModel && Boolean(current?.model)
+  const isSmart = model === '__smart__'
   const displayedModel = showingCurrentRunModel
     ? (current?.model ?? null)
     : isConcretePin
@@ -149,6 +152,10 @@ export function pillLabels(input: {
           ? 'Choose another model'
         : input.invalidConcreteModel
           ? `Invalid model: ${formatModel(model)}`
+        : isSmart
+          ? input.smartRouteTier && !input.changed
+            ? `Smart Route · ${input.smartRouteTier}`
+            : 'Smart Route'
         : model.startsWith('__auto__') || (!workerId && !model && Boolean(input.tags && input.tags.length > 0))
           ? input.tags && input.tags.length > 0
             ? `Auto Model · ${tagsLabel(input.tags)}`
@@ -191,11 +198,19 @@ export function reassignApplyPayload(input: {
   id: string
   workerId: string | null
   model?: string | null
-  modelPolicy?: 'auto' | 'inherit' | null
+  modelPolicy?: 'auto' | 'inherit' | 'smart' | null
   modelTags?: string[]
   effort?: string | null
 } {
   const { taskId, workerId, model, tags, filedEffort } = input
+  if (model === '__smart__') {
+    return {
+      id: taskId,
+      workerId: null,
+      modelPolicy: 'smart',
+      modelTags: []
+    }
+  }
   const isAuto = model.startsWith('__auto__')
   const modelPolicy = isAuto ? 'auto' : !model || model === '__inherit__' ? 'inherit' : null
   const modelTags = isAuto ? [...tags] : []
@@ -207,12 +222,14 @@ export function reassignApplyPayload(input: {
   }
 }
 
-export function taskRouteOptions({ fleet, options, workerId, tags, onAutoTags }: {
+export function taskRouteOptions({ fleet, options, workerId, tags, onAutoTags, smartRouteEnabled = false, alreadySmartRouted = false }: {
   fleet: FleetEntry[]
   options: ModelOptions[]
   workerId: string
   tags: readonly string[]
   onAutoTags: (tags: string[]) => void
+  smartRouteEnabled?: boolean
+  alreadySmartRouted?: boolean
 }): ModelEffortOption[] {
   const entry = fleet.find(({ worker }) => worker.id === workerId)
   const account = entry?.worker
@@ -226,6 +243,13 @@ export function taskRouteOptions({ fleet, options, workerId, tags, onAutoTags }:
     ? 'Auto-balance'
     : concrete.find((option) => option.value === defaultModel)?.label ?? modelLabel(defaultModel)
   return [
+    ...(!account && (smartRouteEnabled || alreadySmartRouted)
+      ? [{
+          value: '__smart__',
+          label: alreadySmartRouted ? 'Re-route (Smart)' : 'Smart Route',
+          hint: 'Judgment model picks the Auto tier from rules and live quota'
+        }]
+      : []),
     {
       value: '__auto__',
       label: 'Auto Model',
@@ -288,7 +312,8 @@ export function useReassignChoice(
   task: Task,
   fleet: FleetEntry[],
   options: ModelOptions[],
-  current: CurrentAssignment | null = null
+  current: CurrentAssignment | null = null,
+  smartRouteEnabled = false
 ): ReassignChoice {
   const c = task.constraints
   const pinnedModel = initialSelectedModel(c.model, c.modelPolicy, c.modelTags)
@@ -338,8 +363,10 @@ export function useReassignChoice(
   const workerChanged =
     workerId !== (c.workerId ?? '') ||
     (userPickedWorker && !workerId && !!current?.workerId && current.workerId !== (c.workerId ?? ''))
+  const smartRerouteRequested = userPickedWorker && model === '__smart__' && Boolean(c.smartRoute)
   const changed =
     workerChanged ||
+    smartRerouteRequested ||
     model !== pinnedModel ||
     (model === '__auto__' && !sameTags(tags, pinnedTags)) ||
     effort !== (c.effort ?? '')
@@ -414,6 +441,7 @@ export function useReassignChoice(
     invalidAutoTags: unavailableTags !== null,
     modelHasNoEffort,
     tags,
+    smartRouteTier: c.smartRoute?.tier ?? null,
     modelName: resolveName
   })
 
@@ -438,7 +466,9 @@ export function useReassignChoice(
     routeOptionsFor: (id) => taskRouteOptions({
       fleet, options, workerId: id,
       tags: id === workerId && model.startsWith('__auto__') ? tags : [],
-      onAutoTags: (next) => chooseRoute({ workerId: id, model: '__auto__' }, next)
+      onAutoTags: (next) => chooseRoute({ workerId: id, model: '__auto__' }, next),
+      smartRouteEnabled,
+      alreadySmartRouted: c.modelPolicy === 'smart'
     }),
     tags,
     showsTags: model.startsWith('__auto__') || (!workerId && (!model || model === '__inherit__')),
@@ -477,7 +507,13 @@ export function AssignPills({
         <WorkerModelPicker className={cls} ariaLabel="Reassign worker and model"
           choice={{
             workerId: choice.workerId,
-            model: !choice.workerId || choice.model.startsWith('__auto__') ? '__auto__' : choice.model === '__inherit__' ? '' : choice.model,
+            model: choice.model === '__smart__'
+              ? '__smart__'
+              : !choice.workerId || choice.model.startsWith('__auto__')
+                ? '__auto__'
+                : choice.model === '__inherit__'
+                  ? ''
+                  : choice.model,
             effort: choice.effort
           }}
           label={[

@@ -3968,6 +3968,12 @@ body {
 .auto-model-add-menu { width: min(380px, calc(100vw - 16px)); }
 .auto-model-tier-add { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-2); }
 .auto-model-tier-add .worker-models-select { width: 100%; max-width: none; }
+.smart-route-settings { display: flex; flex-direction: column; gap: var(--sp-3); margin-bottom: var(--sp-4); }
+.smart-route-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-3); }
+.smart-route-general { display: flex; flex-direction: column; gap: var(--sp-2); border-top: 1px solid var(--color-border); padding-top: var(--sp-3); }
+.smart-route-tier-rule { display: flex; flex-direction: column; gap: 4px; margin-top: var(--sp-2); font-size: var(--text-dense); }
+.smart-route-tier-rule .text-input { width: 100%; }
+.smart-route-rationale { margin-top: 2px; }
 .tag-chip--more { flex: 0 0 auto; color: var(--color-text-dim); }
 .tag-chips-empty { color: var(--color-text-dim); }
 .tag-picker { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-1); min-width: 14rem; }

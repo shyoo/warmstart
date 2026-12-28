@@ -72,8 +72,8 @@ export interface ModelChoice {
   modelTags?: string[]
 }
 
-/** `auto` — the scheduler scores the routable models. `inherit` — the account's own default. */
-export type ModelPolicy = 'auto' | 'inherit'
+/** `auto` — the scheduler scores the routable models. `inherit` — the account's own default. `smart` — the small judgment model picks the Auto tier. */
+export type ModelPolicy = 'auto' | 'inherit' | 'smart'
 
 /**
  * Whether the composer's Effort pill has anything honest to say.
@@ -92,7 +92,7 @@ export function showsEffortPicker(model: string, modelPolicy: ModelPolicy): bool
 /** The model fields a composer row files into `constraints`. Absent means the scheduler's answer. */
 export interface FiledModelChoice {
   model?: string
-  modelPolicy?: 'inherit'
+  modelPolicy?: 'inherit' | 'smart'
   modelTags?: string[]
   effort?: string
 }
@@ -118,6 +118,9 @@ export function filedModelChoice(input: {
 }): FiledModelChoice {
   const { model, modelPolicy, modelTags, effort, efforts } = input
   const showsEffort = showsEffortPicker(model, modelPolicy) && efforts.includes(effort)
+  if (modelPolicy === 'smart' && !model) {
+    return { modelPolicy: 'smart' }
+  }
   return {
     ...(model ? { model } : {}),
     ...(modelPolicy === 'inherit' && !model ? { modelPolicy: 'inherit' as const } : {}),
@@ -330,7 +333,7 @@ function readByWorker(raw: unknown): Record<string, ModelChoice> {
       effort: typeof effort === 'string' ? effort : '',
       // ⚠️ Anything unreadable — including every choice stored before this field existed — is `auto`,
       // which is what those choices did.
-      policy: policy === 'inherit' ? 'inherit' : 'auto',
+      policy: policy === 'inherit' ? 'inherit' : policy === 'smart' ? 'smart' : 'auto',
       ...(tags.length > 0 ? { modelTags: tags } : {})
     }
   }

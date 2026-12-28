@@ -9,7 +9,7 @@ use super::{err_str, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
 use crate::runtime::controller::{
     can_judge, choose_controller, controller_unavailability, drain_consults,
-    resolve_controller_model, send_chat, HOURLY_CAP, HOUR_MS,
+    resolve_controller_model, send_chat, smart_route_consults_started_since, HOURLY_CAP, HOUR_MS,
 };
 
 pub(crate) fn dispatch(
@@ -160,7 +160,7 @@ fn rpc_controller_report(state: &RpcState, params: Option<&Value>) -> Result<Val
             let total: i64 =
                 conn.query_row("select count(*) from consults", [], |r| r.get(0))?;
             let used_this_hour: i64 = conn.query_row(
-                "select count(*) from consults where started_at is not null and started_at >= ?",
+                "select count(*) from consults where kind != 'smart_route' and started_at is not null and started_at >= ?",
                 (since,),
                 |r| r.get(0),
             )?;
@@ -224,12 +224,17 @@ fn rpc_controller_report(state: &RpcState, params: Option<&Value>) -> Result<Val
         .filter(|c| c.get("status").and_then(Value::as_str) == Some("fallback"))
         .count();
 
+    let smart_route_used_this_hour = smart_route_consults_started_since(state, since);
+    let smart_route_hourly_cap = crate::rpc::system::load_smart_route_policy(&state.db).hourly_cap;
+
     Ok(json!({
         "generatedAt": now,
         "controllers": controllers,
         "pending": pending,
         "usedThisHour": used_this_hour,
         "hourlyCap": HOURLY_CAP,
+        "smartRouteUsedThisHour": smart_route_used_this_hour,
+        "smartRouteHourlyCap": smart_route_hourly_cap,
         "recent": recent,
         "total": total,
         "spentTokens": spent_tokens,

@@ -14,6 +14,7 @@ pub mod modeltags;
 pub mod orchestrator;
 pub mod quotapace;
 pub mod routing;
+pub mod smartroute;
 pub mod tasks;
 pub mod workerstatus;
 

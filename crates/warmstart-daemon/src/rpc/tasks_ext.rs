@@ -1639,17 +1639,28 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
                 .map(ToOwned::to_owned)
                 .collect()
         });
+    let mut effort: Option<String> = match params.and_then(|v| v.get("effort")) {
+        Some(v) if v.is_null() => None,
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        None => map
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    };
 
     if let Some(p) = params.and_then(|v| v.get("modelPolicy")) {
         if p.is_null() {
             model_policy = None;
         } else if let Some(s) = p.as_str() {
-            if s != "auto" && s != "inherit" {
+            if s != "auto" && s != "inherit" && s != "smart" {
                 return Err(format!("invalid modelPolicy '{s}'"));
             }
             model_policy = Some(s.to_string());
         } else {
-            return Err("modelPolicy must be 'auto', 'inherit', or null".to_string());
+            return Err("modelPolicy must be 'auto', 'inherit', 'smart', or null".to_string());
         }
     }
     if let Some(ref tags) = asked {
@@ -1680,6 +1691,14 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
                 if asked.is_none() {
                     model_tags = None;
                 }
+            } else if s == "__smart__" || s == "policy:smart" {
+                model = None;
+                model_policy = Some("smart".to_string());
+                model_tags = None;
+                effort = None;
+                map.remove("workerId");
+                map.remove("adapterId");
+                map.remove("smartRoute");
             } else if let Some(tier) = s
                 .strip_prefix("__auto__:")
                 .or_else(|| s.strip_prefix("policy:auto:"))
@@ -1708,18 +1727,6 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
             return Err("model must be a string or null".to_string());
         }
     }
-
-    let mut effort: Option<String> = match params.and_then(|v| v.get("effort")) {
-        Some(v) if v.is_null() => None,
-        Some(v) => v
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        None => map
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-    };
 
     if let Some(ref m) = model {
         let is_orch = warmstart_core::orchestrator::is_orchestrator_model_id(Some(m));
@@ -1784,13 +1791,40 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
     }
 
     let validated = validate_constraints_map(state, &map)?;
+    let mut validated = validated;
+    if validated.get("modelPolicy").and_then(Value::as_str) != Some("smart") {
+        validated.remove("smartRoute");
+    } else if params.and_then(|v| v.get("modelPolicy")).and_then(Value::as_str) == Some("smart")
+        || matches!(
+            params.and_then(|v| v.get("model")).and_then(Value::as_str),
+            Some("__smart__" | "policy:smart")
+        )
+    {
+        validated.remove("smartRoute");
+        validated.remove("modelTags");
+    }
     task.constraints_json = serde_json::to_string(&Value::Object(validated)).map_err(err_str)?;
     let status = parse_status(&task.status).map_err(err_str)?;
     if is_resting_status(status) {
         task.hold_reason = None;
     }
-    task.updated_at = now_ms();
+    let now = now_ms();
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update consults
+                set status = 'failed',
+                    outcome = 'Dropped: assignment changed',
+                    ended_at = coalesce(ended_at, ?)
+              where kind = 'smart_route' and subject_id = ? and status = 'pending'",
+            (now, &task.id),
+        )?;
+        Ok(())
+    });
+    task.updated_at = now;
     state.db.update_task(&task).map_err(err_str)?;
+    if task.constraints_json.contains("\"smart\"") && status == TaskStatus::Ready {
+        state.nudge_scheduler();
+    }
     Ok(broadcast_task(state, &task))
 }
 
@@ -1823,10 +1857,18 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
             "effort",
             "modelPolicy",
             "workerIds",
+            "smartRoute",
         ] {
             map.remove(key);
         }
-        if let Some(tags) = asked {
+        let asked_policy = opt_str(params, "modelPolicy");
+        if asked_policy == Some("smart") {
+            map.insert("modelPolicy".to_string(), Value::String("smart".to_string()));
+            map.remove("modelTags");
+        } else if asked_policy == Some("inherit") {
+            map.insert("modelPolicy".to_string(), Value::String("inherit".to_string()));
+            map.remove("modelTags");
+        } else if let Some(tags) = asked {
             if tags.is_empty() {
                 map.remove("modelTags");
             } else {
@@ -1836,6 +1878,17 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
                 );
             }
         }
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update consults
+                    set status = 'failed',
+                        outcome = 'Dropped: assignment changed',
+                        ended_at = coalesce(ended_at, ?)
+                  where kind = 'smart_route' and subject_id = ? and status = 'pending'",
+                (now, &task.id),
+            )?;
+            Ok(())
+        });
         let _ = void_for_task(&state.db, &task.id, now);
         task.constraints_json = serde_json::to_string(&Value::Object(map)).map_err(err_str)?;
         if resting {
@@ -1845,6 +1898,9 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
         }
         task.updated_at = now;
         state.db.update_task(&task).map_err(err_str)?;
+        if asked_policy == Some("smart") {
+            state.nudge_scheduler();
+        }
         return Ok(broadcast_task(state, &task));
     };
 
@@ -1943,6 +1999,18 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
     };
 
     map.remove("workerIds");
+    map.remove("smartRoute");
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update consults
+                set status = 'failed',
+                    outcome = 'Dropped: worker pinned manually',
+                    ended_at = coalesce(ended_at, ?)
+              where kind = 'smart_route' and subject_id = ? and status = 'pending'",
+            (now, &task.id),
+        )?;
+        Ok(())
+    });
     map.insert("workerId".to_string(), Value::String(worker.id.clone()));
     map.insert(
         "adapterId".to_string(),
