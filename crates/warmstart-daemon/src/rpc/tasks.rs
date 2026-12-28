@@ -1362,11 +1362,18 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     task.updated_at = now;
     state.db.update_task(&task).map_err(err_str)?;
 
+    let mut deps_before: Vec<(String, String)> = Vec::new();
     if let Some(status_raw) = opt_str(params, "status") {
         let target = parse_status(status_raw).map_err(err_str)?;
-        // Always route status transitions through `set_status` so `admit_dependents` runs inside it.
+        deps_before = crate::runtime::auto_land::dependent_statuses_for(state, &task.id);
+        // Always route status transitions through `set_status` so `admit_dependents` and
+        // `reblock_dependents` run inside it.
         task = set_status(&state.db, &task.id, target, StatusExtra::default(), now)
             .map_err(err_str)?;
+        if target == TaskStatus::Ready {
+            admit(&state.db, &task.id, now).map_err(err_str)?;
+            task = state.db.get_task(&task.id).map_err(err_str)?.unwrap_or(task);
+        }
         let reason = format!("the task is {}", status_to_str(target));
         match target {
             TaskStatus::Completed | TaskStatus::Cancelled => {
@@ -1414,6 +1421,9 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
 
     let out = task_to_json(state, &task);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    if !deps_before.is_empty() {
+        crate::runtime::auto_land::broadcast_changed_dependents(state, &deps_before);
+    }
     state.nudge_scheduler();
     Ok(out)
 }
@@ -2004,9 +2014,17 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                                 now,
                             )
                             .map_err(err_str)?;
+                            let _ = admit(&state.db, &latest.id, now);
+                            latest = state
+                                .db
+                                .get_task(&latest.id)
+                                .map_err(err_str)?
+                                .unwrap_or(latest);
                             let ready_out = task_to_json(state, &latest);
                             state.broadcast(&json!({ "type": "task.changed", "task": ready_out }));
-                            state.nudge_scheduler();
+                            if latest.status == "ready" {
+                                state.nudge_scheduler();
+                            }
                             return Ok(json!({
                                 "ok": true,
                                 "outcome": "queued",
@@ -2084,7 +2102,8 @@ fn requeue_resting_for_message(
             Ok(("requeued", next))
         }
         TaskStatus::Completed | TaskStatus::LandingQueued => {
-            let next = set_status(
+            let deps_before = crate::runtime::auto_land::dependent_statuses_for(state, &task.id);
+            let mut next = set_status(
                 &state.db,
                 &task.id,
                 TaskStatus::Ready,
@@ -2097,7 +2116,12 @@ fn requeue_resting_for_message(
                 now,
             )
             .map_err(err_str)?;
-            state.nudge_scheduler();
+            admit(&state.db, &task.id, now).map_err(err_str)?;
+            next = state.db.get_task(&task.id).map_err(err_str)?.unwrap_or(next);
+            crate::runtime::auto_land::broadcast_changed_dependents(state, &deps_before);
+            if next.status == "ready" {
+                state.nudge_scheduler();
+            }
             Ok(("requeued", next))
         }
         _ => Ok(("queued", task)),

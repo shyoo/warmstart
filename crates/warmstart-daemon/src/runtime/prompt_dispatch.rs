@@ -23,7 +23,8 @@ use warmstart_runner::{OutputFraming, StreamSpawnSpec};
 use warmstart_vcs::{
     resolve_workspace_mode, GitBackend, JjBackend, VcsBackend, WorkspaceMode, WorktreePool,
 };
-use warmstart_workflow::lifecycle::{set_status, StatusExtra};
+use warmstart_workflow::lifecycle::{admit, set_status, StatusExtra};
+use warmstart_workflow::{parse_status, status_to_str};
 
 use super::{RuntimeTracker, WorkspaceLeaseGuard};
 use crate::performance::now_ms;
@@ -1022,6 +1023,24 @@ pub fn dispatch_planned_task(
         .get_task(task_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
+    let current_status = parse_status(&task.status).map_err(|e| e.to_string())?;
+    if matches!(
+        current_status,
+        TaskStatus::Ready | TaskStatus::Blocked | TaskStatus::Scheduled
+    ) {
+        let checked = admit(&state.db, &task.id, now_ms()).map_err(|e| e.to_string())?;
+        if checked != TaskStatus::Ready {
+            if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                let task_json = task_to_json(state, &updated);
+                state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+            }
+            return Err(format!(
+                "task t{} is {} (unmet prerequisites)",
+                task.seq,
+                status_to_str(checked)
+            ));
+        }
+    }
     let worker = state
         .db
         .get_worker(worker_id)

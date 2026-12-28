@@ -1256,7 +1256,10 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   one queued task per project (lowest `seq`), `SessionExit` never releases a trunk lease owned by an
   active landing or already-ended run, and `drop(guard)` nudges the scheduler immediately. Work tasks
   requiring automatic landing transition via `complete_run_for_landing` to `landing_queued` (not
-  `completed`) so dependent tasks stay `blocked` until landing succeeds (`t1717`). While a task is inside `landTask`,
+  `completed`) so dependent tasks stay `blocked` until landing succeeds (`t1717`). Tasks resolving
+  to `await-human` (and open conversations on `inherit`) close runs via
+  `complete_run_for_await_human` into `awaiting_human` (not `completed`), so dependent tasks stay
+  `blocked` until a person finishes or lands them (`t1718`). While a task is inside `landTask`,
   `landingstate.ts` publishes live in-memory `LandingProgress` (rebasing, queued behind another
   landing's checks with its active project/task/command, running check `k/n`, merging, pushing,
   post-landing), and the stall watchdog stands down so an agent waiting on `checksInFlight` inside

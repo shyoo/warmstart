@@ -823,7 +823,7 @@ fn configured_trust(project_cfg: &Value) -> RepoTrust {
     }
 }
 
-fn resolve_strategy(state: &RpcState, task_policy: &str, project_cfg: &Value) -> LandingStrategy {
+fn resolve_finish_policy_raw(state: &RpcState, task_policy: &str, project_cfg: &Value) -> String {
     let fleet_policy = state
         .db
         .read(|conn| {
@@ -859,6 +859,47 @@ fn resolve_strategy(state: &RpcState, task_policy: &str, project_cfg: &Value) ->
         .unwrap_or("commit-and-merge");
 
     match chosen {
+        "leave-branch" => "await-human".to_string(),
+        "auto-land" => "commit-and-push".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Resolve the effective finish policy name for `task`.
+///
+/// Open conversations (`kind == "conversation"` and `finish_policy == "inherit"`) always answer
+/// `"await-human"` from their kind, above project and fleet settings.
+pub fn resolve_finish_policy_name(state: &RpcState, task: &Task) -> String {
+    if task.kind == "conversation" && task.finish_policy == "inherit" {
+        return "await-human".to_string();
+    }
+    let project_cfg: Value = load_project_for_task(state, task.project_id.as_deref())
+        .ok()
+        .and_then(|p| serde_json::from_str::<Value>(&p.config_json).ok())
+        .unwrap_or_else(|| json!({}));
+    resolve_finish_policy_raw(state, &task.finish_policy, &project_cfg)
+}
+
+/// Returns `true` when `task_complete` should rest `task` at `awaiting_human` instead of
+/// marking it `completed` (so dependents remain `blocked` until a person finishes or lands it).
+pub fn task_awaits_human_on_complete(state: &RpcState, task: &Task) -> bool {
+    if resolve_finish_policy_name(state, task) != "await-human" {
+        return false;
+    }
+    matches!(task.kind.as_str(), "work" | "conversation")
+        || matches!(task.finish_policy.as_str(), "await-human" | "leave-branch")
+}
+
+/// Standard hold reason for a task whose `await-human` finish policy rested after completion.
+pub fn await_human_hold_reason(task: &Task) -> String {
+    match task.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(branch) => format!("Finished on `{branch}` and waiting for your review"),
+        None => "Finished and waiting for your review".to_string(),
+    }
+}
+
+fn resolve_strategy(state: &RpcState, task_policy: &str, project_cfg: &Value) -> LandingStrategy {
+    match resolve_finish_policy_raw(state, task_policy, project_cfg).as_str() {
         "leave-branch" | "await-human" | "commit-only" | "report-only" | "custom" => {
             LandingStrategy::LeaveBranch
         }
@@ -958,6 +999,76 @@ fn broadcast_task(state: &RpcState, task_id: &str) {
     }
 }
 
+pub(crate) fn dependent_statuses_for(state: &RpcState, task_id: &str) -> Vec<(String, String)> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select distinct t.id, t.status
+                   from task_deps d
+                   join tasks t on t.id = d.task_id
+                  where d.depends_on = ? and t.deleted_at is null",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn broadcast_changed_dependents(state: &RpcState, before: &[(String, String)]) {
+    for (dep_id, prev_status) in before {
+        if let Ok(Some(dep)) = state.db.get_task(dep_id) {
+            if dep.status != *prev_status {
+                let out = task_to_json(state, &dep);
+                state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            }
+        }
+    }
+}
+
+fn settle_leave_branch_queued_task(state: &RpcState, task: &Task, now: i64) {
+    if task.status != "landing_queued" {
+        return;
+    }
+    if task_awaits_human_on_complete(state, task) {
+        let deps_before = dependent_statuses_for(state, &task.id);
+        let _ = set_status(
+            &state.db,
+            &task.id,
+            TaskStatus::AwaitingHuman,
+            StatusExtra {
+                assignee: Some(Some("human".to_string())),
+                hold_reason: Some(Some(await_human_hold_reason(task))),
+                hold_until: Some(None),
+                ..Default::default()
+            },
+            now,
+        );
+        broadcast_task(state, &task.id);
+        broadcast_changed_dependents(state, &deps_before);
+        return;
+    }
+    let blocked_before = blocked_dependent_ids(state, &task.id);
+    let _ = set_status(
+        &state.db,
+        &task.id,
+        TaskStatus::Completed,
+        StatusExtra {
+            hold_reason: Some(None),
+            hold_until: Some(None),
+            ..Default::default()
+        },
+        now,
+    );
+    broadcast_task(state, &task.id);
+    broadcast_unblocked_dependents(state, &blocked_before);
+    state.nudge_scheduler();
+}
+
 fn hold_task(
     state: &RpcState,
     task_id: &str,
@@ -966,6 +1077,7 @@ fn hold_task(
     now: i64,
     broadcast: bool,
 ) -> Result<AutoLandResult, String> {
+    let deps_before = dependent_statuses_for(state, task_id);
     set_status(
         &state.db,
         task_id,
@@ -991,6 +1103,7 @@ fn hold_task(
     .map_err(|e| e.to_string())?;
     if broadcast {
         broadcast_task(state, task_id);
+        broadcast_changed_dependents(state, &deps_before);
     }
     Ok(AutoLandResult::Held {
         task_id: task_id.to_string(),
@@ -1352,23 +1465,7 @@ fn land_completed_task_inner(
 
     if strategy == LandingStrategy::LeaveBranch {
         drop(slot_guard);
-        if task.status == "landing_queued" {
-            let blocked_before = blocked_dependent_ids(state, task_id);
-            let _ = set_status(
-                &state.db,
-                task_id,
-                TaskStatus::Completed,
-                StatusExtra {
-                    hold_reason: Some(None),
-                    hold_until: Some(None),
-                    ..Default::default()
-                },
-                now,
-            );
-            broadcast_task(state, task_id);
-            broadcast_unblocked_dependents(state, &blocked_before);
-            state.nudge_scheduler();
-        }
+        settle_leave_branch_queued_task(state, &task, now);
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
             branch,
@@ -1394,6 +1491,7 @@ fn land_completed_task_inner(
     // Broadcast immediately while the guard is held so live UIs observe `landing: true`.
     broadcast_task(state, task_id);
 
+    let deps_before_land = dependent_statuses_for(state, task_id);
     let result = land_completed_task_guarded(
         state,
         tracker,
@@ -1424,6 +1522,7 @@ fn land_completed_task_inner(
             Ok(Some(cause)) => {
                 // `try_auto_resolve_retry` already broadcast `task.changed` with `status: "ready"`
                 // and `landing: false`.
+                broadcast_changed_dependents(state, &deps_before_land);
                 state.nudge_scheduler();
                 return Ok(AutoLandResult::AutoRetried {
                     task_id: task_id.clone(),
@@ -1438,6 +1537,7 @@ fn land_completed_task_inner(
         }
     }
     broadcast_task(state, task_id);
+    broadcast_changed_dependents(state, &deps_before_land);
     state.nudge_scheduler();
     result
 }
@@ -1866,23 +1966,7 @@ pub fn spawn_land_completed_task(
                 serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
             let strategy = resolve_strategy(state, &task.finish_policy, &cfg);
             if strategy == LandingStrategy::LeaveBranch {
-                if task.status == "landing_queued" {
-                    let blocked_before = blocked_dependent_ids(state, &task_id);
-                    let _ = set_status(
-                        &state.db,
-                        &task_id,
-                        TaskStatus::Completed,
-                        StatusExtra {
-                            hold_reason: Some(None),
-                            hold_until: Some(None),
-                            ..Default::default()
-                        },
-                        now,
-                    );
-                    broadcast_task(state, &task_id);
-                    broadcast_unblocked_dependents(state, &blocked_before);
-                    state.nudge_scheduler();
-                }
+                settle_leave_branch_queued_task(state, task, now);
                 return false;
             }
             (Some(project.id), strategy.requires_trunk_lease())

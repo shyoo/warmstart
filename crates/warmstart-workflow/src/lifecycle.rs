@@ -637,7 +637,43 @@ pub fn set_status(
         admit_dependents(db, task_id, now_ms)?;
     }
 
+    if prev != status && (prev == TaskStatus::Completed || (is_settled(prev) && !is_settled(status)))
+    {
+        reblock_dependents(db, task_id, now_ms)?;
+    }
+
     Ok(task)
+}
+
+/// Re-run [`admit`] for every non-deleted `ready` or `scheduled` task that depends on
+/// `prerequisite_task_id`, re-blocking any whose prerequisite is no longer satisfied.
+/// Returns how many dependents transitioned into `blocked`.
+pub fn reblock_dependents(db: &Db, prerequisite_task_id: &str, now_ms: i64) -> Result<usize> {
+    let dependent_ids = db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select distinct t.id
+               from task_deps d
+               join tasks t on t.id = d.task_id
+              where d.depends_on = ?
+                and t.deleted_at is null
+                and t.status in ('ready', 'scheduled')",
+        )?;
+        let mut rows = stmt.query((prerequisite_task_id,))?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            ids.push(row.get::<_, String>(0)?);
+        }
+        Ok(ids)
+    })?;
+
+    let mut reblocked = 0usize;
+    for dep_id in dependent_ids {
+        let next = admit(db, &dep_id, now_ms)?;
+        if next == TaskStatus::Blocked {
+            reblocked += 1;
+        }
+    }
+    Ok(reblocked)
 }
 
 /// Re-run [`admit`] for every non-deleted `blocked` task that depends on `settled_task_id`.
@@ -814,6 +850,32 @@ pub fn complete_run_for_landing(
         StatusExtra {
             assignee: Some(None),
             hold_reason: Some(None),
+            hold_until: Some(None),
+            ..Default::default()
+        },
+        now_ms,
+    )
+}
+
+/// Close a completed run and transition the task to [`TaskStatus::AwaitingHuman`] so dependent
+/// tasks stay `blocked` until a person finishes/resolves or lands it.
+pub fn complete_run_for_await_human(
+    db: &Db,
+    task_id: &str,
+    run_id: Option<&str>,
+    summary: &str,
+    hold_reason: &str,
+    now_ms: i64,
+) -> Result<Task> {
+    complete_run_signal(
+        db,
+        task_id,
+        run_id,
+        summary,
+        TaskStatus::AwaitingHuman,
+        StatusExtra {
+            assignee: Some(Some("human".to_string())),
+            hold_reason: Some(Some(hold_reason.to_string())),
             hold_until: Some(None),
             ..Default::default()
         },

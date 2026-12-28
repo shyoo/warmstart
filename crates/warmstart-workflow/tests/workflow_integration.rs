@@ -18,9 +18,9 @@ use warmstart_workflow::landing::{
 };
 use warmstart_workflow::lifecycle::{
     add_dependency, admit, admit_blocked, admit_scheduled, attach_dependency, cancel_task,
-    complete_by_signal, create_task, delete_task, detach_dependency, handle_clean_exit,
-    resume_task, set_status, CallerKind, CancelOptions, DeleteOptions, DependencyRequirement,
-    StatusExtra, TaskCreateInput,
+    complete_by_signal, complete_run_for_await_human, create_task, delete_task, detach_dependency,
+    handle_clean_exit, resume_task, set_status, CallerKind, CancelOptions, DeleteOptions,
+    DependencyRequirement, StatusExtra, TaskCreateInput,
 };
 use warmstart_workflow::questions::{create_question, open_questions, NewQuestionInput};
 use warmstart_workflow::review::{
@@ -1299,4 +1299,168 @@ fn approval_rules_deny_wins_with_workspace_token_and_glob() {
     assert!(remove_rule(&db, &deny.id).unwrap());
     assert!(remove_rule(&db, &allow.id).unwrap());
     assert!(list_rules(&db, Some("p1")).unwrap().is_empty());
+}
+
+#[test]
+fn awaiting_human_never_satisfies_deps_and_reopening_reblocks_ready_or_scheduled() {
+    let dir = TempDir::new("await_human_reblock");
+    let db = open_temp_db(&dir);
+
+    assert!(!DependencyRequirement::Completed.satisfied_by(TaskStatus::AwaitingHuman));
+    assert!(!DependencyRequirement::Settled.satisfied_by(TaskStatus::AwaitingHuman));
+
+    let prereq = create_task(
+        &db,
+        TaskCreateInput {
+            title: "Prerequisite".into(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    let dep_ready = create_task(
+        &db,
+        TaskCreateInput {
+            title: "Ready dependent".into(),
+            status: Some(TaskStatus::Blocked),
+            ..Default::default()
+        },
+        1_001,
+    )
+    .unwrap();
+    let dep_scheduled = create_task(
+        &db,
+        TaskCreateInput {
+            title: "Scheduled dependent".into(),
+            status: Some(TaskStatus::Blocked),
+            not_before: Some(99_999),
+            ..Default::default()
+        },
+        1_002,
+    )
+    .unwrap();
+    let dep_running = create_task(
+        &db,
+        TaskCreateInput {
+            title: "Running dependent".into(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_003,
+    )
+    .unwrap();
+    let dep_awaiting = create_task(
+        &db,
+        TaskCreateInput {
+            title: "AwaitingHuman dependent".into(),
+            status: Some(TaskStatus::AwaitingHuman),
+            ..Default::default()
+        },
+        1_004,
+    )
+    .unwrap();
+    let dep_completed = create_task(
+        &db,
+        TaskCreateInput {
+            title: "Completed dependent".into(),
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        },
+        1_005,
+    )
+    .unwrap();
+
+    for dep in [&dep_ready, &dep_scheduled, &dep_running, &dep_awaiting, &dep_completed] {
+        add_dependency(&db, &dep.id, &prereq.id, DependencyRequirement::Completed).unwrap();
+    }
+
+    // Seed an open run for prereq and complete it for await_human.
+    db.insert_worker(&NewWorker {
+        id: "w-ah".into(),
+        adapter_id: "claude-code".into(),
+        label: "W".into(),
+        isolation_root: dir.0.join("iso").to_string_lossy().into_owned(),
+        created_at: 1_000,
+    })
+    .unwrap();
+    db.insert_run(&NewRun {
+        id: "run-ah".into(),
+        task_id: Some(prereq.id.clone()),
+        project_id: None,
+        session_id: None,
+        worker_id: "w-ah".into(),
+        adapter_id: Some("claude-code".into()),
+        model: None,
+        started_at: 1_010,
+    })
+    .unwrap();
+
+    let held = complete_run_for_await_human(
+        &db,
+        &prereq.id,
+        Some("run-ah"),
+        "Finished draft for review",
+        "Finished and waiting for your review",
+        1_020,
+    )
+    .unwrap();
+    assert_eq!(held.status, "awaiting_human");
+    assert_eq!(held.assignee.as_deref(), Some("human"));
+    assert_eq!(
+        held.hold_reason.as_deref(),
+        Some("Finished and waiting for your review")
+    );
+    let run_row = db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select ended_at, outcome, note from runs where id = 'run-ah'",
+                (),
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(run_row.0, Some(1_020));
+    assert_eq!(run_row.1.as_deref(), Some("completed"));
+    assert_eq!(run_row.2.as_deref(), Some("Finished draft for review"));
+    let event_count: i64 = db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select count(*) from task_messages where task_id = ? and event = 'task_complete'",
+                (&prereq.id,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(event_count, 1);
+
+    // Dependents remain blocked while prereq is awaiting_human.
+    assert_eq!(db.get_task(&dep_ready.id).unwrap().unwrap().status, "blocked");
+    assert_eq!(db.get_task(&dep_scheduled.id).unwrap().unwrap().status, "blocked");
+
+    // Completing prereq admits ready -> ready and scheduled -> scheduled.
+    set_status(&db, &prereq.id, TaskStatus::Completed, StatusExtra::default(), 1_030).unwrap();
+    assert_eq!(db.get_task(&dep_ready.id).unwrap().unwrap().status, "ready");
+    assert_eq!(db.get_task(&dep_scheduled.id).unwrap().unwrap().status, "scheduled");
+
+    // Moving prereq Completed -> AwaitingHuman immediately re-blocks ready and scheduled
+    // without touching running, awaiting_human, or completed dependents.
+    set_status(&db, &prereq.id, TaskStatus::AwaitingHuman, StatusExtra::default(), 1_040).unwrap();
+    assert_eq!(db.get_task(&dep_ready.id).unwrap().unwrap().status, "blocked");
+    assert_eq!(db.get_task(&dep_scheduled.id).unwrap().unwrap().status, "blocked");
+    assert_eq!(db.get_task(&dep_running.id).unwrap().unwrap().status, "running");
+    assert_eq!(db.get_task(&dep_awaiting.id).unwrap().unwrap().status, "awaiting_human");
+    assert_eq!(db.get_task(&dep_completed.id).unwrap().unwrap().status, "completed");
+
+    // Completing again re-admits, then Completed -> Ready also re-blocks.
+    set_status(&db, &prereq.id, TaskStatus::Completed, StatusExtra::default(), 1_050).unwrap();
+    assert_eq!(db.get_task(&dep_ready.id).unwrap().unwrap().status, "ready");
+    assert_eq!(db.get_task(&dep_scheduled.id).unwrap().unwrap().status, "scheduled");
+
+    set_status(&db, &prereq.id, TaskStatus::Ready, StatusExtra::default(), 1_060).unwrap();
+    assert_eq!(db.get_task(&dep_ready.id).unwrap().unwrap().status, "blocked");
+    assert_eq!(db.get_task(&dep_scheduled.id).unwrap().unwrap().status, "blocked");
+    assert_eq!(db.get_task(&dep_running.id).unwrap().unwrap().status, "running");
+    assert_eq!(db.get_task(&dep_awaiting.id).unwrap().unwrap().status, "awaiting_human");
+    assert_eq!(db.get_task(&dep_completed.id).unwrap().unwrap().status, "completed");
 }

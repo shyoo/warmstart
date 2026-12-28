@@ -479,6 +479,10 @@ left `quotaRisk` with no reachable trigger and quota vanished from routing for t
   moved back onto their splits by migration 57 — each was carrying about 47 minutes of waiting,
   which is one session idle timeout, as work.
   ⚠️ `admit()` still decides per edge, so an ordinary `completed` edge is unmoved by a failure.
+  In Rust (`warmstart-workflow`), `set_status` also calls `reblock_dependents` when a prerequisite
+  leaves `completed`/settled so `ready` or `scheduled` dependents re-block immediately, and both
+  `scheduler_loop` and `dispatch_planned_task` re-check `admit()` before dispatching any `ready`
+  task (`t1718`).
   ⚠️ The backstop is `admitBlocked()` on the tick, which re-reads every blocked row against the world
   and logs at warn when it releases one — a release there means a bug above it. ⚠️ Admission now
   lands a moment *before* the settling task's workspace is released, so a dependent can reach `ready`

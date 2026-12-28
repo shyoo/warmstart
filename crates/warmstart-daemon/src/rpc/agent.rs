@@ -12,8 +12,8 @@ use warmstart_db::Task;
 use warmstart_protocol::{ObjectivePreset, TaskStatus};
 use warmstart_workflow::lifecycle::{
     add_dependency, admit, append_task_message, attach_dependency, complete_by_signal,
-    complete_run_for_landing, create_task, detach_dependency, resume_task, set_status,
-    DependencyRequirement, StatusExtra, TaskCreateInput,
+    complete_run_for_await_human, complete_run_for_landing, create_task, detach_dependency,
+    resume_task, set_status, DependencyRequirement, StatusExtra, TaskCreateInput,
 };
 use warmstart_workflow::parse_status;
 use warmstart_workflow::questions::{create_question, NewQuestionInput};
@@ -416,7 +416,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             Some(summary),
             now,
         );
-        let updated = set_status(
+        let mut updated = set_status(
             &state.db,
             &task_id,
             TaskStatus::Ready,
@@ -428,15 +428,62 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             now,
         )
         .map_err(err_str)?;
+        let _ = admit(&state.db, &task_id, now);
+        updated = state.db.get_task(&task_id).map_err(err_str)?.unwrap_or(updated);
         let out = task_to_json(state, &updated);
         state.broadcast(&json!({ "type": "task.changed", "task": out }));
         state.sessions.close_session(session_id);
-        state.nudge_scheduler();
+        if updated.status == "ready" {
+            state.nudge_scheduler();
+        }
         return Ok(json!({
             "ok": true,
             "taskId": updated.id,
             "status": updated.status,
             "requeued": true,
+        }));
+    }
+
+    let awaits_human = crate::runtime::auto_land::task_awaits_human_on_complete(state, &task);
+    if awaits_human {
+        let hold_reason = crate::runtime::auto_land::await_human_hold_reason(&task);
+        let updated = complete_run_for_await_human(
+            &state.db,
+            &task_id,
+            Some(&run_id),
+            summary,
+            &hold_reason,
+            now,
+        )
+        .map_err(err_str)?;
+        if let Some(aj) = crate::runtime::turn_handler::consume_run_activity_json(state, &run_id) {
+            let _ = state.db.write(|tx| {
+                tx.execute(
+                    "update runs set activity_json = coalesce(?, activity_json) where id = ?",
+                    (aj, &run_id),
+                )?;
+                Ok(())
+            });
+        }
+        super::workflow::void_open_questions_for_task(
+            state,
+            &task_id,
+            "task awaiting human review",
+            now,
+        );
+        settle_overtaken_consults(
+            state,
+            &task_id,
+            &["decompose", "route", "gate"],
+            "the task is awaiting_human",
+            now,
+        );
+        let out = task_to_json(state, &updated);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        return Ok(json!({
+            "ok": true,
+            "taskId": updated.id,
+            "status": updated.status,
         }));
     }
 
@@ -1976,6 +2023,8 @@ fn rpc_agent_task_resume(state: &RpcState, params: Option<&Value>) -> Result<Val
                         None,
                         now,
                     );
+                    let deps_before =
+                        crate::runtime::auto_land::dependent_statuses_for(state, &target.id);
                     set_status(
                         &state.db,
                         &target.id,
@@ -1996,6 +2045,7 @@ fn rpc_agent_task_resume(state: &RpcState, params: Option<&Value>) -> Result<Val
                         state.nudge_scheduler();
                     }
                     super::tasks_ext::broadcast_task(state, &fresh);
+                    crate::runtime::auto_land::broadcast_changed_dependents(state, &deps_before);
                     let dep_note = if fresh.status == "blocked" {
                         unmet_dep_suffix(state, &fresh.id)
                     } else {

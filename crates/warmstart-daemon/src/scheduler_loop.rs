@@ -32,7 +32,7 @@ use warmstart_scheduler::scheduler::{
     WorkerCandidate,
 };
 use warmstart_scheduler::scoring::{ComplexityBand, PrepaidTermInput};
-use warmstart_workflow::lifecycle::{admit_blocked, admit_scheduled, set_status, StatusExtra};
+use warmstart_workflow::lifecycle::{admit, admit_blocked, admit_scheduled, set_status, StatusExtra};
 
 use crate::performance::now_ms;
 use crate::rpc::RpcState;
@@ -282,6 +282,15 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         let Some(task) = state.db.get_task(&tid).map_err(|e| e.to_string())? else {
             continue;
         };
+
+        let admitted_status = admit(&state.db, &task.id, now).map_err(|e| e.to_string())?;
+        if admitted_status != TaskStatus::Ready {
+            if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+            }
+            continue;
+        }
 
         if task.kind == "plan" && task.project_id.is_none() {
             let queued = state
@@ -731,7 +740,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                             .write(|tx| {
                                 let rows = tx.execute(
                                     "update tasks set hold_reason = ?, hold_until = ?, updated_at = ?
-                                      where id = ? and (hold_reason is not ? or hold_until is not ?)",
+                                      where id = ? and status = 'ready' and (hold_reason is not ? or hold_until is not ?)",
                                     (&reason, hold_until, now, task_id, &reason, hold_until),
                                 )?;
                                 Ok(rows > 0)

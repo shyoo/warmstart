@@ -16,7 +16,8 @@ use warmstart_cost::{CostModelCatalog, PriceVerdict, RunUsage};
 use warmstart_protocol::TaskStatus;
 use warmstart_runner::RunnerEvent;
 use warmstart_workflow::lifecycle::{
-    append_task_message, complete_by_signal, complete_run_for_landing, set_status, StatusExtra,
+    admit, append_task_message, complete_by_signal, complete_run_for_await_human,
+    complete_run_for_landing, set_status, StatusExtra,
 };
 use warmstart_workflow::questions::{
     create_question, get_question, open_questions, open_questions_for_session, park_question,
@@ -380,13 +381,67 @@ fn settle_conversation_stream_result(
                     },
                     now,
                 ) {
+                    let _ = admit(&state.db, &task.id, now);
+                    let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
                     broadcast_task_changed(state, &updated);
-                    state.nudge_scheduler();
+                    if updated.status == "ready" {
+                        state.nudge_scheduler();
+                    }
                     state.sessions.close_session(session_id);
                     return TurnOutcome::Requeued {
                         task_id: updated.id,
                     };
                 }
+            }
+            let awaits_human =
+                crate::runtime::auto_land::task_awaits_human_on_complete(state, &task);
+            if awaits_human {
+                let hold_reason = crate::runtime::auto_land::await_human_hold_reason(&task);
+                let _ = complete_run_for_await_human(
+                    &state.db,
+                    &task.id,
+                    Some(&run.id),
+                    &done.summary,
+                    &hold_reason,
+                    now,
+                );
+                let act_json = consume_run_activity_json(state, &run.id);
+                if let Some(ref aj) = act_json {
+                    let _ = state.db.write(|tx| {
+                        tx.execute(
+                            "update runs set activity_json = coalesce(?, activity_json) where id = ?",
+                            (aj, &run.id),
+                        )?;
+                        Ok(())
+                    });
+                }
+                crate::rpc::workflow::void_open_questions_for_task(
+                    state,
+                    &task.id,
+                    "task awaiting human review",
+                    now,
+                );
+                stamp_closing_plan_and_quota(state, &run.id, now);
+                release_session_claims(
+                    state,
+                    session_id,
+                    Some(&task.id),
+                    task.project_id.as_deref(),
+                    now,
+                );
+                if !tracker.is_task_landing(&task.id) {
+                    tracker.release_all_trunks_for_task(&task.id);
+                }
+                acc.settled_run_id = Some(run.id.clone());
+                acc.closing_reply = String::new();
+                if let Ok(Some(updated)) = state.db.get_task(&task.id) {
+                    broadcast_task_changed(state, &updated);
+                }
+                state.sessions.close_session(session_id);
+                return TurnOutcome::Parked {
+                    task_id: task.id,
+                    status: "awaiting_human".to_string(),
+                };
             }
             let needs_auto_land = crate::runtime::auto_land::task_needs_auto_land(state, &task);
             let _ = if needs_auto_land {
@@ -487,8 +542,12 @@ fn settle_conversation_stream_result(
             },
             now,
         ) {
+            let _ = admit(&state.db, &task.id, now);
+            let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
             broadcast_task_changed(state, &updated);
-            state.nudge_scheduler();
+            if updated.status == "ready" {
+                state.nudge_scheduler();
+            }
             state.sessions.close_session(session_id);
             return TurnOutcome::Requeued {
                 task_id: updated.id,
@@ -895,8 +954,12 @@ fn handle_session_exit(
                 },
                 now,
             ) {
+                let _ = admit(&state.db, &task.id, now);
+                let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
                 broadcast_task_changed(state, &updated);
-                state.nudge_scheduler();
+                if updated.status == "ready" {
+                    state.nudge_scheduler();
+                }
                 return TurnOutcome::Requeued {
                     task_id: updated.id,
                 };
@@ -930,8 +993,12 @@ fn handle_session_exit(
             },
             now,
         ) {
+            let _ = admit(&state.db, &task.id, now);
+            let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
             broadcast_task_changed(state, &updated);
-            state.nudge_scheduler();
+            if updated.status == "ready" {
+                state.nudge_scheduler();
+            }
             return TurnOutcome::Requeued {
                 task_id: updated.id,
             };
