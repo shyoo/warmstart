@@ -1960,6 +1960,12 @@ export interface ControllerReport {
     role: WorkerRole
     available: boolean
     reason: string
+    /** Resolved model/effort used for judgment turns (decompose, triage, gate, route, chat). */
+    judgmentModel?: string | null
+    judgmentEffort?: string | null
+    /** Resolved model/effort used for title/PR summary turns. */
+    summarisingModel?: string | null
+    summarisingEffort?: string | null
   }>
   pending: number
   /** Consults started in the last hour, against the fleet-wide cap. */

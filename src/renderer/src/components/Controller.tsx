@@ -5,6 +5,7 @@ import type { ChatMessage, Consult, ConsultKind } from '@shared/tasks'
 import { rpc, useDaemonEvents } from '../lib/daemon'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { duration, tokens, when } from '../lib/format'
+import { modelLabel } from '../lib/modelname'
 import { Working } from '../lib/taskview'
 import { errorMessage } from '@shared/errors.js'
 import { bubbleSide } from '../lib/threadbubble'
@@ -317,19 +318,37 @@ export function Controller(_props: { now: number }): React.JSX.Element {
         <section className="doc-section">
           <h3>Who can be asked</h3>
           <table className="tbl">
+            <thead>
+              <tr>
+                <th>Worker</th>
+                <th>Role</th>
+                <th>Judgment &amp; summary model</th>
+                <th>Status</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
             <tbody>
-              {report.controllers.map((c) => (
-                <tr key={c.workerId}>
-                  <td className="tbl-strong">{c.label}</td>
-                  <td className="dim">{c.role}</td>
-                  <td>
-                    <span className={`status ${c.available ? 'state-ok' : 'state-idle'}`}>
-                      {c.available ? 'ready' : 'not now'}
-                    </span>
-                  </td>
-                  <td className="dim">{c.reason}</td>
-                </tr>
-              ))}
+              {report.controllers.map((c) => {
+                const jLabel = c.judgmentModel ? (modelLabel(c.judgmentModel, c.judgmentEffort) ?? c.judgmentModel) : null
+                const sLabel = c.summarisingModel ? (modelLabel(c.summarisingModel, c.summarisingEffort) ?? c.summarisingModel) : null
+                const modelText =
+                  jLabel && sLabel && jLabel !== sLabel
+                    ? `${jLabel} (summary: ${sLabel})`
+                    : (jLabel ?? sLabel ?? 'CLI default')
+                return (
+                  <tr key={c.workerId}>
+                    <td className="tbl-strong">{c.label}</td>
+                    <td className="dim">{c.role}</td>
+                    <td className="dim">{modelText}</td>
+                    <td>
+                      <span className={`status ${c.available ? 'state-ok' : 'state-idle'}`}>
+                        {c.available ? 'ready' : 'not now'}
+                      </span>
+                    </td>
+                    <td className="dim">{c.reason}</td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
           <p className="note">

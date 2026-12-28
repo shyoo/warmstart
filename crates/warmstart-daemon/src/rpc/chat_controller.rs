@@ -1,17 +1,16 @@
-//! Chat thread and zero-token controller RPC handlers (`chat.*`, `controller.*`).
+//! Chat thread and controller RPC handlers (`chat.*`, `controller.*`).
 //!
-//! Every controller eligibility check flows through `warmstart_scheduler::eligibility::check_eligibility`
-//! for `EligibilityPurpose::Judgment`.
+//! Every controller eligibility check flows through `runtime::controller` (which calls
+//! `warmstart_scheduler::eligibility::check_eligibility` for `EligibilityPurpose::Judgment`).
 
 use serde_json::{json, Value};
-use warmstart_scheduler::eligibility::{check_eligibility, EligibilityPurpose};
 
 use super::{err_str, opt_i64, opt_str, req_str, RpcState};
 use crate::performance::now_ms;
-use crate::scheduler_loop::build_dispatch_eligibility;
-
-const HOURLY_CAP: i64 = 20;
-const HOUR_MS: i64 = 60 * 60 * 1000;
+use crate::runtime::controller::{
+    can_judge, choose_controller, controller_unavailability, drain_consults,
+    resolve_controller_model, send_chat, HOURLY_CAP, HOUR_MS,
+};
 
 pub(crate) fn dispatch(
     state: &RpcState,
@@ -22,16 +21,22 @@ pub(crate) fn dispatch(
         "chat.history" => rpc_chat_history(state, params),
         "chat.send" => rpc_chat_send(state, params),
         "controller.report" => rpc_controller_report(state, params),
-        "controller.drain" => rpc_controller_drain(state),
+        "controller.drain" => Err("controller.drain must be invoked via async dispatch".to_string()),
         other => Err(format!("unknown chat/controller method '{other}'")),
     }
 }
 
-fn can_judge(role: &str) -> bool {
-    role == "controller" || role == "both"
+pub(crate) async fn rpc_controller_drain_async(state: &RpcState) -> Result<Value, String> {
+    drop_overtaken_consults(state, now_ms());
+    let res = drain_consults(state).await;
+    Ok(json!({
+        "answered": res.answered,
+        "pending": res.pending,
+        "note": res.note,
+    }))
 }
 
-fn evaluate_controllers(state: &RpcState) -> Result<(Vec<Value>, bool, String), String> {
+fn evaluate_controllers(state: &RpcState, now: i64) -> Result<Vec<Value>, String> {
     let ids: Vec<String> = state
         .db
         .read(|conn| {
@@ -47,10 +52,11 @@ fn evaluate_controllers(state: &RpcState) -> Result<(Vec<Value>, bool, String), 
         })
         .map_err(err_str)?;
 
-    let mut controllers = Vec::with_capacity(ids.len());
-    let mut any_available = false;
-    let mut reasons = Vec::new();
+    let chosen_id = choose_controller(state, None, now)
+        .worker
+        .map(|w| w.id);
 
+    let mut controllers = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(w) = state.db.get_worker(&id).map_err(err_str)? else {
             continue;
@@ -58,20 +64,18 @@ fn evaluate_controllers(state: &RpcState) -> Result<(Vec<Value>, bool, String), 
         if !can_judge(&w.role) {
             continue;
         }
-        let account = build_dispatch_eligibility(&w, &state.adapters);
-        let refusal = check_eligibility(&account, EligibilityPurpose::Judgment);
-        let available = refusal.is_none();
-        if available {
-            any_available = true;
-        }
-        let reason = match refusal {
-            Some(r) if !r.why.trim().is_empty() => r.why,
-            Some(_) => format!("{} unavailable for judgment", w.label),
-            None => "ready".to_string(),
-        };
-        if !available && !reason.is_empty() {
-            reasons.push(reason.clone());
-        }
+        let blocked = controller_unavailability(state, &w, now);
+        let available = blocked.is_none();
+        let reason = blocked.unwrap_or_else(|| {
+            if chosen_id.as_deref() == Some(w.id.as_str()) {
+                "ready".to_string()
+            } else {
+                "ready — another is preferred".to_string()
+            }
+        });
+        let (judgment_model, judgment_effort) = resolve_controller_model(state, &w, None);
+        let (summarising_model, summarising_effort) =
+            resolve_controller_model(state, &w, Some("title"));
         controllers.push(json!({
             "id": w.id,
             "workerId": w.id,
@@ -79,15 +83,14 @@ fn evaluate_controllers(state: &RpcState) -> Result<(Vec<Value>, bool, String), 
             "role": w.role,
             "available": available,
             "reason": reason,
+            "judgmentModel": judgment_model,
+            "judgmentEffort": judgment_effort,
+            "summarisingModel": summarising_model,
+            "summarisingEffort": summarising_effort,
         }));
     }
 
-    let summary = if reasons.is_empty() {
-        "no controller designated".to_string()
-    } else {
-        reasons.join("; ")
-    };
-    Ok((controllers, any_available, summary))
+    Ok(controllers)
 }
 
 fn pending_consult_count(state: &RpcState) -> i64 {
@@ -110,10 +113,12 @@ fn rpc_chat_history(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, thread_id, role, text, session_id, ts
-                   from chat_messages
-                  where thread_id = ?
-                  order by ts asc, id asc",
+                "select c.id, c.thread_id, c.role, c.text, c.session_id, w.label, c.ts
+                   from chat_messages c
+              left join sessions s on s.id = c.session_id
+              left join workers w on w.id = s.worker_id
+                  where c.thread_id = ?
+                  order by c.ts asc, c.id asc",
             )?;
             let mut list = stmt.query((thread_id,))?;
             let mut out = Vec::new();
@@ -124,7 +129,8 @@ fn rpc_chat_history(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                     "role": r.get::<_, String>(2)?,
                     "text": r.get::<_, String>(3)?,
                     "sessionId": r.get::<_, Option<String>>(4)?,
-                    "ts": r.get::<_, i64>(5)?,
+                    "workerLabel": r.get::<_, Option<String>>(5)?,
+                    "ts": r.get::<_, i64>(6)?,
                 }));
             }
             Ok(out)
@@ -134,55 +140,9 @@ fn rpc_chat_history(state: &RpcState, params: Option<&Value>) -> Result<Value, S
 }
 
 fn rpc_chat_send(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let text = req_str(params, "text")?.trim();
-    if text.is_empty() {
-        return Err("chat text cannot be empty".to_string());
-    }
+    let text = req_str(params, "text")?;
     let thread_id = opt_str(params, "threadId").unwrap_or("default");
-    let now = now_ms();
-
-    state
-        .db
-        .write(|tx| {
-            tx.execute(
-                "insert into chat_messages (thread_id, role, text, ts) values (?, 'human', ?, ?)",
-                (thread_id, text, now),
-            )?;
-            Ok(())
-        })
-        .map_err(err_str)?;
-
-    let (_controllers, any_available, summary) = evaluate_controllers(state)?;
-    if !any_available {
-        let reason = format!("no controller available: {summary}");
-        state
-            .db
-            .write(|tx| {
-                tx.execute(
-                    "insert into chat_messages (thread_id, role, text, ts) values (?, 'system', ?, ?)",
-                    (thread_id, &reason, now),
-                )?;
-                Ok(())
-            })
-            .map_err(err_str)?;
-        state.broadcast(&json!({
-            "type": "chat.message",
-            "threadId": thread_id,
-            "role": "system",
-            "text": reason,
-        }));
-        return Ok(json!({
-            "ok": false,
-            "threadId": thread_id,
-            "reason": reason,
-        }));
-    }
-
-    Ok(json!({
-        "ok": true,
-        "threadId": thread_id,
-        "queued": true,
-    }))
+    send_chat(state, text, thread_id)
 }
 
 fn rpc_controller_report(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -191,7 +151,7 @@ fn rpc_controller_report(state: &RpcState, params: Option<&Value>) -> Result<Val
     let now = now_ms();
     let since = now - HOUR_MS;
 
-    let (controllers, _any_available, _summary) = evaluate_controllers(state)?;
+    let controllers = evaluate_controllers(state, now)?;
     let pending = pending_consult_count(state);
 
     let (total, used_this_hour, recent) = state
@@ -300,22 +260,4 @@ fn drop_overtaken_consults(state: &RpcState, now: i64) {
         )?;
         Ok(())
     });
-}
-
-fn rpc_controller_drain(state: &RpcState) -> Result<Value, String> {
-    drop_overtaken_consults(state, now_ms());
-    let (_controllers, any_available, summary) = evaluate_controllers(state)?;
-    let pending = pending_consult_count(state);
-    let note = if !any_available {
-        format!("no controller available: {summary}")
-    } else if pending == 0 {
-        "no pending consults".to_string()
-    } else {
-        format!("{pending} pending consult(s) retained; zero-token drain does not invoke an LLM")
-    };
-    Ok(json!({
-        "answered": 0,
-        "pending": pending,
-        "note": note,
-    }))
 }

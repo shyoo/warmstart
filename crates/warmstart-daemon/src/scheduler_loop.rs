@@ -300,6 +300,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         }
 
         if task.kind == "plan" && task.project_id.is_none() {
+            let question = crate::runtime::controller::decompose_question(state, &task);
             let queued = state
                 .db
                 .write(|tx| {
@@ -324,7 +325,6 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                     drop(stmt);
 
                     let consult_id = format!("consult-{}", Uuid::new_v4().simple());
-                    let question = format!("Decompose plan task t{}: {}", task.seq, task.title);
                     tx.execute(
                         "insert into consults (id, kind, subject_id, status, question, created_at)
                          values (?, 'decompose', ?, 'pending', ?, ?)",

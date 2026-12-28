@@ -14,6 +14,7 @@ fn normalize_lease_path(path: &Path) -> PathBuf {
 }
 
 pub mod auto_land;
+pub mod controller;
 pub mod epoch;
 pub mod helpers;
 pub mod prompt_dispatch;
@@ -53,6 +54,8 @@ struct TrackerInner {
     workspace_leases: Vec<(PathBuf, String)>,
     /// Pending graceful Epoch Brief wrap-ups keyed by the `session_id` executing the wrap-up.
     pending_epoch_wrapups: HashMap<String, PendingEpochWrapup>,
+    /// Active controller chat stream listeners keyed by `session_id`.
+    active_chat_listeners: HashSet<String>,
 }
 
 /// RAII guard releasing a [`RuntimeTracker`] workspace lease on drop.
@@ -409,6 +412,24 @@ impl RuntimeTracker {
             .pending_epoch_wrapups
             .values()
             .any(|w| w.task_id == task_id)
+    }
+
+    /// Register a stream listener for a controller chat session. Returns `false` if one already exists.
+    pub fn register_chat_listener(&self, session_id: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_chat_listeners.insert(session_id.to_string())
+    }
+
+    /// Remove the registered stream listener for a controller chat session.
+    pub fn unregister_chat_listener(&self, session_id: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_chat_listeners.remove(session_id);
     }
 }
 

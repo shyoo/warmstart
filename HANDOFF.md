@@ -6,6 +6,18 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Controller judgment loop & shared Judgment/summary picker (t1734)** restored the controller
+runtime deleted with the TS daemon (`620d3ebb`): `crates/warmstart-daemon/src/runtime/controller.rs`
+now runs the 30-second background `ControllerLoop` (one consult in flight, 20/hr cap, soonest
+deadline first, TTL fallbacks, tool-less `agent_url: None` stream sessions using
+`read_only_permission_mode`), closed-set JSON validators (`decompose`, `triage`, `gate`, `route`,
+`title`), `summariseTitles` sweep, `request_pull_request_summary`, real `controller.drain` (via
+`dispatch_rpc_async`), and warm `chat.send` streaming `chat.message` events (`{ message }`).
+`controller.report` now publishes each eligible worker's resolved `judgmentModel`/`Effort` and
+`summarisingModel`/`Effort`, `ModelTable.tsx` restores a single shared **Judgment & summary**
+`ModelEffortPicker` writing both fields together (no DB migration), and `Controller.tsx` shows the
+resolved model in **Who can be asked**.
+
 **Fleet settings epoch layout (t1733)** moved `Epoch brief generation`, `Roll out after vendor
 auto-compact`, and `Default epoch rollout instructions` out of the `Auto rollout (Epochs)`
 `SettingRow` children (`.setting-row-extra`, capped at `360px` for compact sliders) so they render

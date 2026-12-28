@@ -430,6 +430,7 @@ pub async fn dispatch_rpc_async(state: &RpcState, request: &RpcRequest) -> (u16,
     let result = match method {
         "agent.split" => agent::rpc_agent_split_async(state, params).await,
         "session.close" => sessions::rpc_session_close_async(state, params).await,
+        "controller.drain" => chat_controller::rpc_controller_drain_async(state).await,
         "remote.status"
         | "remote.setEnabled"
         | "remote.setBind"

@@ -136,6 +136,7 @@ pub struct RunningDaemon {
     pub rpc_state: Arc<RpcState>,
     server: DaemonServer,
     scheduler: Option<SchedulerLoop>,
+    controller: Option<crate::runtime::controller::ControllerLoop>,
     event_bridge: Option<JoinHandle<()>>,
     lock: Option<LockGuard>,
 }
@@ -835,6 +836,13 @@ async fn start_daemon_inner(
         shutdown_tx.subscribe(),
     );
 
+    // Controller judgment loop (30s cadence, 1 in flight, 20/hr cap, zero tools).
+    let controller = crate::runtime::controller::ControllerLoop::spawn(
+        rpc_state.as_ref().clone(),
+        Duration::from_millis(crate::runtime::controller::CONTROLLER_LOOP_MS),
+        shutdown_tx.subscribe(),
+    );
+
     // Non-blocking startup identity/model-discovery refresh for live `agy` workers so the
     // picker reflects `agy models` immediately on boot without delaying daemon readiness.
     {
@@ -884,6 +892,7 @@ async fn start_daemon_inner(
     if let Err(err) = publish_endpoint(&paths.endpoint(), &endpoint) {
         let _ = shutdown_tx.send(true);
         scheduler.stop().await;
+        controller.stop().await;
         let _ = event_bridge.await;
         server.shutdown().await;
         rpc_state.remote_state.shutdown().await;
@@ -902,6 +911,7 @@ async fn start_daemon_inner(
         rpc_state,
         server,
         scheduler: Some(scheduler),
+        controller: Some(controller),
         event_bridge: Some(event_bridge),
         lock: Some(lock),
     })
@@ -916,12 +926,22 @@ impl RunningDaemon {
             rpc_state,
             server,
             scheduler,
+            controller,
             event_bridge,
             lock,
             ..
         } = self;
         server.shutdown().await;
-        finish_teardown(paths, token, &rpc_state, scheduler, event_bridge, lock).await;
+        finish_teardown(
+            paths,
+            token,
+            &rpc_state,
+            scheduler,
+            controller,
+            event_bridge,
+            lock,
+        )
+        .await;
     }
 
     /// Wait until shutdown is triggered (e.g. via `daemon.stop`), then clean up.
@@ -932,12 +952,22 @@ impl RunningDaemon {
             rpc_state,
             server,
             scheduler,
+            controller,
             event_bridge,
             lock,
             ..
         } = self;
         server.wait_for_shutdown().await;
-        finish_teardown(paths, token, &rpc_state, scheduler, event_bridge, lock).await;
+        finish_teardown(
+            paths,
+            token,
+            &rpc_state,
+            scheduler,
+            controller,
+            event_bridge,
+            lock,
+        )
+        .await;
     }
 }
 
@@ -946,11 +976,15 @@ async fn finish_teardown(
     token: String,
     rpc_state: &RpcState,
     scheduler: Option<SchedulerLoop>,
+    controller: Option<crate::runtime::controller::ControllerLoop>,
     event_bridge: Option<JoinHandle<()>>,
     lock: Option<LockGuard>,
 ) {
     if let Some(sched) = scheduler {
         sched.stop().await;
+    }
+    if let Some(ctrl) = controller {
+        ctrl.stop().await;
     }
     rpc_state.remote_state.shutdown().await;
     let live_ids: Vec<String> = rpc_state

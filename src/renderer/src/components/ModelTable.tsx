@@ -14,7 +14,7 @@ import { defaultSelectionPatch, effectiveEffort, effortLevelsFor, poolDefaultEff
  * here sets only the account's own default model and effort (what Inherit resolves to).
  */
 export const MODEL_TABLE_HELP =
-  'Sets this account’s default model and effort. Auto-routable models and capability tiers are configured in Settings › Auto model.'
+  'Sets this account’s default and Judgment & summary models. Auto-routable models and capability tiers are configured in Settings › Auto model.'
 
 export type WorkerPatch = Omit<RpcParams<'worker.update'>, 'id'>
 
@@ -99,6 +99,21 @@ export function ModelTable({
   }
 
   const currentModel = worker.defaultModel ?? ''
+  const controllerModel = worker.judgmentModel ?? worker.summarisingModel ?? ''
+  const controllerRawEffort = worker.judgmentModel ? worker.judgmentEffort : worker.summarisingEffort
+  const controllerEffort = controllerModel ? effectiveEffort(options, controllerModel, controllerRawEffort) : null
+  const splitControllerModels =
+    Boolean(worker.judgmentModel) &&
+    Boolean(worker.summarisingModel) &&
+    (worker.judgmentModel !== worker.summarisingModel ||
+      (worker.judgmentEffort ?? null) !== (worker.summarisingEffort ?? null))
+  const allPickerModelIds = [
+    ...new Set([
+      ...models.map((m) => m.id),
+      ...(currentModel ? [currentModel] : []),
+      ...(controllerModel ? [controllerModel] : [])
+    ])
+  ]
   const pickerOptions = (ids: string[]) => [
     { value: '', label: 'CLI default' },
     ...ids.map((id) => ({ value: id, label: name(id), disabled: !modelOffered(worker, id), hint: !modelOffered(worker, id) ? notOffered(worker, id) : undefined,
@@ -147,6 +162,32 @@ export function ModelTable({
             onChange={(model, effort) => onPatch({ defaultModel: model || null, defaultEffort: effort })}
           />
         </div>
+      )}
+      <div className="worker-models-default-row">
+        <span className="dim">Judgment &amp; summary</span>
+        <ModelEffortPicker
+          value={controllerModel}
+          effort={controllerEffort}
+          disabled={busy || (models.length === 0 && !controllerModel)}
+          ariaLabel={`Judgment and summary model for ${worker.label}`}
+          defaultEffort={false}
+          options={pickerOptions(allPickerModelIds)}
+          onChange={(model, effort) => {
+            const nextModel = model || null
+            const nextEffort = nextModel ? effort : null
+            onPatch({
+              judgmentModel: nextModel,
+              judgmentEffort: nextEffort,
+              summarisingModel: nextModel,
+              summarisingEffort: nextEffort
+            })
+          }}
+        />
+      </div>
+      {splitControllerModels && (
+        <p className="worker-models-help">
+          Currently split: judgment uses {name(worker.judgmentModel!)}, summaries use {name(worker.summarisingModel!)}. Selecting a model above sets both.
+        </p>
       )}
       {options?.customOrchestrator && (
         <div className="worker-presets">

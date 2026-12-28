@@ -68,3 +68,42 @@ describe('ModelTable multi-pool effort independence (t1732)', () => {
     expect(html).toContain('Opus 5.5 · Med')
   })
 })
+
+describe('ModelTable shared Judgment & summary picker (t1734)', () => {
+  it('renders the dedicated Judgment & summary model picker with stored model/effort', () => {
+    const html = renderToStaticMarkup(
+      <ModelTable
+        worker={baseWorker({
+          judgmentModel: 'gemini-4-helium',
+          judgmentEffort: 'low',
+          summarisingModel: 'gemini-4-helium',
+          summarisingEffort: 'low'
+        })}
+        options={agyOptions}
+        busy={false}
+        onPatch={() => {}}
+      />
+    )
+    expect(html).toContain('Judgment &amp; summary')
+    expect(html).toContain('Gemini Helium · Low')
+    expect(html).not.toContain('Currently split:')
+  })
+
+  it('notes when legacy judgmentModel and summarisingModel differ', () => {
+    const html = renderToStaticMarkup(
+      <ModelTable
+        worker={baseWorker({
+          judgmentModel: 'claude-opus-5-5',
+          judgmentEffort: 'low',
+          summarisingModel: 'gemini-4-helium',
+          summarisingEffort: 'low'
+        })}
+        options={agyOptions}
+        busy={false}
+        onPatch={() => {}}
+      />
+    )
+    expect(html).toContain('Currently split:')
+    expect(html).toContain('Selecting a model above sets both.')
+  })
+})
