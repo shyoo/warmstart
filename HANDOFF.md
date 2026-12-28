@@ -6,6 +6,11 @@ with `workers.quota_pacing_json` (after Migration 102's `task_epochs`, `runs.epo
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Conversation history (t1730)** now returns work sessions and their run timelines through
+`conversation.list`, fixing the render crash in both History and the project Conversations tab.
+On Windows (2026-12-28), `npm test` passed 1,422 checks with 1 skipped, and
+`cargo test -p warmstart-daemon --test wave6_ops --test wave12_tauri_routing_bugs` passed 9 checks.
+
 **Aggressive Early Quota Pacing (t1729)** is now implemented across Rust, SQLite, and React:
 per-worker `quotaPacing` (`steady` default / `NULL`, `front_loaded` `α = 0.50` `√t`, `aggressive`
 `α = 0.35`) applies concave `targetPct = 100 × (elapsedPct / 100)^α` to long windows (`≥ 24h`)

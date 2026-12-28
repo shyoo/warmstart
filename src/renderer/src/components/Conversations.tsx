@@ -28,7 +28,7 @@ import { errorMessage } from '@shared/errors.js'
  * What a conversation's *work* outcome is called, and what colour it reads as.
  *
  * ⛔ Not `sessions.state`. That is a fact about the process, and this column answers "did the work in
- * here succeed?" — see `conversationOutcome` in the daemon for why the two had to be split.
+ * here succeed?" — the daemon derives the outcome from the runs.
  */
 const OUTCOME_TONE: Record<string, string> = {
   completed: 'state-ok',

@@ -23,6 +23,7 @@ pub mod agent;
 pub mod active_time;
 pub mod analytics_ext;
 pub mod chat_controller;
+mod conversations;
 pub mod ops_ext;
 pub mod projects;
 pub mod projects_ext;

@@ -38,8 +38,6 @@ const MIN_ALARM_INTERVAL_MINUTES: i64 = 5;
 const MAX_ALARM_INTERVAL_MINUTES: i64 = 1_440;
 const DEFAULT_LOG_LIMIT: usize = 500;
 const MAX_LOG_LIMIT: usize = 2_000;
-const DEFAULT_CONVERSATION_LIMIT: usize = 100;
-const MAX_CONVERSATION_LIMIT: usize = 500;
 const DEFAULT_ESCALATE_AFTER_MS: i64 = 5 * 60 * 1_000;
 const DEFAULT_APPROVAL_WAIT_MS: u64 = 10 * 60 * 1_000;
 
@@ -109,7 +107,7 @@ pub(crate) fn dispatch(
         // ---- misc (4)
         "question.forTask" => rpc_question_for_task(state, params),
         "tool.detect" => rpc_tool_detect(),
-        "conversation.list" => rpc_conversation_list(state, params),
+        "conversation.list" => super::conversations::list(state, params),
         "delivery.pending" => rpc_delivery_pending(state),
 
         other => Err(format!("unknown ops_ext method '{other}'")),
@@ -2462,47 +2460,6 @@ fn rpc_tool_detect() -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(Value::Array(out))
-}
-
-fn rpc_conversation_list(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let project_id = opt_str(params, "projectId").filter(|s| !s.trim().is_empty());
-    let limit = opt_u64(params, "limit")
-        .map(|n| (n as usize).clamp(1, MAX_CONVERSATION_LIMIT))
-        .unwrap_or(DEFAULT_CONVERSATION_LIMIT) as i64;
-
-    let tasks: Vec<warmstart_db::Task> = state
-        .db
-        .read(|conn| {
-            let mut out = Vec::new();
-            if let Some(pid) = project_id {
-                let mut stmt = conn.prepare(
-                    "select * from tasks
-                      where deleted_at is null and kind = 'conversation' and project_id = ?
-                      order by updated_at desc, created_at desc
-                      limit ?",
-                )?;
-                let mut iter = stmt.query_map((pid, limit), warmstart_db::Task::from_row)?;
-                for item in &mut iter {
-                    out.push(item?);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "select * from tasks
-                      where deleted_at is null and kind = 'conversation'
-                      order by updated_at desc, created_at desc
-                      limit ?",
-                )?;
-                let mut iter = stmt.query_map((limit,), warmstart_db::Task::from_row)?;
-                for item in &mut iter {
-                    out.push(item?);
-                }
-            }
-            Ok(out)
-        })
-        .map_err(err_str)?;
-
-    let out = super::tasks::tasks_to_json(state, &tasks);
     Ok(Value::Array(out))
 }
 

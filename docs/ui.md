@@ -1095,9 +1095,10 @@ row above it, and this table is sorted by whatever column the operator picked �
 the corner points at an unrelated task. The marker says *this belongs to something else*, which is the
 only thing the row actually knows.
 
-⚠️ `Conversations` is **one table, two scopes** — the same component renders with and without a
-project. There is deliberately no fleet-wide Resources table: it listed the pools a project's own
-Settings tab already shows.
+⚠️ `Conversations` is **one table, two scopes**. History lists work sessions across the fleet, and
+the project tab lists work sessions and their task timelines for that project. The daemon derives
+both from sessions and runs, including work sessions that never recorded a run. There is no
+fleet-wide Resources table because each project's Settings already lists its pools.
 
 The scratchpad card's explicit **Complete** button (before **File as task…**) and its **…** menu item **Mark completed** both write the same `* Completed` marker as its status pill. A scroll inside any portalled pill menu must leave its size and position alone; only scrolling the anchor's ancestors or resizing the window calls for repositioning.
 

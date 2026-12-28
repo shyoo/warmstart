@@ -1239,12 +1239,52 @@ async fn approvals_workers_logs_and_misc() {
         Some(json!({ "title": "Conv 2", "projectId": pb_id })),
     )
     .await;
+    let worker = seed_worker(&client, port, &token, &tmp, "History worker").await;
+    let task_a = conv1["id"].as_str().unwrap();
+    let task_b = conv2["id"].as_str().unwrap();
     daemon
         .db
         .write(|tx| {
             tx.execute(
                 "update tasks set kind = 'conversation' where id in (?, ?)",
-                (conv1["id"].as_str().unwrap(), conv2["id"].as_str().unwrap()),
+                (task_a, task_b),
+            )?;
+            tx.execute(
+                "update tasks set title_summary = 'Short title' where id = ?",
+                [task_a],
+            )?;
+            for (id, project, purpose, started) in [
+                ("session-a", &pa_id, "work", 1),
+                ("session-b", &pb_id, "work", 2),
+                ("usage-session", &pa_id, "usage", 3),
+            ] {
+                tx.execute(
+                    "insert into sessions
+                        (id, worker_id, adapter_id, transport, project_id, cwd, state, purpose, started_at)
+                     values (?, ?, 'claude', 'stream', ?, '.', 'closed', ?, ?)",
+                    (id, &worker, project, purpose, started),
+                )?;
+            }
+            tx.execute(
+                "update sessions set vendor_session_id = 'vendor-a' where id = 'session-a'",
+                [],
+            )?;
+            for (id, started, outcome, warm) in [
+                ("later", 30, "completed", Some(true)),
+                ("earlier", 10, "failed", None),
+            ] {
+                tx.execute(
+                    "insert into runs
+                        (id, task_id, worker_id, session_id, started_at, ended_at, outcome, started_warm,
+                         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+                     values (?, ?, ?, 'session-a', ?, 40, ?, ?, 1, 2, 3, 4)",
+                    (id, task_a, &worker, started, outcome, warm),
+                )?;
+            }
+            tx.execute(
+                "insert into runs (id, task_id, worker_id, session_id, started_at)
+                 values ('shared', ?, ?, 'session-a', 20)",
+                (task_b, &worker),
             )?;
             Ok(())
         })
@@ -1252,6 +1292,15 @@ async fn approvals_workers_logs_and_misc() {
 
     let all_convs = rpc_ok(&client, port, &token, "conversation.list", None).await;
     assert_eq!(all_convs.as_array().unwrap().len(), 2);
+    assert_eq!(all_convs[0]["sessionId"], "session-b");
+    assert_eq!(all_convs[0]["conversationId"], "session-b");
+    assert_eq!(all_convs[0]["tasks"], json!([]));
+    assert_eq!(all_convs[0]["runCount"], 0);
+    assert_eq!(all_convs[0]["outcome"], Value::Null);
+    assert_eq!(all_convs[1]["taskCount"], 2);
+    assert_eq!(all_convs[1]["runCount"], 3);
+    assert_eq!(all_convs[1]["tasks"][0]["taskId"], task_a);
+    assert_eq!(all_convs[1]["tasks"][1]["taskId"], task_b);
     let filtered_convs = rpc_ok(
         &client,
         port,
@@ -1261,7 +1310,23 @@ async fn approvals_workers_logs_and_misc() {
     )
     .await;
     assert_eq!(filtered_convs.as_array().unwrap().len(), 1);
-    assert_eq!(filtered_convs[0]["id"], conv1["id"]);
+    let history = &filtered_convs[0];
+    assert_eq!(history["sessionId"], "session-a");
+    assert_eq!(history["conversationId"], "vendor-a");
+    assert_eq!(history["workerLabel"], "History worker");
+    assert_eq!(history["projectName"], "proj_a");
+    assert_eq!(history["state"], "closed");
+    assert_eq!(history["outcome"], "failed");
+    assert_eq!(history["taskCount"], 1);
+    assert_eq!(history["runCount"], 2);
+    assert_eq!(history["tokens"], 20);
+    let task_history = &history["tasks"][0];
+    assert_eq!(task_history["taskId"], task_a);
+    assert_eq!(task_history["title"], "Short title");
+    assert_eq!(task_history["startedWarm"], true);
+    assert_eq!(task_history["timeline"][0]["runId"], "earlier");
+    assert_eq!(task_history["timeline"][0]["startedWarm"], Value::Null);
+    assert_eq!(task_history["timeline"][1]["runId"], "later");
 
     // ---- delivery.pending
     let now = now_ms();
