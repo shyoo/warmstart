@@ -50,6 +50,7 @@ export function NewTaskModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-task-title"
+        data-pill-portal=""
       >
         {error && <div className="alert">{error}</div>}
         <NewTask

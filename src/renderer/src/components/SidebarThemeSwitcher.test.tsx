@@ -30,6 +30,7 @@ describe('SidebarThemeSwitcher', () => {
       expect(html).toContain(`data-theme-option="${opt.value}"`)
       expect(html).toContain(`aria-label="${opt.label} theme"`)
       expect(html).toContain(`title="${opt.title}"`)
+      expect(html).not.toContain(`>${opt.label}<`)
     }
   })
 
@@ -67,8 +68,8 @@ describe('SidebarThemeSwitcher', () => {
       expect(match, `missing sidebar rule for ${selector}`).not.toBeNull()
       const block = match![0]
       expect(block).toContain('color-scheme: dark;')
-      expect(block).toContain('--color-surface: #16191e;')
-      expect(block).toContain('--color-text: #e6e8ec;')
+      expect(block).toContain('--color-surface: #181b23;')
+      expect(block).toContain('--color-text: #eceff6;')
     }
   })
 

@@ -459,7 +459,7 @@ body {
 }
 
 .sidebar-footer-btn--active {
-  background: var(--color-surface-2);
+  background: var(--color-selected);
   color: var(--color-accent);
 }
 
@@ -474,12 +474,14 @@ body {
 }
 
 .sidebar-theme {
+  display: flex;
+  justify-content: center;
   padding: 0 var(--sp-2) var(--sp-2);
 }
 
 .sidebar-theme-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, 32px);
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--color-border);
@@ -491,10 +493,9 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
   min-width: 0;
-  height: 24px;
-  padding: 0 2px;
+  height: 28px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -514,7 +515,7 @@ body {
 }
 
 .sidebar-theme-btn--active {
-  background: var(--color-surface-2);
+  background: var(--color-selected);
   border-color: var(--color-border-strong);
   color: var(--color-accent);
   font-weight: 600;
@@ -532,11 +533,6 @@ body {
 
 .sidebar-theme-icon {
   flex: none;
-}
-
-.sidebar-theme-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .nav-group h2 {
@@ -992,7 +988,7 @@ body {
 
 .wcard {
   border: 1px solid var(--color-border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   background: var(--color-surface);
   padding: var(--sp-2) var(--sp-3);
   min-width: 280px;
@@ -1675,7 +1671,7 @@ body {
   gap: var(--sp-2);
   background: none;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   color: var(--color-text-dim);
   font: inherit;
   font-size: var(--text-body);
@@ -1690,9 +1686,8 @@ body {
 }
 
 .nav-item--active {
-  background: var(--color-surface-2);
+  background: var(--color-selected);
   color: var(--color-text);
-  box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
 /* ---- project status dots & fold triangles (t1319) ---------------------- */
@@ -2216,8 +2211,8 @@ body {
   min-height: 285px;
   overflow-x: auto;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius);
-  background: linear-gradient(180deg, var(--color-surface), var(--color-bg));
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
 }
 
 .flow-lane {
@@ -2249,13 +2244,13 @@ body {
   font: 600 var(--text-dense) var(--font-mono);
   line-height: 25px;
   padding: 0 var(--sp-2);
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--flow-tone) 25%, transparent);
   animation: flow-arrive 360ms var(--ease) both;
-  transition: transform var(--motion-fast) var(--ease), background var(--motion-fast) var(--ease);
+  transition: background var(--motion-fast) var(--ease);
 }
 
 .flow-ticket:hover,
-.flow-ticket:focus-visible { background: color-mix(in srgb, var(--flow-tone) 23%, var(--color-surface)); transform: translateY(-2px); outline: none; }
+.flow-ticket:focus-visible { background: color-mix(in srgb, var(--flow-tone) 23%, var(--color-surface)); }
+.flow-ticket:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 .flow-ticket--running, .flow-ticket--assigned, .flow-ticket--ready { --flow-tone: var(--state-running); }
 .flow-ticket--awaiting_human { --flow-tone: var(--state-human); }
 .flow-ticket--paused_user, .flow-ticket--paused_quota, .flow-ticket--landing_queued, .flow-ticket--cancelling { --flow-tone: var(--state-warn); }
@@ -2566,7 +2561,7 @@ body {
 .panel-head h2 {
   font-size: var(--text-title);
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.025em;
   margin: 0 0 var(--sp-1);
 }
 
@@ -3062,9 +3057,8 @@ body {
   text-align: left;
   font-size: var(--text-meta);
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-text-faint);
+  letter-spacing: 0.01em;
+  color: var(--color-text-dim);
   padding: var(--sp-1) var(--sp-2);
   border-bottom: 1px solid var(--color-border);
 }
@@ -3075,7 +3069,8 @@ body {
   vertical-align: top;
 }
 
-.tbl tr:hover td {
+.tbl tr:hover td,
+.tbl tr:focus-within td {
   background: var(--color-surface);
 }
 
@@ -4199,16 +4194,16 @@ body {
   font: inherit;
   font-size: var(--text-dense);
   border: 1px solid var(--color-border-strong);
-  background: var(--color-surface-2);
+  background: var(--color-surface);
   color: var(--color-text);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   padding: var(--sp-1) var(--sp-3);
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease);
 }
 
 .btn:hover:not(:disabled) {
-  background: var(--color-border);
+  background: var(--color-surface-2);
 }
 
 .btn:disabled {
@@ -4403,6 +4398,7 @@ select {
 
 input:focus-visible,
 select:focus-visible,
+textarea:focus-visible,
 .btn:focus-visible,
 .nav-item:focus-visible,
 .sidebar-footer-btn:focus-visible,
@@ -4977,21 +4973,22 @@ select:focus-visible,
 
 .tab {
   font: inherit;
-  font-size: var(--text-meta);
+  font-size: var(--text-dense);
   display: inline-flex;
   gap: var(--sp-2);
   background: none;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   color: var(--color-text-dim);
   padding: var(--sp-1) var(--sp-2);
   cursor: pointer;
 }
 
+.tab:hover:not(.tab--active) { background: var(--color-surface); color: var(--color-text); }
+
 .tab--active {
-  background: var(--color-surface-2);
-  border-color: var(--color-border);
-  color: var(--color-text);
+  background: var(--color-selected);
+  color: var(--color-accent);
 }
 
 /* Prompts waiting to be filed: amber, the app's "waiting on you" colour (t668), kept on the active tab. */
@@ -5820,8 +5817,8 @@ select:focus-visible,
 .detail-side > .detail-side-box:first-child > :not(.fact) { order: 50; }
 .fact { order: 50; }
 .fact--status { order: 1; align-items: center; } .fact--waiting { order: 2; } .fact--type { order: 3; }
-.fact--worker-current { order: 4; } .fact--worker { order: 4; } .fact--model-current { order: 5; }
-.fact--model { order: 5; } .fact--session { order: 6; } .fact--created { order: 7; }
+.fact--worker-current { order: 4; } .fact--model-current { order: 4; }
+.fact--assignment { order: 5; } .fact--session { order: 6; } .fact--created { order: 7; }
 .fact--started { order: 8; } .fact--parent { order: 9; } .fact--children { order: 9; }
 .fact--depends { order: 10; } .fact--blocks { order: 11; } .fact--workspace { order: 12; }
 .fact--directory { order: 13; } .fact--branch { order: 14; } .fact--mandate { order: 15; }
@@ -5837,10 +5834,7 @@ select:focus-visible,
 .task-start-now:hover:not(:disabled) { background: color-mix(in srgb, var(--state-running) 22%, transparent); border-color: var(--state-running); }
 .fact--statistics .switch { margin-top: 0; }
 .stats-toggle { display: flex; align-items: center; gap: var(--sp-2); }
-.model-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-top: var(--sp-1); }
-/* On its own `next model` row the pickers are the row, so nothing sits above them to clear. */
-.fact-value > .model-next:first-child { margin-top: 0; }
-.model-next .setting-btn-select-wrap { width: auto; max-width: 100%; }
+.model-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
 .fact-info { color: var(--color-text-faint); cursor: help; font-size: var(--text-meta); }
 .fact-info-details { display: inline; }
 .fact-info-details > summary { display: inline; list-style: none; }
@@ -6856,7 +6850,7 @@ select:focus-visible,
   padding-left: calc(var(--compose-attach-w) + var(--sp-2));
 }
 
-/* Keep the worker/model/effort/Delegate pills on one row and ellipsize when narrow (t1402). */
+/* Keep next assignment, Delegate and Undo together. Let the assignment label wrap when narrow. */
 .compose-assign-row {
   display: flex;
   flex-wrap: nowrap;
@@ -6869,7 +6863,7 @@ select:focus-visible,
 .compose-assign-pill {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 22ch;
+  max-width: 54ch;
 }
 
 .compose-assign-pill .pill {
@@ -6914,32 +6908,6 @@ select:focus-visible,
 .compose-assign-error {
   flex-basis: 100%;
   margin: 0;
-  font-size: var(--text-meta);
-  color: var(--state-warn);
-}
-
-.reassign-model-section-title {
-  padding: var(--sp-1) var(--sp-2) 2px;
-  margin-top: var(--sp-1);
-  border-top: 1px solid var(--color-border);
-  font-size: var(--text-meta);
-  font-weight: 600;
-  color: var(--color-text-dim);
-}
-.reassign-model-section-title:first-child {
-  margin-top: 0;
-  border-top: none;
-}
-.reassign-model-features {
-  padding-bottom: var(--sp-1);
-}
-.reassign-model-feature-list {
-  list-style: none;
-  margin: 0;
-  padding: 0 var(--sp-1);
-}
-.reassign-model-notice {
-  padding: var(--sp-1) var(--sp-2);
   font-size: var(--text-meta);
   color: var(--state-warn);
 }
@@ -7743,6 +7711,7 @@ select:focus-visible,
 .setting-list {
   display: flex;
   flex-direction: column;
+  container: setting-list / inline-size;
 }
 
 /* ⛔ The settings column is a measure, not the window. Uncapped, a maximised window at 120%
@@ -7794,6 +7763,12 @@ select:focus-visible,
 .setting-row-control .setting-btn-select-menu {
   left: auto;
   right: 0;
+}
+
+@container setting-list (max-width: 540px) {
+  .setting-row { grid-template-columns: minmax(0, 1fr); }
+  .setting-row-control { justify-content: flex-start; min-width: 0; }
+  .setting-row-control .setting-btn-select-menu { left: 0; right: auto; }
 }
 
 /* ⚠️ Wide enough for the longest label offered ("commit, verify, merge and push") and no wider, so
@@ -8913,17 +8888,21 @@ select:focus-visible,
 
 .pill-option:hover,
 .pill-option:focus-visible {
-  outline: none;
   background: var(--color-surface-2);
+}
+
+.pill-option:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
 }
 
 .pill-option--on {
   color: var(--color-accent);
-  background: rgba(122, 162, 247, 0.12);
+  background: var(--color-selected);
 }
 
 .pill-option--on:hover {
-  background: rgba(122, 162, 247, 0.2);
+  background: color-mix(in srgb, var(--color-selected) 80%, var(--color-accent));
 }
 
 .pill-option-text {

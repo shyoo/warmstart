@@ -1,4 +1,4 @@
-import { ModelEffortPicker } from './ModelEffortPicker'
+import { WorkerModelPicker, workerModelCatalog, workerModelLabel, type WorkerModelChoice } from './WorkerModelPicker'
 import { sessionEnded } from '@shared/protocol'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
@@ -34,9 +34,9 @@ import {
 } from '@shared/tasks'
 import type { AdapterInfo, ModelOptions, Session } from '@shared/protocol'
 import type { ManualReview, QualityReview } from '@shared/review'
-import { autoModelCount, routableTags } from '@shared/modelroutes'
+import { autoModelCount } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
-import { fleetTags } from '@shared/modeltags'
+import { tagsLabel } from '@shared/modeltags'
 import { rpc, useActivity, useDaemonEvents, useNow, type ActivityLine, type FleetEntry } from '../lib/daemon'
 import { currentTaskEventSeq, observeTasks, runTimingTaskId } from '../lib/refresh'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
@@ -95,7 +95,7 @@ import { TaskSettingPicker } from './TaskSettingPicker'
 import { ProposeUpstream } from './thread/ProposeUpstream'
 import { CacheCost, Fact, ModelFact, SessionFact } from './thread/Facts'
 import { completeTitle, Decide, QuotaDecide, QuotaOverride, usePendingWork, type PendingWorkState } from './thread/Decide'
-import { AssignPills, useReassignChoice, type ReassignChoice } from './thread/Reassign'
+import { AssignPills, reassignApplyPayload, taskRouteOptions, useReassignChoice, type ReassignChoice } from './thread/Reassign'
 import { DelegateNotice, DelegatePill } from './thread/DelegatePill'
 import { artifactsOf, counts, DiffPanel, TaskArtifacts, useTaskDiffSummary } from './thread/DiffPanel'
 import { sameSource, useDiffPane } from '../lib/diffpane'
@@ -585,18 +585,13 @@ function TaskDetail({
         return caps ? Boolean(caps.mcp || caps.agentCli) : null
       })()
     : null
-  const assignedOptions = assigned
-    ? (modelOptions.find((o) => o.workerId === assigned.id) ??
-      modelOptions.find((o) => o.adapterId === assigned.adapterId && !o.workerId) ??
-      modelOptions.find((o) => o.adapterId === assigned.adapterId))
-    : undefined
+  const assignedOptions = workerModelCatalog(modelOptions, assigned)
   const canSetEffort = assignedOptions?.selectableEffort ?? false
   // ⛔ With the account's own quota reading, because that is what the dispatch resolves against. A
   // worker with more than one model pool picks the emptier one at spawn time (`resolveModelChoice`),
   // so predicting without the reading here does not predict the same model the scheduler will run —
   // it silently returns the first pool's default and the ledger disagrees with its own run list.
   const assignedQuota = fleet.find((e) => e.worker.id === assigned?.id)?.quota
-  const inheritedResolved = resolveModelChoice(null, assigned, canSetEffort, assignedQuota)
   const resolved = resolveModelChoice(
     task.constraints,
     assigned,
@@ -648,6 +643,50 @@ function TaskDetail({
           ? `this account’s default${assigned ? ` (${assigned.label})` : ''}`
           : 'no model chosen — the CLI picks'
   }
+
+  const pinnedWorkerId = task.constraints.workerId ?? ''
+  const assignment = useAction(async (next: WorkerModelChoice, tags: string[] = []) => {
+    if (next.workerId !== pinnedWorkerId) {
+      await rpc('task.setWorker', reassignApplyPayload({
+        taskId: task.id, workerId: next.workerId, model: next.model, tags, filedEffort: next.effort ?? null
+      }))
+    } else {
+      const auto = next.model === '__auto__'
+      await rpc('task.setModel', {
+        id: task.id, model: auto ? null : next.model || null,
+        modelPolicy: auto ? 'auto' : next.model ? null : 'inherit',
+        modelTags: tags, effort: next.effort ?? null
+      })
+    }
+    await refresh()
+  })
+  const ledgerRoute: WorkerModelChoice = {
+    workerId: pinnedWorkerId,
+    model: task.constraints.model ?? (task.constraints.modelPolicy === 'inherit' ? '' : '__auto__'),
+    effort: task.constraints.effort
+  }
+  const ledgerWorkers: PillOption[] = workerChoice(task, fleet).options.map((option) =>
+    option.value ? option : { ...option, label: 'Auto worker', hint: 'Scheduler chooses the account' }
+  )
+  if (pinnedWorkerId && !ledgerWorkers.some((worker) => worker.value === pinnedWorkerId)) {
+    ledgerWorkers.push({ value: pinnedWorkerId, label: assigned?.label ?? pinnedWorkerId, disabled: true })
+  }
+  const ledgerOptions = (workerId: string) => {
+    const options = taskRouteOptions({
+      fleet, options: modelOptions, workerId,
+      tags: workerId === pinnedWorkerId && routerChoosesModel(task.constraints) ? task.constraints.modelTags ?? [] : [],
+      onAutoTags: (tags) => void assignment.run({ workerId, model: '__auto__' }, tags)
+    })
+    if (!workerId && !pinnedWorkerId) options.push({ value: '', label: 'Account default', hint: 'Use the scheduled account’s default' })
+    return options
+  }
+  const ledgerModelLabel = ledgerOptions(pinnedWorkerId).find((option) => option.value === ledgerRoute.model)?.label ??
+      modelLabel(ledgerRoute.model) ?? ledgerRoute.model
+  const ledgerTags = ledgerRoute.model === '__auto__' ? task.constraints.modelTags ?? [] : []
+  const ledgerInvalid = pinnedWorkerId && task.constraints.model && offered.length > 0 &&
+    !offered.some((model) => model.id === task.constraints.model)
+  const ledgerModel = ledgerInvalid ? `Invalid model · ${ledgerModelLabel}`
+    : ledgerTags.length ? `Auto Model · ${tagsLabel(ledgerTags)}` : ledgerModelLabel
 
   return (
     <section className="detail">
@@ -925,11 +964,7 @@ function TaskDetail({
                 </span>
               </Fact>
             )}
-            {/* ⭐ **What it runs on now and what it will run on next are two rows, with the same
-                shape for the worker as for the model.** One row held both — a picker with *last run
-                on X* under it, a headline with *(Current)* and a `next` pill after it — and the two
-                facts read as one control. Now each pair lines up: `cur worker` over `next worker`,
-                `cur model` over `next model`, and a task that has never run shows only the next. */}
+            {/* The latest run stays visible beside the editable assignment for the next dispatch. */}
             {currentWorker && (
               <Fact label="cur worker" className="fact--worker-current">
                 <span title={`${currentWorker.id} — the account the latest run is on`}>
@@ -937,16 +972,6 @@ function TaskDetail({
                 </span>
               </Fact>
             )}
-            <Fact label={currentWorker ? 'next worker' : 'worker'} className="fact--worker">
-              <TaskSettingPicker
-                choice={workerChoice(task, fleet)}
-                ariaLabel="Worker"
-                title="Pin a worker to restrict this task to that worker, or let the scheduler decide."
-                save={(workerId) => rpc('task.setWorker', { id: task.id, workerId: workerId || null })}
-                onChanged={refresh}
-              />
-            </Fact>
-
             {/* ⭐ The question this whole cost model exists to answer, and the one the UI could not.
                 A worker id says which account paid; only the session says whether the run continued
                 from a warm prefix at 0.1·C or rebuilt one at 2.0·C. */}
@@ -967,114 +992,16 @@ function TaskDetail({
                 />
               </Fact>
             )}
-            <Fact label={currentModel ? 'next model' : 'model'} className="fact--model">
-              {/* ⚠️ With nothing run yet, the headline says what the next dispatch would ask for; with
-                  a run behind it that sentence sits on the row above and the pickers speak for
-                  themselves. */}
-              {!currentModel && (
-                <ModelFact
-                  session={liveSession ?? null}
-                  ran={task.ranModel ?? runs[0]?.model ?? null}
-                  ranEffort={task.ranEffort ?? lastSession?.effort ?? null}
-                  requested={requestedModel}
-                />
-              )}
-              {/* ⚠️ Only where the account's CLI has models to offer. A fleet whose cost models failed
-                  to load still runs work; it just cannot be re-pointed from here. */}
-              {(offered.length > 0 || Boolean(task.constraints.model)) && (
-                <div className="model-next">
-                <ModelEffortPicker
-                  value={task.constraints.model ?? (routerChoosesModel(task.constraints) ? '__auto__' : '')}
-                  options={[
-                    ...(task.constraints.model && !offered.some((m) => m.id === task.constraints.model)
-                      ? [
-                          {
-                            value: task.constraints.model,
-                            label: `Invalid model: ${modelLabel(task.constraints.model) ?? task.constraints.model}`
-                          }
-                        ]
-                      : []),
-                    ...(offered.length > 1 || routerChoosesModel(task.constraints)
-                      ? [
-                          {
-                            value: '__auto__',
-                            label: 'Auto Model (scheduler decides)',
-                            autoTags: {
-                              available: assigned
-                                ? routableTags(assigned, resolved.model)
-                                : fleetTags(fleet.map((f) => f.worker)),
-                              selected: routerChoosesModel(task.constraints) ? (task.constraints.modelTags ?? []) : [],
-                              onChange: (next: string[]) =>
-                                void rpc('task.setModel', {
-                                  id: task.id,
-                                  model: null,
-                                  modelPolicy: 'auto',
-                                  modelTags: next,
-                                  effort: null
-                                }).then(refresh)
-                            }
-                          }
-                        ]
-                      : []),
-                    {
-                      value: '',
-                      effortLevels:
-                        canSetEffort && !isOrchestratorModelId(inheritedResolved.model)
-                          ? offered.find((m) => m.id === inheritedResolved.model)?.effortLevels
-                          : [],
-                      label:
-                        assigned?.defaultModels && Object.values(assigned.defaultModels).filter(Boolean).length > 1
-                          ? 'account default (Auto-balance across pools)'
-                          : assigned?.defaultModel
-                            ? `account default (${modelLabel(assigned.defaultModel)})`
-                            : 'CLI default'
-                    },
-                    ...offered.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id, effortLevels: canSetEffort ? m.effortLevels : [] }))
-                  ]}
-                  ariaLabel="Model"
-                  title={
-                    'Which model the next run uses. A conversation already open keeps the model it ' +
-                    'started with — caches belong to one model, so switching mid-conversation throws ' +
-                    'the cached context away.'
-                  }
-                  label={
-                    task.constraints.model && !offered.some((m) => m.id === task.constraints.model)
-                      ? `Invalid model: ${modelLabel(task.constraints.model) ?? task.constraints.model}`
-                      : routerChoosesModel(task.constraints)
-                      ? 'Auto Model'
-                      : !task.constraints.model
-                        ? assigned?.defaultModels && Object.values(assigned.defaultModels).filter(Boolean).length > 1
-                          ? 'Auto-balance across pools'
-                          : assigned?.defaultModel
-                            ? (modelLabel(assigned.defaultModel) ?? assigned.defaultModel)
-                            : 'CLI default'
-                        : undefined
-                  }
-                  effort={routerChoosesModel(task.constraints) ? null : task.constraints.effort}
-                  onChange={(val, effort) => {
-                    const isAuto = val.startsWith('__auto__')
-                    const modelPolicy = isAuto ? 'auto' : !val ? 'inherit' : null
-                    const model = isAuto || !val ? null : val
-                    void rpc('task.setModel', {
-                      id: task.id,
-                      model,
-                      modelPolicy,
-                      // ⛔ Switching to Auto keeps the tags the task already asked for; any other
-                      // choice has none to ask for.
-                      modelTags: isAuto ? (task.constraints.modelTags ?? []) : [],
-                      // ⛔ Cleared with the model. A level legal for the old model need not be legal
-                      // for the new one, and the daemon refuses the pair rather than storing it.
-                      effort
-                    }).then(refresh)
-                  }}
-                />
-                  {/* In the row with the pickers it warns about, not wrapped under them. */}
-                  <CacheCost session={liveSession ?? null} changing="model" />
-                </div>
-              )}
-              {offered.length === 0 && (
+            <Fact label={currentWorker || currentModel ? 'next assignment' : 'assignment'} className="fact--assignment">
+              <div className="model-next">
+                <WorkerModelPicker ariaLabel="Task assignment" choice={ledgerRoute}
+                  label={workerModelLabel(ledgerWorkers, ledgerRoute, ledgerModel, ledgerRoute.model === '__auto__' ? null : requestedModel.effort)}
+                  workers={ledgerWorkers} optionsFor={ledgerOptions}
+                  onChange={(next) => void assignment.run(next)} disabled={assignment.busy}
+                  title="Save the worker and model for the next dispatch." />
                 <CacheCost session={liveSession ?? null} changing="model" />
-              )}
+              </div>
+              {assignment.note && <p role="alert" className="compose-assign-error">{assignment.note}</p>}
             </Fact>
 
             {/*

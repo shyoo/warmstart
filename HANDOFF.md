@@ -6,6 +6,16 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Assignment and visual refresh (t1735)** brings worker, model and effort into one panel on
+desktop and phone, including the thread ledger, next reply, quota handoff and debate seats.
+Plan executors keep a multi-worker allowlist and per-account overrides in one panel. The sidebar
+theme switcher uses icons with accessible names. Shared tokens now give tabs, task tables,
+navigation, cards and forms clearer hierarchy and focus states. The design references are in
+[UI](docs/ui.md#5-styling). On Windows (2026-12-28), lint and both frontend builds passed, Vitest
+passed 1,430 checks (1 skipped), and the Tauri package passed all 8 headless smoke checks.
+Chromium 159 with fixture RPCs exercised filing at 1360×900, executor overrides, debate seats,
+the thread ledger, theme switching, and touch filing and reassignment at 390×844.
+
 **Controller judgment loop & shared Judgment/summary picker (t1734)** restored the controller
 runtime deleted with the TS daemon (`620d3ebb`): `crates/warmstart-daemon/src/runtime/controller.rs`
 now runs the 30-second background `ControllerLoop` (one consult in flight, 20/hr cap, soonest

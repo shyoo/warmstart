@@ -1,8 +1,8 @@
 /* Model and effort are one content-sized choice, even inside wide settings grids. */
 .model-effort-picker { width: fit-content; max-width: 100%; justify-self: start; }
 .model-effort-picker > .pill { width: auto; max-width: 100%; white-space: normal; text-align: left; }
-.model-effort-popover { width: min(480px, calc(100vw - 16px)); max-width: calc(100vw - 16px); min-width: 0; }
-.model-effort-popover--single { width: max-content; min-width: 220px; max-width: min(380px, calc(100vw - 16px)); }
+.pill-menu.model-effort-popover { width: min(480px, calc(100vw - 16px)); max-width: calc(100vw - 16px); min-width: 0; }
+.pill-menu.model-effort-popover--single { width: max-content; min-width: 220px; max-width: min(380px, calc(100vw - 16px)); }
 .model-effort-menu { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
 .model-effort-menu--split { grid-template-columns: minmax(0, 1fr) minmax(120px, 0.6fr); }
 .model-effort-models, .model-effort-levels { min-width: 0; max-height: min(420px, 55vh); overflow-y: auto; }
@@ -12,10 +12,60 @@
 .model-effort-check { flex: 0 0 auto; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--color-border-strong); border-radius: 3px; font-size: 11px; line-height: 1; }
 .model-effort-menu .pill-option--on .model-effort-check { border-color: var(--color-accent); color: var(--color-accent); }
 .model-effort-menu .pill-option { width: 100%; white-space: normal; overflow-wrap: anywhere; }
-@media (max-width: 480px) {
+.pill-menu .model-effort-menu .model-effort-back { display: none; }
+.model-effort-menu [aria-checked="true"] { color: var(--color-accent); background: var(--color-selected); }
+
+.worker-model-picker { min-width: 0; }
+.worker-model-picker > .pill {
+  gap: var(--sp-2);
+  min-height: 28px;
+  max-width: min(100%, 54ch);
+  border-radius: var(--radius);
+  font-weight: 500;
+}
+.worker-model-picker > .pill > span { min-width: 0; overflow-wrap: anywhere; }
+.pill-menu.worker-model-popover { width: min(640px, calc(100vw - 16px)); max-width: calc(100vw - 16px); min-width: 0; }
+.worker-model-header {
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--color-border);
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+.worker-model-body { display: grid; grid-template-columns: minmax(134px, 0.36fr) minmax(0, 1fr); }
+.worker-model-workers, .worker-model-models { min-width: 0; padding: var(--sp-1); }
+.worker-model-workers { border-right: 1px solid var(--color-border); max-height: min(460px, 58vh); overflow: auto; }
+.worker-model-heading { padding: var(--sp-2); color: var(--color-text-dim); font-size: var(--text-meta); font-weight: 600; }
+.worker-model-notice { padding: var(--sp-2) var(--sp-3); font-size: var(--text-dense); color: var(--state-warn); }
+.worker-model-menu .pill-option { min-height: 32px; white-space: normal; overflow-wrap: anywhere; }
+.worker-model-menu .pill-option-hint { white-space: normal; }
+.worker-model-menu .pill-option:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.executor-worker-option { display: flex; min-height: 32px; align-items: center; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2); overflow-wrap: anywhere; cursor: pointer; }
+.executor-worker-option:hover { background: var(--color-surface-2); border-radius: var(--radius); }
+.executor-worker-option input { margin: 0; accent-color: var(--color-accent); }
+
+@media (max-width: 580px) {
   .model-effort-menu, .model-effort-menu--split { grid-template-columns: minmax(0, 1fr); }
-  .model-effort-levels { border-left: 0; border-top: 1px solid var(--color-border-strong); }
+  .model-effort-menu .model-effort-levels { display: none; border: 0; padding-left: 0; }
+  .model-effort-menu[data-details] .model-effort-levels { display: block; }
+  .model-effort-menu[data-details] .model-effort-models { display: none; }
+  .pill-menu .model-effort-menu .model-effort-back { display: flex; color: var(--color-accent); }
   .model-effort-menu .pill-option { min-height: 44px; }
+  .worker-model-body { grid-template-columns: minmax(0, 1fr); }
+  .worker-model-workers {
+    display: flex;
+    gap: var(--sp-1);
+    align-items: stretch;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .worker-model-workers .worker-model-heading { align-self: center; }
+  .worker-model-workers .pill-option, .executor-worker-option {
+    width: auto;
+    flex: 0 0 auto;
+    min-height: 44px;
+    max-width: 55vw;
+  }
+  .worker-model-workers .pill-option-hint { display: none; }
 }
 
 

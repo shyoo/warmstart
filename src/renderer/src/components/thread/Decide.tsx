@@ -1,4 +1,5 @@
-import { ModelEffortPicker } from '../ModelEffortPicker'
+import { WorkerModelPicker, modelChoices, modelEfforts, workerModelCatalog, workerModelLabel, type WorkerModelChoice } from '../WorkerModelPicker'
+import type { ModelEffortOption } from '../ModelEffortPicker'
 /**
  * The cards that ask the operator for something, above the composer where they cannot be missed.
  *
@@ -22,9 +23,8 @@ import {
 } from '@shared/tasks'
 import type { ModelOptions } from '@shared/protocol'
 import { rpc, useNow, type FleetEntry } from '../../lib/daemon'
-import { SettingButtonSelect } from '../SettingButtonSelect'
 import { routableTags } from '@shared/modelroutes'
-import { fleetTags, sameTags } from '@shared/modeltags'
+import { sameTags, tagsLabel } from '@shared/modeltags'
 import { SplitButton } from '../SplitButton'
 import {
   COMMIT_FALLBACK,
@@ -39,7 +39,6 @@ import {
   unreadWorkspaceNotes
 } from '../../lib/finishlevel'
 import { duration } from '../../lib/format'
-import { modelLabel } from '../../lib/modelname'
 import {
   canRelandTask,
   filedReassignEffort,
@@ -93,15 +92,15 @@ export function QuotaDecide({
     setPreemptEffort(warning?.reassignEffort ?? '')
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the tag list is compared by warnedTagsKey
   }, [warning?.reassignWorkerId, warning?.reassignModel, warning?.reassignModelPolicy, warnedTagsKey, warning?.reassignEffort])
-  const preemptWorker = fleet.find((e) => e.worker.id === preemptReassignWorkerId)?.worker
-  const preemptEntry = fleet.find((e) => e.worker.id === preemptReassignWorkerId)
-  const preemptOptions = modelOptions.find((o) => o.adapterId === preemptWorker?.adapterId)
-  const preemptModels = preemptOptions?.models ?? []
-  const preemptDefault = preemptWorker
-    ? resolveModelChoice(null, preemptWorker, preemptOptions?.selectableEffort ?? false, preemptEntry?.quota).model
-    : null
-  const preemptEfforts = preemptOptions?.selectableEffort
-    ? preemptModels.find((m) => m.id === (preemptModel || preemptDefault))?.effortLevels ?? [] : []
+  const handoffAccount = (id: string | null) => {
+    const entry = fleet.find((candidate) => candidate.worker.id === id)
+    const worker = entry?.worker
+    const catalog = workerModelCatalog(modelOptions, worker)
+    const defaultModel = resolveModelChoice(null, worker ?? null, catalog?.selectableEffort ?? false, entry?.quota).model
+    return { worker, catalog, defaultModel }
+  }
+  const handoff = handoffAccount(preemptReassignWorkerId)
+  const preemptEfforts = modelEfforts(handoff.catalog, preemptModel || handoff.defaultModel)
 
   const isPaused = task.status === 'paused_quota'
   const isQuotaHeld = task.status === 'ready' && /% of its .* window/i.test(task.holdReason ?? '')
@@ -123,8 +122,7 @@ export function QuotaDecide({
 
   const currentPreemptWorkerId = task.assignee || task.constraints.workerId
   const redirectOptions = [
-    { value: '__choose__', label: 'Choose destination…' },
-    { value: '', label: 'Auto (scheduler decides)' },
+    { value: '', label: 'Auto worker', hint: 'Scheduler chooses the destination' },
     ...fleet
       .filter(
         (e) =>
@@ -133,9 +131,40 @@ export function QuotaDecide({
       )
       .map((e) => ({
         value: e.worker.id,
-        label: `${e.worker.label} (${e.worker.adapterId})`
+        label: e.worker.label,
+        hint: e.worker.adapterId
       }))
   ]
+
+  const handoffChoice: WorkerModelChoice = {
+    workerId: preemptReassignWorkerId ?? '__choose__',
+    model: preemptModel,
+    effort: preemptEffort
+  }
+  const pickHandoff = ({ workerId, model, effort }: WorkerModelChoice, tags: string[] = []): void => {
+    setPreemptReassignWorkerId(workerId)
+    setPreemptModel(model)
+    setPreemptEffort(effort ?? '')
+    setPreemptTags(tags)
+    setNeedDestination(false)
+  }
+  const handoffOptionsFor = (id: string): ModelEffortOption[] => {
+    const { worker, catalog, defaultModel } = handoffAccount(id)
+    if (!worker) return [{ value: '', label: 'Automatic routing', hint: 'Scheduler chooses the worker and model' }]
+    return [
+      { value: '', label: 'Account default', effortLevels: modelEfforts(catalog, defaultModel) },
+      {
+        value: '__auto__',
+        label: 'Auto Model',
+        autoTags: {
+          available: routableTags(worker, defaultModel),
+          selected: preemptReassignWorkerId === id && preemptModel === '__auto__' ? preemptTags : [],
+          onChange: (tags) => pickHandoff({ workerId: id, model: '__auto__' }, tags)
+        }
+      },
+      ...modelChoices(catalog)
+    ]
+  }
 
   // ⛔ Same `action: 'handoff'` either way — "pause" and "reassign" are told apart only by whether a
   // redirect destination rode along, never by a second action value. See `reassignWorkerId` on
@@ -276,43 +305,15 @@ export function QuotaDecide({
                 <div className="decide-what">
                   Commits safe work and writes a handoff brief. After the timer expires and the handoff finishes, the task moves to the destination below.
                   <div className="reassign-row quota-destination">
-                    <SettingButtonSelect className="reassign-select" value={preemptReassignWorkerId ?? '__choose__'} disabled={busy}
-                      ariaLabel="Handoff destination worker" options={redirectOptions}
-                      onChange={(nextId) => {
-                        setPreemptReassignWorkerId(nextId === '__choose__' ? null : nextId)
-                        setPreemptModel('')
-                        setPreemptEffort('')
-                      }} />
-                    {preemptReassignWorkerId && preemptModels.length > 0 && (
-                      <ModelEffortPicker
-                        value={preemptModel}
-                        effort={preemptModel.startsWith('__auto__') ? null : preemptEffort}
-                        disabled={busy}
-                        ariaLabel="Handoff destination model"
-                        options={[
-                          { value: '', effortLevels: preemptOptions?.selectableEffort ? preemptModels.find((m) => m.id === preemptDefault)?.effortLevels : [], label: preemptDefault ? `Account default (${modelLabel(preemptDefault) ?? preemptDefault})` : 'CLI default model' },
-                          {
-                            value: '__auto__',
-                            label: 'Auto Model',
-                            autoTags: {
-                              available: preemptWorker ? routableTags(preemptWorker, preemptDefault) : fleetTags(fleet.map((e) => e.worker)),
-                              selected: preemptModel.startsWith('__auto__') ? preemptTags : [],
-                              onChange: (next) => {
-                                setPreemptModel('__auto__')
-                                setPreemptEffort('')
-                                setPreemptTags(next)
-                              }
-                            }
-                          },
-                          ...preemptModels.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id, effortLevels: preemptOptions?.selectableEffort ? m.effortLevels : [] }))
-                        ]}
-                        onChange={(value, effort) => {
-                          setPreemptModel(value)
-                          setPreemptEffort(effort ?? '')
-                          if (!value.startsWith('__auto__')) setPreemptTags([])
-                        }} />
-                    )}
-
+                    <WorkerModelPicker ariaLabel="Handoff destination" choice={handoffChoice}
+                      label={preemptReassignWorkerId === null ? 'Choose destination…' : workerModelLabel(
+                        redirectOptions,
+                        handoffChoice,
+                        preemptModel === '__auto__' && preemptTags.length
+                          ? `Auto Model · ${tagsLabel(preemptTags)}`
+                          : handoffOptionsFor(handoffChoice.workerId).find((option) => option.value === preemptModel)?.label
+                      )}
+                      workers={redirectOptions} optionsFor={handoffOptionsFor} onChange={pickHandoff} disabled={busy} />
                   </div>
                   {needDestination && preemptReassignWorkerId === null && <span role="alert">Choose a destination first.</span>}
                   {handoffReassignActive && !reassignMatchesSelection && <span>Press Hand off & reassign to save this destination.</span>}
@@ -418,7 +419,7 @@ export function QuotaDecide({
               {choice.changed ? (
                 <><strong>Reassign is ready.</strong> Press Reassign below to move this task{isPaused ? ' and resume it' : ''}; anything you type goes with it.</>
               ) : (
-                <><strong>To move it to another agent,</strong> pick a worker, model or effort in the pills below the box and press Reassign. Anything you type goes with it.</>
+                <><strong>To move it to another agent,</strong> choose the next assignment below the reply box and press Reassign. Anything you type goes with it.</>
               )}
             </p>
           )}

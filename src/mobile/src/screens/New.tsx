@@ -1,26 +1,28 @@
-import { ModelEffortPicker } from '../../../renderer/src/components/ModelEffortPicker'
+import { WorkerModelPicker, workerModelLabel, type WorkerModelChoice } from '../../../renderer/src/components/WorkerModelPicker'
 import { useEffect, useState } from 'react'
-import type { ModelOptions } from '@shared/protocol'
+import type { ModelOptions, RpcResult } from '@shared/protocol'
 import type { Project } from '@shared/tasks'
 import { RemoteError, rpc } from '../api.js'
+import { routingModels, routingWorkers } from '../lib/routing.js'
 
 /** File a task: project, prompt, optional model, priority. Then open what was filed. */
 export function NewScreen({ openTask }: { openTask: (id: string) => void }): React.JSX.Element {
   const [projects, setProjects] = useState<Project[]>([])
+  const [fleet, setFleet] = useState<RpcResult<'fleet.list'>>([])
   const [models, setModels] = useState<ModelOptions[]>([])
   const [projectId, setProjectId] = useState('')
   const [prompt, setPrompt] = useState('')
-  const [model, setModel] = useState('')
-  const [effort, setEffort] = useState<string | null>(null)
+  const [route, setRoute] = useState<WorkerModelChoice>({ workerId: '', model: '__auto__' })
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P2')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    void Promise.all([rpc('project.list', undefined), rpc('model.options', undefined)])
-      .then(([p, m]) => {
+    void Promise.all([rpc('project.list', undefined), rpc('model.options', undefined), rpc('fleet.list', undefined)])
+      .then(([p, m, f]) => {
         setProjects(p)
         setModels(m)
+        setFleet(f)
         if (p[0]) setProjectId(p[0].id)
         setError(null)
       })
@@ -40,7 +42,11 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
         title: prompt.trim(),
         projectId,
         priority,
-        ...(model ? { constraints: { model, ...(effort ? { effort } : {}) } } : {})
+        constraints: {
+          ...(route.workerId ? { workerId: route.workerId } : {}),
+          ...(route.model === '__auto__' ? {} : route.model ? { model: route.model } : { modelPolicy: 'inherit' }),
+          ...(route.effort ? { effort: route.effort } : {})
+        }
       })
       openTask(created.id)
     } catch (err) {
@@ -50,7 +56,9 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
     }
   }
 
-  if (error) return <p className="m-error m-screen">{error}</p>
+  const workers = routingWorkers(fleet)
+  const modelsFor = (id: string) => routingModels(fleet, models, id)
+  const routeModel = modelsFor(route.workerId).find((model) => model.value === route.model)?.label
 
   return (
     <div className="m-screen">
@@ -75,16 +83,9 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
         />
       </label>
       <div className="m-field">
-        <span>Model and effort (optional)</span>
-        <ModelEffortPicker ariaLabel="Model and effort" value={model} effort={effort} disabled={busy}
-          options={[
-            { value: '', label: 'Automatic' },
-            ...[...new Map(models.flatMap((o) => o.models.map((m) => [m.id, {
-              value: m.id, label: m.label ?? m.id, effortLevels: o.selectableEffort ? m.effortLevels : []
-            }] as const))).values()]
-          ]}
-          onChange={(model, effort) => { setModel(model); setEffort(effort) }}
-        />
+        <span>Assignment</span>
+        <WorkerModelPicker choice={route} label={workerModelLabel(workers, route, routeModel)}
+          workers={workers} optionsFor={modelsFor} onChange={setRoute} disabled={busy} />
       </div>
       <label className="m-field">
         <span>Priority</span>
@@ -96,6 +97,7 @@ export function NewScreen({ openTask }: { openTask: (id: string) => void }): Rea
           ))}
         </select>
       </label>
+      {error && <p className="m-error" role="alert">{error}</p>}
       <button
         className="m-btn m-btn--primary"
         disabled={busy || prompt.trim().length === 0 || projectId.length === 0}

@@ -154,7 +154,7 @@ stored in the note file. The title-row Scratchpad, When done and New task button
 | `DiffPane` | the **Viewer / Diff pane**: one task's change or single file view, in a shell column right of the work (t425, file viewer t1059). A branch reads `task.diffSummary` + `task.diffFile`; one recorded commit reads `task.commitDiff` + `task.commitFile`; a single file reads `task.fileContent` with Rendered / Diff tabs for Markdown documents. ⛔ Owned by `App.tsx` as one `DiffPaneRequest` behind `DiffPaneContext` (`lib/diffpane.ts`) and it **follows the route**: it closes the moment the route stops naming its task, survives that task's tabs, and is never a history entry. ⚠️ `initialExpansion` opens files from the top until 12 files or 1,500 counted lines, one `git` call each; the rest open on a press. Between hunks a `… N unmodified lines` row is arithmetic on the `@@` headers (`lib/hunks.ts`), never a read of the file. Decisions: `transient_docs/diff_pane_2026-09-13.md` |
 | `thread/SideToggle` `lib/threadside.ts` | the **side pane** of a thread (t1011): two pictogram toggles at the right of the title bar choose what stands beside the conversation — the status ledger, the project's scratchpad (`Scratchpad` with `compact`, in a sticky column that scrolls on its own), or neither. ⛔ **One at a time**: one stored value (`warmstart.threadSide`: `status` default, `scratchpad`, `none`), a click on the showing pane's button closes it and a click on the other swaps. ⚠️ The ledger is `hidden`, not unmounted, so its open disclosures and pickers come back as they were; the scratchpad is mounted only while it is the pane (its unmount flushes an unsaved edit). The scratchpad button exists only where the page knows the project — `Project.tsx` passes the node; Unassigned, Quality Review and Conversations threads get the ledger toggle alone. Under 1000px the grid is one column for every state. |
 | `thread/LedgerPeek` `thread/SideTimeline` | the **ledger peek** (t477) and collapsible **timeline** (`SideTimeline`): the chronological timeline box (`▶ timeline · runs, compactions & reviews (N)`) starts collapsed by default so `.detail-side` stays uncluttered. Once the thread pushes the status box off the top of the page, a small box pinned at the top of the ledger column repeats the task, its status and its hold line — and, once the timeline box has gone too, the latest run (`#N Run`, account / model, fresh, status, usage). ⛔ A stand-in, never a second source: every value is read from the same `task` and `run` the rows use, and `latestRunEntry` names the *timeline's* last run with the timeline's own `#N`, not `runs[0]`. Pressing a half scrolls the box it stands in for back into view (and opens `<details className="side-timeline-disclosure">` if jumping to the timeline). ⚠️ Drawn only for a box that went out *upwards* (`lib/scrolledpast.ts`): geometry measured on the `.content` scroll event and re-checked after every render, ⛔ not an `IntersectionObserver` — a box jumped past in one frame (End, `scrollTo`) crosses no threshold and was never reported, and a hidden window is not reliably handed its scroll events at all (L3, 2026-09-16). The mount is a zero-height `position: sticky` child right after the ledger box, which is why `.detail-side` is `align-self: stretch`. |
-| `SidebarFooter` `SidebarThemeSwitcher` | compact 3-button direct-navigation monochrome pictogram bar (`Analytics`, `History`, `Settings`) anchored at `.sidebar-bottom`, with one-click `Light` / `Dark` / `System` theme switcher buttons directly below it (synced with Settings → App behavior → Appearance). Clicking any utility icon opens its unified tabbed page directly (no popover menus), preserving active highlight, the Workers `running/active/total` tooltip count, and the running indicator dot on `Analytics` when a quality review batch is active. |
+| `SidebarFooter` `SidebarThemeSwitcher` | compact 3-button direct-navigation monochrome pictogram bar (`Analytics`, `History`, `Settings`) anchored at `.sidebar-bottom`, with sun, moon and monitor theme buttons below it, named Light, Dark and System for assistive technology (synced with Settings → App behavior → Appearance). Clicking any utility icon opens its unified tabbed page directly (no popover menus), preserving active highlight, the Workers `running/active/total` tooltip count, and the running indicator dot on `Analytics` when a quality review batch is active. |
 | sidebar projects and their open tasks (`App.tsx`, `lib/projectorder.ts`, `lib/sidebartasks.ts`, `lib/taskview.tsx`, `components/TaskTypeIcon.tsx`, `components/ProjectMenus.tsx`) | project rows are drag-and-drop reorderable; the complete order is persisted by the daemon, so every window and restart sees the same order. Status colour answers *who is this waiting on* (`STATUS_ATTENTION` in `lib/taskview.tsx`, t668): **blue** = agent working (running, dispatching, queued, grading, landing, cancelling); **yellow** = human action needed (`awaiting_human` only); **grey** = parked, needs nobody, a trigger moves it later (`paused_user`, `paused_quota`, blocked, scheduled, queued to land); green completed; red failed. Every task status pill carries a hover saying which. Project status indicators (12 px colored triangles on project rows that serve as fold toggles, t1319 and t1326; dots on non-collapsible rows such as Unassigned) use the same buckets with strict precedence: agent (pulsing blue) > human (solid yellow) > unseen completion (solid green) > `pending_pr` (purple) > parked (solid grey) > idle (grey hollow outline). A task entering `completed` after the initial snapshot marks its project green once no agent or human work remains; clicking the project row acknowledges all its completions and restores the underlying indicator. Notifications belong to this window session: initial history never lights them, repeated metadata updates never relight an acknowledged completion, and reopening then completing a task can notify again. **At all times** (both unfolded and folded, t1319), the project row draws right-aligned counts for non-zero buckets in the order `[running]/[human_waiting]/[failed]/[idle]` (e.g. `1/2` for one running and two awaiting, or `1/0/1` if one is running and one failed), each number in its bucket's colour: blue (running), yellow (human action needed), red (failed), and grey (idle/waiting). Every **unfinished task** a project is in the middle of, of any kind, is listed under the project row (t479 for conversations, t901 for every kind), with its pictogram flush to the project name (padding + 12px triangle footprint + row gap, t904, t1319), newest activity first. At most `SIDEBAR_TASK_CAP` (8) rows are shown, then a `N more…` row that opens the Tasks board (operator's decision, t901). Plan pieces are listed flat. One press opens a task's thread (`tab: 'thread', taskId`), and the task, not its parent project, reads active while it is the route. Other project tabs, and a thread past the cap, keep the project selected. ⛔ *Unfinished*, not running: a conversation rests at `awaiting_human` between every turn, so it stays listed through waiting, paused, queued, failed and quota-held. Only `completed`, `cancelled` or deleted takes it off (operator's decision). Each row starts with a **type pictogram** (`TaskTypeIcon`, t901): ticked box = Single Task, fork = Plan & Split, bubble = Conversation, two bubbles = Debate. It is keyed by `taskTypeKey` beside `taskTypeLabel`, so the icon and the label cannot disagree. ⛔ It is drawn in `currentColor`, never in a colour of its own and never as an emoji (t671 removed a 💬 that ignored the theme and competed with the status dot). The colour comes from CSS: the row carries `data-attention` (`statusAttention`) and `.nav-item--task[data-attention=…] .task-type-icon` takes the status token — blue `--state-running` (agent), amber `--state-warn` (waiting on you), grey `--state-idle` (parked), red failed — and it keeps that colour on hover and when active; the row's hover text also names the status. One shape set serves dark, light and system themes; L1 checks for no hard-coded colour, and L3 measures stroke = text colour in both themes and the running colour against its token. The project indicator turns downward (`▾`) when unfolded and rightward (`▸`) when folded, acting as the fold toggle on click (t1319), eliminating the separate right-hand fold button. The folded set is a `localStorage` preference per project, default open. Its key keeps the t479 name, so nobody's folds reset. **Archive (t901).** A funnel beside `+` on the PROJECTS heading picks **Active / Archived / All** (per machine, `localStorage`, default Active). The funnel is accent-coloured while the choice is not Active. All lists active projects, then archived ones. An archived row is dimmed, cannot be dragged and lists no tasks, but it still opens, and its pages carry an *archived* notice with **Unarchive**. Archive and Unarchive are in both a right-click menu on the project row and the project's Settings header. Both call `toggleArchive`, so they ask the same confirm. ⛔ The daemon refuses `project.archive` while the project holds a task that can still dispatch, run or land (`holdsProjectOpen`: not terminal), and checks this before pruning the pool. The right-click item is drawn disabled with the count, and Settings shows the daemon's refusal. Every picker reads `project.list`, which never returns an archived project, and the composer opened from an archived project's Tasks tab opens unscoped. `project.listArchived` feeds the sidebar. Adding an archived project's folder again unarchives it (before t901 it stayed hidden). **Rename and Delete (t906)** sit beside Archive in the same right-click menu (Rename, Archive, then Delete in `--state-danger` red) and in the Settings header. Rename edits in place in the menu and changes only the row's name, never `project.json`. Delete is soft (`projects.deleted_at`, migration 86): refused like archive while a task can still run (even on an archived project), it prunes idle managed worktrees, leaves every list, and touches nothing in the repository; tasks and runs still resolve the row, and adding the folder again restores it. Both entry points share `confirmDelete`. A task row's right-click offers **Rename task…**, which calls `task.update { title }` like `TitleEditor`. Data is the `task.list` App already holds for the project dots. |
 | `thread/TitleEditor` | the task page's heading, and the one place a task is **renamed** (t479): press the title or its pencil, type, Enter; Esc cancels, blur saves. Goes through `task.update { title }`, which trims, keeps the old title on an empty string and clears the controller's `titleSummary` so the typed name is what every list shows; `admit()` at its end leaves held and terminal statuses alone, so renaming a waiting conversation cannot re-dispatch it (`titlesummary.test.ts`). ⭐ **`.detail-head` — the back button and this heading — is `position: sticky` at the top of `.content`.** Unlike `LedgerPeek`, nothing here is a stand-in: the real back button and the real rename control keep working stuck as they do unstuck, so a long thread pushing the header off the top still leaves the way out, and the task's `t<seq> · title`, in reach without scrolling up. ⛔ Its `top` is `calc(-1 * var(--sp-5))`, not `0` — plain `0` sticks flush with `.content`'s *padding* edge, leaving that padding permanently visible above the header as an unfilled strip once stuck (t561, 2026-09-19); the negative offset lets it keep sticking past the padding so its own background reaches the fleet strip. The title truncates to one line with an ellipsis (`.title-editable-text`) rather than wrapping, so a long one cannot grow the pinned header taller — the full text is still the `title` attribute's tooltip, and unabridged as the thread's own first message. |
 | `TaskSettingPicker` | ⛔ **one component, seven uses** — the thread's finish, conversation, completion, compaction, objective, worker and priority settings |
@@ -245,7 +245,7 @@ cancel countdown once work settles.
 ⚠️ **Overview and Projects grow from the top of the sidebar; Analytics, History and Settings
 are three direct-navigation pictogram buttons (`.sidebar-footer`) anchored to its bottom**
 (`.sidebar-bottom`, `margin-top: auto` + `position: sticky; bottom: 0`), with the one-click
-`Light` / `Dark` / `System` theme switcher (`.sidebar-theme`) directly below them. Clicking Analytics, History,
+icon-only theme switcher (`.sidebar-theme`) below them. Clicking Analytics, History,
 or Settings opens that group's unified tabbed page directly (`Statistics`, `Routing Model`,
 `Quality Review`; `Conversations`, `Logs`; `Workers` with its `running/active/total` count,
 `Auto model`, `Fleet settings`, `App behavior`, `Remote connection`, `Notice`, `Status`), preserving
@@ -616,24 +616,21 @@ than scored lower. Measured on t197: the row was sent, stored and validated, and
 the singular `workerId` beside it — so every piece was filed with no constraint at all, went through the
 ordinary dispatcher, and was handed the largest model in the fleet for work whose whole point was that it
 was small. A setting that is displayed and then not read is worse than one never offered.
-The executor controls read **Worker → Model** (where **Auto Model** opens its tier and feature-tag submenu inside the same picker).
-The Model picker offers manual models labelled with their worker; choosing one with Auto Worker pins
-that compatible worker. Multiple selected workers retain separate model/effort choices in the menus.
-Choosing Auto or Inherit clears manual overrides; Auto shows **Auto Model · <tier>** (plus any feature tags) when tags are set,
-filing the tags every piece's pair must carry (`modelTags`) into `childDefaults`, which `pieceConstraints`
-carries onto every piece so the router narrows Auto rows to them; *Inherit — account default* files `modelPolicy: 'inherit'`. Leaving both
-rows on Auto is full-Auto routing, and the ledger's model row then stays silent (t732).
+The executor assignment opens one panel with allowed-worker checkboxes and model controls. A concrete
+pick from the full fleet pins its compatible worker. An explicit subset can retain a model and effort
+per worker. **Auto Model** clears manual overrides and files any selected capability tags as
+`childDefaults.modelTags`. **Account default** clears overrides and files
+`modelPolicy: 'inherit'`.
 
-⛔ **The Model pill offers two answers that are not models, and it is never disabled.** *Auto Model*
-hands the choice to the router, which scores every model on the chosen account's `routableModels`
-allowlist as its own candidate; *Inherit — <model>* files `constraints.modelPolicy: 'inherit'`, and
-the scheduler then takes that account's own default and scores nothing. Both used to be the same
-empty string, so an operator who pinned CodexFirst, read *Inherit — GPT 5.6 Sol* and pressed Send got
-whatever the router scored best — GPT 5.6 Terra, measured — with no screen anywhere having said so.
-The two are answerable with no account pinned (each account then uses *its* default), which is why
-the pill stays live on **Auto Worker**. Manual options name their compatible worker and selecting
-one pins that worker atomically with its model; a pinned worker narrows the model list to its catalogue.
-The portalled dropdown menu for the Model pill uses `.pill-menu--model` (`min-width: min(380px, calc(100vw - 16px))`) so the picker stays fully expanded even when a pinned worker's models and hints have short labels that would otherwise collapse the menu to 200px (t1324).
+**Worker and model** opens a shared `WorkerModelPicker` in New Task, the planner and organizer rows,
+debate seats, the thread ledger and composer, quota handoff and the phone UI. Browsing an account only changes
+the catalogue in the open panel. Choosing a model and effort, an account default, or an Auto Model
+tier applies the assignment together. **Auto worker** offers scheduler routing. **Auto Model** asks
+the scheduler to choose within the selected scope, with capability tiers and feature tags where the
+workflow supports them. **Account default** uses the chosen account's configured model. The model
+list prefers an account-specific catalogue over the adapter catalogue and omits effort where the
+model declares none. Narrow screens scroll the worker choices horizontally and show effort or
+tier options with a Back action. Escape closes the panel and returns focus to its trigger.
 
 ⚠️ **An effort is not drawn beside a model that has no levels.** `resolveModelChoice` inherits the
 account's default effort independently of the model — right, and on `claude-haiku-4-5`, whose cost
@@ -642,16 +639,9 @@ model ignores. The thread, the Tasks column and the dispatch itself all drop it 
 drop it only where the cost model actually describes the model: an unpriced id says nothing about its
 levels.
 
-⛔ **Nor is one drawn while Auto Model has not named a model yet.** The New Task composer's Effort
-pill used to resolve against the pinned worker's plain default model even while the Model pill read
-*Auto Model* (or one of its class-scoped variants) — a level chosen there applied to one arbitrary
-fallback, not to whichever model the router actually landed on. `showsEffortPicker`
-(`lib/composerprefs.ts`) hides the pill unless a model is actually pinned or the policy is `inherit`,
-both of which name one real model before dispatch. ⚠️ This is deliberately the opposite answer from
-`effortLookupModel` (`lib/taskview.tsx`), which resolves a *reassign* row's effort against the
-inherited model even under Auto Model: there the model that would run *right now* is already
-knowable, so showing it is the honest thing to do; here, before any worker or model is chosen, it is
-not. ⛔ **Hidden is not cleared, so hidden must also mean not filed** (t811): the remembered level
+**Auto Model offers capability tags.** New Task only accepts an effort when a model is pinned or
+the account default resolves to one with levels (`showsEffortPicker` in `lib/composerprefs.ts`).
+A remembered effort hidden by Auto Model is excluded from the filed constraints (t811): the remembered level
 survived a switch from a pinned model to *Auto Model (med)*, and t809/t810 went out as `med` +
 `high`. `filedModelChoice` is what all three submit paths file, and `filedReassignEffort` does the
 same for Reassign, Decide and the handoff picker: under an Auto choice, a level the pill is not
@@ -673,7 +663,7 @@ the row says what was filed (t760).** An Auto-worker task has no account to reso
 list cell was empty and the thread's model row said *CLI default*. Both now read the composer's words
 from `autoModelLabel` — *Auto Model*, *Auto Model (High + Audio)* (the tags joined), or *account default* for inherit —
 and the list's account cell reads *Auto Worker* (or the pinned account) via `workerCellLabel`.
-⭐ **The composer files the pin it draws (t969 ← t986).** The remembered Worker pill can name an
+⭐ **The composer files the pin it draws (t969 ← t986).** The remembered assignment can name an
 account switched off since; the pill then reads *Auto Worker* (its label comes from the pinnable
 list) but the old submit paths still filed the stored id, and the task waited for a disabled
 worker. `livePin` (`lib/composerprefs.ts`) is the one test — a remembered id counts only while the
@@ -682,22 +672,11 @@ against `pinId`, never `prefs.workerId`. The stored id is kept, so re-enabling t
 the pin back on screen. The daemon is the backstop: `checkConstraints(…, { switchedOn: true })` on
 `task.create`/`plan`/`debate`/`update` refuses a disabled or retired pin; reassigning is not asked.
 
-⭐ **The ledger says what a task is on now and what it will be on next as two rows each, not one row
-with a caption (t564).** `cur worker` (the live session's account, else `ranOn`) sits over
-`next worker` (the pin picker), and `cur model` (`ModelFact`, the transcript's answer with its
-effort from the live session or `ranEffort`, t743) over `next model` (the model and effort pickers, with the cache-cost `(i)` in their row). A
-task that has never run has no *cur* and reads plain `worker` / `model`, where the model row's
-headline still says what the next dispatch would ask for. The old shape — a picker with *last run on
-X* under it, a headline with *(Current)* and a `next` pill after it — read as one control, and the
-UI suite reads both shapes back: `cur worker` appears once a run is seeded, and never before.
-
-⛔ **The `next model` picker reads Auto from `routerChoosesModel`, not from `modelPolicy === 'auto'`
-(t896).** The composer never stores `modelPolicy: 'auto'` — Auto is an absent policy, and a tier is
-filed as `{ modelTags }` alone (`filedModelChoice`); only `'inherit'` means the account's default.
-The picker looked for `'auto'`, so a task filed as *Auto Model (high)* that ran on Opus 5.5 showed
-*Next model: Sonnet 5.5* (the account default) — a promise the router does not keep.
-`initialSelectedModel` (Reassign, Decide) follows the same rule, and the thread's Effort picker is
-hidden under Auto as the composer's is (the level belongs to the model the router picks).
+**The ledger shows the latest run's worker and model as read-only facts.** Its **Next assignment**
+control saves the worker and model for the next dispatch immediately and shows the cache impact
+beside the control. The reply composer stages a new assignment until **Reassign** is sent.
+Tasks without a run show **Assignment**. An absent model policy means Auto, and tags can be stored
+without an explicit `'auto'` policy. Only `'inherit'` requests the account's default.
 
 ⛔ **The Conversation kind hides two pills, and hiding them is what it means.** A conversation is
 `Reuse` + `await human`, and both come from the kind rather than from the row: `resolveFinishPolicy`
@@ -739,16 +718,12 @@ typed:
   (and optional effort) pin without a `workerId` — such as a model-only pin filed by `task_split` —
   `pillLabels` and `AssignPills` show that pinned model and effort beside *Auto worker* rather than
   hiding it behind *Auto model* (t1548).
-  ⭐ **Three pills in the row (`Worker · Model · Effort`), never a bare tier pill (`AssignPills`).**
-  Clicking the Model pill opens Auto Model capability tiers (`High`/`Med`/`Low`/custom), optional feature
-  tags, Account default (when pinned), and concrete models (across enabled workers when on Auto worker).
-  The model menu offers only capability tiers with a routable Auto pair on the selected account; if
-  changing accounts makes the previously selected tier or tag impossible, it says *Choose another model*
-  and names the reason rather than falling back silently (`unavailableAutoTags`, `tagsRoutable`). A
-  requirement no *single* pair holds — `High` on one row and `Audio` on another — is likewise refused,
-  and a saved tag that lost its last pair stays ticked instead of being cleared. The daemon enforces the
-  same rule at `checkConstraints`. ⛔ With the worker left on Auto the scheduler picks one, so no tier
-  is refused (`t899`). A composer choice saved as `modelClass` is read back as that tag (`readByWorker`).
+  The combined assignment picker browses enabled accounts and their catalogues. The Auto worker
+  summary can show the latest run's worker and model prefixed with **Auto**, while opening it
+  highlights the scheduler route. Direct model and effort picks stage a single next-run
+  assignment. Auto Model tags must coexist on one routable pair (`unavailableAutoTags`,
+  `tagsRoutable`), and a saved tag that lost its last pair stays visible with an explanation.
+  A composer choice saved as `modelClass` is read back as that tag (`readByWorker`).
 - **Delegation controls at the end of that row** (`thread/DelegatePill.tsx`, `DelegateSplitPill`), on
   work tasks and conversations. Rendered as a compact split pill (`.split-pill`: `ON`/`OFF` toggle beside
   `Delegate ▼`) inside `.compose-assign-row` (`flex-wrap: nowrap`) so the pill row stays single-line and
@@ -1175,13 +1150,17 @@ paired desktop. Talking to a running agent is the thread composer, which deliver
 
 ## 5. Styling
 
-`styles/tokens.css` then `styles/app.css`. The brief was *sleek, not coarse*, and coarseness comes
-from three avoidable things: inconsistent spacing, saturated colour used decoratively, and type that
-is too large and too varied.
+`styles/tokens.css` supplies the desktop and phone palettes, type scale, spacing and component
+radii. The UI uses tonal surfaces, fine borders and compact command-style selection panels, drawing
+on the [Raycast](https://github.com/VoltAgent/awesome-design-md/blob/main/design-md/raycast/DESIGN.md)
+and [Vercel](https://github.com/VoltAgent/awesome-design-md/blob/main/design-md/vercel/DESIGN.md)
+analyses in Awesome DESIGN.md. Warmstart's own palette uses blue for actions and selection, with
+semantic status colours for quota and task state.
 
-- **Five type sizes. Not six.** `--text-meta` 11 · `--text-dense` 12 · `--text-body` 13 ·
-  `--text-section` 15 · and one larger.
-- **One accent.** Colour is reserved for **state**.
+- **Type scale.** Metadata 11px, dense rows 12px, body 14px, section headings 16px and page titles 22px.
+- **Selection and focus.** Use `--color-selected` for selected rows and tabs, `--color-accent` for the
+  focus ring, and reserve `--shadow-menu` and `--shadow-modal` for layered surfaces. Keep desktop
+  actions content-sized and use 44px touch targets for phone pickers and primary actions.
 - ⛔ `color-scheme: dark` is load-bearing, not a formality. Without it the browser paints every
   UA-drawn surface light — scrollbars first and most visibly, but also over-scroll, form-control
   internals and the caret. Styling `::-webkit-scrollbar` alone leaves all of that.

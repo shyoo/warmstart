@@ -35,14 +35,16 @@ function hasOptionSubmenu(option: ModelEffortOption): boolean {
 }
 
 /** One transaction selects a model and its effort (or Auto Model tier and feature tags). Hover reveals submenus; click and keys do too. */
-export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaLabel, defaultEffort = true }: {
+export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaLabel, defaultEffort = true, focusOnOpen = true, previewSubmenu = true }: {
   options: ModelEffortOption[]
-  value: string
+  value: string | null
   effort?: string | null
   onPick: (model: string, effort: string | null) => void
   onClose?: () => void
   ariaLabel: string
   defaultEffort?: boolean
+  focusOnOpen?: boolean
+  previewSubmenu?: boolean
 }): React.JSX.Element {
   const [active, setActive] = useState<string | null>(() => {
     const current = options.find((o) => o.value === value && !o.disabled)
@@ -50,34 +52,51 @@ export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaL
   })
   const root = useRef<HTMLDivElement>(null)
   const enterSubmenu = useRef(false)
+  const returnToModel = useRef(false)
+  const [showDetails, setShowDetails] = useState(false)
   const selected = options.find((o) => o.value === active && !o.disabled)
   const levels = selected?.effortLevels ?? []
   const autoTags = levels.length === 0 ? selected?.autoTags : undefined
   const hasAnySubmenu = options.some(hasOptionSubmenu)
   const openSubmenu = (model: string): void => {
-    if (active === model) root.current?.querySelector<HTMLButtonElement>('[data-submenu-row]:not(:disabled)')?.focus()
-    else {
-      enterSubmenu.current = true
-      setActive(model)
+    if (!options.some((option) => option.value === model && hasOptionSubmenu(option))) return
+    if (active === model && showDetails) {
+      root.current?.querySelector<HTMLButtonElement>('[data-submenu-row]:not(:disabled)')?.focus()
+      return
     }
+    enterSubmenu.current = true
+    setShowDetails(true)
+    setActive(model)
+  }
+  const closeDetails = (): void => {
+    returnToModel.current = true
+    setShowDetails(false)
   }
   useLayoutEffect(() => {
+    if (returnToModel.current) {
+      returnToModel.current = false
+      const rows = root.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]')
+      ;[...(rows ?? [])].find((row) => row.dataset.modelRow === active)?.focus()
+    }
     if (!enterSubmenu.current) return
     enterSubmenu.current = false
     root.current?.querySelector<HTMLButtonElement>('[data-submenu-row]:not(:disabled)')?.focus()
-  }, [active])
+  }, [active, showDetails])
   useEffect(() => {
+    if (!focusOnOpen) return
     if (root.current?.contains(document.activeElement)) return
     const rows = root.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]:not(:disabled)')
     const current = [...(rows ?? [])].find((row) => row.dataset.modelRow === value)
     ;(current ?? rows?.[0])?.focus()
-  }, [value]) // Opening focuses the current model; hovering or toggling tags never yanks focus.
+  }, [value, focusOnOpen])
 
-  return <div ref={root} className={`model-effort-menu${hasAnySubmenu ? ' model-effort-menu--split' : ''}`} onKeyDown={(e) => {
+  const back = <button type="button" className="model-effort-back pill-option" onClick={closeDetails}>‹ Models</button>
+  return <div ref={root} className={`model-effort-menu${hasAnySubmenu ? ' model-effort-menu--split' : ''}`}
+    data-details={showDetails && !!selected ? '' : undefined} onKeyDown={(e) => {
     const target = e.target as HTMLButtonElement
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
       const group = target.closest('[role="menu"]')
-      const rows = [...(group?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])]
+      const rows = [...(group?.querySelectorAll<HTMLButtonElement>(':is([data-model-row], [data-submenu-row]):not(:disabled)') ?? [])]
       if (!rows.length) return
       e.preventDefault()
       e.stopPropagation()
@@ -91,8 +110,11 @@ export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaL
     }
     if (e.key === 'ArrowLeft' && target.dataset.submenuRow !== undefined) {
       e.preventDefault()
-      const rows = root.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]')
-      ;[...(rows ?? [])].find((row) => row.dataset.modelRow === active)?.focus()
+      if (showDetails) closeDetails()
+      else {
+        const rows = root.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]')
+        ;[...(rows ?? [])].find((row) => row.dataset.modelRow === active)?.focus()
+      }
     }
   }}>
     <div role="menu" aria-label={ariaLabel} className="model-effort-models">
@@ -103,8 +125,10 @@ export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaL
           aria-haspopup={hasSubmenu ? 'menu' : undefined}
           aria-expanded={hasSubmenu ? active === option.value : undefined}
           className={`pill-option${value === option.value ? ' pill-option--on' : ''}`}
-          onMouseEnter={() => setActive(option.disabled ? null : option.value)}
-          onFocus={() => setActive(option.value)}
+          onPointerEnter={(event) => {
+            if (previewSubmenu && event.pointerType === 'mouse') setActive(option.disabled ? null : option.value)
+          }}
+          onFocus={() => { if (previewSubmenu) setActive(option.value) }}
           onClick={() => {
             if (hasSubmenu) {
               openSubmenu(option.value)
@@ -119,6 +143,7 @@ export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaL
       {options.length === 0 && <span className="dim">No models available</span>}
     </div>
     {levels.length > 0 && selected && <div role="menu" aria-label={`Effort for ${selected.label}`} className="model-effort-levels">
+      {back}
       <div className="dim model-effort-heading">{selected.label}</div>
       {(defaultEffort ? ['', ...levels] : levels).map((level) => <button key={level} type="button"
         role="menuitemradio" aria-checked={value === selected.value && (effort ?? '') === level}
@@ -136,6 +161,7 @@ export function ModelEffortMenu({ options, value, effort, onPick, onClose, ariaL
       const full = activeTags.length >= MAX_TAGS
       const anyChecked = isSelectedOption && selectedTier === null
       return <div role="menu" aria-label={`Tiers for ${selected.label}`} className="model-effort-levels">
+        {back}
         <div className="dim model-effort-heading">{selected.label}</div>
         <button
           type="button"

@@ -1,16 +1,8 @@
-import { ModelEffortMenu, type ModelEffortOption } from '../ModelEffortPicker'
+import type { ModelEffortOption } from '../ModelEffortPicker'
+import { WorkerModelPicker, modelChoices, modelEfforts, workerModelCatalog, type WorkerModelChoice } from '../WorkerModelPicker'
 /**
- * The worker / model / effort a task's next run asks for, chosen from pills under the composer.
- *
- * ⛔ **One choice, read by two controls.** The composer's primary button turns into *Reassign* the
- * moment this differs from what the task is pinned to, and the settle strip's *Resolve & retry*
- * hands a landing repair to the same selection. Two private copies of these three selectors is what
- * the old card had — one on the quota card, one on the decision card — and a pick in one was not a
- * pick in the other (t669).
- *
- * ⛔ **Three pills in the row (`Worker · Model · Effort`), never a bare tier pill.** Clicking the
- * Model pill opens Auto Model capability tiers (`High`/`Med`/`Low`/custom), optional feature tags,
- * Account default (when pinned), and concrete models (across enabled workers when on Auto worker).
+ * One next-run assignment shared by the composer and Resolve & retry.
+ * A changed assignment turns Send into Reassign and carries the reply into the next run.
  */
 import { canWork, type ModelOptions } from '@shared/protocol'
 import { isOrchestratorModelId } from '@shared/orchestrator'
@@ -26,8 +18,8 @@ import { resolveModelChoice, type Task } from '@shared/tasks'
 import { useEffect, useState } from 'react'
 import { rpc, type FleetEntry } from '../../lib/daemon'
 import { effortLabel, modelLabel } from '../../lib/modelname'
-import { effortLookupModel, filedReassignEffort, reassignmentModel } from '../../lib/taskview'
-import { Pill, PillSelect, type PillOption } from '../Pill'
+import { effortLookupModel, filedReassignEffort } from '../../lib/taskview'
+import type { PillOption } from '../Pill'
 
 export function initialSelectedModel(
   model?: string,
@@ -186,13 +178,6 @@ export function pillLabels(input: {
   }
 }
 
-export interface FleetModelChoice {
-  workerId: string
-  workerLabel: string
-  modelId: string
-  label: string
-}
-
 export { nextTagsForAutoTier, orderedAutoTierTags }
 
 /** Build the exact `task.setWorker` RPC payload for a Reassign selection. */
@@ -222,6 +207,48 @@ export function reassignApplyPayload(input: {
   }
 }
 
+export function taskRouteOptions({ fleet, options, workerId, tags, onAutoTags }: {
+  fleet: FleetEntry[]
+  options: ModelOptions[]
+  workerId: string
+  tags: readonly string[]
+  onAutoTags: (tags: string[]) => void
+}): ModelEffortOption[] {
+  const entry = fleet.find(({ worker }) => worker.id === workerId)
+  const account = entry?.worker
+  const catalog = workerModelCatalog(options, account)
+  const defaultModel = resolveModelChoice(null, account ?? null, catalog?.selectableEffort ?? false, entry?.quota).model
+  const concrete = modelChoices(catalog).map((option) => ({
+    ...option,
+    label: account?.orchestratorPresets?.find((preset) => preset.id === option.value)?.label ?? option.label
+  }))
+  const defaultLabel = Object.values(account?.defaultModels ?? {}).filter(Boolean).length > 1
+    ? 'Auto-balance'
+    : concrete.find((option) => option.value === defaultModel)?.label ?? modelLabel(defaultModel)
+  return [
+    {
+      value: '__auto__',
+      label: 'Auto Model',
+      hint: account ? 'Scheduler chooses the model on this account' : 'Scheduler chooses the account and model',
+      autoTags: {
+        available: account
+          ? availableAutoTags(account, defaultModel)
+          : fleetTags(fleet.filter(({ worker }) => worker.enabled && canWork(worker.role)).map(({ worker }) => worker)),
+        selected: tags,
+        onChange: onAutoTags
+      }
+    },
+    ...(account ? [
+      {
+        value: '',
+        label: defaultLabel ? `Account default (${defaultLabel})` : 'Account default',
+        effortLevels: modelEfforts(catalog, defaultModel)
+      },
+      ...concrete
+    ] : [])
+  ]
+}
+
 export interface ReassignChoice {
   workerId: string
   model: string
@@ -235,24 +262,12 @@ export interface ReassignChoice {
   selectedWorkerId: string
   /** The selection differs from what the task is pinned to now. */
   changed: boolean
-  setWorker: (workerId: string) => void
-  setModel: (model: string) => void
-  setEffort: (effort: string) => void
-  /** Pick Auto Model with an exclusive capability tier (or null for Any), preserving feature tags. */
-  pickAutoTier: (tier: string | null) => void
-  /** Atomically pick a worker and concrete model (used from Auto worker's combined model list). */
-  pickWorkerModel: (workerId: string, modelId: string) => void
+  chooseRoute: (route: WorkerModelChoice) => void
   reset: () => void
   /** Writes the selection as the task's pin, in one RPC. Does not start a run. */
   apply: () => Promise<void>
   workerOptions: PillOption[]
-  modelOptions: PillOption[]
-  concreteModelOptions: ModelEffortOption[]
-  fleetModelOptions: FleetModelChoice[]
-  inheritedModelLabel: string
-  inheritedEfforts?: string[]
-  effortOptions: PillOption[]
-  modelEfforts?: Record<string, string[]>
+  routeOptionsFor: (workerId: string) => ModelEffortOption[]
   workerLabel: string
   modelLabel: string
   effortLabel: string
@@ -264,11 +279,7 @@ export interface ReassignChoice {
   noEffort: boolean
   /** A previously selected Auto tag requirement cannot run on the newly picked account. */
   invalidModelMessage: string | null
-  /** The tags Auto Model must find on one pair. Meaningful only while `model` is Auto. */
   tags: string[]
-  setTags: (tags: string[]) => void
-  /** What the Model menu offers under Auto Model: this account's, or the fleet's while none is chosen. */
-  tagOptions: string[]
   /** Whether the selection is currently router-chosen (Auto Model). */
   showsTags: boolean
 }
@@ -308,15 +319,10 @@ export function useReassignChoice(
 
   const entry = fleet.find((e) => e.worker.id === workerId) ?? null
   const worker = entry?.worker ?? null
-  const adapter = worker
-    ? (options.find((o) => o.workerId === worker.id) ??
-      options.find((o) => o.adapterId === worker.adapterId && !o.workerId) ??
-      options.find((o) => o.adapterId === worker.adapterId))
-    : undefined
+  const adapter = workerModelCatalog(options, worker)
   const offeredModels = adapter?.models ?? []
   const canSetEffort = adapter?.selectableEffort ?? false
   const inheritedModel = resolveModelChoice(null, worker, canSetEffort, entry?.quota).model
-  const autoTagOptions = worker ? availableAutoTags(worker, inheritedModel) : fleetTags(fleet.map((e) => e.worker))
   const unavailableTags = unavailableAutoTags(model, tags, worker, inheritedModel)
   const isInvalidConcreteModel = Boolean(
     model &&
@@ -339,45 +345,12 @@ export function useReassignChoice(
     effort !== (c.effort ?? '')
   const filedEffort = filedReassignEffort(model, effort, offeredEfforts)
 
-  const pickWorker = (next: string): void => {
+  const chooseRoute = (next: WorkerModelChoice, nextTags: string[] = []): void => {
     setUserPickedWorker(true)
-    setWorkerId(next)
-    if (!next) {
-      // ⚠️ Tags survive "Auto worker": the scheduler picks the account, and the tags are what it is
-      // asked to find on it. Dropping them here is what made tags unreachable without a pinned account.
-      setModel(tags.length > 0 ? '__auto__' : '')
-      setEffort('')
-      return
-    }
-    const w = fleet.find((e) => e.worker.id === next)?.worker
-    const nextAdapter = w
-      ? (options.find((o) => o.workerId === w.id) ??
-        options.find((o) => o.adapterId === w.adapterId && !o.workerId) ??
-        options.find((o) => o.adapterId === w.adapterId))
-      : undefined
-    const offered = nextAdapter?.models ?? []
-    const nextInherited = resolveModelChoice(null, w ?? null, nextAdapter?.selectableEffort ?? false, fleet.find((e) => e.worker.id === next)?.quota).model
-    // ⚠️ Tags the new account cannot honour are *kept* and flagged (`unavailableTags`), never
-    // cleared: dropping them would quietly turn a "ZDR + Audio" request into plain Auto.
-    void nextInherited
-    if (model && !model.startsWith('__auto__') && model !== '__inherit__' && !offered.some((m) => m.id === model)) {
-      setModel(reassignmentModel(model, offered))
-      setEffort('')
-    }
-  }
-
-  const pickAutoTier = (tier: string | null): void => {
-    setModel('__auto__')
-    setEffort('')
-    setTags((prev) => nextTagsForAutoTier(prev, tier))
-  }
-
-  const pickWorkerModel = (targetWorkerId: string, targetModelId: string): void => {
-    setUserPickedWorker(true)
-    setWorkerId(targetWorkerId)
-    setModel(targetModelId)
-    setEffort('')
-    setTags([])
+    setWorkerId(next.workerId)
+    setModel(next.model)
+    setEffort(next.effort ?? '')
+    setTags(nextTags)
   }
 
   const apply = async (): Promise<void> => {
@@ -406,9 +379,6 @@ export function useReassignChoice(
   }
 
   const inheritedLabel = inheritedModel ? (resolveName(inheritedModel) ?? inheritedModel) : 'CLI default model'
-  const defaultEffort = worker?.defaultEffort
-    ? `Auto effort (${effortLabel(worker.defaultEffort) ?? worker.defaultEffort})`
-    : 'Auto effort'
   const onCurrent = !changed && !!current && (!workerId || workerId === current.workerId)
   const isConcretePin = Boolean(model) && model !== '__inherit__' && !model.startsWith('__auto__')
   const isInheritWithDefault =
@@ -447,31 +417,7 @@ export function useReassignChoice(
     modelName: resolveName
   })
 
-  const concreteModelOptions: PillOption[] = offeredModels.map((m) => ({
-    value: m.id,
-    label: resolveName(m.id) ?? m.label ?? m.id
-  }))
-
-  const fleetModelOptions: FleetModelChoice[] = !workerId
-    ? fleet
-        .filter((e) => e.worker.enabled && canWork(e.worker.role))
-        .flatMap((e) => {
-          const workerOpts =
-            options.find((o) => o.workerId === e.worker.id) ??
-            options.find((o) => o.adapterId === e.worker.adapterId && !o.workerId) ??
-            options.find((o) => o.adapterId === e.worker.adapterId)
-          return (workerOpts?.models ?? []).map((m) => ({
-            workerId: e.worker.id,
-            workerLabel: e.worker.label,
-            modelId: m.id,
-            label:
-              e.worker.orchestratorPresets?.find((p) => p.id === m.id)?.label ??
-              m.label ??
-              modelLabel(m.id) ??
-              m.id
-          }))
-        })
-    : []
+  const activeWorkers = fleet.filter(({ worker }) => worker.enabled && canWork(worker.role))
 
   return {
     workerId,
@@ -479,85 +425,23 @@ export function useReassignChoice(
     effort,
     filedEffort,
     changed,
-    setWorker: pickWorker,
-    setModel: (next) => {
-      setModel(next)
-      setEffort('')
-      // Tags belong to an Auto choice; a pin or the account default has none to ask for.
-      if (!next.startsWith('__auto__')) setTags([])
-    },
-    pickAutoTier,
-    pickWorkerModel,
-    tags,
-    setTags: (next) => {
-      setTags(next)
-      if (!workerId) setModel(next.length > 0 ? '__auto__' : '')
-      else if (next.length > 0 && !model.startsWith('__auto__')) {
-        setModel('__auto__')
-        setEffort('')
-      }
-    },
-    tagOptions: autoTagOptions,
-    showsTags: model.startsWith('__auto__') || (!workerId && (!model || model === '__inherit__')),
-    setEffort,
+    chooseRoute,
     reset,
     apply,
     workerOptions: [
-      { value: '', label: 'Auto (scheduler decides)' },
-      /* ⛔ Deactivated accounts are not offered: the scheduler would never hand one a turn. The
-         account this task is already pinned to stays listed so the pill reads its name. */
-      ...fleet
-        .filter(
-          (e) =>
-            (e.worker.enabled && canWork(e.worker.role)) ||
-            e.worker.id === workerId ||
-            e.worker.id === labels.selectedWorkerId
-        )
-        .map((e) => ({ value: e.worker.id, label: `${e.worker.label} (${e.worker.adapterId})` })),
-      ...(labels.selectedWorkerId && !fleet.some((e) => e.worker.id === labels.selectedWorkerId)
-        ? [{ value: labels.selectedWorkerId, label: labels.workerLabel }]
+      { value: '', label: 'Auto worker', hint: 'Scheduler chooses the account' },
+      ...activeWorkers.map(({ worker }) => ({ value: worker.id, label: worker.label, hint: worker.adapterId })),
+      ...(workerId && !activeWorkers.some(({ worker }) => worker.id === workerId)
+        ? [{ value: workerId, label: labels.workerLabel, hint: 'Unavailable', disabled: true }]
         : [])
     ],
-    modelOptions: [
-      ...(isInvalidConcreteModel
-        ? [{ value: model, label: `Invalid model: ${resolveName(model) ?? model}`, hint: `This account cannot run '${model}'. Choose another model.`, disabled: true }]
-        : []),
-      ...(unavailableTags
-        ? [{ value: model, label: 'Choose another model', hint: `This account has no Auto Model (${tagsLabel(unavailableTags)}) route.`, disabled: true }]
-        : []),
-      ...(autoTagOptions.length > 0 || !worker
-        ? [{ value: '__auto__', label: 'Auto Model (scheduler decides)' }]
-        : []),
-      { value: '', label: inheritedModel ? `account default (${inheritedLabel})` : 'CLI default model' },
-      // ⚠️ The label is written for a person; the value stays the id the CLI and cost model use.
-      ...concreteModelOptions
-    ],
-    concreteModelOptions: concreteModelOptions.map((o) => ({
-      ...o,
-      effortLevels:
-        canSetEffort && !isOrchestratorModelId(o.value)
-          ? offeredModels.find((m) => m.id === o.value)?.effortLevels
-          : []
-    })),
-    fleetModelOptions,
-    modelEfforts: Object.fromEntries(fleet.flatMap(({ worker: w }) => {
-      const catalog = options.find((o) => o.workerId === w.id) ?? options.find((o) => o.adapterId === w.adapterId && !o.workerId)
-      return (catalog?.models ?? []).map((m) => [
-        `${w.id}:${m.id}`,
-        catalog?.selectableEffort && !isOrchestratorModelId(m.id) ? m.effortLevels : []
-      ])
-    })),
-    inheritedModelLabel: inheritedLabel,
-    inheritedEfforts:
-      canSetEffort && !isOrchestratorModelId(inheritedModel)
-        ? offeredModels.find((m) => m.id === inheritedModel)?.effortLevels
-        : [],
-    effortOptions: offeredEfforts.length
-      ? [
-          { value: '', label: defaultEffort },
-          ...offeredEfforts.map((level) => ({ value: level, label: effortLabel(level) ?? level }))
-        ]
-      : [],
+    routeOptionsFor: (id) => taskRouteOptions({
+      fleet, options, workerId: id,
+      tags: id === workerId && model.startsWith('__auto__') ? tags : [],
+      onAutoTags: (next) => chooseRoute({ workerId: id, model: '__auto__' }, next)
+    }),
+    tags,
+    showsTags: model.startsWith('__auto__') || (!workerId && (!model || model === '__inherit__')),
     ...labels,
     invalidModelMessage: unavailableTags
       ? `This account has no pair with ${tagsLabel(unavailableTags)} for Auto Model. Choose other tags or another model.`
@@ -567,89 +451,7 @@ export function useReassignChoice(
   }
 }
 
-/**
- * Portalled Model popover combining Auto Model tiers, optional feature tags, Account default (when
- * pinned), and concrete models (across enabled workers when on Auto worker).
- */
-export function ReassignModelMenu({
-  choice,
-  close
-}: {
-  choice: ReassignChoice
-  close: () => void
-}): React.JSX.Element {
-  const isAutoSelected = choice.model.startsWith('__auto__') || (!choice.workerId && !choice.model)
-  const menuValue = isAutoSelected ? '__auto__' : choice.workerId ? choice.model : ''
-  const autoOption: ModelEffortOption = {
-    value: '__auto__',
-    label: 'Auto Model',
-    hint: choice.workerId
-      ? 'Scheduler selects a routable model for this account'
-      : 'Scheduler selects the worker account and model',
-    autoTags: {
-      available: choice.tagOptions,
-      selected: isAutoSelected ? choice.tags : [],
-      onChange: (nextTags, change) => {
-        if (change.kind === 'tier') choice.pickAutoTier(change.tier)
-        else choice.setTags(nextTags)
-      }
-    }
-  }
-  const modelOptions: ModelEffortOption[] = choice.workerId
-    ? [
-        autoOption,
-        {
-          value: '',
-          label: choice.inheritedModelLabel ? `Account default (${choice.inheritedModelLabel})` : 'CLI default model',
-          effortLevels: choice.inheritedEfforts
-        },
-        ...choice.concreteModelOptions
-      ]
-    : [
-        autoOption,
-        ...choice.fleetModelOptions.map((opt) => ({
-          value: JSON.stringify([opt.workerId, opt.modelId]),
-          label: opt.label,
-          hint: opt.workerLabel,
-          effortLevels: choice.modelEfforts?.[`${opt.workerId}:${opt.modelId}`] ?? []
-        }))
-      ]
-
-  return (
-    <div className="pill-options reassign-model-menu">
-      {choice.invalidModelMessage && (
-        <div className="reassign-model-notice" role="status">
-          {choice.invalidModelMessage}
-        </div>
-      )}
-      <ModelEffortMenu
-        ariaLabel="Models"
-        value={menuValue}
-        effort={isAutoSelected ? null : choice.effort}
-        options={modelOptions}
-        onClose={close}
-        onPick={(value, effort) => {
-          if (value === '__auto__') choice.pickAutoTier(null)
-          else if (choice.workerId) choice.setModel(value)
-          else {
-            const [worker, model] = JSON.parse(value) as [string, string]
-            choice.pickWorkerModel(worker, model)
-          }
-          choice.setEffort(effort ?? '')
-          close()
-        }}
-      />
-    </div>
-  )
-}
-
-/**
- * The worker and combined model/effort pills under the composer. Clicking one opens its list; a pick that differs from the
- * task's pin highlights the row and turns Send into Reassign.
- *
- * ⚠️ Read-only while a run is live: the pin only decides the *next* dispatch, and a Reassign button
- * that could not move the run in front of you would be a promise the press does not keep.
- */
+/** A stopped thread can stage its next assignment and send it with the reply. */
 export function AssignPills({
   choice,
   disabled,
@@ -672,27 +474,20 @@ export function AssignPills({
   return (
     <div className={`compose-assign${choice.changed ? ' compose-assign--changed' : ''}`}>
       <div className="compose-assign-row">
-        <PillSelect
-          className={cls}
-          label={choice.workerLabel}
-          value={choice.selectedWorkerId}
-          options={choice.workerOptions}
-          onChange={choice.setWorker}
-          ariaLabel="Reassign worker"
-          title={hint}
-          muted={!choice.selectedWorkerId}
-          disabled={disabled}
-        />
-        <Pill
-          className={cls}
-          menuClassName="model-effort-popover"
-          label={`${choice.modelLabel}${choice.showEffort ? ` · ${choice.effortLabel}` : ''}`}
-          ariaLabel="Reassign model"
-          title={hint}
-          muted={!choice.model || choice.model.startsWith('__auto__')}
-          disabled={disabled}
-          menu={(close) => <ReassignModelMenu choice={choice} close={close} />}
-        />
+        <WorkerModelPicker className={cls} ariaLabel="Reassign worker and model"
+          choice={{
+            workerId: choice.workerId,
+            model: !choice.workerId || choice.model.startsWith('__auto__') ? '__auto__' : choice.model === '__inherit__' ? '' : choice.model,
+            effort: choice.effort
+          }}
+          label={[
+            !choice.workerId && choice.selectedWorkerId ? 'Auto' : null,
+            choice.workerLabel,
+            choice.modelLabel,
+            choice.showEffort ? choice.effortLabel : null
+          ].filter(Boolean).join(' · ')}
+          workers={choice.workerOptions} optionsFor={choice.routeOptionsFor} onChange={choice.chooseRoute}
+          title={hint} muted={!choice.workerId} disabled={disabled} notice={choice.invalidModelMessage} />
         {choice.changed && !disabled && (
           <button type="button" className="compose-assign-reset" onClick={choice.reset}>
             undo

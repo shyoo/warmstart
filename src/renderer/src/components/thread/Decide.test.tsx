@@ -53,7 +53,7 @@ describe('quota handoff destination', () => {
 
   it('distinguishes a saved Auto redirect from an unset destination', () => {
     const markup = render(null)
-    expect(markup).toContain('Auto (scheduler decides)')
+    expect(markup).toContain('Auto worker · Automatic routing')
     expect(markup).not.toContain('Choose destination…')
     expect(handoffButton(markup)).toContain('aria-pressed="true"')
     expect(handoffButton(markup)).not.toContain('disabled')
@@ -63,7 +63,7 @@ describe('quota handoff destination', () => {
 
   it('shows the named worker when a redirect was saved', () => {
     const markup = render('first')
-    expect(markup).toContain('ClaudeFirst (claude-code)')
+    expect(markup).toContain('ClaudeFirst · Account default')
     expect(handoffButton(markup)).toContain('aria-pressed="true"')
     expect(handoffButton(markup)).not.toContain('disabled')
   })
@@ -89,7 +89,8 @@ describe('quota handoff destination', () => {
       <QuotaDecide task={t} fleet={fleet} modelOptions={modelOptions} now={Date.now()}
         choice={choice()} onRefresh={async () => {}} />
     )
-    expect(markup).toContain('aria-label="Handoff destination model"')
+    expect(markup.match(/aria-haspopup="dialog"/g)).toHaveLength(1)
+    expect(markup).toContain('aria-label="Handoff destination: ClaudeFirst · Auto Model · High"')
     expect(markup).toContain('Auto Model · High')
     expect(markup).not.toContain('Any tags')
     expect(markup).not.toContain('Handoff destination tags')
@@ -112,7 +113,7 @@ describe('quota hold: reassigning is the composer job', () => {
       const markup = render(t)
       expect(markup).not.toContain('<textarea')
       expect(markup).not.toContain('aria-label="Reassign worker"')
-      expect(markup).toContain('pills below the box')
+      expect(markup).toContain('assignment below the reply box')
       expect(markup).not.toContain('data-armed')
     }
   )

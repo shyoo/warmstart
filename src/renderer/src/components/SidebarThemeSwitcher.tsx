@@ -44,8 +44,8 @@ export function SidebarThemeIcon({ theme }: { theme: ThemePreference }): JSX.Ele
     <svg
       className="sidebar-theme-icon"
       viewBox="0 0 16 16"
-      width={12}
-      height={12}
+      width={15}
+      height={15}
       fill="none"
       stroke="currentColor"
       strokeWidth={1.5}
@@ -87,7 +87,6 @@ export function SidebarThemeSwitcher({
               }}
             >
               <SidebarThemeIcon theme={opt.value} />
-              <span className="sidebar-theme-label">{opt.label}</span>
             </button>
           )
         })}

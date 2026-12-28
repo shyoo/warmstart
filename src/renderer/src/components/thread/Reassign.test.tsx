@@ -13,7 +13,6 @@ import {
   orderedAutoTierTags,
   pillLabels,
   reassignApplyPayload,
-  ReassignModelMenu,
   unavailableAutoTags,
   useReassignChoice,
   type ReassignChoice
@@ -418,7 +417,7 @@ function Harness({
   return <AssignPills choice={choice} disabled={false} />
 }
 
-describe('AssignPills and ReassignModelMenu (P3)', () => {
+describe('Thread assignment picker', () => {
   it('renders current model and effort with no separate tier pill when Auto Model + [tier:high] has run', () => {
     let captured!: ReassignChoice
     const html = renderToStaticMarkup(
@@ -437,15 +436,9 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(captured.modelLabel).toBe('Gemini 4 Neon')
     expect(captured.effortLabel).toBe('High')
 
-    // Two closed pills: worker and the combined model/effort choice.
-    expect(html).not.toContain('aria-label="Reassign tags')
-    expect(html).toContain('aria-label="Reassign worker"')
-    expect(html).toContain('aria-label="Reassign model"')
-    expect(html).not.toContain('aria-label="Reassign effort"')
     expect(html).toContain('Gemini 4 Neon · High')
-
-    // Model pill is clickable even on Auto worker (workerId === '').
-    const modelBtn = html.match(/<button[^>]*aria-label="Reassign model"[^>]*>/)?.[0]
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(1)
+    const modelBtn = html.match(/<button[^>]*aria-label="Reassign worker and model:[^"]*"[^>]*>/)?.[0]
     expect(modelBtn).toBeTruthy()
     expect(modelBtn).not.toContain('disabled')
   })
@@ -471,7 +464,7 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(html).not.toContain('>High<')
   })
 
-  it('orders Auto Model tiers High, Med, Low before custom tiers and offers feature tags and fleet models on Auto worker', () => {
+  it('orders Auto Model tiers High, Med, Low before custom tiers and offers feature tags under Auto worker and groups concrete models by worker', () => {
     expect(orderedAutoTierTags(['Low', 'Tier:Ultra', 'High', 'Med', 'ZDR'])).toEqual([
       'High',
       'Med',
@@ -492,7 +485,9 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       />
     )
 
-    const menuHtml = renderToStaticMarkup(<ReassignModelMenu choice={captured} close={() => undefined} />)
+    const menuHtml = renderToStaticMarkup(
+      <ModelEffortMenu options={captured.routeOptionsFor(captured.workerId)} value="__auto__" ariaLabel="Models" onPick={() => undefined} />
+    )
     expect(menuHtml).toContain('Auto Model')
     expect(menuHtml).toContain('Any tier')
     expect(menuHtml).toContain('High')
@@ -502,10 +497,10 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     expect(menuHtml).toContain('Feature tags')
     expect(menuHtml).toContain('ZDR')
     expect(menuHtml).toContain('Models')
-    expect(menuHtml).toContain('Gemini 4 Neon')
-    expect(menuHtml).toContain('Antigravity')
-    expect(menuHtml).toContain('GPT 6 Sol')
-    expect(menuHtml).toContain('Codex')
+    expect(menuHtml).not.toContain('Gemini 4 Neon')
+    expect(menuHtml).not.toContain('GPT 6 Sol')
+    expect(captured.routeOptionsFor('w-agy').some((option) => option.label === 'Gemini 4 Neon')).toBe(true)
+    expect(captured.routeOptionsFor('w-codex').some((option) => option.label === 'GPT 6 Sol')).toBe(true)
     expect(menuHtml).not.toContain('Account default')
   })
 
@@ -523,7 +518,9 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       />
     )
 
-    const menuHtml = renderToStaticMarkup(<ReassignModelMenu choice={captured} close={() => undefined} />)
+    const menuHtml = renderToStaticMarkup(
+      <ModelEffortMenu options={captured.routeOptionsFor(captured.workerId)} value="__auto__" ariaLabel="Models" onPick={() => undefined} />
+    )
     expect(menuHtml).toContain('Account default (GPT 6 Sol)')
     expect(menuHtml).toContain('data-tier-row="Med"')
     expect(menuHtml).not.toContain('Gemini 4 Neon')
@@ -600,7 +597,6 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       effort: null
     })
 
-    // Verify useReassignChoice's apply() invokes task.setWorker through rpc and pickAutoTier/pickWorkerModel wire cleanly.
     let captured!: ReassignChoice
     renderToStaticMarkup(
       <Harness
@@ -620,56 +616,7 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       modelTags: ['High']
     })
 
-    // Invoking menu option callbacks calls pickAutoTier / pickWorkerModel and closes menu.
-    const spyPickTier = vi.fn()
-    const spyPickWorkerModel = vi.fn()
-    const spyClose = vi.fn()
-    let menuTree: React.ReactElement | null = null
-    function MenuProbe(): React.JSX.Element {
-      menuTree = ReassignModelMenu({
-        choice: {
-          ...captured,
-          pickAutoTier: spyPickTier,
-          pickWorkerModel: spyPickWorkerModel
-        },
-        close: spyClose
-      })
-      return menuTree
-    }
-    renderToStaticMarkup(<MenuProbe />)
-    let modelMenu: {
-      props: {
-        options: Array<{
-          value: string
-          autoTags?: {
-            available: readonly string[]
-            selected: readonly string[]
-            onChange: (next: string[], change: { kind: 'tier'; tier: string | null } | { kind: 'feature'; tag: string }) => void
-          }
-        }>
-        onPick: (value: string, effort: string | null) => void
-        onClose?: () => void
-      }
-    } | undefined
-    const findMenu = (node: unknown): void => {
-      if (Array.isArray(node)) { node.forEach(findMenu); return }
-      if (!node || typeof node !== 'object') return
-      const el = node as { type?: unknown; props?: { children?: unknown; options: typeof modelMenu extends { props: { options: infer O } } ? O : never; onPick: (value: string, effort: string | null) => void; onClose?: () => void } }
-      if (el.type === ModelEffortMenu && el.props) modelMenu = { props: el.props }
-      if (el.props?.children) findMenu(el.props.children)
-    }
-    findMenu(menuTree)
-    expect(modelMenu).toBeDefined()
-    const autoOpt = modelMenu!.props.options.find((o) => o.value === '__auto__')
-    expect(autoOpt?.autoTags).toBeDefined()
-    autoOpt!.autoTags!.onChange(['Med'], { kind: 'tier', tier: 'Med' })
-    modelMenu!.props.onClose?.()
-    expect(spyPickTier).toHaveBeenCalledWith('Med')
-    expect(spyClose).toHaveBeenCalledTimes(1)
 
-    modelMenu!.props.onPick(JSON.stringify(['w-codex', 'gpt-6-sol']), 'high')
-    expect(spyPickWorkerModel).toHaveBeenCalledWith('w-codex', 'gpt-6-sol')
-    expect(spyClose).toHaveBeenCalledTimes(2)
   })
 
   it('shows the renamed custom orchestrator preset label on the thread pill instead of the old slug (t1492)', () => {

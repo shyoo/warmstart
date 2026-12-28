@@ -1,9 +1,8 @@
 /*
  * Design tokens.
  *
- * The brief was "sleek, not coarse". Coarseness in tools like this comes from three things and all
- * three are avoidable: inconsistent spacing, saturated colour used decoratively, and type that is
- * too large and too varied. So: five type sizes, one accent, and colour reserved for STATE.
+ * Warmstart uses tonal surfaces, fine borders and an accent shared by both clients.
+ * State colors carry quota and task status. Surface and text tokens carry hierarchy.
  *
  * UI and monospace faces are bundled locally via `@fontsource-variable/google-sans-flex` (`opsz`
  * variable, SIL OFL-1.1) and `@fontsource-variable/google-sans-code` (SIL OFL-1.1) — matching
@@ -35,9 +34,9 @@
   /* Five sizes. Not six. */
   --text-meta: 11px;   /* labels, units, secondary counts */
   --text-dense: 12px;  /* the task table, the terminal */
-  --text-body: 13px;   /* default */
-  --text-section: 15px;
-  --text-title: 20px;
+  --text-body: 14px;   /* default */
+  --text-section: 16px;
+  --text-title: 22px;
 
   --leading-tight: 1.25;
   --leading-body: 1.5;
@@ -55,36 +54,37 @@
   /* 232px until 2026-08-27; the twenty extra pixels are what keep the longest project and route
      names on one line. The sidebar is navigation only — the controls moved to the title bar. */
   --sidebar-w: 252px;
-  --radius: 6px;
-  --radius-sm: 4px;
+  --radius: 8px;
+  --radius-sm: 6px;
   --radius-lg: 12px;
   --radius-pill: 999px;
 
   /* ---- dark, the default ------------------------------------------------ */
-  --color-bg: #0e1013;
-  --color-surface: #16191e;
-  --color-surface-2: #1d2127;
+  --color-bg: #101218;
+  --color-surface: #181b23;
+  --color-surface-2: #212530;
+  --color-selected: color-mix(in srgb, var(--color-accent) 14%, var(--color-surface));
   --color-surface-hover: rgba(255, 255, 255, 0.08);
-  --color-border: #272c34;
-  --color-border-strong: #363c46;
+  --color-border: #2e3441;
+  --color-border-strong: #414959;
 
-  --color-text: #e6e8ec;
-  --color-text-dim: #9aa1ad;
-  --color-text-faint: #6b7280;
+  --color-text: #eceff6;
+  --color-text-dim: #aab3c3;
+  --color-text-faint: #929daf;
   /* A page of serif prose read for minutes: a step down from --color-text so a full column of it
      does not glare on the dark background, still well clear of --color-text-dim. Light themes read
      the ordinary text colour. */
   --color-paper-ink: #cfd3da;
 
-  --color-accent: #7aa2f7;
+  --color-accent: #9ab6ff;
   --color-accent-dim: #3d5a94;
   --color-on-accent: #0b0f17;
-  --color-bubble-human: #263b67;
-  --color-bubble-agent: #1d2833;
-  --color-bubble-system: #15191f;
+  --color-bubble-human: #233657;
+  --color-bubble-agent: #1b2331;
+  --color-bubble-system: #191c25;
 
   /* State only. Nothing decorative gets to be saturated. */
-  --state-running: #7aa2f7;
+  --state-running: #9ab6ff;
   --state-ok: #6cc98a;
   --state-warn: #e0af68;
   --state-danger: #f07178;
@@ -93,7 +93,7 @@
   --state-idle: #6b7280;
 
   --color-backdrop: rgb(0 0 0 / 0.58);
-  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.23);
   --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
   --shadow-modal: 0 12px 36px rgb(0 0 0 / 0.55);
 
@@ -106,30 +106,31 @@
   :root:not([data-theme="dark"]) {
     color-scheme: light;
     --color-bg: #ffffff;
-    --color-surface: #f7f8fa;
-    --color-surface-2: #eef0f4;
+    --color-surface: #f6f7fa;
+    --color-surface-2: #eceff5;
     --color-surface-hover: rgba(16, 20, 28, 0.06);
-    --color-border: #e0e3e9;
-    --color-border-strong: #c8cdd6;
+    --color-border: #dce1ea;
+    --color-border-strong: #bfc8d7;
 
-    --color-text: #171a1f;
-    --color-text-dim: #5c636e;
-    --color-text-faint: #8b929d;
-    --color-paper-ink: #171a1f;
+    --color-text: #192132;
+    --color-text-dim: #505d71;
+    --color-text-faint: #5d6b80;
+    --color-paper-ink: #192132;
 
-    --color-accent: #3b6ee0;
+    --color-accent: #2756be;
+    --color-selected: #e4ebfa;
     --color-accent-dim: #cfe0ff;
     --color-on-accent: #ffffff;
     --color-bubble-human: #dce8ff;
     --color-bubble-agent: #f0f3f7;
     --color-bubble-system: #e5e8ed;
 
-    --state-running: #3b6ee0;
-    --state-ok: #2f8f52;
-    --state-warn: #a86b12;
+    --state-running: #2756be;
+    --state-ok: #247442;
+    --state-warn: #8c570d;
     --state-danger: #c8323c;
-    --state-human: #7b4fc0;
-    --state-pr: #7b4fc0;
+    --state-human: #7046ac;
+    --state-pr: #7046ac;
     --state-idle: #8b929d;
 
     --color-backdrop: rgb(16 20 28 / 0.32);
@@ -141,27 +142,28 @@
   /* Two-tone light theme: keep the left sidebar dark while the workspace uses the light palette. */
   :root:not([data-theme="dark"]) .sidebar {
     color-scheme: dark;
-    --color-bg: #0e1013;
-    --color-surface: #16191e;
-    --color-surface-2: #1d2127;
+    --color-bg: #101218;
+    --color-surface: #181b23;
+    --color-surface-2: #212530;
     --color-surface-hover: rgba(255, 255, 255, 0.08);
-    --color-border: #272c34;
-    --color-border-strong: #363c46;
-    --color-text: #e6e8ec;
-    --color-text-dim: #9aa1ad;
-    --color-text-faint: #6b7280;
+    --color-border: #2e3441;
+    --color-border-strong: #414959;
+    --color-text: #eceff6;
+    --color-text-dim: #aab3c3;
+    --color-text-faint: #929daf;
     --color-paper-ink: #cfd3da;
-    --color-accent: #7aa2f7;
+    --color-accent: #9ab6ff;
+    --color-selected: #29334b;
     --color-accent-dim: #3d5a94;
     --color-on-accent: #0b0f17;
-    --state-running: #7aa2f7;
+    --state-running: #9ab6ff;
     --state-ok: #6cc98a;
     --state-warn: #e0af68;
     --state-danger: #f07178;
     --state-human: #c8a2f0;
     --state-pr: #c8a2f0;
     --state-idle: #6b7280;
-    --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.23);
     --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
   }
 }
@@ -169,27 +171,28 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --color-bg: #ffffff;
-  --color-surface: #f7f8fa;
-  --color-surface-2: #eef0f4;
+  --color-surface: #f6f7fa;
+  --color-surface-2: #eceff5;
   --color-surface-hover: rgba(16, 20, 28, 0.06);
-  --color-border: #e0e3e9;
-  --color-border-strong: #c8cdd6;
-  --color-text: #171a1f;
-  --color-text-dim: #5c636e;
-  --color-text-faint: #8b929d;
-  --color-paper-ink: #171a1f;
-  --color-accent: #3b6ee0;
+  --color-border: #dce1ea;
+  --color-border-strong: #bfc8d7;
+  --color-text: #192132;
+  --color-text-dim: #505d71;
+  --color-text-faint: #5d6b80;
+  --color-paper-ink: #192132;
+  --color-accent: #2756be;
+  --color-selected: #e4ebfa;
   --color-accent-dim: #cfe0ff;
   --color-on-accent: #ffffff;
   --color-bubble-human: #dce8ff;
   --color-bubble-agent: #f0f3f7;
   --color-bubble-system: #e5e8ed;
-  --state-running: #3b6ee0;
-  --state-ok: #2f8f52;
-  --state-warn: #a86b12;
+  --state-running: #2756be;
+  --state-ok: #247442;
+  --state-warn: #8c570d;
   --state-danger: #c8323c;
-  --state-human: #7b4fc0;
-  --state-pr: #7b4fc0;
+  --state-human: #7046ac;
+  --state-pr: #7046ac;
   --state-idle: #8b929d;
   --color-backdrop: rgb(16 20 28 / 0.32);
   --shadow-panel: 0 1px 2px rgb(16 20 28 / 0.06);
@@ -200,27 +203,28 @@
 /* Two-tone light theme: keep the left sidebar dark while the workspace uses the light palette. */
 :root[data-theme="light"] .sidebar {
   color-scheme: dark;
-  --color-bg: #0e1013;
-  --color-surface: #16191e;
-  --color-surface-2: #1d2127;
+  --color-bg: #101218;
+  --color-surface: #181b23;
+  --color-surface-2: #212530;
   --color-surface-hover: rgba(255, 255, 255, 0.08);
-  --color-border: #272c34;
-  --color-border-strong: #363c46;
-  --color-text: #e6e8ec;
-  --color-text-dim: #9aa1ad;
-  --color-text-faint: #6b7280;
+  --color-border: #2e3441;
+  --color-border-strong: #414959;
+  --color-text: #eceff6;
+  --color-text-dim: #aab3c3;
+  --color-text-faint: #929daf;
   --color-paper-ink: #cfd3da;
-  --color-accent: #7aa2f7;
+  --color-accent: #9ab6ff;
+  --color-selected: #29334b;
   --color-accent-dim: #3d5a94;
   --color-on-accent: #0b0f17;
-  --state-running: #7aa2f7;
+  --state-running: #9ab6ff;
   --state-ok: #6cc98a;
   --state-warn: #e0af68;
   --state-danger: #f07178;
   --state-human: #c8a2f0;
   --state-pr: #c8a2f0;
   --state-idle: #6b7280;
-  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.23);
   --shadow-menu: 0 8px 24px rgb(0 0 0 / 0.42), 0 1px 3px rgb(0 0 0 / 0.28);
 }
 

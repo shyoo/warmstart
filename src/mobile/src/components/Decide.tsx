@@ -1,8 +1,8 @@
-import { ModelEffortPicker } from '../../../renderer/src/components/ModelEffortPicker'
+import { WorkerModelPicker, workerModelLabel, type WorkerModelChoice } from '../../../renderer/src/components/WorkerModelPicker'
 import { useEffect, useState } from 'react'
 import type { ModelOptions, RpcResult } from '@shared/protocol'
-import { FINISH_LABELS, resolveModelChoice, type FinishPolicy, type PendingWork, type Task } from '@shared/tasks'
-import { statusTone } from '../lib/format.js'
+import { FINISH_LABELS, type FinishPolicy, type PendingWork, type Task } from '@shared/tasks'
+import { routingModels, routingWorkers } from '../lib/routing.js'
 import { rpc } from '../api.js'
 import { decisionsFor, type TaskDecision } from '../lib/question.js'
 
@@ -42,24 +42,26 @@ export function Decide({
 }): React.JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<string | null>(null)
-  const [workerId, setWorkerId] = useState(task.constraints.workerId ?? '')
-  const [model, setModel] = useState(task.constraints.model ?? (task.constraints.modelPolicy === 'auto' ? '__auto__' : ''))
-  const [effort, setEffort] = useState(task.constraints.effort ?? '')
+  const pinnedWorker = task.constraints.workerId ?? ''
+  const pinnedModel = task.constraints.model ?? (task.constraints.modelPolicy === 'auto' ? '__auto__' : '')
+  const pinnedEffort = task.constraints.effort
+  const [route, setRoute] = useState<WorkerModelChoice>({ workerId: pinnedWorker, model: pinnedModel, effort: pinnedEffort })
 
   useEffect(() => {
-    setWorkerId(task.constraints.workerId ?? '')
-    setModel(task.constraints.model ?? (task.constraints.modelPolicy === 'auto' ? '__auto__' : ''))
-    setEffort(task.constraints.effort ?? '')
-  }, [task.constraints.workerId, task.constraints.model, task.constraints.modelPolicy, task.constraints.effort])
+    setRoute({ workerId: pinnedWorker, model: pinnedModel, effort: pinnedEffort })
+  }, [pinnedWorker, pinnedModel, pinnedEffort])
 
   const decisions = decisionsFor(task, now, pending)
   if (decisions.length === 0) return null
 
-  const entry = fleet.find((e) => e.worker.id === workerId) ?? null
-  const adapter = modelOptions.find((o) => o.workerId === entry?.worker.id) ?? modelOptions.find((o) => o.adapterId === entry?.worker.adapterId && !o.workerId)
-  const offeredModels = adapter?.models ?? []
-  const canSetEffort = adapter?.selectableEffort ?? false
-  const inherited = resolveModelChoice(null, entry?.worker ?? null, canSetEffort, entry?.quota).model
+  const { workerId, model, effort } = route
+  const workers = routingWorkers(fleet)
+  if (workerId && !workers.some((option) => option.value === workerId)) {
+    const held = fleet.find((entry) => entry.worker.id === workerId)
+    workers.push({ value: workerId, label: held?.worker.label ?? workerId, hint: 'Unavailable' })
+  }
+  const modelsFor = (id: string) => routingModels(fleet, modelOptions, id)
+  const routeModel = modelsFor(workerId).find((option) => option.value === model)?.label ?? model
   /** A task nothing is currently moving: reassigning one has to dispatch it as well. */
   const resting =
     task.status === 'awaiting_human' ||
@@ -143,12 +145,7 @@ export function Decide({
   const reassignLabel = resting ? 'Reassign & continue' : 'Reassign'
   return (
     <section className="m-card">
-      <div className="m-statusline">
-        <h3 className="m-section-title">Status</h3>
-        <span className={`m-status m-status--${statusTone(task.landing ? 'landing' : task.status)}`}>
-          {task.landing ? 'landing' : task.status.replace(/_/g, ' ')}
-        </span>
-      </div>
+      <h3 className="m-section-title">Task actions</h3>
       {decisions.includes('resolve') && (
         <p className="m-detail">
           <strong>Mark done</strong> completes the task and releases anything waiting on it.
@@ -181,28 +178,11 @@ export function Decide({
 
       {decisions.includes('reassign') && (
         <div className="m-reassign">
-          <label className="m-field">
-            <span>Worker</span>
-            <select className="m-input" value={workerId} disabled={busy} onChange={(e) => setWorkerId(e.target.value)}>
-              <option value="">Automatic</option>
-              {fleet.map((e) => (
-                <option key={e.worker.id} value={e.worker.id}>
-                  {e.worker.label}
-                </option>
-              ))}
-            </select>
-          </label>
           <div className="m-field">
-            <span>Model and effort</span>
-            <ModelEffortPicker ariaLabel="Model and effort" value={model} effort={effort} disabled={busy}
-              options={[
-                { value: '', label: inherited ? `Worker default — ${offeredModels.find((m) => m.id === inherited)?.label ?? inherited}` : 'Worker default',
-                  effortLevels: canSetEffort ? offeredModels.find((m) => m.id === inherited)?.effortLevels : [] },
-                { value: '__auto__', label: 'Automatic — pick per run' },
-                ...offeredModels.map((m) => ({ value: m.id, label: m.label ?? m.id, effortLevels: canSetEffort ? m.effortLevels : [] }))
-              ]}
-              onChange={(model, effort) => { setModel(model); setEffort(effort ?? '') }}
-            />
+            <span>Next assignment</span>
+            <WorkerModelPicker ariaLabel="Reassign worker and model" choice={route}
+              label={workerModelLabel(workers, route, routeModel)} workers={workers}
+              optionsFor={modelsFor} onChange={setRoute} disabled={busy} />
           </div>
           <button className="m-btn" disabled={busy} onClick={() => press('reassign')}>
             {reassignLabel}

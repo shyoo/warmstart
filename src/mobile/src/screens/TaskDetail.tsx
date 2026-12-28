@@ -117,10 +117,10 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
     <div className="m-screen">
       <section className="m-card">
         <h2 className="m-task-title">
-          <span className="m-task-seq">t{task.seq}</span>
-          <span className="m-task-sep" aria-hidden="true">|</span> {task.titleSummary ?? task.title}
+          {task.titleSummary ?? task.title}
         </h2>
         <p className="m-task-sub">
+          <span className="m-task-seq">t{task.seq}</span>
           <span className={`m-status m-status--${statusTone(task.landing ? 'landing' : task.status)}`}>
             {task.landing ? 'landing' : task.status.replace(/_/g, ' ')}
           </span>
@@ -134,14 +134,6 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
 
       <section className="m-card">
         <dl className="m-details">
-          <div>
-            <dt>Status</dt>
-            <dd>
-              <span className={`m-status m-status--${statusTone(task.landing ? 'landing' : task.status)}`}>
-                {task.landing ? 'landing' : task.status.replace(/_/g, ' ')}
-              </span>
-            </dd>
-          </div>
           <div>
             <dt>Worker</dt>
             <dd>{curWorker ? (nextWorker && nextWorker !== curWorker ? `${curWorker} → ${nextWorker}` : curWorker) : (nextWorker ?? 'Automatic')}</dd>

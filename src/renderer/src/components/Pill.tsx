@@ -19,7 +19,7 @@ const MenuAncestors = createContext<string[]>([])
  * the menu at that ancestor's edge — and the composer's Plan & Split row is exactly that
  * (`overflow-x: auto` makes a box a scroll container in both axes). A Finish or Workers menu opened
  * there was cut off a few pixels tall and the options underneath could not be reached at all. Out at
- * the document root nothing can clip it; `menuPosition` then places it against the button, flipping
+ * the modal root or document body the scroller cannot clip it; `menuPosition` places it against the button, flipping
  * above when the window has no room below, which is the usual case for a composer near the bottom.
  *
  * ⚠️ **The menu content is a render prop, not a list.** Two of the composer's controls are not
@@ -36,6 +36,8 @@ export function Pill({
   align = 'left',
   className,
   menuClassName,
+  popupRole = 'menu',
+  initialFocus,
   menu
 }: {
   /** What the button reads once the menu is shut. Short: this row has to stay on one line. */
@@ -56,10 +58,13 @@ export function Pill({
   align?: 'left' | 'right'
   className?: string
   menuClassName?: string
+  popupRole?: 'menu' | 'listbox' | 'dialog'
+  initialFocus?: string
   /** Called with a `close` it may use once it has taken an answer. */
   menu: (close: () => void) => React.ReactNode
 }): React.JSX.Element {
-  const [open, setOpen] = useState(false)
+  const [portalTarget, setPortalTarget] = useState<Element | null>(null)
+  const open = portalTarget !== null
   /**
    * Null until the menu has been measured once.
    *
@@ -82,7 +87,7 @@ export function Pill({
   const ancestors = useContext(MenuAncestors)
 
   const close = useCallback(() => {
-    setOpen(false)
+    setPortalTarget(null)
     setReturnFocus(true)
   }, [])
 
@@ -142,6 +147,22 @@ export function Pill({
     setReturnFocus(false)
   }, [open, returnFocus])
 
+  const measured = place !== null
+  useEffect(() => {
+    if (!open || !measured || !initialFocus) return
+    const menu = menuRef.current
+    const item = menu?.querySelector<HTMLElement>(initialFocus) ?? menu
+    item?.focus()
+  }, [open, measured, initialFocus])
+
+  useLayoutEffect(() => {
+    const content = menuRef.current?.firstElementChild
+    if (!open || popupRole !== 'dialog' || !content || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(reposition)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [open, popupRole, reposition])
+
   useEffect(() => {
     if (!open) return
     // ⚠️ `pointerdown`, not `click`: a click on another pill's button would otherwise toggle that one
@@ -154,11 +175,13 @@ export function Pill({
       if (menuRef.current?.contains(target)) return
       // A nested picker is portalled too, so DOM containment alone cannot identify its owner.
       if (target instanceof Element && target.closest('[data-menu-ancestors]')?.getAttribute('data-menu-ancestors')?.split(' ').includes(menuId)) return
-      setOpen(false)
+      setPortalTarget(null)
     }
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
         if (e.target instanceof Element && e.target.closest('[data-menu-ancestors]')?.getAttribute('data-menu-ancestors')?.split(' ').includes(menuId)) return
+        e.preventDefault()
         e.stopPropagation()
         close()
       }
@@ -174,7 +197,7 @@ export function Pill({
   // A control that goes away while its menu is open leaves the menu behind otherwise — the effort
   // pill disappears the moment a model with no levels is chosen, and it can be chosen from here.
   useEffect(() => {
-    if (disabled) setOpen(false)
+    if (disabled) setPortalTarget(null)
   }, [disabled])
 
   return (
@@ -186,16 +209,21 @@ export function Pill({
         disabled={disabled}
         title={title}
         aria-label={ariaLabel}
-        aria-haspopup="true"
+        aria-haspopup={popupRole}
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        onClick={() => {
-          if (!disabled) setOpen((v) => !v)
+        onKeyDown={(event) => {
+          if (open && event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            close()
+          }
         }}
+        onClick={(event) => setPortalTarget(open ? null : event.currentTarget.closest('[data-pill-portal]') ?? document.body)}
       >
         {label}
       </button>
-      {open &&
+      {portalTarget &&
         createPortal(
           <div
             ref={menuRef}
@@ -203,6 +231,26 @@ export function Pill({
             data-menu-ancestors={ancestors.join(' ')}
             className={`pill-menu${menuClassName ? ` ${menuClassName}` : ''}${place ? ` pill-menu--${place.placement}` : ' pill-menu--measuring'}`}
             role="presentation"
+            tabIndex={initialFocus ? -1 : undefined}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                close()
+              }
+              if (popupRole !== 'dialog') return
+              if (event.key !== 'Tab') return
+              const items = [...event.currentTarget.querySelectorAll<HTMLElement>(
+                'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]'
+              )].filter((item) => item.getClientRects().length > 0)
+              const first = items[0]
+              const last = items.at(-1)
+              const target = document.activeElement
+              if (event.shiftKey ? target === first : target === last) {
+                event.preventDefault()
+                ;(event.shiftKey ? last : first)?.focus()
+              }
+            }}
             style={
               place
                 ? { left: place.left, top: place.top, maxHeight: place.maxHeight }
@@ -211,7 +259,7 @@ export function Pill({
           >
             <MenuAncestors.Provider value={[...ancestors, menuId]}>{menu(close)}</MenuAncestors.Provider>
           </div>,
-          document.body
+          portalTarget
         )}
     </div>
   )
@@ -268,6 +316,7 @@ export function PillSelect({
       align={align}
       className={className}
       menuClassName={menuClassName}
+      popupRole="listbox"
       menu={(close) => (
         <PillOptions
           options={options}
