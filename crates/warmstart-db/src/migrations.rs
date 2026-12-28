@@ -51,12 +51,25 @@ fn migrate_102_epoch_rollout(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn migrate_103_worker_quota_pacing(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "workers", "quota_pacing_json")? {
+        tx.execute_batch("alter table workers add column quota_pacing_json text;")?;
+    }
+    Ok(())
+}
+
 // Append replay-safe migrations here, beginning with version 102. Each migration and its
 // version bump commit together. Never change the baseline or an already released migration.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 102,
-    apply: migrate_102_epoch_rollout,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 102,
+        apply: migrate_102_epoch_rollout,
+    },
+    Migration {
+        version: 103,
+        apply: migrate_103_worker_quota_pacing,
+    },
+];
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<(), DbError> {
     migrate_with(connection, MIGRATIONS)
@@ -174,15 +187,15 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 102);
+        assert_eq!(version, 103);
 
-        // Rewind to 101 and replay to prove Migration 102 is idempotent.
+        // Rewind to 101 and replay to prove Migrations 102 and 103 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
         migrate_with(&mut connection, MIGRATIONS).unwrap();
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 102);
+        assert_eq!(version_after, 103);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -226,6 +239,54 @@ mod tests {
         assert!(db.update_task_epoch(&closed).unwrap());
         assert_eq!(db.active_task_epoch(&task.id).unwrap(), None);
         assert_eq!(db.latest_task_epoch(&task.id).unwrap().unwrap().epoch_num, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_103_worker_quota_pacing_is_replay_safe() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate_with(&mut connection, MIGRATIONS).unwrap();
+        assert!(connection
+            .query_row(
+                "select exists(select 1 from pragma_table_info('workers') where name = 'quota_pacing_json')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap());
+
+        // Rewind to 102 and replay to prove Migration 103 is idempotent.
+        connection.pragma_update(None, "user_version", 102).unwrap();
+        migrate_with(&mut connection, MIGRATIONS).unwrap();
+        let version_after: u32 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, 103);
+
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart_db_m103_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::Db::open(dir.join("test.db")).unwrap();
+        let mut worker = db
+            .insert_worker(&crate::NewWorker {
+                id: "w-pace".into(),
+                adapter_id: "openai-compatible".into(),
+                label: "Codex".into(),
+                isolation_root: dir.to_string_lossy().into_owned(),
+                created_at: 1000,
+            })
+            .unwrap();
+        assert_eq!(worker.quota_pacing_json, None);
+        worker.quota_pacing_json = Some(r#"{"mode":"front_loaded"}"#.into());
+        assert!(db.update_worker(&worker).unwrap());
+        assert_eq!(
+            db.get_worker("w-pace").unwrap().unwrap().quota_pacing_json.as_deref(),
+            Some(r#"{"mode":"front_loaded"}"#)
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

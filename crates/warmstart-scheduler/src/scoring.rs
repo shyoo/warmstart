@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use warmstart_core::quotapace::pool_pace;
+use warmstart_core::quotapace::{pool_pace_for, window_pace_for, QuotaPacingMode};
 use warmstart_core::routing::{RoutingTerm, WeightName, WEIGHT_NAMES};
 use warmstart_cost::quota::{is_session_rate_window, window_high_water, LiveRateLimit};
 use warmstart_protocol::{Objective, QuotaWindow};
@@ -22,6 +22,9 @@ pub const ROUTE_EPSILON: f64 = 0.1;
 
 /// Below this share of a window, being partly spent is not yet a risk penalty.
 pub const QUOTA_RISK_FLOOR: f64 = 50.0;
+
+/// Cap for the raised `quotaRisk` soft floor on long windows with front-loaded pacing.
+pub const QUOTA_RISK_FRONT_LOADED_FLOOR_CAP: f64 = 85.0;
 
 /// Fixed penalty weight for unproven accounts (not derived from the objective vector).
 pub const UNPROVEN_PENALTY: f64 = 0.35;
@@ -113,6 +116,7 @@ pub struct ScoreCandidateInput {
     pub ever_worked: bool,
     pub held: Option<HeldSessionInfo>,
     pub trusted_windows: Vec<QuotaWindow>,
+    pub quota_pacing: QuotaPacingMode,
     pub reserve_verdict: ReserveVerdict,
     pub fresh_rate_limit: Option<LiveRateLimit>,
     pub pace_factor: Option<f64>,
@@ -412,12 +416,25 @@ pub fn score_candidate(
     let mut max_window_risk = 0.0_f64;
     let mut worst_window: Option<&QuotaWindow> = None;
     let mut worst_risk = 0.0_f64;
+    let mut worst_floor = QUOTA_RISK_FLOOR;
+    let mut raised_floors: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
     for win in &considered {
-        let r = window_risk(win.percent, window_high_water(Some(win)), QUOTA_RISK_FLOOR);
+        let pace = window_pace_for(win, now_ms, input.quota_pacing);
+        let floor = match pace {
+            Some(ref p) if p.front_loaded => {
+                p.target_pct.max(QUOTA_RISK_FLOOR).min(QUOTA_RISK_FRONT_LOADED_FLOOR_CAP)
+            }
+            _ => QUOTA_RISK_FLOOR,
+        };
+        if floor > QUOTA_RISK_FLOOR {
+            raised_floors.insert(win.id.as_str(), floor);
+        }
+        let r = window_risk(win.percent, window_high_water(Some(win)), floor);
         if r > max_window_risk || worst_window.is_none() {
             max_window_risk = max_window_risk.max(r);
             worst_risk = r;
             worst_window = Some(win);
+            worst_floor = floor;
         }
     }
     let quota_risk = evidence.max(max_window_risk);
@@ -431,6 +448,11 @@ pub fn score_candidate(
         let reset_info = match win.resets_at {
             Some(ts) if ts > now_ms => format!(", resets in {}", format_reset_duration(ts - now_ms)),
             _ => String::new(),
+        };
+        let floor_note = if worst_floor > QUOTA_RISK_FLOOR {
+            format!(" (early-pacing floor {}%)", worst_floor.round() as i64)
+        } else {
+            String::new()
         };
         let override_note = if evidence > max_window_risk {
             let status_note = input
@@ -446,8 +468,11 @@ pub fn score_candidate(
         } else {
             String::new()
         };
-        format!("{p}% of {label}{reset_info}; risk {worst_risk:.2}{override_note}")
+        format!("{p}% of {label}{reset_info}; risk {worst_risk:.2}{floor_note}{override_note}")
     } else if !considered.is_empty() {
+        let any_raised_active = considered.iter().any(|win| {
+            raised_floors.contains_key(win.id.as_str()) && win.percent >= QUOTA_RISK_FLOOR
+        });
         let summary = considered
             .iter()
             .map(|win| {
@@ -456,11 +481,26 @@ pub fn score_candidate(
                 } else {
                     win.label.as_str()
                 };
-                format!("{label} {}%", win.percent.round() as i64)
+                if let Some(&floor) = raised_floors
+                    .get(win.id.as_str())
+                    .filter(|_| win.percent >= QUOTA_RISK_FLOOR)
+                {
+                    format!(
+                        "{label} {}% (< {}% early floor)",
+                        win.percent.round() as i64,
+                        floor.round() as i64
+                    )
+                } else {
+                    format!("{label} {}%", win.percent.round() as i64)
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("all windows below {}% ({summary})", QUOTA_RISK_FLOOR as i64)
+        if any_raised_active {
+            format!("all windows below risk floor ({summary})")
+        } else {
+            format!("all windows below {}% ({summary})", QUOTA_RISK_FLOOR as i64)
+        }
     } else if !behind_schedule.is_empty() {
         "no other trusted window: the only readings are billing windows behind their spend schedule, skipped below".to_string()
     } else {
@@ -500,8 +540,8 @@ pub fn score_candidate(
         ));
     }
 
-    // Pace-aware spare-bucket routing via `warmstart_core::quotapace::pool_pace` (t1611).
-    let quota_pace = pool_pace(&input.trusted_windows, now_ms);
+    // Pace-aware spare-bucket routing via `warmstart_core::quotapace::pool_pace_for` (t1611, t1729).
+    let quota_pace = pool_pace_for(&input.trusted_windows, now_ms, input.quota_pacing);
 
     let met = input
         .task_needs
@@ -654,14 +694,14 @@ fn value_means(term: &str) -> &'static str {
         "contextHeld" => "1 = a conversation already holds this task, live or reopenable",
         "contextRot" => "1 = the context window is full",
         "projectSwitch" => "1 = the session is on another project",
-        "quotaRisk" => "1 = at 92% of its window (0 below 50%; skips billing windows behind their spend schedule)",
+        "quotaRisk" => "1 = at 92% of its window (0 below 50%, or min(85%, target%) on front-loaded long windows; skips billing windows behind their spend schedule)",
         "cold" => "1 = no conversation to reuse, live or reopenable",
         "capabilityFit" => "1 = every capability the task needs is present",
         "pace" => "+1 = measured 4x faster than the fleet median task, -1 = 4x slower, 0 = unmeasured",
         "fitness" => "1 = meets sufficiency bar for task complexity, 0 = 0.25 below bar or unmeasured",
         "price" => "0 = cheapest candidate in field, 1 = 8x or more expensive than cheapest",
         "prepaid" => "+1 = the fastest expiry pressure in the field (remaining prepaid $/h to reset), 0 = local/free/unknown or nothing measurable, -1 = paid now (credits or API rate)",
-        "quotaPace" => "+1 = 100% spare (used far behind elapsed window), 0 = on pace or unmeasurable, -1 = 100% hot (ahead of elapsed window)",
+        "quotaPace" => "+1 = 100% spare (used far behind pace target), 0 = on pace or unmeasurable, -1 = 100% hot (ahead of pace target)",
         "unproven" => "1.5 max = never probed and never worked",
         _ => "",
     }
@@ -752,6 +792,7 @@ mod tests {
             ever_worked: true,
             held: None,
             trusted_windows: vec![],
+            quota_pacing: QuotaPacingMode::Steady,
             reserve_verdict: ReserveVerdict::Unknown,
             fresh_rate_limit: None,
             pace_factor: None,
@@ -842,5 +883,106 @@ mod tests {
         assert_eq!(reuse_tie_break(&[false, true, false]), Some(1));
         assert_eq!(reuse_tie_break(&[true, true]), None);
         assert_eq!(reuse_tie_break(&[false, false]), None);
+    }
+
+    #[test]
+    fn front_loaded_pacing_raises_soft_risk_floor_and_keeps_5h_linear() {
+        let w = weights(ObjectivePreset::Balanced.weights());
+
+        // Day 2 of 7d: elapsed = 2/7 (~28.6%), sqrt target = ~53.5%. At 52% used:
+        // - steady: quotaRisk > 0 (above 50%) and quotaPace negative (hot)
+        // - front_loaded: quotaRisk == 0 (floor raised to ~53.5%) and quotaPace slightly positive
+        let win_d2_52 = QuotaWindow {
+            id: "7d".into(),
+            label: "GPT 7d".into(),
+            percent: 52.0,
+            resets_at: Some(NOW + 5 * DAY),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        };
+        let mut steady_d2 = base_input();
+        steady_d2.trusted_windows = vec![win_d2_52.clone()];
+        let mut front_d2 = base_input();
+        front_d2.trusted_windows = vec![win_d2_52];
+        front_d2.quota_pacing = QuotaPacingMode::FrontLoaded;
+
+        let steady_bd = score_candidate(&steady_d2, &w, NOW);
+        let front_bd = score_candidate(&front_d2, &w, NOW);
+        let steady_qr = steady_bd.terms.iter().find(|t| t.name == "quotaRisk").unwrap();
+        let front_qr = front_bd.terms.iter().find(|t| t.name == "quotaRisk").unwrap();
+        assert!(steady_qr.value > 0.0);
+        assert_eq!(front_qr.value, 0.0);
+        assert!(front_qr.basis.contains("early floor"));
+        assert!(front_bd.total > steady_bd.total);
+
+        // Day 3 of 7d: sqrt target = ~65.5%. At 60% risk = 0; at 75% risk uses 65.5% floor.
+        let mut front_d3_60 = base_input();
+        front_d3_60.quota_pacing = QuotaPacingMode::FrontLoaded;
+        front_d3_60.trusted_windows = vec![QuotaWindow {
+            id: "7d".into(),
+            label: "GPT 7d".into(),
+            percent: 60.0,
+            resets_at: Some(NOW + 4 * DAY),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }];
+        assert_eq!(
+            score_candidate(&front_d3_60, &w, NOW)
+                .terms
+                .iter()
+                .find(|t| t.name == "quotaRisk")
+                .unwrap()
+                .value,
+            0.0
+        );
+
+        let mut front_d3_75 = front_d3_60.clone();
+        front_d3_75.trusted_windows[0].percent = 75.0;
+        let qr_75 = score_candidate(&front_d3_75, &w, NOW)
+            .terms
+            .into_iter()
+            .find(|t| t.name == "quotaRisk")
+            .unwrap();
+        let expected_floor_d3 = (3.0_f64 / 7.0).sqrt() * 100.0;
+        let expected_risk_75 = window_risk(75.0, 97.0, expected_floor_d3);
+        assert!((qr_75.value - expected_risk_75).abs() < 1e-9);
+        assert!(qr_75.basis.contains("early-pacing floor"));
+
+        // Day 6 of 7d: target > 85%, floor caps at 85% so 88% used still incurs positive risk.
+        let mut front_d6_88 = base_input();
+        front_d6_88.quota_pacing = QuotaPacingMode::FrontLoaded;
+        front_d6_88.trusted_windows = vec![QuotaWindow {
+            id: "7d".into(),
+            label: "GPT 7d".into(),
+            percent: 88.0,
+            resets_at: Some(NOW + DAY),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }];
+        let qr_88 = score_candidate(&front_d6_88, &w, NOW)
+            .terms
+            .into_iter()
+            .find(|t| t.name == "quotaRisk")
+            .unwrap();
+        assert!((qr_88.value - window_risk(88.0, 97.0, 85.0)).abs() < 1e-9);
+
+        // Short 5h window at 65% used under Aggressive STILL uses the 50% floor.
+        let mut agg_5h = base_input();
+        agg_5h.quota_pacing = QuotaPacingMode::Aggressive;
+        agg_5h.trusted_windows = vec![QuotaWindow {
+            id: "5h".into(),
+            label: "GPT 5h".into(),
+            percent: 65.0,
+            resets_at: Some(NOW + 2 * HOUR),
+            group: None,
+            duration_ms: Some(5 * HOUR),
+        }];
+        let qr_5h = score_candidate(&agg_5h, &w, NOW)
+            .terms
+            .into_iter()
+            .find(|t| t.name == "quotaRisk")
+            .unwrap();
+        assert!((qr_5h.value - window_risk(65.0, 92.0, 50.0)).abs() < 1e-9);
+        assert!(!qr_5h.basis.contains("early-pacing floor"));
     }
 }

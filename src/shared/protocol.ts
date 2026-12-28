@@ -484,6 +484,12 @@ export interface Worker {
   /** Operator-supplied subscription price for future runs. */
   pricingOverride?: { label: string; monthlyUsd: number } | null
   /**
+   * Optional per-worker quota pacing curve for long windows (`>= 24h`), so accounts with frequent
+   * unannounced early resets burn quota faster early in the cycle. Absent/`null` means steady
+   * linear pacing (`alpha = 1.0`). Short windows (`< 24h`, e.g. `5h`) always remain strictly linear.
+   */
+  quotaPacing?: QuotaPacing | null
+  /**
    * How much of this machine unattended work on this account may reach.
    *
    * ⛔ **The absent-key grandfather is `full-user` for every adapter that only ever ran that way**
@@ -820,6 +826,30 @@ export interface QuotaWindow {
    * (e.g. Codex `window_minutes`). Otherwise derived from `id`/`label` in `@shared/quotapace`.
    */
   durationMs?: number
+}
+
+/** Per-worker burn pace curve applied to long windows (`>= 24h`). */
+export type QuotaPacingMode = 'steady' | 'front_loaded' | 'aggressive'
+
+export interface QuotaPacing {
+  mode: QuotaPacingMode
+}
+
+export interface QuotaWindowResetSummary {
+  windowId: string
+  label: string
+  durationMs: number
+  totalCycles: number
+  earlyResets: number
+  scheduledResets: number
+  medianEarlyDays: number | null
+  medianEarlyUsedPct: number | null
+}
+
+export interface WorkerQuotaResetSummary {
+  workerId: string
+  lookbackDays: number
+  windows: QuotaWindowResetSummary[]
 }
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
@@ -2016,6 +2046,7 @@ export interface RpcMap {
         | 'humanOccupied'
         | 'maxConcurrent'
         | 'pricingOverride'
+        | 'quotaPacing'
         | 'role'
         | 'defaultModel'
         | 'gradingModel'
@@ -2053,6 +2084,11 @@ export interface RpcMap {
   'worker.reorder': { params: { ids: string[] }; result: Worker[] }
   'worker.retire': { params: { id: string }; result: Worker }
   'worker.probe': { params: { id: string }; result: QuotaSnapshot }
+  /** Summarize observed early vs scheduled resets on long windows (`>= 24h`) from `quota_samples`. */
+  'quota.resetSummary': {
+    params?: { workerId?: string; lookbackDays?: number }
+    result: WorkerQuotaResetSummary[]
+  }
   /**
    * Spend one small turn on this account, then read its usage panel again.
    *

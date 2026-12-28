@@ -52,6 +52,7 @@ pub const ALL_KNOWN_METHODS: &[(&str, RemoteAccess)] = &[
     ("worker.retire", RemoteAccess::Deny),
     ("worker.probe", RemoteAccess::Deny),
     ("worker.warmUsage", RemoteAccess::Deny),
+    ("quota.resetSummary", RemoteAccess::Deny),
     ("costmodel.list", RemoteAccess::Deny),
     ("model.options", RemoteAccess::Read),
     ("daemon.shutdown", RemoteAccess::Deny),

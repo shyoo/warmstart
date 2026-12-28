@@ -76,6 +76,48 @@ describe('fleet quota rows', () => {
     expect(html).toContain('50% used · 20% elapsed (−30% very hot)')
   })
 
+  it('places front-loaded 7d pace tick at targetPct while keeping 5h linear', () => {
+    const now = Date.UTC(2026, 11, 25, 19, 0, 0)
+    const day = 86_400_000
+    const hour = 3_600_000
+    const entry: FleetEntry = {
+      worker: {
+        id: 'w-codex',
+        label: 'CodexFirst',
+        adapterId: 'openai-compatible',
+        enabled: true,
+        maxConcurrent: 1,
+        quotaPacing: { mode: 'front_loaded' }
+      } as FleetEntry['worker'],
+      sessions: [],
+      quota: {
+        workerId: 'w-codex',
+        sampledAt: now,
+        ageMs: 0,
+        stale: false,
+        source: 'cli',
+        windows: [
+          // Day 1.5 of 7d -> 21% elapsed, 46% sqrt target, 25% used -> +21% spare (ok)
+          { id: '7d', label: 'GPT 7d', percent: 25, resetsAt: now + 5.5 * day },
+          // 5h window stays linear: 20% elapsed, 40% used -> -20% very hot (danger)
+          { id: '5h', label: 'GPT 5h', percent: 40, resetsAt: now + 4 * hour }
+        ]
+      }
+    }
+    const html = renderToStaticMarkup(<FleetStrip fleet={[entry]} now={now} onProbe={async () => {}} />)
+    const paceTicks = [...html.matchAll(/class="bar-pace" style="left:([^"]+)"/g)].map((m) =>
+      Number.parseFloat(m[1]!)
+    )
+    expect(paceTicks).toHaveLength(2)
+    expect(paceTicks[0]!).toBeCloseTo(Math.sqrt(1.5 / 7) * 100, 1)
+    expect(paceTicks[1]!).toBeCloseTo(20, 1)
+
+    const fillClasses = [...html.matchAll(/class="bar-fill bar-fill--([^"]+)"/g)].map((m) => m[1])
+    expect(fillClasses).toEqual(['ok', 'danger'])
+    expect(html).toContain('25% used · 46% early target (21% elapsed, +21% spare)')
+    expect(html).toContain('40% used · 20% elapsed (−20% very hot)')
+  })
+
   it('renders blinking live working dot when a work session is active', () => {
     const now = Date.UTC(2026, 11, 26, 12, 0, 0)
     const entry: FleetEntry = {

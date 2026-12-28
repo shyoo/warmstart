@@ -343,10 +343,10 @@ $$\text{quotaRisk} = \max(\text{evidence}, \text{windowRisk}(\text{trustedWindow
 ```
 
 1. **`windowRisk(percent)` (Continuous Slope):**
-   - **Below 50% (`QUOTA_RISK_FLOOR`):** `windowRisk = 0`. Not a load balancer! Emptier accounts below 50% are not favored over accounts with warm cache.
-   - **Between 50% and 92% (`QUOTA_HIGH_WATER`):** Linear slope:
-     $$\text{windowRisk} = \frac{\text{percent} - 50}{92 - 50}$$
-   - **At 92%:** Exactly `1.0`, smoothly handing over to the Phase 1 hard gate.
+   - **Below 50% (`QUOTA_RISK_FLOOR`):** `windowRisk = 0`. Not a load balancer! Emptier accounts below 50% are not favored over accounts with warm cache. On long windows (`≥ 24h`) with front-loaded pacing active (§3.3b), the soft floor rises to $\min(85\%, \max(50\%, \text{target\%}))$ (`QUOTA_RISK_FRONT_LOADED_FLOOR_CAP`). Short windows (`< 24h`) keep the 50% floor, and hard dispatch gates (`92%` / `97%`) and mid-run preemption remain untouched.
+   - **Between floor and high water (`92%` / `97%`):** Linear slope:
+     $$\text{windowRisk} = \frac{\text{percent} - \text{floor}}{\text{highWater} - \text{floor}}$$
+   - **At high water:** Exactly `1.0`, smoothly handing over to the Phase 1 hard gate.
    - **Untrusted / Stale Quota:** Evaluates to `0` (never guesses; absence of data is 0 risk contribution).
 
 2. **`evidence` (`quotaRiskOf(worker.id)`):**
@@ -474,10 +474,10 @@ the fresh account's dollars are in no hurry.
 
 ### 3.3b Pace-aware routing (`quotaPace`, v1.3)
 
-Beside `prepaid`, `quotaPace` reads each trusted quota window in [`src/shared/quotapace.ts`](../src/shared/quotapace.ts) — the same calculation that drives the fleet strip and mobile pace indicators — so the visual marker and scheduler never drift.
+Beside `prepaid`, `quotaPace` reads each trusted quota window in [`src/shared/quotapace.ts`](../src/shared/quotapace.ts) and [`crates/warmstart-core/src/quotapace.rs`](../crates/warmstart-core/src/quotapace.rs) — the same calculation that drives the fleet strip and mobile pace indicators — so the visual marker and scheduler never drift.
 
-- **Per-window pace (`windowPace`):** resolves duration from optional `QuotaWindow.durationMs` (set by Codex from `window_minutes`) or `id`/`label` (`5h`/`session` → 5h, `7d`/`weekly` → 7d, `Nd`/`Nh` → N days/hours, otherwise `null`). Computes `deltaPct = elapsedPct - usedPct` (`> 0` spare, `< 0` hot). Returns `null` when reset is missing, expired, duration is unknown, or `resetsAt - now > durationMs + 5m` (guarding weekly-disabled 5h rows that borrow the 7d reset).
-- **Pool blend (`poolPace`):** partitions measurable windows into long (`≥24h`) and short (`<24h`), picks the tightest (lowest `deltaPct`) window in each tier, and blends **`0.65 × long + 0.35 × short`** when both exist (otherwise uses whichever tier is present alone), clamped to `[-1, +1]`. No measurable window scores **`0`** with an explicit unknown basis.
+- **Per-window pace (`windowPace` / `window_pace_for`):** resolves duration from optional `QuotaWindow.durationMs` (set by Codex from `window_minutes`) or `id`/`label` (`5h`/`session` → 5h, `7d`/`weekly` → 7d, `Nd`/`Nh` → N days/hours, otherwise `null`). Computes `elapsedPct` and — for long windows (`≥ 24h`) when the worker configures front-loaded pacing (`workers.quota_pacing_json`, t1729) — concave `targetPct = 100 × (elapsedPct / 100)^α`: **`steady`** (`α = 1.0`, linear default), **`front_loaded`** (`α = 0.50`, `√t`: 38% d1 / 53% d2 / 76% d4), or **`aggressive`** (`α = 0.35`: 51% d1 / 65% d2 / 82% d4). Short windows (`< 24h`, e.g. `5h`) always remain strictly linear (`targetPct = elapsedPct`). Computes `deltaPct = targetPct - usedPct` (`> 0` spare, `< 0` hot). Returns `null` when reset is missing, expired, duration is unknown, or `resetsAt - now > durationMs + 5m` (guarding weekly-disabled 5h rows that borrow the 7d reset).
+- **Pool blend (`poolPace` / `pool_pace_for`):** partitions measurable windows into long (`≥24h`) and short (`<24h`), picks the tightest (lowest `deltaPct`) window in each tier, and blends **`0.65 × long + 0.35 × short`** when both exist (otherwise uses whichever tier is present alone), clamped to `[-1, +1]`. No measurable window scores **`0`** with an explicit unknown basis.
 - **Weight (`0.5 + 1.0×cost`):** `+0.800` Balanced, `+1.200` Economy, `+0.650` Quality/Velocity. Strong enough to steer new cold tasks toward spare buckets (e.g. Codex spare vs Antigravity hot on `tier:med`) without overriding live/reopenable warm session affinity.
 
 ---

@@ -180,4 +180,33 @@ describe('poolPace', () => {
     expect(term.value).toBeCloseTo(-0.1, 4)
     expect(term.basis).toContain('Claude 7d Opus')
   })
+
+  it('applies front_loaded and aggressive curves to long windows only and keeps 5h linear', () => {
+    const w7 = { id: '7d', label: 'GPT 7d', percent: 25, resetsAt: now + 5.5 * DAY } // 21.43% elapsed, 46.29% sqrt
+    const w5 = { id: '5h', label: 'GPT 5h', percent: 40, resetsAt: now + 4 * HOUR } // 20% elapsed
+
+    const front7 = windowPace(w7, now, { mode: 'front_loaded' })
+    expect(front7?.frontLoaded).toBe(true)
+    expect(front7?.targetPct).toBeCloseTo(Math.sqrt(1.5 / 7) * 100, 6)
+    expect(front7?.status).toBe('spare')
+    expect(formatWindowPaceTooltip(w7, front7)).toBe(
+      'GPT 7d\n25% used · 46% early target (21% elapsed, +21% spare)'
+    )
+
+    const agg7 = windowPace({ id: '7d', label: 'GPT 7d', percent: 30, resetsAt: now + 6 * DAY }, now, { mode: 'aggressive' })
+    expect(agg7?.frontLoaded).toBe(true)
+    expect(agg7?.targetPct).toBeCloseTo(Math.pow(1 / 7, 0.35) * 100, 6)
+    expect(agg7?.status).toBe('spare')
+
+    const agg5 = windowPace(w5, now, { mode: 'aggressive' })
+    expect(agg5?.frontLoaded).toBe(false)
+    expect(agg5?.targetPct).toBeCloseTo(20, 6)
+    expect(agg5?.status).toBe('very_hot')
+    expect(formatWindowPaceTooltip(w5, agg5)).toBe('GPT 5h\n40% used · 20% elapsed (−20% very hot)')
+
+    const blended = poolPace([w7, w5], now, { mode: 'front_loaded' })
+    expect(blended.measurable).toBe(true)
+    expect(blended.basis).toContain('GPT 7d 25% used vs 46% early target (21% elapsed, +21% spare)')
+    expect(blended.basis).toContain('GPT 5h 40% used vs 20% elapsed')
+  })
 })

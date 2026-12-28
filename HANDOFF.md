@@ -1,30 +1,32 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Migration 102 upgrades version-101 databases cleanly
-with `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`. Older schemas need the v0.3.18
-migration step documented in [Data model](docs/data-model.md).
+Vite builds the desktop and phone frontends. Migration 103 upgrades version-102 databases cleanly
+with `workers.quota_pacing_json` (after Migration 102's `task_epochs`, `runs.epoch_id`, and
+`tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
+[Data model](docs/data-model.md).
 
-**Auto Rollout / Epochs (t1728)** is now implemented across Rust and React: Phase 1 wires
-same-epoch session resume (`vendor_session_id`, `resume_from`, `started_warm`, preferred worktree
-slot) and stream/transcript `context_tokens`, `cache_expires_at`, and `compactions` persistence
-returned by `task.get`. Phase 2 adds `epoch.rs` with three-tier policy resolution (`Task → Project
-→ Fleet`, default `500k` clamped to `65%` of `context_window`, enabled by default for
-`conversation` tasks), zero-token deterministic **Live Orchestration Snapshot** + Daemon Brief,
-hybrid warm graceful wrap-up (90s timeout, `rolling_out` anti-loop guard, startup recovery),
-turn-boundary and pre-dispatch triggers, optional `rolloutOnVendorCompact`, capability-driven
-`autocompactCeiling` flags (`claude --autocompact`, `muse exec --context-compaction-*-threshold`,
-marked `documented`), RPCs (`task.setEpochPolicy`, `task.rolloutEpoch`), thread `epoch.rolled_over`
-dividers (safe `Markdown`), ledger context meter + **New epoch…** modal, and Fleet/Project Epoch
-settings. No new worker MCP tool was added (reuses `handoff`).
+**Aggressive Early Quota Pacing (t1729)** is now implemented across Rust, SQLite, and React:
+per-worker `quotaPacing` (`steady` default / `NULL`, `front_loaded` `α = 0.50` `√t`, `aggressive`
+`α = 0.35`) applies concave `targetPct = 100 × (elapsedPct / 100)^α` to long windows (`≥ 24h`)
+only (`5h` strictly linear) in shared `quotapace.rs` / `quotapace.ts` locked by golden fixtures;
+raises `quotaRisk`'s soft floor on front-loaded long windows to `min(85%, max(50%, targetPct))`
+without changing hard `92%` / `97%` gates or mid-run preemption; adds `quota.resetSummary`
+(90-day early vs scheduled resets from `quota_samples`, excluding 0% sliding clocks, glitches, and
+large gaps); moves desktop/mobile pace ticks to `targetPct` with `early target` tooltips; and adds
+the **Quota pacing** selector + observed reset summary to Settings → Workers.
 
-Earlier baseline highlights: Auto Model tier/availability filtering (t1726–t1727), unified tabbed
+**Auto Rollout / Epochs (t1728)** covers same-epoch resume, `epoch.rs` three-tier policy resolution
+(`500k` / `65%` cap, enabled by default for `conversation` tasks), zero-token Live Orchestration
+Snapshot, hybrid warm graceful wrap-up, capability-driven `autocompactCeiling` flags, and UI
+controls. Earlier highlights: Auto Model tier/availability filtering (t1726–t1727), unified tabbed
 sidebar utility pages (t1724), and two-tone Light/Dark/System theme switcher (t1725). On Windows 11
-(2026-12-28, t1728), `npm run typecheck`, `npm run lint`, `npm test` (1,420 passed, 1 skipped),
-`npm run build`, `node test/rust-rpc-coverage.test.mjs` (190 RPCs), `cargo test --workspace`
-(including `warmstart-db` store 5/5 + lib 3/3, `warmstart-adapters` 48/48, `t1728_epoch_rollout`
-3/3), `npm run build:rust`, `cargo test --manifest-path src-tauri/Cargo.toml` (56 passed), and
-`npm run test:daemon` (57 checks) all passed.
+(2026-12-28, t1729), `npm run typecheck`, `npm run lint`, `npm test` (1,422 passed, 1 skipped),
+`npm run build`, `cargo test --workspace` (including `golden_quotapace`,
+`migration_103_worker_quota_pacing_is_replay_safe`, `scoring` & `scheduler_engine` front-loaded
+tests, and `t1729_quota_pacing` 3/3), `npm run build:rust`, `node test/rust-rpc-coverage.test.mjs`
+(191 RPCs), `cargo test --manifest-path src-tauri/Cargo.toml` (56 passed), and `npm run test:daemon`
+(57 checks) all passed.
 
 ## Remaining work — ordered by payoff
 

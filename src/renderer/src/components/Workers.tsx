@@ -4,10 +4,12 @@ import type {
   AdapterDetection,
   AdapterInfo,
   ModelOptions,
+  QuotaPacingMode,
   Session,
   Settings,
   UnattendedAuthority,
-  Worker
+  Worker,
+  WorkerQuotaResetSummary
 } from '@shared/protocol'
 import { rpc, useDaemonEvents, useNow, type FleetEntry } from '../lib/daemon'
 import { isWorkerSubscriptionExpired, QUOTA_STALE_AFTER_MS, quotaFreshness } from '@shared/tasks'
@@ -116,6 +118,29 @@ const UNATTENDED_AUTHORITY_HELP =
   '`--dangerously-bypass-approvals-and-sandbox`; on Claude Code and Antigravity it is what unattended ' +
   'work has always run as.'
 
+const QUOTA_PACING_HELP =
+  'Controls how aggressively Warmstart burns long-window (≥ 24h) quota over a cycle using target(t) = t^α. ' +
+  'Steady (α = 1.0) is linear. Front-loaded (α = 0.50, √t) targets ~38% d1 / 53% d2 / 76% d4. ' +
+  'Aggressive (α = 0.35) targets ~51% d1 / 65% d2 / 82% d4. ' +
+  'Short windows (< 24h, e.g. 5h) always remain strictly linear. ' +
+  'Front-loaded long windows also raise quotaRisk’s soft floor to min(85%, max(50%, target%)). ' +
+  'Hard dispatch gates (92% / 97%) and mid-run preemption remain untouched.'
+
+const QUOTA_PACING_CAPTIONS: Record<QuotaPacingMode, string> = {
+  steady: '',
+  front_loaded: 'Long windows ≥24h: √t (~38% d1 · 53% d2 · 76% d4); 5h linear',
+  aggressive: 'Long windows ≥24h: t^0.35 (~51% d1 · 65% d2 · 82% d4); 5h linear'
+}
+
+function formatResetSummaryLine(summary: WorkerQuotaResetSummary | undefined): string | null {
+  const win = summary?.windows[0]
+  if (!win || win.totalCycles === 0) return null
+  const head = `Observed (${summary.lookbackDays}d): ${win.label} ${win.earlyResets}/${win.totalCycles} early resets`
+  if (win.earlyResets === 0 || win.medianEarlyDays === null) return head
+  const usedPart = win.medianEarlyUsedPct !== null ? ` (${Math.round(win.medianEarlyUsedPct)}% used)` : ''
+  return `${head}, median ${win.medianEarlyDays.toFixed(1)}d${usedPart}`
+}
+
 function PricingOverride({ worker, save }: { worker: Worker; save: (value: Worker['pricingOverride']) => Promise<void> }): React.JSX.Element {
   const [label, setLabel] = useState(worker.pricingOverride?.label ?? '')
   const [price, setPrice] = useState(worker.pricingOverride?.monthlyUsd.toString() ?? '')
@@ -167,6 +192,7 @@ export function Workers({
    */
   const [modelOptions, setModelOptions] = useState<ModelOptions[]>([])
   const [detections, setDetections] = useState<AdapterDetection[]>([])
+  const [resetSummaries, setResetSummaries] = useState<Record<string, WorkerQuotaResetSummary>>({})
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -219,6 +245,20 @@ export function Workers({
     void rpc('settings.get').then(setSettings).catch(() => setSettings(null))
     void rpc('adapter.detect').then(setDetections)
   }, [])
+
+  const resetSummaryKey = fleet.map((e) => e.worker.id).join(',')
+  useEffect(() => {
+    let active = true
+    void rpc('quota.resetSummary', { lookbackDays: 90 })
+      .then((rows) => {
+        if (!active) return
+        const next: Record<string, WorkerQuotaResetSummary> = {}
+        for (const row of rows) next[row.workerId] = row
+        setResetSummaries(next)
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [resetSummaryKey])
 
   /**
    * The models one account can be set to. A worker whose models are its server's (local-llm) has an
@@ -427,7 +467,7 @@ export function Workers({
         </div>
       ) : (
         <table className="tbl tbl-workers">
-          {/* ⛔ Twelve columns, twelve <col>s. A missing column makes a fixed-layout table
+          {/* ⛔ Thirteen columns, thirteen <col>s. A missing column makes a fixed-layout table
               hand the final cell no width at all, and Sign in / Probe / Retire then wrap one per
               line inside a cell the width of a button. Keep this count in lockstep with the
               headers and cells; the card layout below also labels by this same position.
@@ -446,6 +486,7 @@ export function Workers({
             <col style={{ width: '29%' }} />
             <col style={{ width: '8%' }} />
             <col style={{ width: '9%' }} />
+            <col style={{ width: '10%' }} />
             <col style={{ width: '9%' }} />
           </colgroup>
           <thead>
@@ -481,6 +522,12 @@ export function Workers({
                 </span>
               </th>
               <th>Usage credits</th>
+              <th>
+                <span className="th-with-info">
+                  Quota pacing
+                  <ColumnInfo text={QUOTA_PACING_HELP} />
+                </span>
+              </th>
               <th className="tbl-num">Action</th>
             </tr>
           </thead>
@@ -949,6 +996,53 @@ export function Workers({
                         )
                       })()}
                     </td>
+                    <td>
+                      {(() => {
+                        const mode: QuotaPacingMode = worker.quotaPacing?.mode ?? 'steady'
+                        const caption = QUOTA_PACING_CAPTIONS[mode]
+                        const observed = formatResetSummaryLine(resetSummaries[worker.id])
+                        const allWindowsTitle = resetSummaries[worker.id]?.windows
+                          .map((win) =>
+                            win.earlyResets > 0 && win.medianEarlyDays !== null
+                              ? `${win.label}: ${win.earlyResets}/${win.totalCycles} early resets, median ${win.medianEarlyDays.toFixed(1)}d`
+                              : `${win.label}: ${win.earlyResets}/${win.totalCycles} early resets`
+                          )
+                          .join('\n')
+                        return (
+                          <div className="worker-pacing">
+                            <SettingButtonSelect
+                              className="worker-grading-select"
+                              value={mode}
+                              options={[
+                                { value: 'steady', label: 'Steady' },
+                                { value: 'front_loaded', label: 'Front-loaded' },
+                                { value: 'aggressive', label: 'Aggressive' }
+                              ]}
+                              ariaLabel={`Quota pacing for ${worker.label}`}
+                              disabled={busy === `pacing:${worker.id}`}
+                              title={QUOTA_PACING_HELP}
+                              onChange={(value) => {
+                                const nextMode = value as QuotaPacingMode
+                                void guard(`pacing:${worker.id}`, async () => {
+                                  applyWorker(
+                                    await rpc('worker.update', {
+                                      id: worker.id,
+                                      quotaPacing: nextMode === 'steady' ? null : { mode: nextMode }
+                                    })
+                                  )
+                                }, false)
+                              }}
+                            />
+                            {caption && <span className="worker-pacing-meta">{caption}</span>}
+                            {observed && (
+                              <span className="worker-pacing-meta" title={allWindowsTitle || undefined}>
+                                {observed}
+                              </span>
+                            )}
+                          </div>
+                        )
+                      })()}
+                    </td>
                     {/* ⛔ The buttons live in a div, never directly in the <td>. The cell is a
                         `label | value` grid, so three loose buttons were laid out as grid items:
                         Sign in in the label column, Probe stretched across the whole value column,
@@ -967,7 +1061,7 @@ export function Workers({
                       the time — is one an operator learns to stop reading. */}
                   {notes.length > 0 && (
                     <tr className={`tbl-row--note${worker.enabled ? '' : ' tbl-row--off'}`}>
-                       <td colSpan={12}>
+                       <td colSpan={13}>
                         {notes.map((n) => (
                           <div key={n.key} className="tbl-note">
                             <span className={`tbl-note-label ${n.tone}`}>{n.label}</span>

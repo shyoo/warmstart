@@ -22,15 +22,78 @@ pub enum PaceUrgency {
     Danger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPacingMode {
+    #[default]
+    Steady,
+    FrontLoaded,
+    Aggressive,
+}
+
+impl QuotaPacingMode {
+    /// Exponent α in `target(t) = t^α` for long windows (`>= 24h`).
+    pub fn alpha(self) -> f64 {
+        match self {
+            Self::Steady => 1.0,
+            Self::FrontLoaded => 0.50,
+            Self::Aggressive => 0.35,
+        }
+    }
+
+    pub fn is_front_loaded(self) -> bool {
+        self != Self::Steady
+    }
+
+    /// Parse stored `workers.quota_pacing_json`, falling back to `Steady` when absent or invalid.
+    pub fn parse_json(raw: Option<&str>) -> Self {
+        let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Steady;
+        };
+        serde_json::from_str::<QuotaPacing>(text)
+            .map(|p| p.mode)
+            .unwrap_or(Self::Steady)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaPacing {
+    #[serde(default)]
+    pub mode: QuotaPacingMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowPace {
     pub duration_ms: i64,
     pub elapsed_pct: f64,
+    /// Pace target percentage: equal to `elapsed_pct` when linear, or `100 * (elapsed_pct / 100)^α`
+    /// on long windows (`>= 24h`) when front-loaded.
+    pub target_pct: f64,
+    /// True only when a non-steady pacing curve actually applied to this window (`>= 24h`).
+    pub front_loaded: bool,
     pub used_pct: f64,
-    /// `elapsed_pct - used_pct`: positive is spare (under pace), negative is hot (ahead of pace).
+    /// `target_pct - used_pct`: positive is spare (under pace), negative is hot (ahead of pace).
     pub delta_pct: f64,
     pub status: PaceStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuotaResetSample {
+    pub percent: f64,
+    pub resets_at: i64,
+    pub sampled_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowResetStats {
+    pub total_cycles: usize,
+    pub early_resets: usize,
+    pub scheduled_resets: usize,
+    pub median_early_days: Option<f64>,
+    pub median_early_used_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,8 +210,18 @@ pub fn window_duration_ms_of(window: &QuotaWindow) -> Option<i64> {
     window_duration_ms(&window.id, &window.label, window.duration_ms)
 }
 
-/// Compute how far a quota window is ahead or behind steady burn pace.
+/// Compute how far a quota window is ahead or behind steady (linear) burn pace.
 pub fn window_pace(window: &QuotaWindow, now_ms: i64) -> Option<WindowPace> {
+    window_pace_for(window, now_ms, QuotaPacingMode::Steady)
+}
+
+/// Compute how far a quota window is ahead or behind the configured burn pace curve.
+/// Short windows (`< 24h`) always remain strictly linear even under front-loaded pacing.
+pub fn window_pace_for(
+    window: &QuotaWindow,
+    now_ms: i64,
+    mode: QuotaPacingMode,
+) -> Option<WindowPace> {
     let resets_at = window.resets_at?;
     let remaining_ms = resets_at - now_ms;
     if remaining_ms <= 0 {
@@ -162,12 +235,18 @@ pub fn window_pace(window: &QuotaWindow, now_ms: i64) -> Option<WindowPace> {
 
     let elapsed_pct =
         ((1.0 - (remaining_ms as f64) / (duration_ms as f64)) * 100.0).clamp(0.0, 100.0);
+    let front_loaded = mode.is_front_loaded() && duration_ms >= LONG_WINDOW_THRESHOLD_MS;
+    let target_pct = if front_loaded {
+        ((elapsed_pct / 100.0).powf(mode.alpha()) * 100.0).clamp(0.0, 100.0)
+    } else {
+        elapsed_pct
+    };
     let used_pct = if window.percent.is_nan() {
         f64::NAN
     } else {
         window.percent.clamp(0.0, 100.0)
     };
-    let delta_pct = elapsed_pct - used_pct;
+    let delta_pct = target_pct - used_pct;
 
     let status = if delta_pct <= PACE_VERY_HOT_THRESHOLD {
         PaceStatus::VeryHot
@@ -182,6 +261,8 @@ pub fn window_pace(window: &QuotaWindow, now_ms: i64) -> Option<WindowPace> {
     Some(WindowPace {
         duration_ms,
         elapsed_pct,
+        target_pct,
+        front_loaded,
         used_pct,
         delta_pct,
         status,
@@ -236,13 +317,24 @@ pub fn format_window_pace_tooltip(label: &str, pace: Option<&WindowPace>) -> Str
     let Some(p) = pace else {
         return label.to_string();
     };
-    format!(
-        "{label}\n{}% used · {}% elapsed ({} {})",
-        js_round(p.used_pct),
-        js_round(p.elapsed_pct),
-        format_signed_delta(p.delta_pct),
-        pace_status_label(p.status)
-    )
+    if p.front_loaded {
+        format!(
+            "{label}\n{}% used · {}% early target ({}% elapsed, {} {})",
+            js_round(p.used_pct),
+            js_round(p.target_pct),
+            js_round(p.elapsed_pct),
+            format_signed_delta(p.delta_pct),
+            pace_status_label(p.status)
+        )
+    } else {
+        format!(
+            "{label}\n{}% used · {}% elapsed ({} {})",
+            js_round(p.used_pct),
+            js_round(p.elapsed_pct),
+            format_signed_delta(p.delta_pct),
+            pace_status_label(p.status)
+        )
+    }
 }
 
 fn describe_window_pace(window: &QuotaWindow, pace: &WindowPace) -> String {
@@ -251,13 +343,24 @@ fn describe_window_pace(window: &QuotaWindow, pace: &WindowPace) -> String {
     } else {
         window.label.as_str()
     };
-    format!(
-        "{label} {}% used vs {}% elapsed ({} {})",
-        js_round(pace.used_pct),
-        js_round(pace.elapsed_pct),
-        format_signed_delta(pace.delta_pct),
-        pace_status_label(pace.status)
-    )
+    if pace.front_loaded {
+        format!(
+            "{label} {}% used vs {}% early target ({}% elapsed, {} {})",
+            js_round(pace.used_pct),
+            js_round(pace.target_pct),
+            js_round(pace.elapsed_pct),
+            format_signed_delta(pace.delta_pct),
+            pace_status_label(pace.status)
+        )
+    } else {
+        format!(
+            "{label} {}% used vs {}% elapsed ({} {})",
+            js_round(pace.used_pct),
+            js_round(pace.elapsed_pct),
+            format_signed_delta(pace.delta_pct),
+            pace_status_label(pace.status)
+        )
+    }
 }
 
 fn pick_tightest<'a>(
@@ -272,13 +375,23 @@ fn pick_tightest<'a>(
     best
 }
 
-/// Compute the signed `quotaPace` routing term for a candidate's trusted quota windows.
+/// Compute the signed `quotaPace` routing term for a candidate's trusted quota windows (steady curve).
 pub fn pool_pace(trusted_windows: &[QuotaWindow], now_ms: i64) -> PoolPaceTerm {
+    pool_pace_for(trusted_windows, now_ms, QuotaPacingMode::Steady)
+}
+
+/// Compute the signed `quotaPace` routing term for a candidate's trusted quota windows
+/// under the configured pacing mode (front-loading applies only to long windows `>= 24h`).
+pub fn pool_pace_for(
+    trusted_windows: &[QuotaWindow],
+    now_ms: i64,
+    mode: QuotaPacingMode,
+) -> PoolPaceTerm {
     let mut short_list: Vec<(&QuotaWindow, WindowPace)> = Vec::new();
     let mut long_list: Vec<(&QuotaWindow, WindowPace)> = Vec::new();
 
     for w in trusted_windows {
-        let Some(pace) = window_pace(w, now_ms) else {
+        let Some(pace) = window_pace_for(w, now_ms, mode) else {
             continue;
         };
         if pace.duration_ms < LONG_WINDOW_THRESHOLD_MS {
@@ -343,6 +456,102 @@ pub fn pool_pace(trusted_windows: &[QuotaWindow], now_ms: i64) -> PoolPaceTerm {
         measurable: true,
         basis: format!("{detail} → {formatted}"),
     }
+}
+
+fn sorted_median(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    }
+}
+
+/// Summarize observed early vs scheduled resets from chronologically ordered samples of one long window.
+///
+/// Only long windows (`>= 24h`) are summarized. Idle 0% sliding reset clocks, transient glitches
+/// that revert within 2 hours, and monitoring gaps spanning more than one full cycle are excluded.
+pub fn summarize_window_resets(
+    samples: &[QuotaResetSample],
+    duration_ms: i64,
+) -> Option<WindowResetStats> {
+    if duration_ms < LONG_WINDOW_THRESHOLD_MS {
+        return None;
+    }
+    let valid: Vec<QuotaResetSample> = samples
+        .iter()
+        .copied()
+        .filter(|s| s.resets_at > s.sampled_at && (s.resets_at - s.sampled_at) <= duration_ms + HOUR_MS)
+        .collect();
+    if valid.len() < 2 {
+        return None;
+    }
+
+    const RESET_JUMP_MS: i64 = 6 * HOUR_MS;
+    const SCHEDULED_GRACE_MS: i64 = 2 * HOUR_MS;
+    const REVERT_WINDOW_MS: i64 = 2 * HOUR_MS;
+
+    let mut cyc_resets_at = valid[0].resets_at;
+    let mut cyc_max_pct = valid[0].percent;
+    let mut scheduled_resets = 0usize;
+    let mut early_days: Vec<f64> = Vec::new();
+    let mut early_used_pcts: Vec<f64> = Vec::new();
+
+    for i in 1..valid.len() {
+        let s = valid[i];
+        if s.resets_at - cyc_resets_at > RESET_JUMP_MS {
+            let end = (i + 5).min(valid.len());
+            let reverts = valid[i + 1..end].iter().any(|next| {
+                (next.resets_at - cyc_resets_at).abs() <= RESET_JUMP_MS
+                    && (next.sampled_at - s.sampled_at) < REVERT_WINDOW_MS
+            });
+            if reverts {
+                continue;
+            }
+            let scheduled_passed = s.sampled_at >= cyc_resets_at - SCHEDULED_GRACE_MS;
+            if cyc_max_pct > 0.0 {
+                if !scheduled_passed {
+                    if s.percent < cyc_max_pct {
+                        let inferred_start = cyc_resets_at - duration_ms;
+                        let elapsed = s.sampled_at - inferred_start;
+                        if elapsed > 0 && elapsed < duration_ms - RESET_JUMP_MS {
+                            early_days.push(elapsed as f64 / DAY_MS as f64);
+                            early_used_pcts.push(cyc_max_pct);
+                        }
+                    }
+                } else if s.sampled_at - cyc_resets_at <= duration_ms {
+                    scheduled_resets += 1;
+                }
+            }
+            cyc_resets_at = s.resets_at;
+            cyc_max_pct = s.percent;
+        } else {
+            if s.percent > cyc_max_pct {
+                cyc_max_pct = s.percent;
+            }
+            if cyc_max_pct == 0.0 {
+                cyc_resets_at = s.resets_at;
+            }
+        }
+    }
+
+    let early_resets = early_days.len();
+    let total_cycles = early_resets + scheduled_resets;
+    if total_cycles == 0 {
+        return None;
+    }
+
+    Some(WindowResetStats {
+        total_cycles,
+        early_resets,
+        scheduled_resets,
+        median_early_days: sorted_median(early_days),
+        median_early_used_pct: sorted_median(early_used_pcts),
+    })
 }
 
 #[cfg(test)]
@@ -457,5 +666,118 @@ mod tests {
         assert!(blended.measurable);
         assert!((blended.value - (0.65 * 0.64 + 0.35 * 0.01)).abs() < 1e-4);
         assert!(blended.basis.contains("65% long / 35% short"));
+    }
+
+    #[test]
+    fn front_loaded_and_aggressive_curves_apply_to_long_windows_only() {
+        assert_eq!(QuotaPacingMode::Steady.alpha(), 1.0);
+        assert_eq!(QuotaPacingMode::FrontLoaded.alpha(), 0.50);
+        assert_eq!(QuotaPacingMode::Aggressive.alpha(), 0.35);
+        assert_eq!(
+            QuotaPacingMode::parse_json(Some(r#"{"mode":"front_loaded"}"#)),
+            QuotaPacingMode::FrontLoaded
+        );
+        assert_eq!(
+            QuotaPacingMode::parse_json(Some(r#"{"mode":"aggressive"}"#)),
+            QuotaPacingMode::Aggressive
+        );
+        assert_eq!(QuotaPacingMode::parse_json(Some("not-json")), QuotaPacingMode::Steady);
+        assert_eq!(QuotaPacingMode::parse_json(None), QuotaPacingMode::Steady);
+
+        // Day 1.5 of a 7d window: elapsed = 1.5/7 = 21.43%, sqrt = 46.29%
+        let w7_d15 = win("7d", "GPT 7d", 25.0, Some(NOW + (5.5 * DAY as f64) as i64));
+        let steady = window_pace_for(&w7_d15, NOW, QuotaPacingMode::Steady).unwrap();
+        assert!(!steady.front_loaded);
+        assert!((steady.target_pct - steady.elapsed_pct).abs() < 1e-10);
+        assert_eq!(steady.status, PaceStatus::OnPace);
+
+        let front = window_pace_for(&w7_d15, NOW, QuotaPacingMode::FrontLoaded).unwrap();
+        assert!(front.front_loaded);
+        assert!((front.elapsed_pct - (1.5 / 7.0) * 100.0).abs() < 1e-9);
+        assert!((front.target_pct - (1.5_f64 / 7.0).sqrt() * 100.0).abs() < 1e-9);
+        assert!(front.delta_pct > 20.0);
+        assert_eq!(front.status, PaceStatus::Spare);
+        assert_eq!(
+            format_window_pace_tooltip("GPT 7d", Some(&front)),
+            "GPT 7d\n25% used · 46% early target (21% elapsed, +21% spare)"
+        );
+
+        // Day 1 of a 7d window under aggressive: t^0.35 = (1/7)^0.35 ~= 50.61%
+        let w7_d1 = win("7d", "GPT 7d", 30.0, Some(NOW + 6 * DAY));
+        let agg = window_pace_for(&w7_d1, NOW, QuotaPacingMode::Aggressive).unwrap();
+        assert!(agg.front_loaded);
+        assert!((agg.target_pct - (1.0_f64 / 7.0).powf(0.35) * 100.0).abs() < 1e-9);
+        assert_eq!(agg.status, PaceStatus::Spare);
+
+        // Short 5h window stays strictly linear even under Aggressive.
+        let w5 = win("5h", "GPT 5h", 40.0, Some(NOW + 4 * HOUR));
+        let agg_5h = window_pace_for(&w5, NOW, QuotaPacingMode::Aggressive).unwrap();
+        assert!(!agg_5h.front_loaded);
+        assert!((agg_5h.target_pct - 20.0).abs() < 1e-9);
+        assert_eq!(agg_5h.status, PaceStatus::VeryHot);
+        assert_eq!(
+            format_window_pace_tooltip("GPT 5h", Some(&agg_5h)),
+            "GPT 5h\n40% used · 20% elapsed (\u{2212}20% very hot)"
+        );
+
+        let blended = pool_pace_for(&[w7_d15, w5], NOW, QuotaPacingMode::FrontLoaded);
+        assert!(blended.measurable);
+        assert!(blended.basis.contains("GPT 7d 25% used vs 46% early target (21% elapsed, +21% spare)"));
+        assert!(blended.basis.contains("GPT 5h 40% used vs 20% elapsed"));
+    }
+
+    #[test]
+    fn summarize_window_resets_filters_glitches_idle_and_gaps() {
+        let dur = 7 * DAY;
+        let t0 = NOW;
+        let r1 = t0 + dur;
+        // Cycle 1: builds usage to 30%, has a transient 10m glitch jumping resets_at forward then back,
+        // then genuinely resets early at Day 2.0 (percent drops to 0%, resets_at = t0 + 2d + 7d).
+        let t_glitch = t0 + DAY;
+        let t_early1 = t0 + 2 * DAY;
+        let r2 = t_early1 + dur;
+        // Cycle 2: builds usage to 40%, resets early at Day 1.0 (3d elapsed -> wait 1d from t_early1).
+        let t_early2 = t_early1 + DAY;
+        let r3 = t_early2 + dur;
+        // Cycle 3: stays at 0% idle while resets_at slides forward (must be ignored!).
+        let t_idle_slide = t_early2 + 2 * DAY;
+        let r4 = t_idle_slide + dur;
+        // Cycle 4: builds usage to 60%, reaches scheduled reset cleanly at r4 + 10m.
+        let t_sched = r4 + 10 * 60_000;
+        let r5 = t_sched + dur;
+        // Cycle 5: monitoring gap spans > 1 full cycle past r5 (must be ignored!).
+        let t_gap = r5 + dur + DAY;
+        let r6 = t_gap + dur;
+
+        let samples = vec![
+            QuotaResetSample { percent: 10.0, resets_at: r1, sampled_at: t0 },
+            QuotaResetSample { percent: 30.0, resets_at: r1, sampled_at: t0 + 18 * HOUR },
+            // Transient glitch
+            QuotaResetSample { percent: 0.0, resets_at: t_glitch + dur, sampled_at: t_glitch },
+            QuotaResetSample { percent: 30.0, resets_at: r1, sampled_at: t_glitch + 10 * 60_000 },
+            // Genuine early reset #1 at 2.0d, max 30%
+            QuotaResetSample { percent: 0.0, resets_at: r2, sampled_at: t_early1 },
+            // Genuine early reset #2 at 1.0d, max 40%
+            QuotaResetSample { percent: 40.0, resets_at: r2, sampled_at: t_early1 + 12 * HOUR },
+            QuotaResetSample { percent: 0.0, resets_at: r3, sampled_at: t_early2 },
+            // Idle 0% sliding reset
+            QuotaResetSample { percent: 0.0, resets_at: r4, sampled_at: t_idle_slide },
+            // Scheduled reset after reaching 60%
+            QuotaResetSample { percent: 60.0, resets_at: r4, sampled_at: r4 - HOUR },
+            QuotaResetSample { percent: 0.0, resets_at: r5, sampled_at: t_sched },
+            // Large gap cycle
+            QuotaResetSample { percent: 25.0, resets_at: r5, sampled_at: t_sched + HOUR },
+            QuotaResetSample { percent: 0.0, resets_at: r6, sampled_at: t_gap },
+        ];
+
+        let stats = summarize_window_resets(&samples, dur).expect("stats");
+        assert_eq!(stats.early_resets, 2);
+        assert_eq!(stats.scheduled_resets, 1);
+        assert_eq!(stats.total_cycles, 3);
+        assert!((stats.median_early_days.unwrap() - 1.5).abs() < 1e-9);
+        assert!((stats.median_early_used_pct.unwrap() - 35.0).abs() < 1e-9);
+
+        // Short 5h window always returns None.
+        assert!(summarize_window_resets(&samples, 5 * HOUR).is_none());
     }
 }

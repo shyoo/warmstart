@@ -351,10 +351,17 @@ export function RoutingOverview(): React.JSX.Element {
         </p>
         <p className="panel-sub">
           <strong>Quota pacing.</strong> Beside <code>prepaid</code>, <code>quotaPace</code> compares
-          each trusted window&rsquo;s elapsed refresh timer against its percentage used (
-          <code>elapsed% − used%</code>), blending the tightest long window (≥24h) and short window
-          (&lt;24h) at 65% / 35% when both are measurable. New cold work steers toward spare buckets
-          over hot ones without overriding warm session continuity.
+          each trusted window&rsquo;s target burn percentage against its percentage used (
+          <code>target% − used%</code>), blending the tightest long window (≥24h) and short window
+          (&lt;24h) at 65% / 35% when both are measurable. By default <code>target%</code> is linear{' '}
+          <code>elapsed%</code> (<strong>Steady</strong>, <M tex="\alpha = 1.0" />). Accounts that
+          reset early may opt into concave front-loaded pacing <M tex="t^\alpha" /> on long windows
+          only (<strong>Front-loaded</strong> <M tex="\alpha = 0.50" />: 38% d1 / 53% d2 / 76% d4;{' '}
+          <strong>Aggressive</strong> <M tex="\alpha = 0.35" />: 51% d1 / 65% d2 / 82% d4), while{' '}
+          <code>5h</code> stays strictly linear. Front-loaded long windows also raise{' '}
+          <code>quotaRisk</code>&rsquo;s soft floor to <code>min(85%, max(50%, target%))</code>;
+          hard dispatch gates (92% / 97%) and mid-run preemption remain untouched. New cold work
+          steers toward spare buckets over hot ones without overriding warm session continuity.
         </p>
         <p className="dim">
           <code>cacheWarmth</code> and <code>contextHeld</code> are not the same term twice.{' '}

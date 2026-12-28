@@ -21,8 +21,8 @@ use warmstart_core::modeltags::{
     upgrade_legacy_class, with_exclusive_tier, TaggedWorker,
 };
 use warmstart_core::quotapace::{
-    format_window_pace_tooltip, pool_pace, quota_pace_urgency, window_duration_ms, window_pace,
-    PaceUrgency, PoolPaceTerm, WindowPace,
+    format_window_pace_tooltip, pool_pace_for, quota_pace_urgency, window_duration_ms,
+    window_pace_for, PaceUrgency, PoolPaceTerm, QuotaPacing, QuotaPacingMode, WindowPace,
 };
 use warmstart_core::tasks::{
     is_worker_view_subscription_expired, pool_verdict, quota_freshness, resolve_model_choice,
@@ -69,6 +69,8 @@ struct DurationCase {
 struct WindowPaceCase {
     window: QuotaWindow,
     now: i64,
+    #[serde(default)]
+    pacing: Option<QuotaPacing>,
     expected_pace: Option<WindowPace>,
     expected_urgency: PaceUrgency,
     expected_tooltip: String,
@@ -86,6 +88,8 @@ struct PoolPaceCase {
     name: String,
     windows: Vec<QuotaWindow>,
     now: i64,
+    #[serde(default)]
+    pacing: Option<QuotaPacing>,
     expected: PoolPaceTerm,
 }
 
@@ -113,13 +117,16 @@ fn golden_quotapace() {
     }
 
     for case in &fixture.window_pace {
-        let got = window_pace(&case.window, case.now);
+        let mode = case.pacing.map(|p| p.mode).unwrap_or(QuotaPacingMode::Steady);
+        let got = window_pace_for(&case.window, case.now, mode);
         match (&got, &case.expected_pace) {
             (None, None) => {}
             (Some(a), Some(e)) => {
                 assert_eq!(a.duration_ms, e.duration_ms);
+                assert_eq!(a.front_loaded, e.front_loaded, "{}", case.window.label);
                 assert_eq!(a.status, e.status);
                 assert_close(a.elapsed_pct, e.elapsed_pct, &case.window.label);
+                assert_close(a.target_pct, e.target_pct, &case.window.label);
                 assert_close(a.used_pct, e.used_pct, &case.window.label);
                 assert_close(a.delta_pct, e.delta_pct, &case.window.label);
             }
@@ -144,7 +151,8 @@ fn golden_quotapace() {
     }
 
     for case in &fixture.pool_pace {
-        let got = pool_pace(&case.windows, case.now);
+        let mode = case.pacing.map(|p| p.mode).unwrap_or(QuotaPacingMode::Steady);
+        let got = pool_pace_for(&case.windows, case.now, mode);
         assert_eq!(got.measurable, case.expected.measurable, "{}", case.name);
         assert_eq!(got.basis, case.expected.basis, "{}", case.name);
         assert_close(got.value, case.expected.value, &case.name);

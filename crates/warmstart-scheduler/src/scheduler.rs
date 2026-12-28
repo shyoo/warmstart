@@ -11,6 +11,7 @@ use warmstart_core::capacity::capacity_hold_reason;
 use warmstart_core::credits::{credits_purse_empty, CreditStatus};
 use warmstart_core::modelroutes::ModelRoute;
 use warmstart_core::modeltags::{inferred_tags, matches_model_tags, tags_label};
+use warmstart_core::quotapace::QuotaPacingMode;
 use warmstart_core::routing::{RoutingBasis, RoutingCandidate};
 use warmstart_cost::quota::{
     pool_verdict, select_active_refusal, windows_for_pool, DatedQuota, LiveRateLimit,
@@ -102,6 +103,7 @@ pub struct WorkerCandidate {
     pub ever_worked: bool,
     pub quota: Option<DatedQuota>,
     pub last_known_quota: Option<DatedQuota>,
+    pub quota_pacing: QuotaPacingMode,
     pub rate_limits: Vec<LiveRateLimit>,
     pub fresh_rate_limit: Option<LiveRateLimit>,
     pub reserve_verdict: ReserveVerdict,
@@ -730,6 +732,7 @@ pub fn select_target(
                 ever_worked: c.worker.ever_worked,
                 held: c.held.clone(),
                 trusted_windows: c.trusted_windows.clone(),
+                quota_pacing: c.worker.quota_pacing,
                 reserve_verdict: c.worker.reserve_verdict,
                 fresh_rate_limit: c.worker.fresh_rate_limit.clone(),
                 pace_factor: c.slot.pace_factor,

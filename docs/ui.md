@@ -17,6 +17,11 @@ conventions live.
 Settings → Workers exposes **Custom subscription pricing (experimental)** in each account row.
 A plan label and positive monthly USD amount apply to future runs and prepaid routing; clearing it
 restores automatic plan resolution. The provider's identity and quota readings remain visible.
+Each row also exposes a **Quota pacing** selector (`Steady` default, `Front-loaded` `√t`,
+`Aggressive` `t^0.35`, applied to long windows `≥ 24h` while `5h` stays linear) beside a read-only
+90-day observed early-reset summary from `quota.resetSummary`. `FleetStrip` and mobile `Quota`
+draw the vertical pace tick at `targetPct` and show both `early target` and `elapsed` in hover
+tooltips when non-linear.
 
 ### Epochs & context policy (t1728)
 

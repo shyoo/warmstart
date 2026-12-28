@@ -250,6 +250,7 @@ entity! {
         outage_json: Option<String>,
         pricing_override_json: Option<String>,
         orchestrator_presets_json: Option<String>,
+        quota_pacing_json: Option<String>,
     }
 }
 

@@ -485,6 +485,9 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             ever_worked: false,
             quota: quota.clone(),
             last_known_quota: quota,
+            quota_pacing: warmstart_core::quotapace::QuotaPacingMode::parse_json(
+                w.quota_pacing_json.as_deref(),
+            ),
             rate_limits: Vec::new(),
             fresh_rate_limit: None,
             reserve_verdict: ReserveVerdict::Unknown,
@@ -968,6 +971,7 @@ mod tests {
             outage_json: None,
             pricing_override_json: None,
             orchestrator_presets_json: None,
+            quota_pacing_json: None,
         }
     }
 

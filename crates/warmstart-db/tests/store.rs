@@ -16,7 +16,7 @@ fn creates_and_reopens_baseline_in_wal() {
     db.read(|conn| {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-            SCHEMA_BASELINE_VERSION + 1
+            SCHEMA_BASELINE_VERSION + 2
         );
         let objects = |kind| {
             conn.query_row(
@@ -74,7 +74,7 @@ fn assert_connection_pragmas(conn: &Connection) -> Result<(), DbError> {
 #[test]
 fn refuses_older_newer_and_nonempty_unversioned_files() {
     let dir = TestDir::new();
-    for version in [0, 50, 103] {
+    for version in [0, 50, 104] {
         let file = dir.path().join(format!("v{version}.db"));
         let conn = Connection::open(&file).unwrap();
         conn.execute_batch("create table evidence (id integer); insert into evidence values (42);")
@@ -97,11 +97,11 @@ fn refuses_older_newer_and_nonempty_unversioned_files() {
                     .to_string()
                     .contains("upgrade via Warmstart v0.3.18 first"));
             }
-            103 => assert!(matches!(
+            104 => assert!(matches!(
                 error,
                 DbError::NewerSchemaVersion {
-                    found: 103,
-                    supported: 102
+                    found: 104,
+                    supported: 103
                 }
             )),
             _ => unreachable!(),
@@ -247,6 +247,7 @@ fn typed_rows_round_trip_with_defaults_and_foreign_keys() {
 
     project.deleted_at = Some(5);
     worker.orchestrator_presets_json = Some("[]".into());
+    worker.quota_pacing_json = Some(r#"{"mode":"front_loaded"}"#.into());
     session.vendor_session_id = Some("native-id".into());
     task.status = "completed".into();
     task.title_summary = Some("Summary".into());

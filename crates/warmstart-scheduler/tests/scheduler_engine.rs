@@ -109,6 +109,7 @@ fn base_worker(id: &str, label: &str, adapter_id: &str) -> WorkerCandidate {
         ever_worked: true,
         quota: None,
         last_known_quota: None,
+        quota_pacing: warmstart_core::quotapace::QuotaPacingMode::Steady,
         rate_limits: vec![],
         fresh_rate_limit: None,
         reserve_verdict: ReserveVerdict::Unknown,
@@ -553,4 +554,71 @@ fn allowed_worker_ids_models_by_worker_and_efforts_by_worker_are_enforced() {
     assert_eq!(choice.worker_id.as_deref(), Some("w2"));
     assert_eq!(choice.model.as_deref(), Some("m-b2"));
     assert_eq!(choice.effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn front_loaded_worker_beats_steady_worker_early_in_week_and_keeps_hard_gates() {
+    use warmstart_core::quotapace::QuotaPacingMode;
+
+    // 2% used just 1h after a 7d reset: steady sees ~0.6% elapsed (-1.4pp, slightly hot);
+    // front_loaded sees sqrt(1/168) = ~7.7% target (+5.7pp, spare).
+    let q = dated_quota(
+        "w",
+        vec![QuotaWindow {
+            id: "7d".into(),
+            label: "7d".into(),
+            percent: 2.0,
+            resets_at: Some(NOW + 167 * HOUR),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }],
+        0,
+    );
+
+    let mut steady = base_worker("w-steady", "Steady", "ad-a");
+    steady.quota = Some(q.clone());
+    steady.last_known_quota = Some(q.clone());
+    steady.quota_pacing = QuotaPacingMode::Steady;
+
+    let mut front = base_worker("w-front", "FrontLoaded", "ad-b");
+    let mut q_front = q;
+    q_front.snapshot.worker_id = "w-front".into();
+    front.quota = Some(q_front.clone());
+    front.last_known_quota = Some(q_front);
+    front.quota_pacing = QuotaPacingMode::FrontLoaded;
+
+    let task = base_task("t-early", 11, Priority::P2);
+    let choice = select_target(&task, &[steady.clone(), front.clone()], &settings(false), NOW);
+    assert_eq!(choice.worker_id.as_deref(), Some("w-front"));
+    let front_term = choice
+        .breakdown
+        .unwrap()
+        .terms
+        .into_iter()
+        .find(|t| t.name == "quotaPace")
+        .unwrap();
+    assert!(front_term.value > 0.0);
+    assert!(front_term.basis.contains("early target"));
+
+    // Hard 97% 7d dispatch gate is untouched even under Aggressive pacing.
+    let q_blocked = dated_quota(
+        "w-agg",
+        vec![QuotaWindow {
+            id: "7d".into(),
+            label: "7d".into(),
+            percent: 97.0,
+            resets_at: Some(NOW + 24 * HOUR),
+            group: None,
+            duration_ms: Some(7 * DAY),
+        }],
+        0,
+    );
+    let mut agg = base_worker("w-agg", "Aggressive", "ad-b");
+    agg.quota = Some(q_blocked.clone());
+    agg.last_known_quota = Some(q_blocked);
+    agg.quota_pacing = QuotaPacingMode::Aggressive;
+
+    let blocked = select_target(&task, &[agg], &settings(false), NOW);
+    assert!(blocked.worker_id.is_none());
+    assert!(blocked.reason.contains("97%"));
 }

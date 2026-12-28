@@ -1,4 +1,6 @@
-import type { QuotaWindow } from './protocol.js'
+import type { QuotaPacing, QuotaPacingMode, QuotaWindow } from './protocol.js'
+
+export type { QuotaPacing, QuotaPacingMode }
 
 /**
  * Shared quota pace calculations for the fleet strip, mobile gauges, and router.
@@ -9,11 +11,28 @@ import type { QuotaWindow } from './protocol.js'
 
 export type PaceStatus = 'spare' | 'on_pace' | 'hot' | 'very_hot'
 
+/** Exponent α in `target(t) = t^α` for long windows (`>= 24h`). */
+export const QUOTA_PACING_ALPHA: Record<QuotaPacingMode, number> = {
+  steady: 1.0,
+  front_loaded: 0.5,
+  aggressive: 0.35
+}
+
+export function resolveQuotaPacingMode(pacing?: QuotaPacing | null): QuotaPacingMode {
+  const mode = pacing?.mode
+  if (mode === 'front_loaded' || mode === 'aggressive') return mode
+  return 'steady'
+}
+
 export interface WindowPace {
   durationMs: number
   elapsedPct: number
+  /** Equal to `elapsedPct` when linear, or `100 * (elapsedPct / 100)^α` on long windows when front-loaded. */
+  targetPct: number
+  /** True only when a non-steady pacing curve actually applied to this window (`>= 24h`). */
+  frontLoaded: boolean
   usedPct: number
-  /** `elapsedPct - usedPct`: positive is spare (under pace), negative is hot (ahead of pace). */
+  /** `targetPct - usedPct`: positive is spare (under pace), negative is hot (ahead of pace). */
   deltaPct: number
   status: PaceStatus
 }
@@ -85,14 +104,16 @@ export function windowDurationMs(
 }
 
 /**
- * Compute how far a quota window is ahead or behind steady burn pace.
+ * Compute how far a quota window is ahead or behind the configured burn pace curve.
+ * Short windows (`< 24h`) always remain strictly linear even under front-loaded pacing.
  *
  * Returns `null` when the reset time is missing/expired, the duration is unknown, or the reset
  * sits further out than the window length (e.g. a weekly-disabled 5h row borrowing the 7d reset).
  */
 export function windowPace(
   window: Pick<QuotaWindow, 'id' | 'label' | 'percent' | 'resetsAt' | 'durationMs'>,
-  now = Date.now()
+  now = Date.now(),
+  pacing?: QuotaPacing | null
 ): WindowPace | null {
   if (
     window.resetsAt === null ||
@@ -110,8 +131,13 @@ export function windowPace(
   if (remainingMs > durationMs + PACE_SKEW_TOLERANCE_MS) return null
 
   const elapsedPct = Math.max(0, Math.min(100, (1 - remainingMs / durationMs) * 100))
+  const mode = resolveQuotaPacingMode(pacing)
+  const frontLoaded = mode !== 'steady' && durationMs >= LONG_WINDOW_THRESHOLD_MS
+  const targetPct = frontLoaded
+    ? Math.max(0, Math.min(100, Math.pow(elapsedPct / 100, QUOTA_PACING_ALPHA[mode]) * 100))
+    : elapsedPct
   const usedPct = Math.max(0, Math.min(100, window.percent))
-  const deltaPct = elapsedPct - usedPct
+  const deltaPct = targetPct - usedPct
 
   const status: PaceStatus =
     deltaPct <= PACE_VERY_HOT_THRESHOLD
@@ -122,7 +148,7 @@ export function windowPace(
           ? 'spare'
           : 'on_pace'
 
-  return { durationMs, elapsedPct, usedPct, deltaPct, status }
+  return { durationMs, elapsedPct, targetPct, frontLoaded, usedPct, deltaPct, status }
 }
 
 /**
@@ -168,6 +194,13 @@ export function formatWindowPaceTooltip(
   pace: WindowPace | null
 ): string {
   if (!pace) return window.label
+  if (pace.frontLoaded) {
+    return (
+      `${window.label}\n` +
+      `${Math.round(pace.usedPct)}% used · ${Math.round(pace.targetPct)}% early target ` +
+      `(${Math.round(pace.elapsedPct)}% elapsed, ${formatSignedDelta(pace.deltaPct)} ${paceStatusLabel(pace.status)})`
+    )
+  }
   return (
     `${window.label}\n` +
     `${Math.round(pace.usedPct)}% used · ${Math.round(pace.elapsedPct)}% elapsed ` +
@@ -177,6 +210,12 @@ export function formatWindowPaceTooltip(
 
 function describeWindowPace(window: QuotaWindow, pace: WindowPace): string {
   const label = window.label || window.id
+  if (pace.frontLoaded) {
+    return (
+      `${label} ${Math.round(pace.usedPct)}% used vs ${Math.round(pace.targetPct)}% early target ` +
+      `(${Math.round(pace.elapsedPct)}% elapsed, ${formatSignedDelta(pace.deltaPct)} ${paceStatusLabel(pace.status)})`
+    )
+  }
   return (
     `${label} ${Math.round(pace.usedPct)}% used vs ${Math.round(pace.elapsedPct)}% elapsed ` +
     `(${formatSignedDelta(pace.deltaPct)} ${paceStatusLabel(pace.status)})`
@@ -201,12 +240,16 @@ function pickTightest(
  * Blends the tightest long window (`>= 24h`, e.g. 7d) and tightest short window (`< 24h`, e.g. 5h)
  * at 65% / 35% when both are measurable, or uses whichever tier is present alone.
  */
-export function poolPace(trustedWindows: QuotaWindow[], now = Date.now()): PoolPaceTerm {
+export function poolPace(
+  trustedWindows: QuotaWindow[],
+  now = Date.now(),
+  pacing?: QuotaPacing | null
+): PoolPaceTerm {
   const shortList: Array<{ window: QuotaWindow; pace: WindowPace }> = []
   const longList: Array<{ window: QuotaWindow; pace: WindowPace }> = []
 
   for (const w of trustedWindows) {
-    const pace = windowPace(w, now)
+    const pace = windowPace(w, now, pacing)
     if (!pace) continue
     if (pace.durationMs < LONG_WINDOW_THRESHOLD_MS) {
       shortList.push({ window: w, pace })

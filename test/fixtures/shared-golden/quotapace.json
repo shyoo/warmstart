@@ -107,6 +107,8 @@
       "expectedPace": {
         "durationMs": 604800000,
         "elapsedPct": 83.92857142857143,
+        "targetPct": 83.92857142857143,
+        "frontLoaded": false,
         "usedPct": 20,
         "deltaPct": 63.92857142857143,
         "status": "spare"
@@ -125,6 +127,8 @@
       "expectedPace": {
         "durationMs": 604800000,
         "elapsedPct": 20.833333333333336,
+        "targetPct": 20.833333333333336,
+        "frontLoaded": false,
         "usedPct": 49,
         "deltaPct": -28.166666666666664,
         "status": "very_hot"
@@ -143,6 +147,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50.66666666666666,
+        "targetPct": 50.66666666666666,
+        "frontLoaded": false,
         "usedPct": 20,
         "deltaPct": 30.666666666666657,
         "status": "spare"
@@ -161,6 +167,8 @@
       "expectedPace": {
         "durationMs": 604800000,
         "elapsedPct": 14.28571428571429,
+        "targetPct": 14.28571428571429,
+        "frontLoaded": false,
         "usedPct": 24,
         "deltaPct": -9.71428571428571,
         "status": "hot"
@@ -179,6 +187,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 52,
         "deltaPct": -2,
         "status": "on_pace"
@@ -197,6 +207,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 45,
         "deltaPct": 5,
         "status": "spare"
@@ -215,6 +227,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 55,
         "deltaPct": -5,
         "status": "hot"
@@ -233,6 +247,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 70,
         "deltaPct": -20,
         "status": "very_hot"
@@ -251,6 +267,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 0,
+        "targetPct": 0,
+        "frontLoaded": false,
         "usedPct": 10,
         "deltaPct": -10,
         "status": "hot"
@@ -281,6 +299,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 100,
         "deltaPct": -50,
         "status": "very_hot"
@@ -299,6 +319,8 @@
       "expectedPace": {
         "durationMs": 18000000,
         "elapsedPct": 50,
+        "targetPct": 50,
+        "frontLoaded": false,
         "usedPct": 0,
         "deltaPct": 50,
         "status": "spare"
@@ -365,6 +387,75 @@
       "expectedPace": null,
       "expectedUrgency": "danger",
       "expectedTooltip": "Claude/GPT 5h"
+    },
+    {
+      "window": {
+        "id": "7d",
+        "label": "GPT 7d",
+        "percent": 25,
+        "resetsAt": 1798700400000
+      },
+      "now": 1798225200000,
+      "pacing": {
+        "mode": "front_loaded"
+      },
+      "expectedPace": {
+        "durationMs": 604800000,
+        "elapsedPct": 21.42857142857143,
+        "targetPct": 46.29100498862758,
+        "frontLoaded": true,
+        "usedPct": 25,
+        "deltaPct": 21.291004988627577,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 7d\n25% used · 46% early target (21% elapsed, +21% spare)"
+    },
+    {
+      "window": {
+        "id": "7d",
+        "label": "GPT 7d",
+        "percent": 30,
+        "resetsAt": 1798743600000
+      },
+      "now": 1798225200000,
+      "pacing": {
+        "mode": "aggressive"
+      },
+      "expectedPace": {
+        "durationMs": 604800000,
+        "elapsedPct": 14.28571428571429,
+        "targetPct": 50.607593480495986,
+        "frontLoaded": true,
+        "usedPct": 30,
+        "deltaPct": 20.607593480495986,
+        "status": "spare"
+      },
+      "expectedUrgency": "ok",
+      "expectedTooltip": "GPT 7d\n30% used · 51% early target (14% elapsed, +21% spare)"
+    },
+    {
+      "window": {
+        "id": "5h",
+        "label": "GPT 5h",
+        "percent": 40,
+        "resetsAt": 1798239600000
+      },
+      "now": 1798225200000,
+      "pacing": {
+        "mode": "aggressive"
+      },
+      "expectedPace": {
+        "durationMs": 18000000,
+        "elapsedPct": 19.999999999999996,
+        "targetPct": 19.999999999999996,
+        "frontLoaded": false,
+        "usedPct": 40,
+        "deltaPct": -20.000000000000004,
+        "status": "very_hot"
+      },
+      "expectedUrgency": "danger",
+      "expectedTooltip": "GPT 5h\n40% used · 20% elapsed (−20% very hot)"
     }
   ],
   "urgencyFallback": [
@@ -508,6 +599,52 @@
         "value": 0.4,
         "measurable": true,
         "basis": "5h 10% used vs 50% elapsed (+40% spare) → +0.40"
+      }
+    },
+    {
+      "name": "front_loaded_blended_long_and_linear_short",
+      "windows": [
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 25,
+          "resetsAt": 1798700400000
+        },
+        {
+          "id": "5h",
+          "label": "GPT 5h",
+          "percent": 40,
+          "resetsAt": 1798239600000
+        }
+      ],
+      "now": 1798225200000,
+      "pacing": {
+        "mode": "front_loaded"
+      },
+      "expected": {
+        "value": 0.06839153242607923,
+        "measurable": true,
+        "basis": "GPT 7d 25% used vs 46% early target (21% elapsed, +21% spare); GPT 5h 40% used vs 20% elapsed (−20% very hot) (65% long / 35% short) → +0.07"
+      }
+    },
+    {
+      "name": "aggressive_single_long",
+      "windows": [
+        {
+          "id": "7d",
+          "label": "GPT 7d",
+          "percent": 30,
+          "resetsAt": 1798743600000
+        }
+      ],
+      "now": 1798225200000,
+      "pacing": {
+        "mode": "aggressive"
+      },
+      "expected": {
+        "value": 0.20607593480495986,
+        "measurable": true,
+        "basis": "GPT 7d 30% used vs 51% early target (14% elapsed, +21% spare) → +0.21"
       }
     }
   ]

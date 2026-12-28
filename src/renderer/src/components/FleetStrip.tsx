@@ -527,7 +527,7 @@ function WorkerCard({
           {[...windowPools].map(([group, pool]) => (
             <div className="wcard-window-pool" key={group ?? 'all'}>
               {pool.map((w) => {
-                const pace = windowPace(w, now)
+                const pace = windowPace(w, now, worker.quotaPacing)
                 const urgency = quotaPaceUrgency(w.percent, pace, quotaUrgency)
                 return (
                   <div className="gauge" key={w.id} title={formatWindowPaceTooltip(w, pace)}>
@@ -540,7 +540,7 @@ function WorkerCard({
                       {pace !== null && (
                         <span
                           className="bar-pace"
-                          style={{ left: `${pace.elapsedPct}%` }}
+                          style={{ left: `${pace.targetPct}%` }}
                           aria-hidden
                         />
                       )}

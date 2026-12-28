@@ -92,6 +92,7 @@ interface QuotaPaceFixture {
   windowPace: Array<{
     window: QuotaWindow
     now: number
+    pacing?: { mode: 'steady' | 'front_loaded' | 'aggressive' }
     expectedPace: WindowPace | null
     expectedUrgency: 'ok' | 'warn' | 'danger'
     expectedTooltip: string
@@ -104,6 +105,7 @@ interface QuotaPaceFixture {
     name: string
     windows: QuotaWindow[]
     now: number
+    pacing?: { mode: 'steady' | 'front_loaded' | 'aggressive' }
     expected: PoolPaceTerm
   }>
 }
@@ -287,14 +289,16 @@ describe('shared-golden TS↔Rust parity fixtures', () => {
     }
 
     for (const c of fixture.windowPace) {
-      const pace = windowPace(c.window, c.now)
+      const pace = windowPace(c.window, c.now, c.pacing)
       if (c.expectedPace === null) {
         expect(pace).toBeNull()
       } else {
         expect(pace).not.toBeNull()
         expect(pace!.durationMs).toBe(c.expectedPace.durationMs)
+        expect(pace!.frontLoaded).toBe(c.expectedPace.frontLoaded)
         expect(pace!.status).toBe(c.expectedPace.status)
         expect(pace!.elapsedPct).toBeCloseTo(c.expectedPace.elapsedPct, 11)
+        expect(pace!.targetPct).toBeCloseTo(c.expectedPace.targetPct, 11)
         expect(pace!.usedPct).toBeCloseTo(c.expectedPace.usedPct, 11)
         expect(pace!.deltaPct).toBeCloseTo(c.expectedPace.deltaPct, 11)
       }
@@ -307,7 +311,7 @@ describe('shared-golden TS↔Rust parity fixtures', () => {
     }
 
     for (const c of fixture.poolPace) {
-      const term = poolPace(c.windows, c.now)
+      const term = poolPace(c.windows, c.now, c.pacing)
       expect(term.measurable, c.name).toBe(c.expected.measurable)
       expect(term.basis, c.name).toBe(c.expected.basis)
       expect(term.value, c.name).toBeCloseTo(c.expected.value, 11)

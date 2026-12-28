@@ -48,6 +48,7 @@ pub(crate) fn dispatch(
         "worker.warmUsage" => rpc_worker_warm_usage(state, params),
         "quota.record" => rpc_quota_record(state, params),
         "quota.latest" => rpc_quota_latest(state, params),
+        "quota.resetSummary" => rpc_quota_reset_summary(state, params),
         other => Err(format!("unknown worker method '{other}'")),
     }
 }
@@ -251,6 +252,29 @@ fn parse_pricing_override_json(v: &Value) -> Result<Option<String>, String> {
     }
 }
 
+fn parse_quota_pacing_json(v: &Value) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            let mode = obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "quotaPacing.mode must be 'steady', 'front_loaded', or 'aggressive'".to_string()
+                })?;
+            match mode {
+                "steady" => Ok(None),
+                "front_loaded" => Ok(Some(r#"{"mode":"front_loaded"}"#.to_string())),
+                "aggressive" => Ok(Some(r#"{"mode":"aggressive"}"#.to_string())),
+                _ => Err(
+                    "quotaPacing.mode must be 'steady', 'front_loaded', or 'aggressive'".to_string(),
+                ),
+            }
+        }
+        _ => Err("quotaPacing must be an object or null".to_string()),
+    }
+}
+
 fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mut worker = state
@@ -315,6 +339,9 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     }
     if let Some(v) = params.and_then(|p| p.get("pricingOverride")) {
         worker.pricing_override_json = parse_pricing_override_json(v)?;
+    }
+    if let Some(v) = params.and_then(|p| p.get("quotaPacing")) {
+        worker.quota_pacing_json = parse_quota_pacing_json(v)?;
     }
     if let Some(role) = opt_str(params, "role") {
         match role {
@@ -1417,6 +1444,146 @@ fn rpc_quota_latest(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     }))
 }
 
+fn rpc_quota_reset_summary(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    use warmstart_core::quotapace::{summarize_window_resets, window_duration_ms, QuotaResetSample};
+
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let worker_filter = opt_str(params, "workerId").map(ToOwned::to_owned);
+    let lookback_days = opt_i64(params, "lookbackDays").unwrap_or(90).clamp(1, 365);
+    let now = now_ms();
+    let cutoff = now.saturating_sub(lookback_days.saturating_mul(DAY_MS));
+
+    let worker_ids: Vec<String> = match worker_filter {
+        Some(id) => vec![id],
+        None => state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from workers where retired_at is null order by sort_order asc, created_at asc",
+                )?;
+                let mut rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in &mut rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .map_err(err_str)?,
+    };
+
+    if worker_ids.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+
+    type WindowKey = (String, String);
+    type WindowEntry = (String, Option<i64>, Vec<QuotaResetSample>);
+
+    let grouped: BTreeMap<WindowKey, WindowEntry> = state
+        .db
+        .read(|conn| {
+            let mut stmt = if worker_ids.len() == 1 {
+                conn.prepare(
+                    "select worker_id, window_id, label, percent, resets_at, sampled_at
+                     from quota_samples
+                     where worker_id = ?1 and sampled_at >= ?2 and window_id != '' and resets_at is not null
+                     order by worker_id, window_id, sampled_at asc",
+                )?
+            } else {
+                conn.prepare(
+                    "select worker_id, window_id, label, percent, resets_at, sampled_at
+                     from quota_samples
+                     where sampled_at >= ?1 and window_id != '' and resets_at is not null
+                     order by worker_id, window_id, sampled_at asc",
+                )?
+            };
+            let mut map: BTreeMap<WindowKey, WindowEntry> = BTreeMap::new();
+            let mut handle_row = |row: &warmstart_db::Row<'_>| -> Result<(), warmstart_db::DbError> {
+                let wid: String = row.get(0)?;
+                let win_id: String = row.get(1)?;
+                let label: String = row.get(2)?;
+                let percent: f64 = row.get(3)?;
+                let resets_at: i64 = row.get(4)?;
+                let sampled_at: i64 = row.get(5)?;
+                let entry = map
+                    .entry((wid, win_id.clone()))
+                    .or_insert_with(|| {
+                        let dur = window_duration_ms(&win_id, &label, None);
+                        (label.clone(), dur, Vec::new())
+                    });
+                if !label.is_empty() {
+                    entry.0 = label;
+                    if entry.1.is_none() {
+                        entry.1 = window_duration_ms(&win_id, &entry.0, None);
+                    }
+                }
+                entry.2.push(QuotaResetSample {
+                    percent,
+                    resets_at,
+                    sampled_at,
+                });
+                Ok(())
+            };
+            if worker_ids.len() == 1 {
+                let mut rows = stmt.query((&worker_ids[0], cutoff))?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
+                }
+            } else {
+                let mut rows = stmt.query((cutoff,))?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
+                }
+            }
+            Ok(map)
+        })
+        .map_err(err_str)?;
+
+    let mut by_worker: BTreeMap<String, Vec<(usize, usize, String, Value)>> = BTreeMap::new();
+    for ((wid, win_id), (label, duration_opt, samples)) in grouped {
+        let Some(duration_ms) = duration_opt.filter(|&d| d >= DAY_MS) else {
+            continue;
+        };
+        let Some(stats) = summarize_window_resets(&samples, duration_ms) else {
+            continue;
+        };
+        let display_label = if label.is_empty() {
+            win_id.clone()
+        } else {
+            label
+        };
+        let item = json!({
+            "windowId": win_id,
+            "label": display_label,
+            "durationMs": duration_ms,
+            "totalCycles": stats.total_cycles,
+            "earlyResets": stats.early_resets,
+            "scheduledResets": stats.scheduled_resets,
+            "medianEarlyDays": stats.median_early_days,
+            "medianEarlyUsedPct": stats.median_early_used_pct,
+        });
+        by_worker
+            .entry(wid)
+            .or_default()
+            .push((stats.early_resets, stats.total_cycles, display_label, item));
+    }
+
+    let mut out = Vec::with_capacity(worker_ids.len());
+    for wid in worker_ids {
+        let mut windows = by_worker.remove(&wid).unwrap_or_default();
+        windows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        out.push(json!({
+            "workerId": wid,
+            "lookbackDays": lookback_days,
+            "windows": windows.into_iter().map(|(_, _, _, v)| v).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
 pub(crate) fn dated_quota_to_flat_json(dated: &warmstart_cost::DatedQuota) -> Value {
     let mut map = serde_json::to_value(&dated.snapshot)
         .ok()
@@ -1464,6 +1631,7 @@ pub(crate) fn worker_to_json(w: &Worker) -> Value {
     map.insert("judgmentEffort".to_string(), json!(w.judgment_effort));
     map.insert("outage".to_string(), parse_opt(&w.outage_json));
     map.insert("pricingOverride".to_string(), parse_opt(&w.pricing_override_json));
+    map.insert("quotaPacing".to_string(), parse_opt(&w.quota_pacing_json));
     map.insert("unattendedAuthority".to_string(), json!(w.unattended_authority));
     map.insert("createdAt".to_string(), json!(w.created_at));
     map.insert("retiredAt".to_string(), json!(w.retired_at));
