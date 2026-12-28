@@ -268,6 +268,9 @@ pub(crate) fn anchor_thread_message(state: &RpcState, task_id: &str, message_id:
         if ev.reset {
             obj["reset"] = json!(true);
         }
+        if let Some(tc) = ev.total_count {
+            obj["totalCount"] = json!(tc);
+        }
         state.broadcast(&obj);
     }
 }
@@ -777,9 +780,9 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
             }
         }
     }
-    let activity = state.sessions.peephole.activity_for(&task.id);
+    let (activity, activity_count) = state.sessions.peephole.activity_snapshot_for(&task.id);
 
-    let mut out = serde_json::Map::with_capacity(32);
+    let mut out = serde_json::Map::with_capacity(33);
     out.insert(
         "task".to_string(),
         task_to_json_with(state, &task, &prices, &hydration_map),
@@ -790,6 +793,7 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     out.insert("compactions".to_string(), json!([]));
     out.insert("commits".to_string(), Value::Array(commits));
     out.insert("activity".to_string(), json!(activity));
+    out.insert("activityCount".to_string(), json!(activity_count));
     out.insert("reviews".to_string(), json!([]));
     out.insert("manualReviews".to_string(), json!([]));
     out.insert("blocking".to_string(), json!(blocking));

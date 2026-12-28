@@ -229,7 +229,7 @@ export function TaskThread({
    */
   scratchpad?: React.ReactNode
 }): React.JSX.Element {
-  const { activity, activityCounts, seed } = useActivity()
+  const { activity, activityCounts, seed } = useActivity({ taskId })
   const now = useNow(1000)
 
   // ⛔ A detail is held only for the task the route names (`lib/threaddetail.ts`). This used to be a
@@ -249,7 +249,7 @@ export function TaskThread({
           // running does not start from a blank pane. Events take over from here.
           if (got) {
             observeTasks([got.task], reqSeq, reqTarget)
-            seed(got.task.id, got.activity)
+            seed(got.task.id, got.activity, got.activityCount)
           }
           return got
         } catch (err) {
@@ -348,7 +348,7 @@ function TaskDetail({
   detail: TaskDetailData
   /** The live tail, kept outside the detail so it survives a re-fetch of it. */
   activity: ActivityLine[]
-  /** Monotonic step count for the current turn, which continues incrementing past the 40-line cap. */
+  /** Monotonic step count for the current turn, including any steps omitted past the buffer cap. */
   activityCount?: number
   fleet: FleetEntry[]
   /** How many tasks are waiting on this one — the concrete consequence of finishing it or not. */
@@ -1601,6 +1601,45 @@ function MessageText({
   )
 }
 
+const LiveActivityDisclosure = memo(function LiveActivityDisclosure({
+  lines,
+  stepLabel,
+  working,
+  evictedCount
+}: {
+  lines: ActivityLine[]
+  stepLabel: string
+  working: boolean
+  evictedCount: number
+}): React.JSX.Element {
+  return (
+    <details className="msg-chip-disclosure msg-live-disclosure">
+      <summary>
+        <ChevronDownIcon size={11} className="disclosure-chevron" />
+        <SparkleIcon size={12} className="activity-disclosure-sparkle" />
+        <span>{stepLabel}</span>
+        {working && <Working />}
+      </summary>
+      <div className="msg-live-disclosure-body">
+        {evictedCount > 0 && (
+          <span className="msg-live-evicted dim">
+            … {evictedCount} earlier {evictedCount === 1 ? 'step' : 'steps'} omitted (showing latest {lines.length})
+          </span>
+        )}
+        {lines.map((line, i) => (
+          <span
+            key={`${line.ts}-${i}`}
+            className="msg-live-line"
+            title={new Date(line.ts).toLocaleString()}
+          >
+            {line.text}
+          </span>
+        ))}
+      </div>
+    </details>
+  )
+})
+
 // The ledger clock belongs to TaskThread; its ticks must not reparse every old markdown message.
 // Messages, runs and activity change by reference when the thread really does need a new render.
 export const Thread = memo(function Thread({
@@ -1646,8 +1685,9 @@ export const Thread = memo(function Thread({
   )
   const hasPriorActivityChunk = activityItems.some((it) => !it.isLiveTail && it.lines.length > 0)
   const firstNonEmptyActivityId = activityItems.find((it) => it.lines.length > 0)?.id ?? null
-  const totalBuffered = activityItems.reduce((sum, it) => sum + it.lines.length, 0)
-  const evictedSteps = Math.max(0, (activityCount ?? 0) - totalBuffered)
+  // Compare against the full buffered `activity.length` rather than rendered chunks so lines
+  // intentionally skipped before a mid-run agent/system message are not reported as evicted.
+  const evictedSteps = Math.max(0, (activityCount ?? 0) - activity.length)
   const visibleMessages = useMemo(
     () =>
       items
@@ -1757,7 +1797,8 @@ export const Thread = memo(function Thread({
 
         const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
         if (landing && item.lines.length === 0) return null
-        const stepCount = item.lines.length + (item.id === firstNonEmptyActivityId ? evictedSteps : 0)
+        const chunkEvicted = item.id === firstNonEmptyActivityId ? evictedSteps : 0
+        const stepCount = item.lines.length + chunkEvicted
         const stepLabel = item.isLiveTail && working
           ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
           : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
@@ -1788,25 +1829,12 @@ export const Thread = memo(function Thread({
                       {item.isLiveTail && working && <Working />}
                     </span>
                   ) : (
-                    <details className="msg-chip-disclosure msg-live-disclosure">
-                      <summary>
-                        <ChevronDownIcon size={11} className="disclosure-chevron" />
-                        <SparkleIcon size={12} className="activity-disclosure-sparkle" />
-                        <span>{stepLabel}</span>
-                        {item.isLiveTail && working && <Working />}
-                      </summary>
-                      <div className="msg-live-disclosure-body">
-                        {item.lines.map((line, i) => (
-                          <span
-                            key={`${line.ts}-${i}`}
-                            className="msg-live-line"
-                            title={new Date(line.ts).toLocaleString()}
-                          >
-                            {line.text}
-                          </span>
-                        ))}
-                      </div>
-                    </details>
+                    <LiveActivityDisclosure
+                      lines={item.lines}
+                      stepLabel={stepLabel}
+                      working={item.isLiveTail && working}
+                      evictedCount={chunkEvicted}
+                    />
                   )}
                 </span>
               </div>

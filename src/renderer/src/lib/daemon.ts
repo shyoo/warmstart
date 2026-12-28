@@ -257,6 +257,8 @@ export interface ActivityLine {
   afterMessageId?: number
 }
 
+export const ACTIVITY_TAIL_CAP = 2000
+
 /**
  * One `task.activity` event folded into a watcher's per-task tails. Pure so the L1 suite can pin
  * the framing without spawning a pane.
@@ -269,18 +271,51 @@ export interface ActivityLine {
  */
 export function applyActivityEvent(
   prev: Record<string, ActivityLine[]>,
-  event: { taskId: string; text: string; ts: number; afterMessageId?: number; reset?: true; append?: true }
+  event: { taskId: string; text: string; ts: number; afterMessageId?: number; reset?: true; append?: true },
+  cap = ACTIVITY_TAIL_CAP
 ): Record<string, ActivityLine[]> {
   // A new attempt starts with an empty pane. See clearActivity.
   if (event.reset) return { ...prev, [event.taskId]: [] }
   const cur = prev[event.taskId] ?? []
   if (event.append && cur.length > 0) {
-    return { ...prev, [event.taskId]: [...cur.slice(0, -1), activityLine(event)] }
+    return { ...prev, [event.taskId]: [...cur.slice(0, -1), activityLine(event)].slice(-cap) }
   }
   // ⚠️ Bounded here as well as in the daemon. This is agent output arriving as fast as a model
   // can produce it, and an unbounded array in a React state is a memory leak with a pretty UI.
-  const tail = [...cur, activityLine(event)].slice(-40)
+  const tail = [...cur, activityLine(event)].slice(-cap)
   return { ...prev, [event.taskId]: tail }
+}
+
+/**
+ * Merge a one-shot `task.get` snapshot (`seeded`) with live `task.activity` events (`existing`)
+ * that arrived while the snapshot was in flight, without dropping earlier steps or duplicating
+ * overlapping lines.
+ */
+export function mergeSeededActivity(
+  existing: ActivityLine[],
+  seeded: ActivityLine[],
+  cap = ACTIVITY_TAIL_CAP
+): ActivityLine[] {
+  if (existing.length === 0) return seeded.slice(-cap)
+  if (seeded.length === 0) return existing.slice(-cap)
+  const lastSeed = seeded[seeded.length - 1]
+  if (!lastSeed) return existing.slice(-cap)
+  let matchIdx = -1
+  for (let i = existing.length - 1; i >= 0; i--) {
+    const line = existing[i]
+    if (
+      line &&
+      line.ts === lastSeed.ts &&
+      line.text === lastSeed.text &&
+      line.afterMessageId === lastSeed.afterMessageId
+    ) {
+      matchIdx = i
+      break
+    }
+  }
+  const extras =
+    matchIdx >= 0 ? existing.slice(matchIdx + 1) : existing.filter((l) => l.ts > lastSeed.ts)
+  return [...seeded, ...extras].slice(-cap)
 }
 
 function activityLine(event: { text: string; ts: number; afterMessageId?: number }): ActivityLine {
@@ -298,38 +333,74 @@ function activityLine(event: { text: string; ts: number; afterMessageId?: number
  * `task.get` returns it, but a pane that rebuilt from each fetch would flicker back to whatever the
  * daemon happened to hold at that instant — and a task's data is re-fetched on every `task.changed`
  * the fleet emits, which is often. `seed` fills the pane once when a task is opened mid-run so it
- * does not start blank; events take over from there.
+ * does not start blank (merging any events that arrived while `task.get` was in flight); events
+ * take over from there.
  *
  * ⚠️ Two screens need this now — the table draws the latest line on a running row, the thread draws
  * the whole tail — so it is a hook rather than state in whichever component happened to own both.
  * Each caller keeps its own copy; they are fed by the same broadcast and cannot disagree.
  */
-export function useActivity(): {
+export function useActivity(options?: { taskId?: string; cap?: number }): {
   activity: Record<string, ActivityLine[]>
   activityCounts: Record<string, number>
-  seed: (taskId: string, lines: ActivityLine[]) => void
+  seed: (taskId: string, lines: ActivityLine[], totalCount?: number) => void
 } {
+  const taskId = options?.taskId
+  const cap = options?.cap ?? ACTIVITY_TAIL_CAP
   const [activity, setActivity] = useState<Record<string, ActivityLine[]>>({})
   const [activityCounts, setActivityCounts] = useState<Record<string, number>>({})
+  const seededRef = useRef<Set<string>>(new Set())
+  const taskIdRef = useRef<string | undefined>(taskId)
 
-  const seed = useCallback((taskId: string, lines: ActivityLine[]) => {
-    if (lines.length === 0) return
-    // ⚠️ Only into an empty pane. Seeding over a tail this hook has been building would replay lines
-    // already on screen and reorder them against the ones still arriving.
-    setActivity((prev) => (prev[taskId]?.length ? prev : { ...prev, [taskId]: lines }))
-    setActivityCounts((prev) => ({
-      ...prev,
-      [taskId]: Math.max(prev[taskId] ?? 0, lines.length)
-    }))
-  }, [])
+  useEffect(() => {
+    taskIdRef.current = taskId
+    if (taskId === undefined) return
+    seededRef.current.clear()
+    setActivity((prev) => {
+      const keep = prev[taskId]
+      const keys = Object.keys(prev)
+      if (keys.length === 0 || (keys.length === 1 && keys[0] === taskId)) return prev
+      return keep !== undefined ? { [taskId]: keep } : {}
+    })
+    setActivityCounts((prev) => {
+      const keep = prev[taskId]
+      const keys = Object.keys(prev)
+      if (keys.length === 0 || (keys.length === 1 && keys[0] === taskId)) return prev
+      return keep !== undefined ? { [taskId]: keep } : {}
+    })
+  }, [taskId])
+
+  const seed = useCallback(
+    (id: string, lines: ActivityLine[], totalCount?: number) => {
+      if (taskIdRef.current !== undefined && id !== taskIdRef.current) return
+      if (seededRef.current.has(id)) return
+      seededRef.current.add(id)
+      if (lines.length === 0 && !totalCount) return
+      setActivity((prev) => ({
+        ...prev,
+        [id]: mergeSeededActivity(prev[id] ?? [], lines, cap)
+      }))
+      setActivityCounts((prev) => ({
+        ...prev,
+        [id]: Math.max(prev[id] ?? 0, totalCount ?? lines.length, lines.length)
+      }))
+    },
+    [cap]
+  )
 
   useDaemonEvents((event) => {
     if (event.type !== 'task.activity') return
-    setActivity((prev) => applyActivityEvent(prev, event))
+    if (taskIdRef.current !== undefined && event.taskId !== taskIdRef.current) return
+    setActivity((prev) => applyActivityEvent(prev, event, cap))
     if (event.reset) {
+      seededRef.current.add(event.taskId)
       setActivityCounts((prev) => ({ ...prev, [event.taskId]: 0 }))
+    } else if (event.totalCount !== undefined) {
+      setActivityCounts((prev) => ({ ...prev, [event.taskId]: event.totalCount! }))
     } else if (!event.append) {
       setActivityCounts((prev) => ({ ...prev, [event.taskId]: (prev[event.taskId] ?? 0) + 1 }))
+    } else {
+      setActivityCounts((prev) => ({ ...prev, [event.taskId]: Math.max(prev[event.taskId] ?? 0, 1) }))
     }
   })
 

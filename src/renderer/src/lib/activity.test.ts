@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyActivityEvent, type ActivityLine } from './daemon.js'
+import { ACTIVITY_TAIL_CAP, applyActivityEvent, mergeSeededActivity, type ActivityLine } from './daemon.js'
 
 /**
  * The thread renders one row per tail entry, so how events fold into the tail *is* how the
@@ -51,12 +51,70 @@ describe('applyActivityEvent', () => {
     })
   })
 
-  it('bounds the tail a fast model can produce', () => {
+  it('retains more than 40 lines and bounds the tail at ACTIVITY_TAIL_CAP (and custom cap)', () => {
     let state: Record<string, ActivityLine[]> = {}
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < ACTIVITY_TAIL_CAP + 50; i++) {
       state = applyActivityEvent(state, { taskId: 't', text: `line ${i}`, ts: i })
     }
-    expect(state['t']).toHaveLength(40)
-    expect(state['t']?.[39]?.text).toBe('line 199')
+    expect(state['t']).toHaveLength(ACTIVITY_TAIL_CAP)
+    expect(state['t']?.[0]?.text).toBe('line 50')
+    expect(state['t']?.[ACTIVITY_TAIL_CAP - 1]?.text).toBe(`line ${ACTIVITY_TAIL_CAP + 49}`)
+
+    let single: Record<string, ActivityLine[]> = {}
+    for (let i = 0; i < 5; i++) {
+      single = applyActivityEvent(single, { taskId: 't', text: `s${i}`, ts: i }, 1)
+    }
+    expect(single['t']).toEqual([{ text: 's4', ts: 4 }])
+  })
+})
+
+describe('mergeSeededActivity', () => {
+  it('returns seeded lines when nothing arrived in flight', () => {
+    const seeded: ActivityLine[] = [
+      { text: 'a', ts: 1 },
+      { text: 'b', ts: 2 }
+    ]
+    expect(mergeSeededActivity([], seeded)).toEqual(seeded)
+  })
+
+  it('keeps in-flight events strictly after the overlapping last seeded line without duplicating', () => {
+    const seeded: ActivityLine[] = [
+      { text: 'a', ts: 1, afterMessageId: 10 },
+      { text: 'b', ts: 2, afterMessageId: 10 }
+    ]
+    const existing: ActivityLine[] = [
+      { text: 'b', ts: 2, afterMessageId: 10 },
+      { text: 'c', ts: 3, afterMessageId: 10 },
+      { text: 'd', ts: 4, afterMessageId: 10 }
+    ]
+    expect(mergeSeededActivity(existing, seeded)).toEqual([
+      { text: 'a', ts: 1, afterMessageId: 10 },
+      { text: 'b', ts: 2, afterMessageId: 10 },
+      { text: 'c', ts: 3, afterMessageId: 10 },
+      { text: 'd', ts: 4, afterMessageId: 10 }
+    ])
+  })
+
+  it('appends strictly newer in-flight events when there is no overlap and respects cap', () => {
+    const seeded: ActivityLine[] = [
+      { text: 'a', ts: 1 },
+      { text: 'b', ts: 2 }
+    ]
+    const existing: ActivityLine[] = [
+      { text: 'old', ts: 1 },
+      { text: 'c', ts: 3 },
+      { text: 'd', ts: 4 }
+    ]
+    expect(mergeSeededActivity(existing, seeded)).toEqual([
+      { text: 'a', ts: 1 },
+      { text: 'b', ts: 2 },
+      { text: 'c', ts: 3 },
+      { text: 'd', ts: 4 }
+    ])
+    expect(mergeSeededActivity(existing, seeded, 3)).toEqual([
+      { text: 'b', ts: 2 },
+      { text: 'c', ts: 3 },
+      { text: 'd', ts: 4 }
+    ])
   })
 })

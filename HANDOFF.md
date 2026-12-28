@@ -9,14 +9,14 @@ The Windows smoke suite verifies desktop startup, bundled resources, a PTY echo 
 shutdown in a temporary profile. See [Testing](docs/testing.md) for the checks and what they cover.
 Drive project and thread interaction changes in the real WebView.
 
-Baseline (2026-12-28, Windows 11): `npm test` passed 1,404 tests with 1 skipped (127/128 files)
-in 10.06s wall time; `npm run typecheck`, `npm run lint`, and `npm run build` (desktop + mobile)
-passed after t1720 unified Auto Model tier/feature selection into `ModelEffortPicker`. The lockfile
-shrank from 655 to 297 package entries before t1720. `cargo test --workspace` passed 469 tests with
-1 ignored (`t1718` added 1 workflow + 5 daemon dependency tests; `src-tauri` was unchanged). Clippy
-on `warmstart-workflow` and `warmstart-daemon` passed with `-D warnings`. Earlier baseline (before
-t1718) also passed the daemon integration, RPC catalog, CLI/MCP, desktop smoke checks,
-`scripts/build-win.ps1 -Installer`, and mounted WebView `task.list` over Tauri IPC.
+Baseline (2026-12-28, Windows 11): `npm test` passed 1,410 tests with 1 skipped (127/128 files)
+in 10.00s wall time; `npm run typecheck`, `npm run lint`, and `npm run build` (desktop + mobile)
+passed after t1721 raised the live/run peephole cap to 2,000 steps and added `activityCount` /
+`totalCount` sync with an omission notice past the cap. `cargo test --workspace` passed 472 tests
+with 1 ignored (`t1721` added 2 peephole unit tests + 1 daemon `task.get` test; `src-tauri` was
+unchanged). Clippy on `warmstart-runner` and `warmstart-daemon` passed with `-D warnings`. Earlier
+baseline (before t1718) also passed the daemon integration, RPC catalog, CLI/MCP, desktop smoke
+checks, `scripts/build-win.ps1 -Installer`, and mounted WebView `task.list` over Tauri IPC.
 The dedicated screenshot/video generators and GUI performance fixture were retired with their
 runtime. The published screenshots and demo media stay in the tree.
 

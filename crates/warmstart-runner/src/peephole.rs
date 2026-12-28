@@ -2,7 +2,7 @@
 //!
 //! Mirrors `src/daemon/activity.ts`:
 //! - Never persisted as `TaskMessage` rows in SQLite.
-//! - Bounded per task (`DEFAULT_TASK_KEEP = 40`) and per run (`DEFAULT_RUN_KEEP = 200`).
+//! - Bounded per task (`DEFAULT_TASK_KEEP = 2_000`) and per run (`DEFAULT_RUN_KEEP = 2_000`).
 //! - Caps each line at `MAX_LINE_CHARS` (UTF-8 char-safe) with `…`.
 //! - Supports both `Message` framing (settle immediately, preserve paragraph lines) and
 //!   `Delta` framing (reassemble streaming fragments without inventing spaces).
@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_TASK_KEEP: usize = 40;
-pub const DEFAULT_RUN_KEEP: usize = 200;
+pub const DEFAULT_TASK_KEEP: usize = 2_000;
+pub const DEFAULT_RUN_KEEP: usize = 2_000;
 pub const MAX_LINE_CHARS: usize = 400;
 pub const REPLY_KEEP_CHARS: usize = 64_000;
 pub const MAX_TRACKED_TASKS: usize = 64;
@@ -53,20 +53,31 @@ pub struct TaskActivityEvent {
     pub append: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
 }
 
 #[derive(Debug, Default)]
 struct Tail {
     lines: VecDeque<ActivityEntry>,
     open: Option<ActivityEntry>,
+    evicted: usize,
 }
 
 impl Tail {
     fn push_settled(&mut self, entry: ActivityEntry, keep: usize) {
         self.lines.push_back(entry);
         while self.lines.len() > keep {
-            self.lines.pop_front();
+            if self.lines.pop_front().is_some() {
+                self.evicted += 1;
+            }
         }
+    }
+
+    fn total_count(&self) -> usize {
+        self.evicted
+            + self.lines.len()
+            + usize::from(self.open.as_ref().is_some_and(|o| !o.text.trim().is_empty()))
     }
 
     fn snapshot(&self) -> Vec<ActivityEntry> {
@@ -203,13 +214,14 @@ impl PeepholeBuffer {
                     ts: now_ms,
                     after_message_id: anchor,
                 };
-                ensure_bounded(
+                let task_tail = ensure_bounded(
                     &mut inner.tails,
                     &mut inner.tail_order,
                     task_id,
                     MAX_TRACKED_TASKS,
-                )
-                .push_settled(entry.clone(), task_keep);
+                );
+                task_tail.push_settled(entry.clone(), task_keep);
+                let total_count = task_tail.total_count();
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: entry.text.clone(),
@@ -217,6 +229,7 @@ impl PeepholeBuffer {
                     after_message_id: entry.after_message_id,
                     append: false,
                     reset: false,
+                    total_count: Some(total_count),
                 });
                 if let Some(rid) = run_id {
                     ensure_bounded(
@@ -275,6 +288,7 @@ impl PeepholeBuffer {
                 open.ts = now_ms;
                 let s = shown(&open);
                 task_tail.push_settled(s.clone(), task_keep);
+                let total_count = task_tail.total_count();
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: s.text,
@@ -282,6 +296,7 @@ impl PeepholeBuffer {
                     after_message_id: s.after_message_id,
                     append: true,
                     reset: false,
+                    total_count: Some(total_count),
                 });
             } else {
                 let entry = ActivityEntry {
@@ -290,6 +305,7 @@ impl PeepholeBuffer {
                     after_message_id: anchor,
                 };
                 task_tail.push_settled(entry.clone(), task_keep);
+                let total_count = task_tail.total_count();
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: entry.text,
@@ -297,6 +313,7 @@ impl PeepholeBuffer {
                     after_message_id: entry.after_message_id,
                     append: false,
                     reset: false,
+                    total_count: Some(total_count),
                 });
             }
             if let Some(rid) = run_id {
@@ -345,6 +362,7 @@ impl PeepholeBuffer {
                     open.text = cap_chars(&format!("{}{added}", open.text));
                     open.ts = now_ms;
                     let s = shown(open);
+                    let total_count = task_tail.total_count();
                     events.push(TaskActivityEvent {
                         task_id: task_id.to_string(),
                         text: s.text,
@@ -352,6 +370,7 @@ impl PeepholeBuffer {
                         after_message_id: s.after_message_id,
                         append: true,
                         reset: false,
+                        total_count: Some(total_count),
                     });
                 }
             }
@@ -365,6 +384,7 @@ impl PeepholeBuffer {
                 };
                 let s = shown(&entry);
                 task_tail.open = Some(entry);
+                let total_count = task_tail.total_count();
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: s.text,
@@ -372,6 +392,7 @@ impl PeepholeBuffer {
                     after_message_id: s.after_message_id,
                     append: false,
                     reset: false,
+                    total_count: Some(total_count),
                 });
             }
         }
@@ -434,6 +455,20 @@ impl PeepholeBuffer {
             .get(task_id)
             .map(Tail::snapshot)
             .unwrap_or_default()
+    }
+
+    pub fn activity_snapshot_for(&self, task_id: &str) -> (Vec<ActivityEntry>, usize) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tails
+            .get(task_id)
+            .map(|t| (t.snapshot(), t.total_count()))
+            .unwrap_or_default()
+    }
+
+    pub fn activity_count_for(&self, task_id: &str) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tails.get(task_id).map(Tail::total_count).unwrap_or(0)
     }
 
     pub fn last_activity_at(&self, task_id: &str) -> Option<i64> {
@@ -531,6 +566,7 @@ impl PeepholeBuffer {
             after_message_id: None,
             append: false,
             reset: true,
+            total_count: Some(0),
         }
     }
 }
@@ -567,6 +603,7 @@ fn close_open_inner(
             let s = shown(&open);
             if !s.text.is_empty() {
                 task_tail.push_settled(s.clone(), task_keep);
+                let total_count = task_tail.total_count();
                 events.push(TaskActivityEvent {
                     task_id: task_id.to_string(),
                     text: s.text,
@@ -574,6 +611,7 @@ fn close_open_inner(
                     after_message_id: s.after_message_id,
                     append: true,
                     reset: false,
+                    total_count: Some(total_count),
                 });
             }
         }
@@ -759,5 +797,73 @@ mod tests {
         assert_eq!(buf.last_activity_at("t1"), None);
         assert!(!buf.last_activity_timestamps().contains_key("t1"));
         assert_eq!(buf.last_activity_at("t2"), Some(400));
+    }
+
+    #[test]
+    fn activity_snapshot_tracks_total_count_across_eviction_delta_and_reset() {
+        let buf = PeepholeBuffer::new(3, 5);
+        let mut seen_counts = Vec::new();
+        for i in 0..6 {
+            let evs = buf.note_activity(
+                "t1",
+                &format!("line {i}"),
+                Some("r1"),
+                OutputFraming::Message,
+                i,
+            );
+            seen_counts.push(evs[0].total_count);
+        }
+        assert_eq!(
+            seen_counts,
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]
+        );
+        let (lines, total) = buf.activity_snapshot_for("t1");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "line 3");
+        assert_eq!(total, 6);
+        assert_eq!(buf.activity_count_for("t1"), 6);
+
+        // Delta framing: open -> append -> close newline counts as one step, never double-counted.
+        let open = buf.note_activity("t2", "hel", Some("r2"), OutputFraming::Delta, 10);
+        assert_eq!(open[0].total_count, Some(1));
+        assert_eq!(buf.activity_count_for("t2"), 1);
+
+        let mid = buf.note_activity("t2", "lo ", Some("r2"), OutputFraming::Delta, 11);
+        assert_eq!(mid[0].total_count, Some(1));
+        assert_eq!(buf.activity_count_for("t2"), 1);
+
+        let close = buf.note_activity("t2", "world\n", Some("r2"), OutputFraming::Delta, 12);
+        assert_eq!(close[0].total_count, Some(1));
+        assert_eq!(buf.activity_count_for("t2"), 1);
+
+        let open2 = buf.note_activity("t2", "next", Some("r2"), OutputFraming::Delta, 13);
+        assert_eq!(open2[0].total_count, Some(2));
+        let flushed = buf.mark_thread_message("t2", 42);
+        assert_eq!(flushed[0].total_count, Some(2));
+        assert_eq!(buf.activity_count_for("t2"), 2);
+
+        let reset = buf.clear_activity("t2", 20);
+        assert_eq!(reset.total_count, Some(0));
+        assert_eq!(buf.activity_snapshot_for("t2"), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn default_buffer_retains_more_than_40_steps_for_task_and_run() {
+        let buf = PeepholeBuffer::default();
+        for i in 0..120 {
+            buf.note_activity(
+                "t-many",
+                &format!("step {i}"),
+                Some("r-many"),
+                OutputFraming::Message,
+                i,
+            );
+        }
+        let (task_lines, total) = buf.activity_snapshot_for("t-many");
+        assert_eq!(task_lines.len(), 120);
+        assert_eq!(total, 120);
+        assert_eq!(task_lines[0].text, "step 0");
+        assert_eq!(task_lines[119].text, "step 119");
+        assert_eq!(buf.run_activity_for("r-many").len(), 120);
     }
 }

@@ -57,8 +57,12 @@ wall-clock timestamps tie or shift. Older activity events without the boundary u
 Activity chunks break only between consecutive mid-flight human replies; activity preceding an agent or
 system message belongs to that completed turn and stays in its disclosure rather than drawing redundant
 live bubbles. Mid-turn live activity lines fold into a collapsed disclosure chip (`Agent is working in X steps…`,
-`.msg-live-disclosure`) whose monotonic counter (`useActivity().activityCounts`) keeps counting past the 40-line
-ring buffer cap and expands on click; the live/thinking bubble's `.msg-meta` line shows second-resolution
+`.msg-live-disclosure`) backed by a 2,000-line task/run peephole buffer (`DEFAULT_TASK_KEEP` /
+`DEFAULT_RUN_KEEP`, `ACTIVITY_TAIL_CAP`). `task.get` seeds both `activity` and `activityCount`,
+and `task.activity` carries `totalCount` so late watchers show the true total immediately and merge
+in-flight events (`useActivity({ taskId })`, while `Tasks` uses `useActivity({ cap: 1 })`). If a run
+ever exceeds the 2,000-step cap, the disclosure displays an omission notice (`… N earlier steps
+omitted`). The live/thinking bubble's `.msg-meta` line shows second-resolution
 last-activity age (`Last activity X ago` / `Started X ago` via `activityAge` in `src/renderer/src/lib/format.ts`).
 Once a work run has a session `cwd`, the task status pane's `WORKSPACE` row (`.fact--workspace`) renders the
 full workspace path and suppresses a duplicate `DIRECTORY` row when equal. Requeuing a task for continuation

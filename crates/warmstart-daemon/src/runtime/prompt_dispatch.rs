@@ -1496,6 +1496,7 @@ pub fn dispatch_planned_task(
         "text": reset_ev.text,
         "ts": reset_ev.ts,
         "reset": true,
+        "totalCount": reset_ev.total_count.unwrap_or(0),
     }));
 
     let undelivered_human_ids: Vec<i64> = state

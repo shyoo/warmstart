@@ -330,7 +330,7 @@ export function Tasks({
   const menuRef = useRef<HTMLDivElement | null>(null)
   const declineDeleteRef = useRef<HTMLButtonElement | null>(null)
   // The latest live line per running row. The thread keeps its own copy of the same broadcast.
-  const { activity } = useActivity()
+  const { activity } = useActivity({ cap: 1 })
   const now = useNow(1000)
 
   const presetKey = useMemo(

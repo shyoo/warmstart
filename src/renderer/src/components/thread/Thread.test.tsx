@@ -337,3 +337,83 @@ describe('Thread duplicate bubble and disclosure prevention (t1690)', () => {
     expect(html).not.toContain('msg--landing')
   })
 })
+
+describe('Thread full live activity history and omission notice (t1721)', () => {
+  it('renders more than 40 live steps in full with no omission notice when all steps are buffered', () => {
+    const now = 1_700_000_100_000
+    const activity = Array.from({ length: 65 }, (_, i) => ({
+      text: `Live step ${i + 1}`,
+      ts: now - (65 - i) * 1000,
+      afterMessageId: 1
+    }))
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[msg({ id: 1, role: 'human', text: 'Long run', ts: now - 70_000, deliveredAt: now - 69_000 })]}
+        runs={[run('r1', now - 69_000, 'Long run prompt')]}
+        activity={activity}
+        activityCount={65}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    expect(html).toContain('Agent is working in 65 steps…')
+    expect(html).toContain('Live step 1')
+    expect(html).toContain('Live step 65')
+    expect(html).not.toContain('omitted')
+  })
+
+  it('shows an honest omission notice when activityCount exceeds the buffered tail', () => {
+    const now = 1_700_000_100_000
+    const activity = [
+      { text: 'Recent step A', ts: now - 2_000, afterMessageId: 1 },
+      { text: 'Recent step B', ts: now - 1_000, afterMessageId: 1 }
+    ]
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[msg({ id: 1, role: 'human', text: 'Marathon run', ts: now - 70_000, deliveredAt: now - 69_000 })]}
+        runs={[run('r1', now - 69_000, 'Marathon prompt')]}
+        activity={activity}
+        activityCount={45}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    expect(html).toContain('Agent is working in 45 steps…')
+    expect(html).toContain('… 43 earlier steps omitted (showing latest 2)')
+    expect(html).toContain('Recent step A')
+    expect(html).toContain('Recent step B')
+  })
+
+  it('does not count pre-system/agent activity skipped by buildThreadItems as evicted steps', () => {
+    const now = 1_700_000_100_000
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          msg({ id: 1, role: 'human', text: 'Start', ts: now - 30_000, deliveredAt: now - 29_000 }),
+          msg({ id: 2, role: 'system', text: 'Turn checkpoint', ts: now - 15_000 })
+        ]}
+        runs={[run('r1', now - 29_000, 'Start prompt')]}
+        activity={[
+          { text: 'Before checkpoint 1', ts: now - 25_000, afterMessageId: 1 },
+          { text: 'Before checkpoint 2', ts: now - 20_000, afterMessageId: 1 },
+          { text: 'After checkpoint 1', ts: now - 5_000, afterMessageId: 2 }
+        ]}
+        activityCount={3}
+        live={true}
+        landing={false}
+        now={now}
+        working={true}
+      />
+    )
+
+    expect(html).toContain('Agent is working in 1 step…')
+    expect(html).toContain('After checkpoint 1')
+    expect(html).not.toContain('omitted')
+  })
+})

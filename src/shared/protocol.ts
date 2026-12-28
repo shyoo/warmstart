@@ -2290,6 +2290,8 @@ export interface RpcMap {
       commits: TaskCommit[]
       /** The live tail for this task, if anything is running. Same content as `task.activity`. */
       activity: Array<{ text: string; ts: number; afterMessageId?: number }>
+      /** Total peephole step count emitted for the current turn, including any steps evicted past the buffer cap. */
+      activityCount?: number
       /** Every quality review of this task, newest first. ⛔ Kept, never replaced. */
       reviews?: QualityReview[]
       /** Operator-entered overall ratings, newest first. */
@@ -3866,4 +3868,6 @@ export type DaemonEvent =
        * a fragment still lands on the right text. Absent, the row is a settled line of its own.
        */
       append?: true
+      /** Total peephole step count emitted for the current turn (including any evicted past the buffer cap). */
+      totalCount?: number
     }

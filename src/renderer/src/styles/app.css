@@ -7082,6 +7082,13 @@ select:focus-visible,
   color: var(--color-text);
   font-size: var(--text-meta);
 }
+.msg-live-evicted {
+  display: block;
+  margin-bottom: var(--sp-1);
+  padding-bottom: var(--sp-1);
+  border-bottom: 1px dashed var(--color-border);
+  font-style: italic;
+}
 .msg-detail summary {
   list-style: none;
   display: inline-flex;

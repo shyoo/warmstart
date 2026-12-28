@@ -513,3 +513,40 @@ async fn immediate_send_on_once_adapter_queues_without_cancelling() {
     daemon.rpc_state.sessions.close_session(&sid);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn task_get_returns_full_activity_history_and_total_count_past_40_steps() {
+    let tmp = TempDir::new("activity-history");
+    let daemon = start_test_daemon(&tmp).await;
+    let client = reqwest::Client::new();
+    let (task_id, run_id, sid, _worker_id) =
+        seed_running_task_with_live_session(&daemon, &tmp, "claude-code", None);
+
+    for i in 0..85 {
+        let evs = daemon.rpc_state.sessions.peephole.note_activity(
+            &task_id,
+            &format!("Step {i}"),
+            Some(&run_id),
+            OutputFraming::Message,
+            1_700_000_000_000 + i,
+        );
+        assert_eq!(evs[0].total_count, Some((i + 1) as usize));
+    }
+
+    let detail = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "task.get",
+        Some(json!({ "id": task_id })),
+    )
+    .await;
+    let activity = detail["activity"].as_array().expect("task activity array");
+    assert_eq!(activity.len(), 85);
+    assert_eq!(activity[0]["text"], "Step 0");
+    assert_eq!(activity[84]["text"], "Step 84");
+    assert_eq!(detail["activityCount"], 85);
+
+    daemon.rpc_state.sessions.close_session(&sid);
+    daemon.shutdown().await;
+}
