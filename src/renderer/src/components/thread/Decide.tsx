@@ -23,7 +23,6 @@ import {
 import type { ModelOptions } from '@shared/protocol'
 import { rpc, useNow, type FleetEntry } from '../../lib/daemon'
 import { SettingButtonSelect } from '../SettingButtonSelect'
-import { TagPicker, TagsPill } from '../TagControls'
 import { routableTags } from '@shared/modelroutes'
 import { fleetTags, sameTags } from '@shared/modeltags'
 import { SplitButton } from '../SplitButton'
@@ -285,11 +284,26 @@ export function QuotaDecide({
                         setPreemptEffort('')
                       }} />
                     {preemptReassignWorkerId && preemptModels.length > 0 && (
-                      <ModelEffortPicker value={preemptModel} effort={preemptEffort} disabled={busy}
+                      <ModelEffortPicker
+                        value={preemptModel}
+                        effort={preemptModel.startsWith('__auto__') ? null : preemptEffort}
+                        disabled={busy}
                         ariaLabel="Handoff destination model"
                         options={[
                           { value: '', effortLevels: preemptOptions?.selectableEffort ? preemptModels.find((m) => m.id === preemptDefault)?.effortLevels : [], label: preemptDefault ? `Account default (${modelLabel(preemptDefault) ?? preemptDefault})` : 'CLI default model' },
-                          { value: '__auto__', label: 'Auto Model' },
+                          {
+                            value: '__auto__',
+                            label: 'Auto Model',
+                            autoTags: {
+                              available: preemptWorker ? routableTags(preemptWorker, preemptDefault) : fleetTags(fleet.map((e) => e.worker)),
+                              selected: preemptModel.startsWith('__auto__') ? preemptTags : [],
+                              onChange: (next) => {
+                                setPreemptModel('__auto__')
+                                setPreemptEffort('')
+                                setPreemptTags(next)
+                              }
+                            }
+                          },
                           ...preemptModels.map((m) => ({ value: m.id, label: m.label ?? modelLabel(m.id) ?? m.id, effortLevels: preemptOptions?.selectableEffort ? m.effortLevels : [] }))
                         ]}
                         onChange={(value, effort) => {
@@ -297,22 +311,6 @@ export function QuotaDecide({
                           setPreemptEffort(effort ?? '')
                           if (!value.startsWith('__auto__')) setPreemptTags([])
                         }} />
-                    )}
-                    {preemptReassignWorkerId && preemptModel.startsWith('__auto__') && (
-                      <TagsPill
-                        tags={preemptTags}
-                        empty="Any tags"
-                        ariaLabel="Handoff destination tags"
-                        title="Tags the chosen model and effort must all carry"
-                        menu={() => (
-                          <TagPicker
-                            label="the handoff destination"
-                            available={preemptWorker ? routableTags(preemptWorker, preemptDefault) : fleetTags(fleet.map((e) => e.worker))}
-                            selected={preemptTags}
-                            onChange={setPreemptTags}
-                          />
-                        )}
-                      />
                     )}
 
                   </div>

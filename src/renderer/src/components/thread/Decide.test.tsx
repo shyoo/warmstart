@@ -67,6 +67,33 @@ describe('quota handoff destination', () => {
     expect(handoffButton(markup)).toContain('aria-pressed="true"')
     expect(handoffButton(markup)).not.toContain('disabled')
   })
+
+  it('shows Auto Model · High inside the single model picker with no separate tags pill', () => {
+    const t = task('first')
+    t.quotaPreemptWarning = {
+      ...t.quotaPreemptWarning!,
+      reassignModelPolicy: 'auto',
+      reassignModelTags: ['High']
+    }
+    const modelOptions = [
+      {
+        adapterId: 'claude-code',
+        costModelId: 'anthropic.claude.2026-08',
+        selectableEffort: true,
+        models: [
+          { id: 'claude-opus-5-5', label: 'Opus 5.5', contextWindow: null, effortLevels: ['medium', 'high'] }
+        ]
+      }
+    ]
+    const markup = renderToStaticMarkup(
+      <QuotaDecide task={t} fleet={fleet} modelOptions={modelOptions} now={Date.now()}
+        choice={choice()} onRefresh={async () => {}} />
+    )
+    expect(markup).toContain('aria-label="Handoff destination model"')
+    expect(markup).toContain('Auto Model · High')
+    expect(markup).not.toContain('Any tags')
+    expect(markup).not.toContain('Handoff destination tags')
+  })
 })
 
 describe('quota hold: reassigning is the composer job', () => {

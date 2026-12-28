@@ -8,6 +8,9 @@
 .model-effort-models, .model-effort-levels { min-width: 0; max-height: min(420px, 55vh); overflow-y: auto; }
 .model-effort-levels { border-left: 1px solid var(--color-border-strong); padding-left: 5px; }
 .model-effort-heading { padding: 5px 8px; overflow-wrap: anywhere; }
+.model-effort-subheading { margin-top: 4px; padding: 6px 8px 3px; border-top: 1px solid var(--color-border-strong); font-size: var(--text-meta); }
+.model-effort-check { flex: 0 0 auto; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--color-border-strong); border-radius: 3px; font-size: 11px; line-height: 1; }
+.model-effort-menu .pill-option--on .model-effort-check { border-color: var(--color-accent); color: var(--color-accent); }
 .model-effort-menu .pill-option { width: 100%; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .model-effort-menu, .model-effort-menu--split { grid-template-columns: minmax(0, 1fr); }

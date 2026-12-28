@@ -39,7 +39,6 @@ import { modelLabel } from '../lib/modelname'
 import { statusLabel, STATUS_TONE, taskLabelShort } from '../lib/taskview'
 import { Pill, PillOptions, PillSelect, SegmentedControl, type PillOption } from './Pill'
 import { DelegateSplitPill } from './thread/DelegatePill'
-import { TagPicker, TagsPill } from './TagControls'
 import { routableTags, tagsRoutable } from '@shared/modelroutes'
 import { cleanTags, fleetTags, tagsLabel } from '@shared/modeltags'
 import {
@@ -679,16 +678,26 @@ export function NewTask({
     ? (modelLabel(model) ?? model)
     : modelPolicy === 'inherit'
       ? inheritedModelLabel
-      : modelTags.length > 0
-        ? 'Auto Model (tags)'
-        : 'Auto Model'
+      : 'Auto Model'
+  const autoTagOptions = pinned
+    ? routableTags(pinned, resolved.model ?? null)
+    : fleetTags(pinnable)
+  const tagsUnroutable = pinned !== null && modelTags.length > 0 && !tagsRoutable(pinned, modelTags, resolved.model ?? null)
+  const chooseTags = (next: string[]): void => {
+    setPrefs(rememberModelChoice(prefs, pinId, { model: '', effort: '', policy: 'auto', modelTags: next }))
+  }
   const modelPillOptions: ModelEffortOption[] = [
     {
       value: MODEL_AUTO,
       label: 'Auto Model',
       hint: pinned
         ? `Scheduler selects the optimal routable model for ${pinned.label}`
-        : 'Scheduler selects the worker account and its optimal model'
+        : 'Scheduler selects the worker account and its optimal model',
+      autoTags: {
+        available: autoTagOptions,
+        selected: modelTags,
+        onChange: chooseTags
+      }
     },
     {
       value: MODEL_INHERIT,
@@ -711,40 +720,15 @@ export function NewTask({
   ]
 
   /**
-   * The tags the router's pair must all carry, drawn beside the Model pill while it reads Auto Model.
-   *
-   * ⛔ **Offered: the tags on this account's routable pairs** (its default pair where it has no auto
-   * rows), or the whole fleet's while no account is pinned. A tag already chosen that no pair carries
-   * any more stays on the list, ticked, and the pill says so rather than clearing it silently.
+   * Warn when the pinned account has no Auto Model pair carrying all selected tags.
    * ⚠️ Not routable is a warning, never a block: a spent account still files the task and holds it,
    * and an account with no matching pair is refused by the daemon with the tags named.
    */
-  const autoTagOptions = pinned
-    ? routableTags(pinned, resolved.model ?? null)
-    : fleetTags(pinnable)
-  const tagsUnroutable = pinned !== null && modelTags.length > 0 && !tagsRoutable(pinned, modelTags, resolved.model ?? null)
-  const chooseTags = (next: string[]): void => {
-    setPrefs(rememberModelChoice(prefs, pinId, { model: '', effort, policy: 'auto', modelTags: next }))
-  }
-  const modelTagsPill =
-    !model && modelPolicy === 'auto' ? (
-      <>
-        <TagsPill
-          tags={modelTags}
-          empty="Any tags"
-          align="right"
-          ariaLabel="Model tags"
-          title="Tags the chosen model and effort must all carry"
-          menu={() => (
-            <TagPicker label="Auto Model" available={autoTagOptions} selected={modelTags} onChange={chooseTags} />
-          )}
-        />
-        {tagsUnroutable && pinned && (
-          <span className="tag-warn" role="alert">
-            {pinned.label} has no model/effort pair with {tagsLabel(modelTags)}
-          </span>
-        )}
-      </>
+  const modelTagsWarning =
+    !model && modelPolicy === 'auto' && tagsUnroutable && pinned ? (
+      <span className="tag-warn" role="alert">
+        {pinned.label} has no model/effort pair with {tagsLabel(modelTags)}
+      </span>
     ) : null
 
   const kind = prefs.kind
@@ -1374,14 +1358,14 @@ export function NewTask({
                     <ModelEffortPicker
                       ariaLabel="Model"
                       align="right"
-                      muted={!model}
+                      muted={!model && modelTags.length === 0}
                       value={modelPillValue}
                       effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
                       label={modelPillLabel}
                       options={modelPillOptions}
                       onChange={chooseModel}
                     />
-                    {modelTagsPill}
+                    {modelTagsWarning}
                   </div>
                 </td>
               </tr>
@@ -1613,14 +1597,14 @@ export function NewTask({
                   ? 'Only models supported by this account’s cost model are shown for quota and context estimation.'
                   : 'Select an account to view available models for its CLI, or use Auto/default.'
               }
-              muted={!model}
+              muted={!model && modelTags.length === 0}
               value={modelPillValue}
               effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
               label={modelPillLabel}
               options={modelPillOptions}
               onChange={chooseModel}
             />
-            {modelTagsPill}
+            {modelTagsWarning}
 
             {/* Effort appears only where the CLI can be told one *and* the model in effect has
                 levels to offer. A control that cannot be honoured is worse than no control. */}
@@ -1736,14 +1720,14 @@ export function NewTask({
                       <ModelEffortPicker
                         ariaLabel="Model"
                         align="right"
-                        muted={!model}
+                        muted={!model && modelTags.length === 0}
                         value={modelPillValue}
                         effort={showEffort ? effort || (efforts.includes(pinned?.defaultEffort ?? '') ? pinned?.defaultEffort : null) : null}
                         label={modelPillLabel}
                         options={modelPillOptions}
                         onChange={chooseModel}
                       />
-                      {modelTagsPill}
+                      {modelTagsWarning}
                     </div>
                   </td>
                 </tr>
@@ -2075,7 +2059,7 @@ function ExecutorRouting({
   const modelLabelText = manual.length === 1 && candidates.length === 1
     ? (modelLabel(selectedModels[manual[0]!.id]) ?? selectedModels[manual[0]!.id])
     : manual.length > 0 ? 'Custom models'
-    : policy === MODEL_INHERIT ? 'Account default' : tags.length > 0 ? 'Auto Model (tags)' : 'Auto Model'
+    : policy === MODEL_INHERIT ? 'Account default' : 'Auto Model'
 
 
   return (
@@ -2126,9 +2110,22 @@ function ExecutorRouting({
         value={manual.length > 0 ? JSON.stringify([manual[0]!.id, selectedModels[manual[0]!.id]]) : policy}
         label={modelLabelText}
         effort={manual.length === 1 ? selectedEfforts[manual[0]!.id] : null}
-        muted={manual.length === 0}
+        muted={manual.length === 0 && tags.length === 0}
         options={[
-          { value: '', label: 'Auto Model', hint: 'Scheduler selects a model and effort matching the tags' },
+          {
+            value: '',
+            label: 'Auto Model',
+            hint: 'Scheduler selects a model and effort matching the tags',
+            autoTags: {
+              available: tagOptions,
+              selected: policy !== MODEL_INHERIT && manual.length === 0 ? tags : [],
+              onChange: (next) => {
+                onPolicyChange('')
+                onChange(selectedWorkerIds, {}, {})
+                onTagsChange(next)
+              }
+            }
+          },
           { value: MODEL_INHERIT, label: 'Inherit — account default' },
           ...candidates.flatMap((w) => (catalogFor(w)?.models ?? []).map((m) => ({
             value: JSON.stringify([w.id, m.id]), effortLevels: catalogFor(w)?.selectableEffort ? m.effortLevels : [], label: m.label ?? modelLabel(m.id) ?? m.id,
@@ -2150,12 +2147,6 @@ function ExecutorRouting({
           }
         }}
       />
-      {policy !== MODEL_INHERIT && manual.length === 0 ? (
-        <TagsPill tags={tags} empty="Any tags" align="right" ariaLabel="Piece model tags"
-          title="Tags each piece's model and effort must carry"
-          menu={() => <TagPicker label="the pieces" available={tagOptions} selected={tags} onChange={onTagsChange} />}
-        />
-      ) : null}
     </>
   )
 }

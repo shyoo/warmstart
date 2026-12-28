@@ -16,18 +16,14 @@ import { canWork, type ModelOptions } from '@shared/protocol'
 import { isOrchestratorModelId } from '@shared/orchestrator'
 import { routableTags, tagsRoutable, type ModelRoute } from '@shared/modelroutes'
 import {
-  BUILTIN_TAGS,
-  cleanTags,
   fleetTags,
-  isTierTag,
+  nextTagsForAutoTier,
+  orderedAutoTierTags,
   sameTags,
-  tagDisplay,
-  tagKey,
-  tagsLabel,
-  toggleExclusiveTierTag
+  tagsLabel
 } from '@shared/modeltags'
 import { resolveModelChoice, type Task } from '@shared/tasks'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { rpc, type FleetEntry } from '../../lib/daemon'
 import { effortLabel, modelLabel } from '../../lib/modelname'
 import { effortLookupModel, filedReassignEffort, reassignmentModel } from '../../lib/taskview'
@@ -181,30 +177,7 @@ export interface FleetModelChoice {
   label: string
 }
 
-/** Order capability tier tags cleanly (`High`, `Med`, `Low`, then custom tiers alphabetically). */
-export function orderedAutoTierTags(
-  tagOptions: readonly string[],
-  selectedTags: readonly string[] = []
-): string[] {
-  return cleanTags([...tagOptions, ...selectedTags])
-    .filter(isTierTag)
-    .sort((a, b) => {
-      const ia = BUILTIN_TAGS.findIndex((t) => tagKey(t) === tagKey(a))
-      const ib = BUILTIN_TAGS.findIndex((t) => tagKey(t) === tagKey(b))
-      if (ia !== -1 || ib !== -1) {
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
-      }
-      return tagDisplay(a).localeCompare(tagDisplay(b))
-    })
-}
-
-/** Update selected tags for an exclusive Auto Model tier pick, keeping orthogonal feature tags intact. */
-export function nextTagsForAutoTier(currentTags: readonly string[], tier: string | null): string[] {
-  if (tier === null) return currentTags.filter((t) => !isTierTag(t))
-  const key = tagKey(tier)
-  if (currentTags.some((t) => tagKey(t) === key)) return [...currentTags]
-  return toggleExclusiveTierTag(currentTags, tier)
-}
+export { nextTagsForAutoTier, orderedAutoTierTags }
 
 /** Build the exact `task.setWorker` RPC payload for a Reassign selection. */
 export function reassignApplyPayload(input: {
@@ -583,140 +556,63 @@ export function ReassignModelMenu({
   choice: ReassignChoice
   close: () => void
 }): React.JSX.Element {
-  const listRef = useRef<HTMLDivElement>(null)
-  const isAuto = !choice.model || choice.model === '__auto__' || choice.model === '__inherit__'
-  const selectedTierTag = choice.tags.find(isTierTag) ?? null
-  const isAnyAutoActive =
-    (choice.model.startsWith('__auto__') || (!choice.workerId && !choice.model)) && !selectedTierTag
-  const tiers = orderedAutoTierTags(choice.tagOptions, choice.tags)
-  const features = cleanTags([...choice.tagOptions, ...choice.tags]).filter((t) => !isTierTag(t))
-
-  useEffect(() => {
-    const list = listRef.current
-    if (!list) return
-    const rows = [...list.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)')]
-    const current = rows.find((r) => r.getAttribute('aria-selected') === 'true')
-    ;(current ?? rows[0])?.focus()
-  }, [])
-
-  const move = (from: HTMLElement, delta: number): void => {
-    const list = listRef.current
-    if (!list) return
-    const rows = [...list.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)')]
-    const at = rows.indexOf(from as HTMLButtonElement)
-    if (at < 0) return
-    rows[(at + delta + rows.length) % rows.length]?.focus()
+  const isAutoSelected = choice.model.startsWith('__auto__') || (!choice.workerId && !choice.model)
+  const menuValue = isAutoSelected ? '__auto__' : choice.workerId ? choice.model : ''
+  const autoOption: ModelEffortOption = {
+    value: '__auto__',
+    label: 'Auto Model',
+    hint: choice.workerId
+      ? 'Scheduler selects a routable model for this account'
+      : 'Scheduler selects the worker account and model',
+    autoTags: {
+      available: choice.tagOptions,
+      selected: isAutoSelected ? choice.tags : [],
+      onChange: (nextTags, change) => {
+        if (change.kind === 'tier') choice.pickAutoTier(change.tier)
+        else choice.setTags(nextTags)
+      }
+    }
   }
+  const modelOptions: ModelEffortOption[] = choice.workerId
+    ? [
+        autoOption,
+        {
+          value: '',
+          label: choice.inheritedModelLabel ? `Account default (${choice.inheritedModelLabel})` : 'CLI default model',
+          effortLevels: choice.inheritedEfforts
+        },
+        ...choice.concreteModelOptions
+      ]
+    : [
+        autoOption,
+        ...choice.fleetModelOptions.map((opt) => ({
+          value: JSON.stringify([opt.workerId, opt.modelId]),
+          label: opt.label,
+          hint: opt.workerLabel,
+          effortLevels: choice.modelEfforts?.[`${opt.workerId}:${opt.modelId}`] ?? []
+        }))
+      ]
 
   return (
-    <div
-      ref={listRef}
-      className="pill-options reassign-model-menu"
-      role="listbox"
-      aria-label="Reassign model"
-      onKeyDown={(e) => {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault()
-          move(e.target as HTMLElement, e.key === 'ArrowDown' ? 1 : -1)
-        }
-      }}
-    >
+    <div className="pill-options reassign-model-menu">
       {choice.invalidModelMessage && (
         <div className="reassign-model-notice" role="status">
           {choice.invalidModelMessage}
         </div>
       )}
-
-      <div className="reassign-model-section-title">Auto Model (by tier)</div>
-      <button
-        type="button"
-        role="option"
-        aria-selected={isAnyAutoActive}
-        className={`pill-option${isAnyAutoActive ? ' pill-option--on' : ''}`}
-        onClick={() => {
-          choice.pickAutoTier(null)
-          close()
-        }}
-      >
-        <span className="pill-option-text">
-          <span className="pill-option-label">Auto Model (Any)</span>
-        </span>
-        {isAnyAutoActive && (
-          <span className="pill-option-check" aria-hidden="true">
-            ✓
-          </span>
-        )}
-      </button>
-
-      {tiers.map((tier) => {
-        const active =
-          (choice.model.startsWith('__auto__') || (!choice.workerId && isAuto)) &&
-          selectedTierTag !== null &&
-          tagKey(selectedTierTag) === tagKey(tier)
-        return (
-          <button
-            key={tagKey(tier)}
-            type="button"
-            role="option"
-            aria-selected={active}
-            className={`pill-option${active ? ' pill-option--on' : ''}`}
-            onClick={() => {
-              choice.pickAutoTier(tier)
-              close()
-            }}
-          >
-            <span className="pill-option-text">
-              <span className="pill-option-label">{`Auto Model · ${tagDisplay(tier)}`}</span>
-            </span>
-            {active && (
-              <span className="pill-option-check" aria-hidden="true">
-                ✓
-              </span>
-            )}
-          </button>
-        )
-      })}
-
-      {features.length > 0 && (
-        <div className="reassign-model-features">
-          <div className="reassign-model-section-title">Feature tags</div>
-          <ul className="reassign-model-feature-list">
-            {features.map((tag) => {
-              const key = tagKey(tag)
-              const checked = choice.tags.some((t) => tagKey(t) === key)
-              return (
-                <li key={key} className="tag-picker-row">
-                  <label className="tag-picker-label">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => {
-                        const next = checked
-                          ? choice.tags.filter((t) => tagKey(t) !== key)
-                          : [...choice.tags, tag]
-                        choice.setTags(next)
-                      }}
-                    />
-                    <span className="tag-picker-name">{tagDisplay(tag)}</span>
-                  </label>
-                </li>
-              )
-            })}
-          </ul>
-        </div>
-      )}
-
-      <ModelEffortMenu ariaLabel="Models" value={choice.workerId ? choice.model : ''} effort={choice.effort}
-        options={choice.workerId ? [
-          { value: '', label: choice.inheritedModelLabel ? `Account default (${choice.inheritedModelLabel})` : 'CLI default model', effortLevels: choice.inheritedEfforts },
-          ...choice.concreteModelOptions
-        ] : choice.fleetModelOptions.map((opt) => ({
-          value: JSON.stringify([opt.workerId, opt.modelId]), label: opt.label, hint: opt.workerLabel,
-          effortLevels: choice.modelEfforts?.[`${opt.workerId}:${opt.modelId}`] ?? []
-        }))}
+      <ModelEffortMenu
+        ariaLabel="Models"
+        value={menuValue}
+        effort={isAutoSelected ? null : choice.effort}
+        options={modelOptions}
+        onClose={close}
         onPick={(value, effort) => {
-          if (choice.workerId) choice.setModel(value)
-          else { const [worker, model] = JSON.parse(value) as [string, string]; choice.pickWorkerModel(worker, model) }
+          if (value === '__auto__') choice.pickAutoTier(null)
+          else if (choice.workerId) choice.setModel(value)
+          else {
+            const [worker, model] = JSON.parse(value) as [string, string]
+            choice.pickWorkerModel(worker, model)
+          }
           choice.setEffort(effort ?? '')
           close()
         }}

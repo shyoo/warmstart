@@ -493,12 +493,12 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
     )
 
     const menuHtml = renderToStaticMarkup(<ReassignModelMenu choice={captured} close={() => undefined} />)
-    expect(menuHtml).toContain('Auto Model (by tier)')
-    expect(menuHtml).toContain('Auto Model (Any)')
-    expect(menuHtml).toContain('Auto Model · High')
-    expect(menuHtml).toContain('Auto Model · Med')
-    expect(menuHtml).toContain('Auto Model · Low')
-    expect(menuHtml).toContain('Auto Model · Ultra')
+    expect(menuHtml).toContain('Auto Model')
+    expect(menuHtml).toContain('Any tier')
+    expect(menuHtml).toContain('High')
+    expect(menuHtml).toContain('Med')
+    expect(menuHtml).toContain('Low')
+    expect(menuHtml).toContain('Ultra')
     expect(menuHtml).toContain('Feature tags')
     expect(menuHtml).toContain('ZDR')
     expect(menuHtml).toContain('Models')
@@ -525,7 +525,7 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
 
     const menuHtml = renderToStaticMarkup(<ReassignModelMenu choice={captured} close={() => undefined} />)
     expect(menuHtml).toContain('Account default (GPT 6 Sol)')
-    expect(menuHtml).toContain('Auto Model · Med')
+    expect(menuHtml).toContain('data-tier-row="Med"')
     expect(menuHtml).not.toContain('Gemini 4 Neon')
   })
 
@@ -637,34 +637,36 @@ describe('AssignPills and ReassignModelMenu (P3)', () => {
       return menuTree
     }
     renderToStaticMarkup(<MenuProbe />)
-    const buttons: Array<{ props: { onClick?: () => void; children?: unknown } }> = []
-    const collect = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return
-      if (Array.isArray(node)) {
-        node.forEach(collect)
-        return
+    let modelMenu: {
+      props: {
+        options: Array<{
+          value: string
+          autoTags?: {
+            available: readonly string[]
+            selected: readonly string[]
+            onChange: (next: string[], change: { kind: 'tier'; tier: string | null } | { kind: 'feature'; tag: string }) => void
+          }
+        }>
+        onPick: (value: string, effort: string | null) => void
+        onClose?: () => void
       }
-      const el = node as { type?: unknown; props?: { children?: unknown; onClick?: () => void } }
-      if (el.type === 'button' && el.props) buttons.push(el as { props: { onClick?: () => void; children?: unknown } })
-      if (el.props?.children) collect(el.props.children)
-    }
-    collect(menuTree)
-    const medBtn = buttons.find((b) => JSON.stringify(b.props.children).includes('Auto Model · Med'))
-    expect(medBtn).toBeTruthy()
-    medBtn!.props.onClick!()
-    expect(spyPickTier).toHaveBeenCalledWith('Med')
-    expect(spyClose).toHaveBeenCalledTimes(1)
-
-    let modelMenu: { props: { onPick: (value: string, effort: string | null) => void } } | undefined
+    } | undefined
     const findMenu = (node: unknown): void => {
       if (Array.isArray(node)) { node.forEach(findMenu); return }
       if (!node || typeof node !== 'object') return
-      const el = node as { type?: unknown; props?: { children?: unknown; onPick: (value: string, effort: string | null) => void } }
+      const el = node as { type?: unknown; props?: { children?: unknown; options: typeof modelMenu extends { props: { options: infer O } } ? O : never; onPick: (value: string, effort: string | null) => void; onClose?: () => void } }
       if (el.type === ModelEffortMenu && el.props) modelMenu = { props: el.props }
       if (el.props?.children) findMenu(el.props.children)
     }
     findMenu(menuTree)
     expect(modelMenu).toBeDefined()
+    const autoOpt = modelMenu!.props.options.find((o) => o.value === '__auto__')
+    expect(autoOpt?.autoTags).toBeDefined()
+    autoOpt!.autoTags!.onChange(['Med'], { kind: 'tier', tier: 'Med' })
+    modelMenu!.props.onClose?.()
+    expect(spyPickTier).toHaveBeenCalledWith('Med')
+    expect(spyClose).toHaveBeenCalledTimes(1)
+
     modelMenu!.props.onPick(JSON.stringify(['w-codex', 'gpt-6-sol']), 'high')
     expect(spyPickWorkerModel).toHaveBeenCalledWith('w-codex', 'gpt-6-sol')
     expect(spyClose).toHaveBeenCalledTimes(2)

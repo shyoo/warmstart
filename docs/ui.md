@@ -589,12 +589,11 @@ than scored lower. Measured on t197: the row was sent, stored and validated, and
 the singular `workerId` beside it — so every piece was filed with no constraint at all, went through the
 ordinary dispatcher, and was handed the largest model in the fleet for work whose whole point was that it
 was small. A setting that is displayed and then not read is worse than one never offered.
-The executor controls read **Worker → Model → Effort**, or **Worker → Auto Model → Tags**.
+The executor controls read **Worker → Model** (where **Auto Model** opens its tier and feature-tag submenu inside the same picker).
 The Model picker offers manual models labelled with their worker; choosing one with Auto Worker pins
 that compatible worker. Multiple selected workers retain separate model/effort choices in the menus.
-Choosing Auto or Inherit clears manual overrides; Auto shows **Auto Model (tags)** when tags are set.
-A **Tags** pill beside Auto
-files the tags every piece's pair must carry (`modelTags`) into `childDefaults`, which `pieceConstraints`
+Choosing Auto or Inherit clears manual overrides; Auto shows **Auto Model · <tier>** (plus any feature tags) when tags are set,
+filing the tags every piece's pair must carry (`modelTags`) into `childDefaults`, which `pieceConstraints`
 carries onto every piece so the router narrows Auto rows to them; *Inherit — account default* files `modelPolicy: 'inherit'`. Leaving both
 rows on Auto is full-Auto routing, and the ledger's model row then stays silent (t732).
 
@@ -1206,12 +1205,14 @@ whose entire design is to be invisible.
   left-to-right across a desktop card. Use intrinsic width, a sensible viewport cap, and top-aligned
   sibling controls; reserve full width for content that needs it. Adapted from Tax Return 4 All's
   `docs/DESIGN.md` §3.5: proportional controls, calm density, and progressive disclosure.
-- **Model and effort are one choice.** Use `ModelEffortPicker` / `ModelEffortMenu` everywhere:
+- **Model, effort, and Auto Model tier are one choice.** Use `ModelEffortPicker` / `ModelEffortMenu` everywhere:
   worker defaults, orchestrator roles, Auto model tiers, new-task/planner/organizer/piece/seat choices,
-  thread reassignment and next-run settings, handoffs, and mobile. A model with efforts shows **›**;
-  hover, click, or Right arrow opens its effort submenu. Choosing the pair writes once. Models with
-  no efforts select directly and clear effort. Auto routing has no effort override. Up/Down/Home/End
-  move within a menu, Left returns to models, Escape closes and restores focus. The portal is viewport
+  thread reassignment and next-run settings, handoffs, and mobile. A model with efforts — or **Auto Model**
+  with capability tiers and optional feature tags — shows **›**; hover, click, or Right arrow opens its
+  submenu. Choosing a model/effort pair or an Auto Model tier writes once (with no separate tags pill);
+  feature-tag checkboxes stay open for multi-select. Auto Model displays **Auto Model · <tier>** (plus any
+  feature tags) on the trigger and has no effort override. Models with no efforts select directly and clear
+  effort. Up/Down/Home/End move within a menu, Left returns to models, Escape closes and restores focus. The portal is viewport
   clamped; narrow screens stack the submenu with touch targets. Nested portals retain their owner.
   Selected model/effort stays on the compact trigger with a monochrome filled downward-triangle SVG
   caret (`TriangleDownIcon`, `currentColor`) matching `Delegate ▼`, rather than a Unicode `⌄`/`v`

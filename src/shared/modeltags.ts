@@ -173,6 +173,31 @@ export function toggleExclusiveTierTag(selected: readonly string[], tag: string)
   return [...selected, tag]
 }
 
+/** Order capability tier tags cleanly (`High`, `Med`, `Low`, then custom tiers alphabetically). */
+export function orderedAutoTierTags(
+  tagOptions: readonly string[],
+  selectedTags: readonly string[] = []
+): string[] {
+  return cleanTags([...tagOptions, ...selectedTags])
+    .filter(isTierTag)
+    .sort((a, b) => {
+      const ia = BUILTIN_TAGS.findIndex((t) => tagKey(t) === tagKey(a))
+      const ib = BUILTIN_TAGS.findIndex((t) => tagKey(t) === tagKey(b))
+      if (ia !== -1 || ib !== -1) {
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
+      }
+      return tagDisplay(a).localeCompare(tagDisplay(b))
+    })
+}
+
+/** Update selected tags for an exclusive Auto Model tier pick, keeping orthogonal feature tags intact. */
+export function nextTagsForAutoTier(currentTags: readonly string[], tier: string | null): string[] {
+  if (tier === null) return currentTags.filter((t) => !isTierTag(t))
+  const key = tagKey(tier)
+  if (currentTags.some((t) => tagKey(t) === key)) return [...currentTags]
+  return toggleExclusiveTierTag(currentTags, tier)
+}
+
 /**
  * Does a pair carrying `have` satisfy a task requiring `need`?
  *

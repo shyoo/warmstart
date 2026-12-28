@@ -31,14 +31,13 @@ import type { AdapterInfo, ModelOptions, Session } from '@shared/protocol'
 import type { ManualReview, QualityReview } from '@shared/review'
 import { autoModelCount, routableTags } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
-import { fleetTags, tagsLabel } from '@shared/modeltags'
+import { fleetTags } from '@shared/modeltags'
 import { rpc, useActivity, useDaemonEvents, useNow, type ActivityLine, type FleetEntry } from '../lib/daemon'
 import { currentTaskEventSeq, observeTasks, runTimingTaskId } from '../lib/refresh'
 import { isSubmitKey, useUiSettings } from '../lib/uisettings'
 import { ImageChips, usePastedImages } from '../lib/pasteimages'
 import { Pill, PillOptions, type PillOption } from './Pill'
 import { SplitButton } from './SplitButton'
-import { TagPicker, TagsPill } from './TagControls'
 import { currentTargetId, useIsRemote } from '../lib/target'
 import { SettingSwitch } from './SettingRow'
 import { TaskQuestions } from './Questions'
@@ -973,9 +972,26 @@ function TaskDetail({
                           }
                         ]
                       : []),
-                    ...(offered.length > 1
+                    ...(offered.length > 1 || routerChoosesModel(task.constraints)
                       ? [
-                          { value: '__auto__', label: 'Auto Model (scheduler decides)' }
+                          {
+                            value: '__auto__',
+                            label: 'Auto Model (scheduler decides)',
+                            autoTags: {
+                              available: assigned
+                                ? routableTags(assigned, resolved.model)
+                                : fleetTags(fleet.map((f) => f.worker)),
+                              selected: routerChoosesModel(task.constraints) ? (task.constraints.modelTags ?? []) : [],
+                              onChange: (next: string[]) =>
+                                void rpc('task.setModel', {
+                                  id: task.id,
+                                  model: null,
+                                  modelPolicy: 'auto',
+                                  modelTags: next,
+                                  effort: null
+                                }).then(refresh)
+                            }
+                          }
                         ]
                       : []),
                     {
@@ -1000,9 +1016,7 @@ function TaskDetail({
                     task.constraints.model && !offered.some((m) => m.id === task.constraints.model)
                       ? `Invalid model: ${modelLabel(task.constraints.model) ?? task.constraints.model}`
                       : routerChoosesModel(task.constraints)
-                      ? task.constraints.modelTags?.length
-                        ? `Auto Model (${tagsLabel(task.constraints.modelTags)})`
-                        : 'Auto Model'
+                      ? 'Auto Model'
                       : !task.constraints.model
                         ? assigned?.defaultModels && Object.values(assigned.defaultModels).filter(Boolean).length > 1
                           ? 'Auto-balance across pools'
@@ -1011,7 +1025,7 @@ function TaskDetail({
                             : 'CLI default'
                         : undefined
                   }
-                  effort={task.constraints.effort}
+                  effort={routerChoosesModel(task.constraints) ? null : task.constraints.effort}
                   onChange={(val, effort) => {
                     const isAuto = val.startsWith('__auto__')
                     const modelPolicy = isAuto ? 'auto' : !val ? 'inherit' : null
@@ -1029,36 +1043,6 @@ function TaskDetail({
                     }).then(refresh)
                   }}
                 />
-              {/* Tags are asked of the pair the router picks, so they exist only under Auto Model (t1042).
-                  Written straight to the task, like the model beside it: the next run reads them. */}
-              {routerChoosesModel(task.constraints) && (
-                <TagsPill
-                  tags={task.constraints.modelTags ?? []}
-                  empty="Any tags"
-                  ariaLabel="Tags for the next run"
-                  title="Tags the chosen model and effort must all carry"
-                  menu={() => (
-                    <TagPicker
-                      label="the next run"
-                      available={
-                        assigned
-                          ? routableTags(assigned, resolved.model)
-                          : fleetTags(fleet.map((f) => f.worker))
-                      }
-                      selected={task.constraints.modelTags ?? []}
-                      onChange={(next) =>
-                        void rpc('task.setModel', {
-                          id: task.id,
-                          model: null,
-                          modelPolicy: task.constraints.modelPolicy ?? null,
-                          modelTags: next,
-                          effort: null
-                        }).then(refresh)
-                      }
-                    />
-                  )}
-                />
-              )}
                   {/* In the row with the pickers it warns about, not wrapped under them. */}
                   <CacheCost session={liveSession ?? null} changing="model" />
                 </div>

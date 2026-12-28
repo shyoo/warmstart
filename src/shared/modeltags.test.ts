@@ -12,6 +12,8 @@ import {
   MAX_TAG_LENGTH,
   MAX_TAGS,
   missingTags,
+  nextTagsForAutoTier,
+  orderedAutoTierTags,
   sameTags,
   tagClass,
   tagsFromLegacyClass,
@@ -154,5 +156,24 @@ describe('the fleet’s tag suggestions', () => {
     expect(tierSlug('Tier:Ultra')).toBe('tier:ultra')
     expect(tierHeading('High')).toBe('High tier')
     expect(tierHeading('Tier:Ultra')).toBe('Ultra tier')
+  })
+
+  it('orders Auto Model capability tiers High, Med, Low before custom tiers and keeps selected unavailable ones', () => {
+    expect(orderedAutoTierTags(['Low', 'Tier:Zeta', 'High', 'Med', 'ZDR', 'Tier:Alpha'])).toEqual([
+      'High',
+      'Med',
+      'Low',
+      'Tier:Alpha',
+      'Tier:Zeta'
+    ])
+    expect(orderedAutoTierTags(['Med'], ['Tier:Custom', 'High'])).toEqual(['High', 'Med', 'Tier:Custom'])
+  })
+
+  it('switches exclusive Auto Model tier while preserving feature tags and treats re-picking as idempotent', () => {
+    expect(nextTagsForAutoTier(['High', 'ZDR'], 'Med')).toEqual(['Med', 'ZDR'])
+    expect(nextTagsForAutoTier(['Med', 'ZDR'], null)).toEqual(['ZDR'])
+    expect(nextTagsForAutoTier(['Med', 'ZDR'], 'med')).toEqual(['Med', 'ZDR'])
+    expect(nextTagsForAutoTier(['ZDR'], 'Low')).toEqual(['Low', 'ZDR'])
+    expect(nextTagsForAutoTier([], null)).toEqual([])
   })
 })
