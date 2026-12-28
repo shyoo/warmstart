@@ -15,12 +15,20 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone};
+use chrono::DateTime;
 use serde_json::{json, Value};
-use warmstart_adapters::capabilities::{QuotaProbe, SpendProbe};
+use uuid::Uuid;
+use warmstart_adapters::capabilities::{QuotaProbe, SpendProbe, Transport};
+use warmstart_adapters::{Adapter, PlanContext, SpawnRequest, UsageRefresh, UsageRefreshAnswer};
 use warmstart_cost::{stamp_quota_freshness, window_expired};
 use warmstart_os::{hide_window, launchable, spawn_env, which};
 use warmstart_protocol::{QuotaSnapshot, QuotaSource, QuotaWindow};
+use warmstart_pty::{PtyConfig, PtyEvent, PtySession, QueryConfig};
+
+pub use warmstart_adapters::adapters::antigravity::{
+    detect_agy_usage_unavailable, parse_agy_usage_screen,
+};
+pub use warmstart_adapters::adapters::muse::parse_muse_usage_screen;
 
 use crate::rpc::workers::dated_quota_to_flat_json;
 use crate::rpc::RpcState;
@@ -30,6 +38,12 @@ pub const REFRESH_BACKOFF_MS: i64 = 10 * 60 * 1000;
 
 /// Floor between forced manual probe attempts for one worker (60 seconds).
 pub const MIN_FORCED_GAP_MS: i64 = 60_000;
+
+/// Poll cadence while waiting for a screen-answered `/usage` panel to draw.
+const SCREEN_PROBE_POLL_MS: u64 = 500;
+
+/// Minimum interval between re-sending a screen-answered `/usage` command.
+const SCREEN_PROBE_RETRY_MS: u64 = 5_000;
 
 /// Default timeout for `codex app-server` `account/rateLimits/read`.
 const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -704,672 +718,229 @@ pub fn probe_codex_cli_quota(
     }
 }
 
-// --------------------------------------------------------------------------- Antigravity /usage parser
-
-fn split_agy_panel_rows(screen: &str) -> String {
-    let mut s = screen.to_string();
-    for marker in [
-        "Weekly Limit Remaining",
-        "Five Hour Limit Remaining",
-        "Models within this group",
-        "Refreshes in ",
-        "Disabled:",
-        "│",
-    ] {
-        let mut next = String::with_capacity(s.len() + 32);
-        let mut rest = s.as_str();
-        while let Some(pos) = rest.find(marker) {
-            let before = &rest[..pos];
-            next.push_str(before);
-            let line_before = before.rsplit('\n').next().unwrap_or(before);
-            if line_before.chars().any(|c| !c.is_whitespace()) {
-                next.push('\n');
-            }
-            next.push_str(marker);
-            rest = &rest[pos + marker.len()..];
-        }
-        next.push_str(rest);
-        s = next;
-    }
-
-    // Break right after `] <pct>%` or `] Quota available` when followed by non-whitespace.
-    let mut out = String::with_capacity(s.len() + 64);
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        out.push(chars[i]);
-        if chars[i] == ']' {
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                out.push(chars[j]);
-                j += 1;
-            }
-            let tail: String = chars[j..].iter().collect();
-            if let Some(consumed) = match_bar_value_prefix(&tail) {
-                let end = j + consumed;
-                for &c in &chars[j..end] {
-                    out.push(c);
-                }
-                i = end;
-                if i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
-                    out.push('\n');
-                }
-                continue;
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-
-    // Split `<UPPERCASE> MODELS` / `GEMINI 4 ARGON` headings glued to preceding non-uppercase text.
-    let mut final_lines = Vec::new();
-    for line in out.split('\n') {
-        let cleaned = line.trim_end_matches('\r');
-        final_lines.push(split_glued_headings(cleaned));
-    }
-    final_lines.join("\n")
-}
-
-fn match_bar_value_prefix(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    // Numeric percent: `<digits/dots>[ \t]*%`
-    let mut k = 0usize;
-    while k < bytes.len() && (bytes[k].is_ascii_digit() || bytes[k] == b'.') {
-        k += 1;
-    }
-    if k > 0 && bytes[..k].iter().any(|b| b.is_ascii_digit()) {
-        let mut p = k;
-        while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-            p += 1;
-        }
-        if p < bytes.len() && bytes[p] == b'%' {
-            return Some(p + 1);
-        }
-    }
-    // Complete `Quota available` (case-insensitive)
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("quota") {
-        let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        if ws > 0 && rest[ws..].starts_with("available") {
-            return Some(5 + ws + "available".len());
-        }
-    }
-    None
-}
-
-fn split_glued_headings(line: &str) -> String {
-    let mut result = String::with_capacity(line.len() + 8);
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        let (byte_pos, ch) = chars[idx];
-        let rest = &line[byte_pos..];
-        let prev_allows_split = if idx == 0 {
-            false
-        } else {
-            let p = chars[idx - 1].1;
-            !p.is_whitespace() && !p.is_ascii_uppercase()
-        };
-        if prev_allows_split && (starts_with_models_heading(rest) || rest.starts_with("GEMINI 4 ARGON")) {
-            result.push('\n');
-        }
-        result.push(ch);
-        idx += 1;
-    }
-    result
-}
-
-fn parse_models_heading(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let name = trimmed.strip_suffix("MODELS")?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let first = name.chars().next()?;
-    if !first.is_ascii_uppercase() {
-        return None;
-    }
-    if name
-        .chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '&' | '/'))
-    {
-        Some(name.to_string())
-    } else {
-        None
-    }
-}
-
-fn starts_with_models_heading(s: &str) -> bool {
-    let Some(pos) = s.find("MODELS") else {
-        return false;
-    };
-    let prefix = &s[..pos];
-    if !prefix.ends_with(' ') && !prefix.ends_with('\t') {
-        return false;
-    }
-    let name = prefix.trim();
-    !name.is_empty()
-        && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '&' | '/'))
-}
-
-fn slugify_group(name: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in name.to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-    }
-    slug.trim_end_matches('-').to_string()
-}
-
-fn format_agy_group_label(heading: &str) -> String {
-    let norm = heading.trim().to_ascii_uppercase();
-    if matches!(norm.as_str(), "CLAUDE AND GPT" | "CLAUDE & GPT" | "CLAUDE/GPT") {
-        return "Claude/GPT".to_string();
-    }
-    heading
-        .to_ascii_lowercase()
-        .split(' ')
-        .map(|w| {
-            if w == "and" {
-                w.to_string()
-            } else if w == "gpt" {
-                "GPT".to_string()
-            } else {
-                let mut chars = w.chars();
-                match chars.next() {
-                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
-                    None => String::new(),
-                }
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Parse `Refreshes in 167h 17m` or `Refreshes in 6d 9h 0m` (t1454) into Unix ms.
-fn parse_agy_reset(line: &str, now: i64) -> Option<i64> {
-    let pos = line.find("Refreshes in")?;
-    let rest = line[pos + "Refreshes in".len()..].trim_start();
-    let mut cursor = rest;
-    let mut days = 0i64;
-    let mut hours = 0i64;
-    let mut minutes = 0i64;
-    let mut saw_any = false;
-
-    for unit in ['d', 'h', 'm'] {
-        let trimmed = cursor.trim_start();
-        let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digit_len > 0 && trimmed.as_bytes().get(digit_len) == Some(&(unit as u8)) {
-            let val = trimmed[..digit_len].parse::<i64>().ok()?;
-            match unit {
-                'd' => days = val,
-                'h' => hours = val,
-                'm' => minutes = val,
-                _ => {}
-            }
-            saw_any = true;
-            cursor = &trimmed[digit_len + 1..];
-        }
-    }
-
-    if !saw_any {
-        return None;
-    }
-    let total_minutes = days
-        .saturating_mul(24)
-        .saturating_add(hours)
-        .saturating_mul(60)
-        .saturating_add(minutes);
-    Some(now.saturating_add(total_minutes.saturating_mul(60_000)))
-}
-
-fn parse_agy_bar_remaining(line: &str) -> Option<f64> {
-    let bracket = line.rfind(']')?;
-    let after = line[bracket + 1..].trim();
-    if after.eq_ignore_ascii_case("quota available") {
-        return Some(100.0);
-    }
-    let pct_str = after.strip_suffix('%')?.trim();
-    let val = pct_str.parse::<f64>().ok()?;
-    if val.is_finite() && (0.0..=100.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-fn has_models_and_quota(screen: &str) -> bool {
-    let Some(pos) = screen.find("Models") else {
-        return false;
-    };
-    let rest = screen[pos + "Models".len()..].trim_start();
-    let Some(after_amp) = rest.strip_prefix('&') else {
-        return false;
-    };
-    after_amp.trim_start().starts_with("Quota")
-}
-
-/// Parse Antigravity CLI's `/usage` panel into quota windows.
-///
-/// Supports both legacy `167h 17m` and compound `6d 9h 0m` resets (t1454), strips ANSI escapes,
-/// rejects truncated/partial panels, and aliases the busiest `5h:*` window to `"5h"`.
-pub fn parse_agy_usage_screen(screen: &str, now: i64) -> Option<Vec<QuotaWindow>> {
-    let clean = strip_ansi(screen);
-    if !has_models_and_quota(&clean) {
-        return None;
-    }
-
-    let split = split_agy_panel_rows(&clean);
-    let lines: Vec<&str> = split.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-
-    let mut windows_by_id: HashMap<String, QuotaWindow> = HashMap::new();
-    let mut group_order: HashMap<String, usize> = HashMap::new();
-    let mut current_group: Option<(String, String)> = None;
-    let mut current_kind: Option<&'static str> = None;
-
-    for (i, line) in lines.iter().enumerate() {
-        if line.trim() == "GEMINI 4 ARGON" {
-            current_group = None;
-            current_kind = None;
-            continue;
-        }
-        if let Some(name) = parse_models_heading(line) {
-            let group_id = slugify_group(&name);
-            let label = format_agy_group_label(&name);
-            let next_order = group_order.len();
-            group_order.entry(group_id.clone()).or_insert(next_order);
-            current_group = Some((group_id, label));
-            current_kind = None;
-            continue;
-        }
-
-        if line.contains("Weekly Limit Remaining") {
-            current_kind = Some("weekly");
-        } else if line.contains("Five Hour Limit Remaining") {
-            current_kind = Some("5h");
-        }
-
-        let (Some((ref group_id, ref group_label)), Some(kind)) = (&current_group, current_kind)
-        else {
-            continue;
-        };
-
-        if kind == "5h"
-            && line
-                .to_ascii_lowercase()
-                .contains("you have hit your weekly limit")
-            && line.to_ascii_lowercase().contains("disabled:")
-        {
-            let weekly_reset = windows_by_id
-                .get(&format!("weekly:{group_id}"))
-                .and_then(|w| w.resets_at);
-            let id = format!("5h:{group_id}");
-            windows_by_id.insert(
-                id.clone(),
-                QuotaWindow {
-                    id,
-                    label: format!("{group_label} 5h"),
-                    percent: 100.0,
-                    resets_at: weekly_reset,
-                    group: Some(group_id.clone()),
-                    duration_ms: None,
-                },
-            );
-            current_kind = None;
-            continue;
-        }
-
-        let Some(remaining) = parse_agy_bar_remaining(line) else {
-            continue;
-        };
-        let next_line = lines.get(i + 1).copied().unwrap_or("");
-        let resets_at = parse_agy_reset(next_line, now);
-        let id = format!("{kind}:{group_id}");
-        let suffix = if kind == "weekly" { "7d" } else { "5h" };
-        let used = ((100.0 - remaining) * 100.0).round() / 100.0;
-        windows_by_id.insert(
-            id.clone(),
-            QuotaWindow {
-                id,
-                label: format!("{group_label} {suffix}"),
-                percent: used,
-                resets_at,
-                group: Some(group_id.clone()),
-                duration_ms: None,
-            },
-        );
-        current_kind = None;
-    }
-
-    if windows_by_id.is_empty() {
-        return None;
-    }
-
-    // Require >= 2 windows per seen group and both Gemini + Claude/GPT pools present.
-    let mut per_group: HashMap<String, usize> = HashMap::new();
-    for w in windows_by_id.values() {
-        let g = w.group.clone().unwrap_or_else(|| {
-            w.id.split_once(':')
-                .map(|(_, rest)| rest.to_string())
-                .unwrap_or_default()
-        });
-        *per_group.entry(g).or_insert(0) += 1;
-    }
-    for group_id in group_order.keys() {
-        if per_group.get(group_id).copied().unwrap_or(0) < 2 {
-            return None;
-        }
-    }
-    let has_gemini = per_group.keys().any(|g| g.contains("gemini"));
-    let has_claude_or_gpt = per_group
-        .keys()
-        .any(|g| g.contains("claude") || g.contains("gpt"));
-    if !has_gemini || !has_claude_or_gpt {
-        return None;
-    }
-
-    let mut windows: Vec<QuotaWindow> = windows_by_id.into_values().collect();
-    windows.sort_by(|a, b| {
-        let ga = a.group.as_deref().unwrap_or("");
-        let gb = b.group.as_deref().unwrap_or("");
-        let oa = group_order.get(ga).copied().unwrap_or(0);
-        let ob = group_order.get(gb).copied().unwrap_or(0);
-        oa.cmp(&ob).then_with(|| {
-            let ra = if a.id.starts_with("5h") { 0 } else { 1 };
-            let rb = if b.id.starts_with("5h") { 0 } else { 1 };
-            ra.cmp(&rb)
-        })
-    });
-
-    // Alias the busiest five-hour window to bare `5h` while preserving its `group`.
-    if let Some((busiest_idx, _)) = windows
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.id.starts_with("5h:"))
-        .max_by(|(_, a), (_, b)| {
-            a.percent
-                .partial_cmp(&b.percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    {
-        windows[busiest_idx].id = "5h".to_string();
-    }
-
-    Some(windows)
-}
-
-/// Detect explicit unavailable / not-signed-in / 503 answers on Antigravity's `/usage` screen.
-pub fn detect_agy_usage_unavailable(screen: &str) -> Option<String> {
-    let clean = strip_ansi(screen);
-    let lower = clean.to_ascii_lowercase();
-    if lower.contains("currently unavailable")
-        || lower.contains("quota not available")
-        || lower.contains("usage unavailable")
-        || lower.contains("service is currently unavailable")
-        || lower.contains("unavailable (code 503)")
-    {
-        return Some(
-            "Antigravity CLI reported quota usage as currently unavailable.".to_string(),
-        );
-    }
-    if lower.contains("not signed in")
-        || lower.contains("sign in required")
-        || lower.contains("please sign in")
-    {
-        return Some("Antigravity CLI reported that no account is signed in.".to_string());
-    }
-    None
-}
-
-// --------------------------------------------------------------------------- Muse /usage parser
-
-fn has_word_ci(haystack: &str, word: &str) -> bool {
-    let h_bytes = haystack.as_bytes();
-    let w_bytes = word.as_bytes();
-    let w_len = w_bytes.len();
-    if w_len == 0 || w_len > h_bytes.len() {
-        return false;
-    }
-    for start in 0..=(h_bytes.len() - w_len) {
-        if h_bytes[start..start + w_len].eq_ignore_ascii_case(w_bytes) {
-            let before_ok = start == 0
-                || (!h_bytes[start - 1].is_ascii_alphanumeric() && h_bytes[start - 1] != b'_');
-            let after_idx = start + w_len;
-            let after_ok = after_idx == h_bytes.len()
-                || (!h_bytes[after_idx].is_ascii_alphanumeric() && h_bytes[after_idx] != b'_');
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn find_last_muse_row(screen: &str, heading: &str) -> Option<(f64, Option<String>)> {
-    let h_lower = heading.to_ascii_lowercase();
-    let h_len = h_lower.len();
-    let bytes = screen.as_bytes();
-    let mut last: Option<(f64, Option<String>)> = None;
-    let mut i = 0usize;
-
-    while i + h_len <= bytes.len() {
-        if !screen[i..].is_char_boundary(h_len) {
-            i += 1;
-            continue;
-        }
-        if screen[i..i + h_len].eq_ignore_ascii_case(&h_lower) {
-            let before_ok =
-                i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-            let after_h = i + h_len;
-            if before_ok && after_h < bytes.len() && bytes[after_h].is_ascii_whitespace() {
-                let after_ws = screen[after_h..].trim_start();
-                let num_len = after_ws
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
-                    .count();
-                if num_len > 0 {
-                    let num_str = &after_ws[..num_len];
-                    if let Ok(percent) = num_str.parse::<f64>() {
-                        let tail = after_ws[num_len..].trim_start();
-                        if let Some(after_pct) = tail.strip_prefix('%') {
-                            let tail2 = after_pct.trim_start();
-                            if tail2.len() >= 4 && tail2[..4].eq_ignore_ascii_case("used") {
-                                let after_used = &tail2[4..];
-                                let reset_text = parse_muse_reset_clause(after_used);
-                                last = Some((percent, reset_text));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-        while i < bytes.len() && !screen.is_char_boundary(i) {
-            i += 1;
-        }
-    }
-    last
-}
-
-fn parse_muse_reset_clause(after_used: &str) -> Option<String> {
-    let trimmed = after_used.trim_start();
-    let after_dot = trimmed.strip_prefix('·')?.trim_start();
-    if after_dot.len() < 6 || !after_dot[..6].eq_ignore_ascii_case("resets") {
-        return None;
-    }
-    let rest = after_dot[6..].trim_start();
-    // Accept either `at H:MM [AP]M` or `Mon DD at H:MM [AP]M`.
-    let lower = rest.to_ascii_lowercase();
-    if lower.starts_with("at ") {
-        let time_len = extract_clock_prefix(&rest[3..])?;
-        return Some(rest[..3 + time_len].trim().to_string());
-    }
-    if let Some(at_pos) = lower.find(" at ") {
-        if at_pos <= 16 {
-            let after_at = &rest[at_pos + 4..];
-            let time_len = extract_clock_prefix(after_at)?;
-            return Some(rest[..at_pos + 4 + time_len].trim().to_string());
-        }
-    }
-    None
-}
-
-fn extract_clock_prefix(s: &str) -> Option<usize> {
-    let trimmed_offset = s.len() - s.trim_start().len();
-    let work = &s[trimmed_offset..];
-    let h_len = work.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if h_len == 0 || h_len > 2 {
-        return None;
-    }
-    if work.as_bytes().get(h_len) != Some(&b':') {
-        return None;
-    }
-    let rest = &work[h_len + 1..];
-    let m_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if m_len != 2 {
-        return None;
-    }
-    let mut end = h_len + 1 + m_len;
-    let after_time = &work[end..];
-    let ws = after_time.len() - after_time.trim_start().len();
-    let mer = &after_time[ws..];
-    if mer.len() >= 2
-        && (mer[..2].eq_ignore_ascii_case("AM") || mer[..2].eq_ignore_ascii_case("PM"))
-    {
-        end += ws + 2;
-    }
-    Some(trimmed_offset + end)
-}
-
-fn parse_muse_reset_time(text: &str, now: i64) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
-    let at_pos = lower.find("at ").map(|p| p + 3).unwrap_or(0);
-    let clock_part = text[at_pos..].trim();
-    let (h_str, rest) = clock_part.split_once(':')?;
-    let mut hour = h_str.trim().parse::<u32>().ok()?;
-    let m_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if m_len != 2 {
-        return None;
-    }
-    let minute = rest[..2].parse::<u32>().ok()?;
-    let meridiem = rest[2..].trim().to_ascii_uppercase();
-    if meridiem == "PM" && hour != 12 {
-        hour += 12;
-    } else if meridiem == "AM" && hour == 12 {
-        hour = 0;
-    }
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-    let base = Local
-        .timestamp_millis_opt(now)
-        .single()
-        .unwrap_or_else(Local::now);
-
-    let date_prefix = if at_pos >= 3 {
-        text[..at_pos - 3].trim()
-    } else {
-        ""
-    };
-    if !date_prefix.is_empty() {
-        let mut parts = date_prefix.split_whitespace();
-        let mon_str = parts.next()?.to_ascii_lowercase();
-        let day_str = parts.next()?;
-        let month = match mon_str.get(..3)? {
-            "jan" => 1,
-            "feb" => 2,
-            "mar" => 3,
-            "apr" => 4,
-            "may" => 5,
-            "jun" => 6,
-            "jul" => 7,
-            "aug" => 8,
-            "sep" => 9,
-            "oct" => 10,
-            "nov" => 11,
-            "dec" => 12,
-            _ => return None,
-        };
-        let day = day_str.parse::<u32>().ok()?;
-        let year = base.year();
-        let candidate = chrono::NaiveDate::from_ymd_opt(year, month, day)?
-            .and_time(time);
-        let mut at = Local
-            .from_local_datetime(&candidate)
-            .earliest()
-            .map(|dt| dt.timestamp_millis())?;
-        if at < now - 180 * 86_400_000 {
-            let next_year = chrono::NaiveDate::from_ymd_opt(year + 1, month, day)?
-                .and_time(time);
-            at = Local
-                .from_local_datetime(&next_year)
-                .earliest()
-                .map(|dt| dt.timestamp_millis())?;
-        }
-        return Some(at);
-    }
-
-    let today_dt = base.date_naive().and_time(time);
-    let today_ms = Local
-        .from_local_datetime(&today_dt)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())?;
-    Some(if today_ms > now {
-        today_ms
-    } else {
-        today_ms + 86_400_000
-    })
-}
-
-/// Parse Muse Code's `/usage` panel (ANSI-stripped, single-line safe, last paint wins).
-///
-/// Returns quota windows and nothing else.
-pub fn parse_muse_usage_screen(screen: &str, now: i64) -> Option<Vec<QuotaWindow>> {
-    let clean = strip_ansi(screen);
-    if !has_word_ci(&clean, "Subscription") {
-        return None;
-    }
-
-    let specs = [("5h", "Muse 5h", "Current"), ("7d", "Muse 7d", "Weekly")];
-    let mut windows = Vec::new();
-    for (id, label, heading) in specs {
-        if let Some((percent, reset_clause)) = find_last_muse_row(&clean, heading) {
-            if !percent.is_finite() {
-                continue;
-            }
-            let resets_at = reset_clause
-                .as_deref()
-                .and_then(|clause| parse_muse_reset_time(clause, now));
-            windows.push(QuotaWindow {
-                id: id.to_string(),
-                label: label.to_string(),
-                percent,
-                resets_at,
-                group: None,
-                duration_ms: None,
-            });
-        }
-    }
-
-    if windows.is_empty() {
-        None
-    } else {
-        Some(windows)
-    }
-}
-
 // --------------------------------------------------------------------------- Screen probe driver
+
+struct PtyCleanupGuard(Option<PtySession>);
+
+impl Drop for PtyCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut pty) = self.0.take() {
+            if let Some(pid) = pty.pid() {
+                warmstart_os::kill_process_tree(pid);
+            }
+            let _ = pty.kill();
+        }
+    }
+}
+
+/// Drain `pty_rx` for up to `duration`, returning `true` if EOF or channel disconnect occurred.
+fn drain_pty_for(pty_rx: &mpsc::Receiver<PtyEvent>, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice = (deadline - now).min(Duration::from_millis(100));
+        match pty_rx.recv_timeout(slice) {
+            Ok(PtyEvent::Output(_)) => continue,
+            Ok(PtyEvent::Eof) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+fn send_screen_command(
+    pty: &PtySession,
+    pty_rx: &mpsc::Receiver<PtyEvent>,
+    command: &str,
+    submit_delay_ms: Option<u64>,
+) -> bool {
+    if let Some(delay) = submit_delay_ms.filter(|&d| d > 0) {
+        let _ = pty.write(command.as_bytes());
+        if drain_pty_for(pty_rx, Duration::from_millis(delay)) {
+            return true;
+        }
+        let _ = pty.write(b"\r");
+        false
+    } else {
+        let payload = format!("{command}\r");
+        let _ = pty.write(payload.as_bytes());
+        false
+    }
+}
+
+/// Drive a screen-answered slash command against a live PTY with `ready_ms`, `settle_ms`,
+/// `500ms` polling, and `5_000ms` retry spacing.
+pub fn drive_screen_probe_timed(
+    pty: &PtySession,
+    pty_rx: &mpsc::Receiver<PtyEvent>,
+    refresh: &UsageRefresh,
+    adapter: &dyn Adapter,
+    base_now_ms: i64,
+) -> ScreenProbeResult {
+    let started = Instant::now();
+    let mut eof = drain_pty_for(pty_rx, Duration::from_millis(refresh.ready_ms));
+
+    let settle_deadline = Instant::now() + Duration::from_millis(refresh.settle_ms);
+    let mut next_attempt_at = Instant::now();
+    let mut attempts = 0usize;
+    let mut screen = String::new();
+    let mut windows: Option<Vec<QuotaWindow>> = None;
+    let mut unavailable: Option<String> = None;
+
+    while Instant::now() < settle_deadline {
+        if eof {
+            break;
+        }
+        let now_inst = Instant::now();
+        if now_inst >= next_attempt_at {
+            eof = send_screen_command(pty, pty_rx, &refresh.command, refresh.submit_delay_ms);
+            attempts += 1;
+            next_attempt_at = Instant::now() + Duration::from_millis(SCREEN_PROBE_RETRY_MS);
+            if eof {
+                break;
+            }
+        }
+        let remaining = settle_deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(SCREEN_PROBE_POLL_MS));
+        if !wait.is_zero() {
+            eof = drain_pty_for(pty_rx, wait);
+        }
+
+        screen = strip_ansi(&pty.backscroll_text());
+        let sample_now = base_now_ms.saturating_add(started.elapsed().as_millis() as i64);
+        if let Some(parsed) = adapter
+            .parse_usage_screen(&screen, sample_now)
+            .filter(|w| !w.is_empty())
+        {
+            windows = Some(parsed);
+            break;
+        }
+        if let Some(reason) = adapter.usage_unavailable(&screen) {
+            unavailable = Some(reason);
+            break;
+        }
+    }
+
+    if windows.is_none() && unavailable.is_none() {
+        screen = strip_ansi(&pty.backscroll_text());
+        let sample_now = base_now_ms.saturating_add(started.elapsed().as_millis() as i64);
+        if let Some(parsed) = adapter
+            .parse_usage_screen(&screen, sample_now)
+            .filter(|w| !w.is_empty())
+        {
+            windows = Some(parsed);
+        } else if let Some(reason) = adapter.usage_unavailable(&screen) {
+            unavailable = Some(reason);
+        }
+    }
+
+    ScreenProbeResult {
+        screen,
+        windows,
+        attempts,
+        unavailable,
+    }
+}
+
+/// Spawn a throwaway interactive PTY for a screen-answered adapter (`usageRefresh.answer = screen`),
+/// drive its usage command, parse the panel, and cleanly tear down the process tree.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_screen_quota(
+    adapter: &dyn Adapter,
+    refresh: &UsageRefresh,
+    isolation_root: &Path,
+    scratch_dir: &Path,
+    worker_id: &str,
+    worker_label: &str,
+    plan_ctx: &PlanContext,
+    trust_scratch: bool,
+    now: i64,
+) -> QuotaSnapshot {
+    let started = Instant::now();
+    let _ = std::fs::create_dir_all(scratch_dir);
+    let _ = std::fs::create_dir_all(isolation_root);
+
+    if trust_scratch {
+        adapter.trust_directory(isolation_root, scratch_dir);
+    }
+
+    let req = SpawnRequest::new(
+        format!("probe-{}", Uuid::new_v4().simple()),
+        isolation_root,
+        scratch_dir,
+        Transport::Pty,
+    );
+    let mut plan = match warmstart_adapters::plan(adapter, &req, plan_ctx) {
+        Ok(p) => p,
+        Err(err) => {
+            return unknown_snapshot(worker_id, now, format!("failed to plan usage probe: {err}"));
+        }
+    };
+    for dir in &plan.prepare_dirs {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if !plan.env.keys().any(|k| k.eq_ignore_ascii_case("TERM")) {
+        plan.env
+            .insert("TERM".to_string(), "xterm-256color".to_string());
+    }
+
+    let cfg = PtyConfig::new(plan.command.to_string_lossy().into_owned())
+        .with_args(plan.args)
+        .with_cwd(scratch_dir)
+        .with_size(refresh.cols.unwrap_or(100), refresh.rows.unwrap_or(30))
+        .with_env(plan.env)
+        .with_query_responder(QueryConfig::cpr_only());
+
+    let (pty, pty_rx) = match PtySession::spawn(cfg) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return unknown_snapshot(
+                worker_id,
+                now,
+                format!("failed to spawn usage probe PTY: {err}"),
+            );
+        }
+    };
+    let guard = PtyCleanupGuard(Some(pty));
+    let result = match guard.0.as_ref() {
+        Some(session) => drive_screen_probe_timed(session, &pty_rx, refresh, adapter, now),
+        None => unreachable!(),
+    };
+    drop(guard);
+
+    let sampled_at = now.saturating_add(started.elapsed().as_millis() as i64);
+    if let Some(windows) = result.windows {
+        QuotaSnapshot {
+            worker_id: worker_id.to_string(),
+            windows,
+            sampled_at,
+            source: QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+        }
+    } else if let Some(reason) = result.unavailable {
+        QuotaSnapshot {
+            worker_id: worker_id.to_string(),
+            windows: Vec::new(),
+            sampled_at,
+            source: QuotaSource::Unknown,
+            error: Some(reason),
+            vendor_silent: Some(true),
+        }
+    } else {
+        unknown_snapshot(
+            worker_id,
+            sampled_at,
+            format!(
+                "`{}` was typed into {} but its usage panel did not appear",
+                refresh.command, worker_label
+            ),
+        )
+    }
+}
 
 /// Drive a screen-answered slash command (e.g. `/usage`) until `parse` succeeds, `unavailable`
 /// returns a reason (early exit), or `max_attempts` is exhausted.
@@ -1477,12 +1048,29 @@ pub fn probe_worker_live(
     force: bool,
     now: i64,
 ) -> Result<Value, String> {
+    let min_gap_ms = if force {
+        MIN_FORCED_GAP_MS
+    } else {
+        REFRESH_BACKOFF_MS
+    };
+    probe_worker_live_with_gap(state, poller, worker_id, min_gap_ms, force, now)
+}
+
+/// Probe one worker live with an explicit minimum gap between attempts and optional identity refresh.
+pub fn probe_worker_live_with_gap(
+    state: &RpcState,
+    poller: &QuotaPoller,
+    worker_id: &str,
+    min_gap_ms: i64,
+    refresh_identity: bool,
+    now: i64,
+) -> Result<Value, String> {
     let mut worker = state
         .db
         .get_worker(worker_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("worker '{worker_id}' not found"))?;
-    if force {
+    if refresh_identity {
         let _ = crate::rpc::workers::refresh_worker_identity_opts(state, worker_id, true);
         if let Ok(Some(refreshed)) = state.db.get_worker(worker_id) {
             worker = refreshed;
@@ -1496,6 +1084,10 @@ pub fn probe_worker_live(
     let info = adapter.info();
     let quota_cap = info.capabilities.quota_probe.value;
     let spend_cap = info.capabilities.spend_probe.value;
+    let screen_refresh = info
+        .usage_refresh
+        .as_ref()
+        .filter(|r| r.answer == Some(UsageRefreshAnswer::Screen));
 
     if quota_cap == QuotaProbe::None {
         return format_existing_or_unknown(
@@ -1506,12 +1098,19 @@ pub fn probe_worker_live(
         );
     }
 
-    let min_gap = if force {
-        MIN_FORCED_GAP_MS
-    } else {
-        REFRESH_BACKOFF_MS
-    };
-    if !poller.try_claim(worker_id, min_gap, now) {
+    if screen_refresh.is_some()
+        && (worker.retired_at.is_some() || !worker.enabled || worker.human_occupied)
+    {
+        return format_existing_or_unknown(
+            state,
+            worker_id,
+            now,
+            "worker cannot host a usage probe session right now",
+        );
+    }
+
+    let effective_gap = min_gap_ms.max(MIN_FORCED_GAP_MS);
+    if !poller.try_claim(worker_id, effective_gap, now) {
         return format_existing_or_unknown(
             state,
             worker_id,
@@ -1526,38 +1125,62 @@ pub fn probe_worker_live(
     };
 
     let root = PathBuf::from(&worker.isolation_root);
-    let probed: QuotaSnapshot = match (quota_cap, spend_cap) {
-        (QuotaProbe::Cli, SpendProbe::ConfigCache) => {
-            let has_claude_file = find_claude_usage_file(&root).is_some();
-            if has_claude_file || info.isolation_env_var.as_deref() == Some("CLAUDE_CONFIG_DIR") {
-                read_claude_disk_quota(&root, worker_id, now)
-            } else if let Some(bin) = which(&info.command) {
-                match probe_codex_cli_quota(&bin, &root, worker_id, CODEX_APP_SERVER_TIMEOUT, now) {
-                    Ok(snap) => snap,
-                    Err(err) => unknown_snapshot(worker_id, now, err),
+    let probed: QuotaSnapshot = if let Some(refresh) = screen_refresh {
+        let scratch_dir = state.data_dir.join("scratch");
+        let plan_ctx = PlanContext::host_for(adapter);
+        probe_screen_quota(
+            adapter,
+            refresh,
+            &root,
+            &scratch_dir,
+            worker_id,
+            &worker.label,
+            &plan_ctx,
+            true,
+            now,
+        )
+    } else {
+        match (quota_cap, spend_cap) {
+            (QuotaProbe::Cli, SpendProbe::ConfigCache) => {
+                let has_claude_file = find_claude_usage_file(&root).is_some();
+                if has_claude_file
+                    || info.isolation_env_var.as_deref() == Some("CLAUDE_CONFIG_DIR")
+                {
+                    read_claude_disk_quota(&root, worker_id, now)
+                } else if let Some(bin) = which(&info.command) {
+                    match probe_codex_cli_quota(
+                        &bin,
+                        &root,
+                        worker_id,
+                        CODEX_APP_SERVER_TIMEOUT,
+                        now,
+                    ) {
+                        Ok(snap) => snap,
+                        Err(err) => unknown_snapshot(worker_id, now, err),
+                    }
+                } else {
+                    unknown_snapshot(
+                        worker_id,
+                        now,
+                        format!("'{}' is not on PATH", info.command),
+                    )
                 }
-            } else {
-                unknown_snapshot(
-                    worker_id,
-                    now,
-                    format!("'{}' is not on PATH", info.command),
-                )
             }
-        }
-        (QuotaProbe::Cli, _) => unknown_snapshot(
-            worker_id,
-            now,
-            format!(
-                "{} requires an interactive TUI /usage panel; headless probe unavailable",
-                info.label
+            (QuotaProbe::Cli, _) => unknown_snapshot(
+                worker_id,
+                now,
+                format!(
+                    "{} requires an interactive TUI /usage panel; headless probe unavailable",
+                    info.label
+                ),
             ),
-        ),
-        (QuotaProbe::Api, _) => unknown_snapshot(
-            worker_id,
-            now,
-            format!("{} API quota probe is not implemented yet", info.label),
-        ),
-        (QuotaProbe::None, _) => unreachable!(),
+            (QuotaProbe::Api, _) => unknown_snapshot(
+                worker_id,
+                now,
+                format!("{} API quota probe is not implemented yet", info.label),
+            ),
+            (QuotaProbe::None, _) => unreachable!(),
+        }
     };
 
     let existing = state
@@ -1596,9 +1219,58 @@ pub fn probe_worker_live(
     Ok(flat)
 }
 
+fn read_interval_minutes_ms(state: &RpcState, key: &str, default_minutes: f64) -> i64 {
+    let mins = state
+        .db
+        .get_setting::<Value>(key)
+        .ok()
+        .flatten()
+        .and_then(|(v, _)| v.as_f64())
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .unwrap_or(default_minutes);
+    (mins * 60_000.0).round() as i64
+}
+
+fn worker_has_open_work_run(state: &RpcState, worker_id: &str) -> bool {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select 1 from runs where worker_id = ? and ended_at is null and kind = 'work' limit 1",
+            )?;
+            let mut rows = stmt.query((worker_id,))?;
+            Ok(rows.next()?.is_some())
+        })
+        .unwrap_or(false)
+}
+
+fn sweep_gap_ms_for_worker(
+    state: &RpcState,
+    worker_id: &str,
+    active_interval_ms: i64,
+    idle_interval_ms: i64,
+    now: i64,
+) -> i64 {
+    let gap = if worker_has_open_work_run(state, worker_id) {
+        active_interval_ms
+    } else {
+        let existing = state.db.latest_quota_snapshot(worker_id).ok().flatten();
+        match existing {
+            Some(snap) if !snap.windows.is_empty() && !snap.windows.iter().any(|w| window_expired(w, now)) => {
+                idle_interval_ms.max(REFRESH_BACKOFF_MS)
+            }
+            _ => REFRESH_BACKOFF_MS,
+        }
+    };
+    gap.max(MIN_FORCED_GAP_MS)
+}
+
 /// Sweep all enabled, non-retired workers whose adapter declares a quota probe and whose backoff
 /// has elapsed. Returns the number of workers probed on this sweep.
 pub fn sweep_once(state: &RpcState, poller: &QuotaPoller, now: i64) -> usize {
+    let active_interval_ms = read_interval_minutes_ms(state, "probeIntervalMinutes", 5.0);
+    let idle_interval_ms = read_interval_minutes_ms(state, "idleProbeIntervalMinutes", 20.0);
+
     let worker_ids: Vec<String> = state
         .db
         .read(|conn| {
@@ -1621,6 +1293,9 @@ pub fn sweep_once(state: &RpcState, poller: &QuotaPoller, now: i64) -> usize {
         let Ok(Some(worker)) = state.db.get_worker(&worker_id) else {
             continue;
         };
+        if worker.human_occupied {
+            continue;
+        }
         if let Some(ref raw_ident) = worker.identity_json {
             if let Ok(v) = serde_json::from_str::<Value>(raw_ident) {
                 if v.get("loggedIn").and_then(Value::as_bool) == Some(false) {
@@ -1641,13 +1316,20 @@ pub fn sweep_once(state: &RpcState, poller: &QuotaPoller, now: i64) -> usize {
         if adapter.info().capabilities.quota_probe.value == QuotaProbe::None {
             continue;
         }
+        let gap_ms = sweep_gap_ms_for_worker(
+            state,
+            &worker_id,
+            active_interval_ms,
+            idle_interval_ms,
+            now,
+        );
         if poller
             .last_attempt(&worker_id)
-            .is_some_and(|last| now.saturating_sub(last) < REFRESH_BACKOFF_MS)
+            .is_some_and(|last| now.saturating_sub(last) < gap_ms)
         {
             continue;
         }
-        if probe_worker_live(state, poller, &worker_id, false, now).is_ok() {
+        if probe_worker_live_with_gap(state, poller, &worker_id, gap_ms, false, now).is_ok() {
             probed_count += 1;
         }
     }

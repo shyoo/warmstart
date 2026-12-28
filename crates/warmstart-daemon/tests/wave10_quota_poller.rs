@@ -10,13 +10,21 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
-use warmstart_adapters::AdapterRegistry;
+use warmstart_adapters::capabilities::{
+    AdapterCapabilities, QuotaProbe, SpendProbe, Transport, Verification, Verified,
+};
+use warmstart_adapters::{
+    Adapter, AdapterError, AdapterInfo, AdapterLogin, AdapterPolicy, AdapterRegistry,
+    DecodeOptions, InlineImage, PlanContext, SpawnPlan, SpawnRequest, StreamDecoder, UsageRefresh,
+    UsageRefreshAnswer,
+};
 use warmstart_cost::CostModelCatalog;
 use warmstart_daemon::performance::TimingMetrics;
 use warmstart_daemon::runtime::quota_poller::{
     detect_agy_usage_unavailable, drive_screen_probe, parse_agy_usage_screen,
-    parse_codex_rate_limits, parse_muse_usage_screen, probe_codex_cli_quota, probe_worker_live,
-    read_claude_disk_quota, sweep_once, QuotaPoller, MIN_FORCED_GAP_MS, REFRESH_BACKOFF_MS,
+    parse_codex_rate_limits, parse_muse_usage_screen, probe_codex_cli_quota, probe_screen_quota,
+    probe_worker_live, read_claude_disk_quota, sweep_once, QuotaPoller, MIN_FORCED_GAP_MS,
+    REFRESH_BACKOFF_MS,
 };
 use warmstart_daemon::RpcState;
 use warmstart_db::{Db, NewWorker};
@@ -605,4 +613,308 @@ fn probe_worker_live_enforces_backoff_non_wipe_invariant_and_sweep_isolation() {
             .expect("bad non-wipe");
     assert_eq!(bad_after["windows"].as_array().unwrap().len(), 1);
     assert!((bad_after["windows"][0]["percent"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+}
+
+struct MockScreenAdapter {
+    info: AdapterInfo,
+    node_bin: PathBuf,
+    script_path: PathBuf,
+}
+
+impl MockScreenAdapter {
+    fn new(id: &str, node_bin: PathBuf, script_path: PathBuf) -> Self {
+        let caps = AdapterCapabilities {
+            transports: Verified::measured(vec![Transport::Pty], "2026-12-27", "mock test"),
+            quota_probe: Verified::measured(QuotaProbe::Cli, "2026-12-27", "mock screen"),
+            spend_probe: Verified::measured(SpendProbe::None, "2026-12-27", "mock screen"),
+            ..Default::default()
+        };
+        Self {
+            info: AdapterInfo {
+                id: id.to_string(),
+                label: "Mock Screen CLI".to_string(),
+                command: "mock-screen".to_string(),
+                isolation_env_var: None,
+                capabilities: caps,
+                policy: AdapterPolicy::default(),
+                verification: Verification::measured("2026-12-27", "mock test"),
+                login: AdapterLogin::External {
+                    reason: "mock".to_string(),
+                },
+                usage_refresh: Some(UsageRefresh {
+                    command: "/usage".to_string(),
+                    ready_ms: 50,
+                    settle_ms: 4_000,
+                    answer: Some(UsageRefreshAnswer::Screen),
+                    cols: Some(120),
+                    rows: Some(100),
+                    submit_delay_ms: None,
+                }),
+                trust_prompt_markers: Vec::new(),
+                headless_markers: Vec::new(),
+            },
+            node_bin,
+            script_path,
+        }
+    }
+}
+
+impl Adapter for MockScreenAdapter {
+    fn info(&self) -> &AdapterInfo {
+        &self.info
+    }
+
+    fn build_plan(
+        &self,
+        _req: &SpawnRequest,
+        ctx: &PlanContext,
+    ) -> Result<SpawnPlan, AdapterError> {
+        Ok(SpawnPlan {
+            command: self.node_bin.clone(),
+            args: vec![self.script_path.to_string_lossy().into_owned()],
+            env: ctx.scrubbed_env(),
+            transport: Transport::Pty,
+            stdin_file: None,
+            prepare_dirs: Vec::new(),
+        })
+    }
+
+    fn stream_decoder(&self, _opts: DecodeOptions) -> Box<dyn StreamDecoder> {
+        unreachable!("mock adapter only runs PTY")
+    }
+
+    fn encode_stream_prompt(&self, text: &str, _images: &[InlineImage]) -> String {
+        text.to_string()
+    }
+
+    fn parse_usage_screen(&self, screen: &str, now_ms: i64) -> Option<Vec<QuotaWindow>> {
+        parse_agy_usage_screen(screen, now_ms)
+    }
+
+    fn usage_unavailable(&self, screen: &str) -> Option<String> {
+        detect_agy_usage_unavailable(screen)
+    }
+}
+
+#[test]
+fn screen_probe_persists_broadcasts_preserves_on_failure_and_respects_sweep_intervals() {
+    let tmp = TempDir::new("screen-e2e");
+    let mode_file = tmp.0.join("mode.txt");
+    std::fs::write(&mode_file, "ok").unwrap();
+
+    let script = tmp.0.join("mock-screen.js");
+    std::fs::write(
+        &script,
+        format!(
+            r#"const PANEL = [
+  '└ Models & Quota',
+  '  Account: someone@example.com',
+  'GEMINI MODELS',
+  '  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen',
+  '  Weekly Limit Remaining',
+  '    [████████████████████████████████████████░░░░░░░░░░] 80.36%',
+  '    Refreshes in 6d 9h 0m',
+  '  Five Hour Limit Remaining',
+  '    [████████████████████████████░░░░░░░░░░░░░░░░░░░░░░] 56.81%',
+  '    Refreshes in 1h 4m',
+  'CLAUDE AND GPT MODELS',
+  '  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B',
+  '  Weekly Limit Remaining',
+  '    [████████████████████████████████████████████████░░] 95.99%',
+  '    Refreshes in 6d 23h 58m',
+  '  Five Hour Limit Remaining',
+  '    [██████████████████████████████████████████████░░░░] 92.61%',
+  '    Refreshes in 4h 58m',
+].join('\r\n');
+const fs = require('node:fs');
+const modeFile = {};
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.resume();
+process.stdin.on('data', (chunk) => {{
+  buf += chunk;
+  if (buf.includes('/usage')) {{
+    const mode = fs.readFileSync(modeFile, 'utf8').trim();
+    if (mode === 'ok') {{
+      process.stdout.write(PANEL + '\r\n');
+    }} else if (mode === 'unavailable') {{
+      process.stdout.write('Models & Quota: Currently unavailable\r\n');
+    }}
+    buf = '';
+  }}
+}});
+setTimeout(() => process.exit(0), 15000);
+"#,
+            serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let node_bin = warmstart_os::which("node").expect("node must be on PATH for mock screen test");
+    let mut registry = AdapterRegistry::builtin();
+    registry
+        .register(Arc::new(MockScreenAdapter::new(
+            "mock-screen-quota",
+            node_bin,
+            script,
+        )))
+        .expect("register mock adapter");
+
+    let db = Arc::new(Db::open(tmp.0.join("warmstart.db")).expect("open db"));
+    let cost_models = Arc::new(CostModelCatalog::default());
+    let adapters = Arc::new(registry);
+    let tokens = Arc::new(AgentTokenStore::new());
+    let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+    let timings = Arc::new(TimingMetrics::default());
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let (shutdown_tx, _) = watch::channel(false);
+    let state = RpcState::new(
+        db,
+        cost_models,
+        adapters,
+        sessions,
+        timings,
+        events_tx,
+        "0.3.18-w10".to_string(),
+        1_000,
+        shutdown_tx,
+        tmp.0.clone(),
+    );
+
+    let iso = tmp.0.join("iso");
+    std::fs::create_dir_all(&iso).unwrap();
+    state
+        .db
+        .insert_worker(&NewWorker {
+            id: "w-screen".to_string(),
+            adapter_id: "mock-screen-quota".to_string(),
+            label: "MockAgy".to_string(),
+            isolation_root: iso.to_string_lossy().into_owned(),
+            created_at: 1_000,
+        })
+        .unwrap();
+
+    let poller = QuotaPoller::new();
+    let now = 1_766_700_000_000_i64;
+
+    // 1. Successful PTY screen probe persists 4 windows and broadcasts quota.changed.
+    let val = probe_worker_live(&state, &poller, "w-screen", false, now).expect("screen probe");
+    assert_eq!(val["source"], "cli", "unexpected screen probe result: {val}");
+    assert_eq!(val["windows"].as_array().unwrap().len(), 4);
+    assert_eq!(val["stale"], false);
+
+    let stored = state
+        .db
+        .latest_quota_snapshot("w-screen")
+        .unwrap()
+        .expect("persisted snapshot");
+    assert_eq!(stored.source, QuotaSource::Cli);
+    assert_eq!(stored.windows.len(), 4);
+
+    let mut saw_event = false;
+    while let Ok(raw) = events_rx.try_recv() {
+        if let Ok(ev) = serde_json::from_str::<Value>(&raw) {
+            if ev["type"] == "quota.changed" && ev["workerId"] == "w-screen" {
+                assert_eq!(ev["quota"]["windows"].as_array().unwrap().len(), 4);
+                saw_event = true;
+            }
+        }
+    }
+    assert!(saw_event, "expected quota.changed broadcast for w-screen");
+
+    // 2. Sweep intervals: idle worker with unexpired windows waits idleProbeIntervalMinutes (20m).
+    state.db.put_setting("probeIntervalMinutes", &json!(5), now).unwrap();
+    state.db.put_setting("idleProbeIntervalMinutes", &json!(20), now).unwrap();
+    assert_eq!(sweep_once(&state, &poller, now + 11 * 60_000), 0);
+
+    // Adding an open work run lowers the gap to probeIntervalMinutes (5m).
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into runs (id, worker_id, adapter_id, kind, started_at)
+                 values ('run-open-screen', 'w-screen', 'mock-screen-quota', 'work', ?)",
+                (now,),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Switch mock to `unavailable` and verify early exit + non-wipe invariant (t1548).
+    std::fs::write(&mode_file, "unavailable").unwrap();
+    let t_unavailable = now + 6 * 60_000;
+    let start_unavail = std::time::Instant::now();
+    assert_eq!(sweep_once(&state, &poller, t_unavailable), 1);
+    assert!(
+        start_unavail.elapsed() < Duration::from_secs(3),
+        "unavailable screen must exit early instead of waiting full settle_ms"
+    );
+
+    let still_stored = state
+        .db
+        .latest_quota_snapshot("w-screen")
+        .unwrap()
+        .expect("non-wipe preserved snapshot");
+    assert_eq!(still_stored.windows.len(), 4);
+
+    // 3. Direct unavailable probe with no existing snapshot reports vendor_silent = true.
+    let direct = probe_screen_quota(
+        state.adapters.get("mock-screen-quota").unwrap(),
+        state
+            .adapters
+            .get("mock-screen-quota")
+            .unwrap()
+            .info()
+            .usage_refresh
+            .as_ref()
+            .unwrap(),
+        &iso,
+        &tmp.0.join("scratch2"),
+        "w-empty",
+        "MockEmpty",
+        &PlanContext::host(),
+        false,
+        now,
+    );
+    assert!(direct.windows.is_empty());
+    assert_eq!(direct.vendor_silent, Some(true));
+    assert!(direct.error.is_some());
+}
+
+#[test]
+#[ignore = "spawns real agy CLI /usage TUI (zero tokens); run manually with --ignored --nocapture"]
+fn live_agy_screen_probe() {
+    let registry = AdapterRegistry::builtin();
+    let adapter = registry.get("antigravity-cli").expect("agy adapter");
+    let refresh = adapter
+        .info()
+        .usage_refresh
+        .as_ref()
+        .expect("agy usage_refresh");
+    let scratch = dirs_scratch();
+    let iso = scratch.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let snap = probe_screen_quota(
+        adapter,
+        refresh,
+        &iso,
+        &scratch,
+        "live-agy-check",
+        "Antigravity",
+        &PlanContext::host_for(adapter),
+        false,
+        now,
+    );
+    println!("live agy probe result: {snap:#?}");
+    assert_eq!(snap.source, QuotaSource::Cli);
+    assert_eq!(snap.windows.len(), 4);
+    assert!(snap.windows.iter().all(|w| w.percent.is_finite()));
+}
+
+fn dirs_scratch() -> PathBuf {
+    let appdata = std::env::var_os("APPDATA").expect("APPDATA env");
+    PathBuf::from(appdata).join("warmstart").join("scratch")
 }

@@ -8,6 +8,7 @@ license.workspace = true
 warmstart-protocol = { path = "../warmstart-protocol" }
 warmstart-os = { path = "../warmstart-os" }
 warmstart-pty = { path = "../warmstart-pty" }
+chrono = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

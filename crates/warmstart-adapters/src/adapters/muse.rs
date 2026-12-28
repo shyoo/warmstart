@@ -6,13 +6,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{Datelike, Local, NaiveTime, TimeZone};
 use serde_json::{Map, Value};
+use warmstart_protocol::QuotaWindow;
 
 use super::{s, strings};
 use crate::capabilities::*;
 use crate::registry::Adapter;
 use crate::spawn::{finish_plan, path_arg, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{
+    AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, UsageRefresh, UsageRefreshAnswer,
+    WrapUpProtocol,
+};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -88,6 +93,15 @@ impl MuseCode {
                 login: AdapterLogin::Cli {
                     argv: strings(&["login"]),
                 },
+                usage_refresh: Some(UsageRefresh {
+                    command: "/usage ".into(),
+                    ready_ms: 14_000,
+                    settle_ms: 18_000,
+                    answer: Some(UsageRefreshAnswer::Screen),
+                    cols: Some(100),
+                    rows: Some(30),
+                    submit_delay_ms: Some(400),
+                }),
                 trust_prompt_markers: strings(&["do you trust this workspace", "trust target"]),
                 headless_markers: strings(&["exec"]),
             },
@@ -231,6 +245,318 @@ impl Adapter for MuseCode {
     fn encode_stream_prompt(&self, text: &str, _images: &[InlineImage]) -> String {
         text.to_string()
     }
+
+    fn parse_usage_screen(&self, screen: &str, now_ms: i64) -> Option<Vec<QuotaWindow>> {
+        parse_muse_usage_screen(screen, now_ms)
+    }
+
+    fn usage_unavailable(&self, screen: &str) -> Option<String> {
+        detect_muse_usage_unavailable(screen)
+    }
+
+    fn trust_directory(&self, isolation_root: &Path, dir: &Path) {
+        let file = config_home(isolation_root).join("muse").join("trust.json");
+        let mut existing = Map::new();
+        if file.exists() {
+            let Ok(raw) = std::fs::read_to_string(&file) else {
+                return;
+            };
+            let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+                return;
+            };
+            existing = map;
+        } else {
+            existing.insert("schema_version".to_string(), Value::from(1));
+        }
+
+        let key = muse_trust_key(dir);
+        let mut projects = existing
+            .get("projects")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if projects
+            .get(&key)
+            .and_then(|v| v.get("decision"))
+            .and_then(Value::as_str)
+            == Some("trusted")
+        {
+            return;
+        }
+        let mut entry = projects
+            .get(&key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("decision".to_string(), Value::String("trusted".to_string()));
+        projects.insert(key, Value::Object(entry));
+        existing.insert("projects".to_string(), Value::Object(projects));
+
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(existing)) {
+            let _ = std::fs::write(&file, serialized);
+        }
+    }
+}
+
+fn muse_trust_key(dir: &Path) -> String {
+    if cfg!(windows) {
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            return canon.to_string_lossy().into_owned();
+        }
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+// --------------------------------------------------------------------------- /usage screen parser
+
+fn has_word_ci(haystack: &str, word: &str) -> bool {
+    let h_bytes = haystack.as_bytes();
+    let w_bytes = word.as_bytes();
+    let w_len = w_bytes.len();
+    if w_len == 0 || w_len > h_bytes.len() {
+        return false;
+    }
+    for start in 0..=(h_bytes.len() - w_len) {
+        if h_bytes[start..start + w_len].eq_ignore_ascii_case(w_bytes) {
+            let before_ok = start == 0
+                || (!h_bytes[start - 1].is_ascii_alphanumeric() && h_bytes[start - 1] != b'_');
+            let after_idx = start + w_len;
+            let after_ok = after_idx == h_bytes.len()
+                || (!h_bytes[after_idx].is_ascii_alphanumeric() && h_bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_last_muse_row(screen: &str, heading: &str) -> Option<(f64, Option<String>)> {
+    let h_lower = heading.to_ascii_lowercase();
+    let h_len = h_lower.len();
+    let bytes = screen.as_bytes();
+    let mut last: Option<(f64, Option<String>)> = None;
+    let mut i = 0usize;
+
+    while i + h_len <= bytes.len() {
+        if !screen[i..].is_char_boundary(h_len) {
+            i += 1;
+            continue;
+        }
+        if screen[i..i + h_len].eq_ignore_ascii_case(&h_lower) {
+            let before_ok =
+                i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after_h = i + h_len;
+            if before_ok && after_h < bytes.len() && bytes[after_h].is_ascii_whitespace() {
+                let after_ws = screen[after_h..].trim_start();
+                let num_len = after_ws
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                    .count();
+                if num_len > 0 {
+                    let num_str = &after_ws[..num_len];
+                    if let Ok(percent) = num_str.parse::<f64>() {
+                        let tail = after_ws[num_len..].trim_start();
+                        if let Some(after_pct) = tail.strip_prefix('%') {
+                            let tail2 = after_pct.trim_start();
+                            if tail2.len() >= 4 && tail2[..4].eq_ignore_ascii_case("used") {
+                                let after_used = &tail2[4..];
+                                let reset_text = parse_muse_reset_clause(after_used);
+                                last = Some((percent, reset_text));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+        while i < bytes.len() && !screen.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn parse_muse_reset_clause(after_used: &str) -> Option<String> {
+    let trimmed = after_used.trim_start();
+    let after_dot = trimmed.strip_prefix('·')?.trim_start();
+    if after_dot.len() < 6 || !after_dot[..6].eq_ignore_ascii_case("resets") {
+        return None;
+    }
+    let rest = after_dot[6..].trim_start();
+    // Accept either `at H:MM [AP]M` or `Mon DD at H:MM [AP]M`.
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("at ") {
+        let time_len = extract_clock_prefix(&rest[3..])?;
+        return Some(rest[..3 + time_len].trim().to_string());
+    }
+    if let Some(at_pos) = lower.find(" at ") {
+        if at_pos <= 16 {
+            let after_at = &rest[at_pos + 4..];
+            let time_len = extract_clock_prefix(after_at)?;
+            return Some(rest[..at_pos + 4 + time_len].trim().to_string());
+        }
+    }
+    None
+}
+
+fn extract_clock_prefix(s: &str) -> Option<usize> {
+    let trimmed_offset = s.len() - s.trim_start().len();
+    let work = &s[trimmed_offset..];
+    let h_len = work.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if h_len == 0 || h_len > 2 {
+        return None;
+    }
+    if work.as_bytes().get(h_len) != Some(&b':') {
+        return None;
+    }
+    let rest = &work[h_len + 1..];
+    let m_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if m_len != 2 {
+        return None;
+    }
+    let mut end = h_len + 1 + m_len;
+    let after_time = &work[end..];
+    let ws = after_time.len() - after_time.trim_start().len();
+    let mer = &after_time[ws..];
+    if mer.len() >= 2
+        && (mer[..2].eq_ignore_ascii_case("AM") || mer[..2].eq_ignore_ascii_case("PM"))
+    {
+        end += ws + 2;
+    }
+    Some(trimmed_offset + end)
+}
+
+fn parse_muse_reset_time(text: &str, now: i64) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let at_pos = lower.find("at ").map(|p| p + 3).unwrap_or(0);
+    let clock_part = text[at_pos..].trim();
+    let (h_str, rest) = clock_part.split_once(':')?;
+    let mut hour = h_str.trim().parse::<u32>().ok()?;
+    let m_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if m_len != 2 {
+        return None;
+    }
+    let minute = rest[..2].parse::<u32>().ok()?;
+    let meridiem = rest[2..].trim().to_ascii_uppercase();
+    if meridiem == "PM" && hour != 12 {
+        hour += 12;
+    } else if meridiem == "AM" && hour == 12 {
+        hour = 0;
+    }
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let base = Local
+        .timestamp_millis_opt(now)
+        .single()
+        .unwrap_or_else(Local::now);
+
+    let date_prefix = if at_pos >= 3 {
+        text[..at_pos - 3].trim()
+    } else {
+        ""
+    };
+    if !date_prefix.is_empty() {
+        let mut parts = date_prefix.split_whitespace();
+        let mon_str = parts.next()?.to_ascii_lowercase();
+        let day_str = parts.next()?;
+        let month = match mon_str.get(..3)? {
+            "jan" => 1,
+            "feb" => 2,
+            "mar" => 3,
+            "apr" => 4,
+            "may" => 5,
+            "jun" => 6,
+            "jul" => 7,
+            "aug" => 8,
+            "sep" => 9,
+            "oct" => 10,
+            "nov" => 11,
+            "dec" => 12,
+            _ => return None,
+        };
+        let day = day_str.parse::<u32>().ok()?;
+        let year = base.year();
+        let candidate = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_time(time);
+        let mut at = Local
+            .from_local_datetime(&candidate)
+            .earliest()
+            .map(|dt| dt.timestamp_millis())?;
+        if at < now - 180 * 86_400_000 {
+            let next_year = chrono::NaiveDate::from_ymd_opt(year + 1, month, day)?.and_time(time);
+            at = Local
+                .from_local_datetime(&next_year)
+                .earliest()
+                .map(|dt| dt.timestamp_millis())?;
+        }
+        return Some(at);
+    }
+
+    let today_dt = base.date_naive().and_time(time);
+    let today_ms = Local
+        .from_local_datetime(&today_dt)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())?;
+    Some(if today_ms > now {
+        today_ms
+    } else {
+        today_ms + 86_400_000
+    })
+}
+
+/// Parse Muse Code's `/usage` panel (ANSI-stripped, single-line safe, last paint wins).
+///
+/// Returns quota windows and nothing else.
+pub fn parse_muse_usage_screen(screen: &str, now: i64) -> Option<Vec<QuotaWindow>> {
+    let clean = warmstart_pty::strip_ansi_str(screen);
+    if !has_word_ci(&clean, "Subscription") {
+        return None;
+    }
+
+    let specs = [("5h", "Muse 5h", "Current"), ("7d", "Muse 7d", "Weekly")];
+    let mut windows = Vec::new();
+    for (id, label, heading) in specs {
+        if let Some((percent, reset_clause)) = find_last_muse_row(&clean, heading) {
+            if !percent.is_finite() {
+                continue;
+            }
+            let resets_at = reset_clause
+                .as_deref()
+                .and_then(|clause| parse_muse_reset_time(clause, now));
+            windows.push(QuotaWindow {
+                id: id.to_string(),
+                label: label.to_string(),
+                percent,
+                resets_at,
+                group: None,
+                duration_ms: None,
+            });
+        }
+    }
+
+    if windows.is_empty() {
+        None
+    } else {
+        Some(windows)
+    }
+}
+
+/// Detect explicit unavailable / not-signed-in answers on Muse Code's `/usage` screen.
+pub fn detect_muse_usage_unavailable(screen: &str) -> Option<String> {
+    let clean = warmstart_pty::strip_ansi_str(screen);
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("currently unavailable") || lower.contains("usage unavailable") {
+        return Some("Muse Code reported quota usage as currently unavailable.".to_string());
+    }
+    if lower.contains("not signed in") || lower.contains("please sign in") {
+        return Some("Muse Code reported that no account is signed in.".to_string());
+    }
+    None
 }
 
 const COMMAND_LINE: usize = 120;

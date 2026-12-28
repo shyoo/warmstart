@@ -552,12 +552,15 @@ fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
         worker_id: String,
         started_at: i64,
         quota_after_json: Option<String>,
+        metered_tokens: i64,
     }
     let row: Option<ExitRunRow> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, task_id, worker_id, started_at, quota_after_json
+                "select id, task_id, worker_id, started_at, quota_after_json,
+                        coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
+                        + coalesce(cache_read_tokens, 0) + coalesce(cache_write_tokens, 0)
                    from runs
                   where session_id = ? and kind = 'work'
                   order by started_at desc
@@ -571,6 +574,7 @@ fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
                     worker_id: r.get(2)?,
                     started_at: r.get(3)?,
                     quota_after_json: r.get(4)?,
+                    metered_tokens: r.get(5)?,
                 })),
                 None => Ok(None),
             }
@@ -583,10 +587,14 @@ fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
         worker_id,
         started_at,
         quota_after_json: None,
+        metered_tokens,
     }) = row
     else {
         return;
     };
+    if metered_tokens <= 0 {
+        return;
+    }
     let Ok(Some(worker)) = state.db.get_worker(&worker_id) else {
         return;
     };
@@ -594,17 +602,16 @@ fn capture_quota_after_exit(state: &RpcState, session_id: &str) {
         return;
     };
     let caps = &adapter.info().capabilities;
-    if caps.quota_probe.value == warmstart_adapters::capabilities::QuotaProbe::None
-        || caps.spend_probe.value != warmstart_adapters::capabilities::SpendProbe::ConfigCache
-    {
+    if caps.quota_probe.value == warmstart_adapters::capabilities::QuotaProbe::None {
         return;
     }
 
     let now = now_ms();
-    let _ = crate::runtime::quota_poller::probe_worker_live(
+    let _ = crate::runtime::quota_poller::probe_worker_live_with_gap(
         state,
         &state.quota_poller,
         &worker_id,
+        crate::runtime::quota_poller::MIN_FORCED_GAP_MS,
         false,
         now,
     );

@@ -105,6 +105,7 @@ impl Bare {
                 policy: Default::default(),
                 verification: Verification::default(),
                 login: crate::spec::AdapterLogin::Cli { argv: sv(&["login"]) },
+                usage_refresh: None,
                 trust_prompt_markers: Vec::new(),
                 headless_markers: sv(&["--print"]),
             },
@@ -950,4 +951,114 @@ fn decoders_ignore_empty_and_non_object_records() {
         assert!(p.push("[1,2]\n{}\n\"text\"\n").is_empty(), "{id}");
         let _ = Map::<String, Value>::new();
     }
+}
+
+// ============================================================================ usage refresh (t1709)
+
+#[test]
+fn builtin_adapters_declare_expected_usage_refresh() {
+    let registry = reg();
+
+    let agy = registry.get("antigravity-cli").unwrap().info();
+    let agy_r = agy.usage_refresh.as_ref().expect("agy usage_refresh");
+    assert_eq!(agy_r.command, "/usage");
+    assert_eq!(agy_r.ready_ms, 5_000);
+    assert_eq!(agy_r.settle_ms, 15_000);
+    assert_eq!(agy_r.answer, Some(crate::UsageRefreshAnswer::Screen));
+    assert_eq!(agy_r.cols, Some(120));
+    assert_eq!(agy_r.rows, Some(100));
+    assert_eq!(agy_r.submit_delay_ms, None);
+
+    let muse = registry.get("muse-code").unwrap().info();
+    let muse_r = muse.usage_refresh.as_ref().expect("muse usage_refresh");
+    assert_eq!(muse_r.command, "/usage ");
+    assert_eq!(muse_r.ready_ms, 14_000);
+    assert_eq!(muse_r.settle_ms, 18_000);
+    assert_eq!(muse_r.answer, Some(crate::UsageRefreshAnswer::Screen));
+    assert_eq!(muse_r.cols, Some(100));
+    assert_eq!(muse_r.rows, Some(30));
+    assert_eq!(muse_r.submit_delay_ms, Some(400));
+
+    let claude = registry.get("claude-code").unwrap().info();
+    let claude_r = claude.usage_refresh.as_ref().expect("claude usage_refresh");
+    assert_eq!(claude_r.command, "/usage");
+    assert_eq!(claude_r.ready_ms, 12_000);
+    assert_eq!(claude_r.settle_ms, 16_000);
+    assert_eq!(claude_r.answer, None);
+
+    assert!(registry.get("openai-compatible").unwrap().info().usage_refresh.is_none());
+    assert!(registry.get("local-llm").unwrap().info().usage_refresh.is_none());
+}
+
+#[test]
+fn agy_parse_usage_screen_preserves_legacy_reset_line() {
+    let now = 1_766_700_000_000_i64;
+    let legacy = concat!(
+        "└ Models & Quota\n",
+        "GEMINI MODELS\n",
+        "  Models within this group: Gemini Flash, Gemini Pro\n",
+        "  Weekly Limit Remaining\n",
+        "    [███████████████░░░] 94.52%\n",
+        "    95% remaining · Refreshes in 138h 0m\n",
+        "  Five Hour Limit Remaining\n",
+        "    [██████████░░░░░░░░] 67.20%\n",
+        "    67% remaining · Refreshes in 1h 51m\n",
+        "CLAUDE AND GPT MODELS\n",
+        "  Weekly Limit Remaining\n",
+        "    [██████████████████] 100.00%\n",
+        "    Quota available\n",
+        "  Five Hour Limit Remaining\n",
+        "    [██████████████████] 100.00%\n",
+        "    Quota available\n",
+    );
+    let windows = crate::adapters::antigravity::parse_agy_usage_screen(legacy, now)
+        .expect("parse legacy screen");
+    assert_eq!(windows.len(), 4);
+
+    let gw = windows.iter().find(|w| w.id == "weekly:gemini").unwrap();
+    assert!((gw.percent - 5.48).abs() < 1e-6);
+    assert_eq!(gw.resets_at, Some(now + 138 * 60 * 60_000));
+
+    let g5 = windows
+        .iter()
+        .find(|w| w.id == "5h" && w.group.as_deref() == Some("gemini"))
+        .unwrap();
+    assert!((g5.percent - 32.80).abs() < 1e-6);
+    assert_eq!(g5.resets_at, Some(now + (60 + 51) * 60_000));
+
+    let cw = windows.iter().find(|w| w.id == "weekly:claude-and-gpt").unwrap();
+    assert!((cw.percent - 0.0).abs() < 1e-6);
+    assert_eq!(cw.resets_at, None);
+}
+
+#[test]
+fn agy_trust_directory_in_merges_dedups_and_preserves_invalid_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "warmstart-agy-trust-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+
+    // Writes initial entry while preserving other keys.
+    std::fs::write(&settings, r#"{"enableTelemetry":false,"trustedWorkspaces":["C:\\Existing"]}"#).unwrap();
+    crate::adapters::antigravity::trust_directory_in(&settings, std::path::Path::new("C:\\Scratch"));
+    // Case-insensitive duplicate must not be added twice.
+    crate::adapters::antigravity::trust_directory_in(&settings, std::path::Path::new("c:\\scratch"));
+
+    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(parsed["enableTelemetry"], false);
+    assert_eq!(parsed["trustedWorkspaces"], json!(["C:\\Existing", "C:\\Scratch"]));
+
+    // Invalid JSON must be left untouched.
+    let bad = "{not valid json";
+    std::fs::write(&settings, bad).unwrap();
+    crate::adapters::antigravity::trust_directory_in(&settings, std::path::Path::new("C:\\Other"));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), bad);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

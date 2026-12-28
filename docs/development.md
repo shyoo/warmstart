@@ -34,7 +34,8 @@ or testing the Rust crates or Tauri shell.
 **Pulling source does not refresh dependencies.** When `package.json` or `package-lock.json` changes,
 run `npm ci` before building (or `npm install` only when deliberately changing the resolved dependencies),
 then run `node scripts/ensure-electron.mjs`. `scripts/ensure-deps.mjs` runs automatically at the
-start of `npm run build`, `scripts/build-win.ps1`, and `scripts/build-mac.sh` to detect missing or
+start of `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, `scripts/build-win.ps1`,
+and `scripts/build-mac.sh` to detect missing or
 version-mismatched `node_modules` entries against `package-lock.json` (and runs `npm install` plus
 `scripts/ensure-electron.mjs` locally when stale, or refuses in `--check` / `CI` mode). An existing
 `node_modules` otherwise lacks newly locked packages and Vite/TypeScript reports missing-module errors.
@@ -399,6 +400,14 @@ the user to run the command. `C:\Dev` and `C:\Users\Public` are not redirected.
 ⛔ **macOS `/var` is a symlink to `/private/var`.** Computing relative paths with `path.relative` breaks
 if one path traversed the symlink and the other was canonicalized. Always canonicalize with
 `realpathSync` before writing relative worktree `.git` pointers (`worktrees.ts`).
+
+⛔ **Windows 8.3 short paths break Rollup/Vite HTML emission.** When `%TEMP%` uses an 8.3 alias
+(e.g., `C:\Users\SUNGHW~1\...` for a profile containing spaces), Vite realpath-resolves the HTML
+entry to the long path while `config.root` stays short, producing a `path.relative` containing `..`
+that Rollup rejects in `emitFile`. `scripts/run-parallel.mjs`, `electron.vite.config.ts`, and
+`vite.mobile.config.ts` canonicalize the working directory via `fs.realpathSync.native`, and
+`warmstart-daemon`'s `landing_temp_base()` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
+canonicalizes `std::env::temp_dir()` (stripping `\\?\` via `canonical_path`).
 
 ### Spawning
 

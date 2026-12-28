@@ -7,7 +7,7 @@ use crate::capabilities::*;
 use super::{s, strings};
 use crate::registry::Adapter;
 use crate::spawn::{base64_encode, finish_plan, path_arg, push_unique, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
-use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
+use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, UsageRefresh, WrapUpProtocol};
 use crate::stream::*;
 use crate::AdapterError;
 
@@ -96,6 +96,15 @@ impl ClaudeCode {
                 login: AdapterLogin::Cli {
                     argv: strings(&["auth", "login"]),
                 },
+                usage_refresh: Some(UsageRefresh {
+                    command: "/usage".into(),
+                    ready_ms: 12_000,
+                    settle_ms: 16_000,
+                    answer: None,
+                    cols: None,
+                    rows: None,
+                    submit_delay_ms: None,
+                }),
                 trust_prompt_markers: strings(&[
                     "do you trust the files in this folder",
                     "yes, i trust this folder",

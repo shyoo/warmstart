@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_db::Project;
-use warmstart_os::{hide_window, path_key, same_path, spawn_env};
+use warmstart_os::{canonical_path, hide_window, path_key, same_path, spawn_env};
 use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{
     commits_only_on, git, landed_ref, origin_refusal, push_to_target, GitBackend, RepoTrust,
@@ -195,7 +195,14 @@ impl Drop for LandingGuard<'_> {
     }
 }
 
-/// RAII guard removing a temporary landing worktree created inside `std::env::temp_dir()`.
+fn landing_temp_base() -> PathBuf {
+    let base = std::env::temp_dir();
+    std::fs::canonicalize(&base)
+        .map(canonical_path)
+        .unwrap_or(base)
+}
+
+/// RAII guard removing a temporary landing worktree created inside `landing_temp_base()`.
 struct TempWorktreeGuard {
     root: PathBuf,
     path: PathBuf,
@@ -204,7 +211,7 @@ struct TempWorktreeGuard {
 
 impl TempWorktreeGuard {
     fn create(root: &Path, branch: &str) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("warmstart-land-{}", Uuid::new_v4().simple()));
+        let path = landing_temp_base().join(format!("warmstart-land-{}", Uuid::new_v4().simple()));
         let path_str = path.to_string_lossy().into_owned();
         git(root, &["worktree", "add", "--", &path_str, branch])
             .map_err(|e| format!("could not create landing worktree for '{branch}': {e}"))?;
@@ -1915,5 +1922,19 @@ mod tests {
                 || lines == vec!["enter-B", "exit-B", "enter-A", "exit-A"],
             "expected serialized non-overlapping check execution, got {lines:?}"
         );
+    }
+
+    #[test]
+    fn landing_temp_base_is_canonical_without_extended_prefix() {
+        let base = landing_temp_base();
+        assert!(base.exists(), "landing_temp_base must exist: {base:?}");
+        assert!(
+            !base.to_string_lossy().starts_with(r"\\?\"),
+            "landing_temp_base must not carry extended-length prefix: {base:?}"
+        );
+        let expected = canonical_path(
+            std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir"),
+        );
+        assert_eq!(base, expected);
     }
 }

@@ -1,9 +1,19 @@
+import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import { resolveVersion } from './scripts/version.mjs'
 
-const shared = resolve('src/shared')
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync.native(dir)
+  } catch {
+    return dir
+  }
+}
+
+const root = canonicalDir(process.cwd())
+const shared = resolve(root, 'src/shared')
 // The version is a git fact, not a file's (`scripts/version.mjs`); every bundle reads this constant.
 const define = { __APP_VERSION__: JSON.stringify(resolveVersion()) }
 
@@ -18,14 +28,14 @@ export default defineConfig({
         // ELECTRON_RUN_AS_NODE so a packaged build needs no system Node - and so its native modules
         // match the ABI the app already ships.
         input: {
-          index: resolve('src/main/index.ts'),
-          orchestratord: resolve('src/daemon/index.ts'),
+          index: resolve(root, 'src/main/index.ts'),
+          orchestratord: resolve(root, 'src/daemon/index.ts'),
           // Spawned by the agent CLI, not by us - it is the target of --permission-prompt-tool.
-          'agentyard-mcp': resolve('src/mcp/index.ts'),
+          'agentyard-mcp': resolve(root, 'src/mcp/index.ts'),
           // Run by an agent whose CLI has no MCP, through a shim on its PATH - the same worker tools.
-          'warmstart-agent': resolve('src/agentcli/index.ts'),
+          'warmstart-agent': resolve(root, 'src/agentcli/index.ts'),
           // Spawned by the local-llm adapter to bridge to OpenAI-compatible HTTP endpoints.
-          'local-llm-bridge': resolve('src/daemon/adapters/local-llm-bridge.ts')
+          'local-llm-bridge': resolve(root, 'src/daemon/adapters/local-llm-bridge.ts')
         },
         output: { entryFileNames: '[name].js' }
       }
@@ -44,9 +54,13 @@ export default defineConfig({
     }
   },
   renderer: {
-    root: 'src/renderer',
-    build: { rollupOptions: { input: resolve('src/renderer/index.html') } },
-    resolve: { alias: { '@shared': shared, '@renderer': resolve('src/renderer/src') } },
+    root: resolve(root, 'src/renderer'),
+    build: {
+      outDir: resolve(root, 'out/renderer'),
+      emptyOutDir: true,
+      rollupOptions: { input: resolve(root, 'src/renderer/index.html') }
+    },
+    resolve: { alias: { '@shared': shared, '@renderer': resolve(root, 'src/renderer/src') } },
     define,
     plugins: [react()]
   }

@@ -243,6 +243,7 @@ impl DeclarativeAdapter {
                 login: AdapterLogin::Cli {
                     argv: login_args.clone(),
                 },
+                usage_refresh: None,
                 trust_prompt_markers: Vec::new(),
                 headless_markers: Vec::new(),
             },

@@ -215,6 +215,27 @@ impl PlanContext {
         }
     }
 
+    /// The real host for `adapter`, checking `PATH` first and then `adapter.fallback_command_paths()`.
+    pub fn host_for(adapter: &dyn crate::Adapter) -> Self {
+        let fallbacks = adapter.fallback_command_paths();
+        let command = adapter.info().command.clone();
+        Self {
+            resolve: Arc::new(move |name: &str| {
+                warmstart_os::which(name)
+                    .or_else(|| {
+                        if name == command {
+                            fallbacks.iter().find(|p| p.is_file()).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .map(warmstart_os::launchable)
+            }),
+            base_env: Arc::new(warmstart_os::spawn_env),
+            windows: cfg!(windows),
+        }
+    }
+
     /// Resolve `name`, or fail the way `plan()` does when a binary is missing.
     pub fn launchable(&self, name: &str) -> Result<Launchable, crate::AdapterError> {
         (self.resolve)(name).ok_or_else(|| crate::AdapterError::NotOnPath(name.to_string()))

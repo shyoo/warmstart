@@ -73,6 +73,7 @@ impl LocalLlm {
                 login: AdapterLogin::External {
                     reason: "Local LLM has no login. Start your llama.cpp server (or any OpenAI-compatible server) and commission it here with the endpoint URL.".into(),
                 },
+                usage_refresh: None,
                 trust_prompt_markers: Vec::new(),
                 headless_markers: Vec::new(),
             },

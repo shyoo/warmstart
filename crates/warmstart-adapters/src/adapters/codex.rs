@@ -88,6 +88,7 @@ impl OpenAiCompatible {
                 login: AdapterLogin::Cli {
                     argv: strings(&["login"]),
                 },
+                usage_refresh: None,
                 trust_prompt_markers: strings(&[
                     "do you trust the contents of this directory",
                     "set up the codex agent sandbox",

@@ -212,7 +212,7 @@ fn adapter_to_json(ad: &dyn warmstart_adapters::Adapter) -> Value {
         "policy": info.policy,
         "verification": info.verification,
         "login": info.login,
-        "usageRefresh": Value::Null,
+        "usageRefresh": info.usage_refresh,
         "firstRun": Value::Null,
         "trustPromptMarkers": info.trust_prompt_markers,
     })

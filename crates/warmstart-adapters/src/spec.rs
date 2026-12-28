@@ -73,6 +73,32 @@ pub enum AdapterLogin {
     External { reason: String },
 }
 
+/// How a CLI publishes the answer to its interactive usage refresh command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageRefreshAnswer {
+    #[default]
+    File,
+    Screen,
+}
+
+/// Declarative specification for driving an interactive usage refresh command in a PTY.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRefresh {
+    pub command: String,
+    pub ready_ms: u64,
+    pub settle_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<UsageRefreshAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_delay_ms: Option<u64>,
+}
+
 /// One adapter's static description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +116,8 @@ pub struct AdapterInfo {
     pub verification: Verification,
     /// Declarative sign-in instructions (CLI argv or external app explanation).
     pub login: AdapterLogin,
+    /// Free interactive command to refresh usage figures (`None` if the CLI offers none).
+    pub usage_refresh: Option<UsageRefresh>,
     /// Phrases (lower case) this CLI's own folder-trust dialog prints. Read only by
     /// [`crate::trust::detect_trust_prompt`], whose sole use is refusing to type into a dialog.
     pub trust_prompt_markers: Vec<String>,

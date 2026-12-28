@@ -1804,6 +1804,7 @@ dependencies = [
 name = "warmstart-adapters"
 version = "0.3.18"
 dependencies = [
+ "chrono",
  "regex",
  "serde",
  "serde_json",

@@ -1,7 +1,16 @@
 import { spawn } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const root = resolve(import.meta.dirname, '..')
+function canonicalDir(dir) {
+  try {
+    return realpathSync.native(dir)
+  } catch {
+    return dir
+  }
+}
+
+const root = canonicalDir(resolve(import.meta.dirname, '..'))
 const BINS = {
   tsc: resolve(root, 'node_modules', 'typescript', 'bin', 'tsc'),
   'electron-vite': resolve(root, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js'),

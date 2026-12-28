@@ -40,6 +40,24 @@ pub trait Adapter: Send + Sync {
     fn is_stream_interrupt_result(&self, _terminal_reason: Option<&str>) -> bool {
         false
     }
+
+    /// Parse quota windows from a screen-answered interactive usage panel (`usageRefresh.answer = screen`).
+    fn parse_usage_screen(&self, _screen: &str, _now_ms: i64) -> Option<Vec<warmstart_protocol::QuotaWindow>> {
+        None
+    }
+
+    /// Return the CLI's own reason when its usage screen explicitly reports no reading is available.
+    fn usage_unavailable(&self, _screen: &str) -> Option<String> {
+        None
+    }
+
+    /// Pre-answer a folder-trust prompt for the daemon's own scratch directory only.
+    fn trust_directory(&self, _isolation_root: &Path, _dir: &Path) {}
+
+    /// Known fallback executable paths when the adapter's CLI is installed outside `PATH`.
+    fn fallback_command_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 /// Validate and build a plan, enforcing the invariants every adapter shares.
