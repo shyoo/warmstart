@@ -11,6 +11,7 @@ use uuid::Uuid;
 use warmstart_adapters::AdapterRegistry;
 use warmstart_cost::CostModelCatalog;
 use warmstart_daemon::performance::TimingMetrics;
+use warmstart_daemon::rpc::dispatch_rpc;
 use warmstart_daemon::runtime::auto_land::{
     land_completed_task, retry_queued_landings, run_check_stages, spawn_land_completed_task,
     AutoLandResult, CheckPassCache,
@@ -18,7 +19,7 @@ use warmstart_daemon::runtime::auto_land::{
 use warmstart_daemon::runtime::RuntimeTracker;
 use warmstart_daemon::RpcState;
 use warmstart_db::{Db, NewProject};
-use warmstart_protocol::TaskStatus;
+use warmstart_protocol::{RpcId, RpcRequest, TaskStatus};
 use warmstart_runner::{AgentTokenStore, SessionRegistry};
 use warmstart_vcs::{git, GitBackend, VcsBackend};
 use warmstart_workflow::lifecycle::{
@@ -450,6 +451,11 @@ fn failing_check_holds_task_without_merging_or_caching() {
 
     let tracker = RuntimeTracker::new();
     let cache = CheckPassCache::new();
+    // Explicitly disable autoResolveRetry so this test verifies pure hold behavior when off.
+    env.state
+        .db
+        .put_setting("autoResolveRetry", &json!(false), 1_000)
+        .expect("disable autoResolveRetry");
     let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
         .expect("land_completed_task");
 
@@ -472,6 +478,7 @@ fn failing_check_holds_task_without_merging_or_caching() {
 
     let updated = env.state.db.get_task(&task.id).expect("get task").unwrap();
     assert_eq!(updated.status, "awaiting_human");
+    assert_eq!(updated.resolve_retry_asked_at, None);
     assert_eq!(updated.landed_head_sha, None);
     assert!(!tracker.is_task_landing(&task.id));
     assert_eq!(tracker.trunk_holder(&project_id), None);
@@ -515,6 +522,7 @@ fn empty_commit_guard_holds_without_claiming_landed() {
 
     let updated = env.state.db.get_task(&task.id).expect("get task").unwrap();
     assert_eq!(updated.status, "awaiting_human");
+    assert_eq!(updated.resolve_retry_asked_at, None);
     assert_eq!(updated.landed_head_sha, None);
     assert!(recorded_commit_shas(&env, &task.id).is_empty());
     let msgs = task_messages(&env, &task.id);
@@ -869,6 +877,11 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
     );
 
     // 2. Check failure moves to awaiting_human and emits [true, false], ending with landing=false.
+    // Disable autoResolveRetry so this test exercises the direct awaiting_human hold path.
+    env.state
+        .db
+        .put_setting("autoResolveRetry", &json!(false), 2_000)
+        .expect("disable autoResolveRetry");
     let fail_repo = env.tmp.0.join("fail-repo");
     init_git_repo(&fail_repo);
     git_text(&fail_repo, &["checkout", "-b", "warmstart/t1710-fail-check"]);
@@ -934,4 +947,312 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
         Some(("awaiting_human".to_string(), false)),
         "final task.changed after check failure must report awaiting_human with landing=false"
     );
+}
+
+#[test]
+fn rebase_conflict_auto_retries_once_then_holds_on_repeat() {
+    let mut env = TestEnv::new("conflict-auto-retry");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t1-conflict"]);
+    commit_file(&repo, "README.md", "branch side\n", "branch edit");
+    git_text(&repo, &["checkout", "main"]);
+    let main_sha = commit_file(&repo, "README.md", "main side\n", "main edit");
+
+    let project_id = env.insert_git_project(
+        "proj-rc",
+        "conflict-proj",
+        &repo,
+        json!({
+            "landing": { "strategy": "merge-local", "target": "main" },
+            "check": ["node -e \"process.exit(0)\""]
+        }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "conflicting task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t1-conflict".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = env.state.runtime_tracker.clone();
+    let cache = CheckPassCache::new();
+    let first = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("first land_completed_task");
+    match first {
+        AutoLandResult::AutoRetried {
+            task_id,
+            cause,
+            reason,
+        } => {
+            assert_eq!(task_id, task.id);
+            assert_eq!(cause, "conflicted");
+            assert!(reason.contains("rebase conflict"), "reason: {reason}");
+        }
+        other => panic!("expected AutoRetried, got {other:?}"),
+    }
+
+    let after_first = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after_first.status, "ready");
+    assert!(after_first.resolve_retry_asked_at.is_some());
+    assert!(after_first.conflict_asked_at.is_some());
+    assert_eq!(
+        git_text(&repo, &["rev-parse", "main"]).to_ascii_lowercase(),
+        main_sha
+    );
+    assert!(GitBackend
+        .branch_exists(&repo, "warmstart/t1-conflict")
+        .expect("branch preserved"));
+    assert!(!repo.join(".git").join("rebase-merge").exists());
+    assert!(!repo.join(".git").join("rebase-apply").exists());
+    assert!(!tracker.is_task_landing(&task.id));
+    assert_eq!(tracker.trunk_holder(&project_id), None);
+
+    let msgs = task_messages(&env, &task.id);
+    assert!(msgs
+        .iter()
+        .any(|(_, ev, _)| ev.as_deref() == Some("landing.failed")));
+    assert_eq!(
+        msgs.iter()
+            .filter(|(text, _, _)| text == "Retrying once automatically")
+            .count(),
+        1
+    );
+    let instruction = msgs
+        .iter()
+        .rev()
+        .find(|(text, _, _)| text.contains("does not rebase cleanly"))
+        .map(|(text, _, _)| text.as_str())
+        .expect("expected rebase instruction message");
+    assert!(instruction.contains("warmstart/t1-conflict"));
+    assert!(instruction.contains("main"));
+    assert!(instruction.contains("node -e \"process.exit(0)\""));
+
+    let landing_flags: Vec<bool> = env
+        .drain_events()
+        .into_iter()
+        .filter(|ev| ev["type"] == "task.changed" && ev["task"]["id"] == task.id)
+        .filter_map(|ev| ev["task"]["landing"].as_bool())
+        .collect();
+    assert_eq!(landing_flags, vec![true, false]);
+
+    // A second failure after the automatic retry has been spent must hold for human review.
+    let second = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 3_000)
+        .expect("second land_completed_task");
+    match second {
+        AutoLandResult::Held { task_id, reason } => {
+            assert_eq!(task_id, task.id);
+            assert!(reason.contains("rebase conflict"), "reason: {reason}");
+        }
+        other => panic!("expected Held on repeat failure, got {other:?}"),
+    }
+
+    let after_second = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after_second.status, "awaiting_human");
+    assert_eq!(
+        task_messages(&env, &task.id)
+            .iter()
+            .filter(|(text, _, _)| text == "Retrying once automatically")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn rebase_conflict_skips_auto_retry_when_setting_disabled_while_manual_works() {
+    let env = TestEnv::new("conflict-auto-off");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t1-off"]);
+    commit_file(&repo, "README.md", "branch side\n", "branch edit");
+    git_text(&repo, &["checkout", "main"]);
+    commit_file(&repo, "README.md", "main side\n", "main edit");
+
+    let project_id = env.insert_git_project(
+        "proj-off",
+        "conflict-off",
+        &repo,
+        json!({ "landing": { "strategy": "merge-local", "target": "main" } }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "auto retry disabled".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t1-off".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    env.state
+        .db
+        .put_setting("autoResolveRetry", &json!(false), 1_000)
+        .expect("disable autoResolveRetry");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+    assert!(
+        matches!(outcome, AutoLandResult::Held { .. }),
+        "expected Held when autoResolveRetry is false, got {outcome:?}"
+    );
+
+    let after_hold = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after_hold.status, "awaiting_human");
+    assert_eq!(after_hold.resolve_retry_asked_at, None);
+    assert_eq!(
+        task_messages(&env, &task.id)
+            .iter()
+            .filter(|(text, _, _)| text == "Retrying once automatically")
+            .count(),
+        0
+    );
+
+    let (status, resp) = dispatch_rpc(
+        &env.state,
+        &RpcRequest {
+            id: RpcId::Number(1),
+            method: "task.resolveRetry".to_string(),
+            params: Some(json!({ "id": task.id })),
+        },
+    );
+    assert_eq!(status, 200);
+    let result = match resp {
+        warmstart_protocol::RpcResponse::Ok(ok) => {
+            assert!(ok.ok);
+            ok.result
+        }
+        other => panic!("expected manual resolveRetry ok, got {other:?}"),
+    };
+    assert_eq!(result["started"], true);
+
+    let after_manual = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after_manual.status, "ready");
+    assert_eq!(after_manual.resolve_retry_asked_at, None);
+}
+
+#[test]
+fn queued_landing_conflict_auto_retries_after_trunk_frees() {
+    let env = TestEnv::new("queued-conflict-auto");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t1-qconflict"]);
+    commit_file(&repo, "README.md", "branch side\n", "branch edit");
+    git_text(&repo, &["checkout", "main"]);
+    commit_file(&repo, "README.md", "main side\n", "main edit");
+
+    let project_id = env.insert_git_project(
+        "proj-qc",
+        "queued-conflict-proj",
+        &repo,
+        json!({ "landing": { "strategy": "merge-local", "target": "main" } }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "queued conflicting task".to_string(),
+            project_id: Some(project_id.clone()),
+            branch: Some("warmstart/t1-qconflict".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    tracker
+        .try_acquire_trunk(&project_id, "other-task")
+        .expect("acquire trunk");
+
+    let queued = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("queue task");
+    assert!(matches!(queued, AutoLandResult::Queued { .. }));
+
+    tracker.release_trunk(&project_id, "other-task");
+    assert_eq!(
+        retry_queued_landings(&env.state, &tracker, &cache, 10_000, 3_000),
+        0
+    );
+
+    let after = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after.status, "ready");
+    assert!(after.resolve_retry_asked_at.is_some());
+    assert!(task_messages(&env, &task.id)
+        .iter()
+        .any(|(text, _, _)| text.contains("does not rebase cleanly")));
+}
+
+#[test]
+fn failing_check_mentioning_conflict_auto_retries_with_checks_cause() {
+    let env = TestEnv::new("check-mentioning-conflict");
+    let repo = env.tmp.0.join("repo");
+    init_git_repo(&repo);
+
+    git_text(&repo, &["checkout", "-b", "warmstart/t1-check-conflict"]);
+    commit_file(&repo, "work.txt", "change\n", "work commit");
+    git_text(&repo, &["checkout", "main"]);
+
+    #[cfg(windows)]
+    let fail_cmd = "echo FAIL rebase conflict test 1>&2 && exit /b 1";
+    #[cfg(not(windows))]
+    let fail_cmd = "echo 'FAIL rebase conflict test' >&2 && exit 1";
+
+    let project_id = env.insert_git_project(
+        "proj-cc",
+        "check-conflict-proj",
+        &repo,
+        json!({
+            "landing": { "strategy": "merge-local", "target": "main" },
+            "check": [fail_cmd]
+        }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "check mentions conflict".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t1-check-conflict".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+
+    let tracker = RuntimeTracker::new();
+    let cache = CheckPassCache::new();
+    let outcome = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 2_000)
+        .expect("land_completed_task");
+    match outcome {
+        AutoLandResult::AutoRetried { cause, .. } => {
+            assert_eq!(cause, "checksFailed");
+        }
+        other => panic!("expected AutoRetried(checksFailed), got {other:?}"),
+    }
+
+    let msgs = task_messages(&env, &task.id);
+    assert!(msgs
+        .iter()
+        .any(|(text, _, _)| text.contains("project verification checks failed")));
+    assert!(!msgs
+        .iter()
+        .any(|(text, _, _)| text.contains("does not rebase cleanly")));
 }

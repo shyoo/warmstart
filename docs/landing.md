@@ -309,8 +309,9 @@ In the UI, you can:
 - **Resolve & retry** — sends the branch back to an agent to rebase onto the moved trunk, ensure all
   checks pass, and commit. Controlled automatically by **`Settings.autoResolveRetry`** (default `true`,
   t1505, `Settings › Global → Auto resolve & retry failed landings`): when on, failed landings (including
-  queued landings that fail after the trunk frees in `retryQueuedLandings`) automatically call
-  `resolveRetryOnTask(taskId, true)` at most once per task; when off, failed landings pause immediately
+  queued landings that fail after the trunk frees) automatically retry once per task via both the Node
+  daemon (`resolveRetryOnTask(taskId, true)` / `retryQueuedLandings`) and the Rust daemon (`auto_land`
+  → `try_auto_resolve_retry`, t1716); when off, failed landings pause immediately
   at `awaiting_human` while the manual **Resolve & retry** button remains available.
   intended changes are committed and verified on the task branch, and report complete. One button
   however many causes match: a landing that failed two ways (conflict plus failing checks, e.g.)

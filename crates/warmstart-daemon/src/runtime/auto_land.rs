@@ -155,6 +155,11 @@ pub enum AutoLandResult {
         task_id: String,
         reason: String,
     },
+    AutoRetried {
+        task_id: String,
+        cause: String,
+        reason: String,
+    },
     LeftOnBranch {
         task_id: String,
         branch: String,
@@ -1126,8 +1131,31 @@ fn land_completed_task_inner(
         started,
     );
 
-    // Drop the guard BEFORE the final broadcast so listeners always see `landing: false`.
+    // Drop the guard BEFORE auto-retry or the final broadcast so listeners always see
+    // `landing: false` and any freshly dispatched retry sees the trunk lease released.
     drop(guard);
+    if let Ok(AutoLandResult::Held {
+        ref task_id,
+        ref reason,
+    }) = result
+    {
+        let retry_now = now.saturating_add(started.elapsed().as_millis() as i64);
+        match crate::rpc::tasks_ext::try_auto_resolve_retry(state, task_id, retry_now) {
+            Ok(Some(cause)) => {
+                // `try_auto_resolve_retry` already broadcast `task.changed` with `status: "ready"`
+                // and `landing: false`.
+                return Ok(AutoLandResult::AutoRetried {
+                    task_id: task_id.clone(),
+                    cause: cause.to_string(),
+                    reason: reason.clone(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("automatic resolve-and-retry failed for {task_id}: {err}");
+            }
+        }
+    }
     broadcast_task(state, task_id);
     result
 }

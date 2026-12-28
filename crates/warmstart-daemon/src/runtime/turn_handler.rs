@@ -631,7 +631,11 @@ fn handle_session_exit(
     };
 
     release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
-    tracker.release_all_trunks_for_task(&task.id);
+    // Avoid releasing a trunk lease acquired by a freshly dispatched automatic retry run
+    // when a delayed SessionExit arrives for an already-ended prior run.
+    if !(run_already_ended && matches!(task.status.as_str(), "running" | "assigned")) {
+        tracker.release_all_trunks_for_task(&task.id);
+    }
 
     let task_already_completed = matches!(task.status.as_str(), "completed" | "landing_queued");
     let run_outcome = if task_already_completed {

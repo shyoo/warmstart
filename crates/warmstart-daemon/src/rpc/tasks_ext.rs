@@ -658,6 +658,56 @@ fn is_resting_status(status: TaskStatus) -> bool {
     !matches!(status, TaskStatus::Running | TaskStatus::Assigned)
 }
 
+pub(crate) fn is_auto_resolve_retry_enabled(state: &RpcState) -> bool {
+    if let Ok(Some((val, _))) = state.db.get_setting::<Value>("autoResolveRetry") {
+        if let Some(enabled) = val.as_bool() {
+            return enabled;
+        }
+    }
+    if let Ok(Some((Value::Object(map), _))) = state.db.get_setting::<Value>("settings") {
+        if let Some(enabled) = map.get("autoResolveRetry").and_then(Value::as_bool) {
+            return enabled;
+        }
+    }
+    true
+}
+
+fn project_check_commands(project: &Project) -> Vec<String> {
+    let cfg = project_config(project);
+    if let Some(groups) = cfg.get("checkGroups").and_then(Value::as_array) {
+        let cmds: Vec<String> = groups
+            .iter()
+            .filter_map(Value::as_array)
+            .flat_map(|group| group.iter())
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !cmds.is_empty() {
+            return cmds;
+        }
+    }
+    match cfg.get("check") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn requeue_task(state: &RpcState, task: &Task, now: i64) -> Result<Task, String> {
     let current = parse_status(&task.status).map_err(err_str)?;
     let updated = match current {
@@ -666,7 +716,7 @@ fn requeue_task(state: &RpcState, task: &Task, now: i64) -> Result<Task, String>
         | TaskStatus::PausedQuota
         | TaskStatus::Failed
         | TaskStatus::AwaitingHuman => resume_task(&state.db, &task.id, now).map_err(err_str)?,
-        TaskStatus::Completed => {
+        TaskStatus::Completed | TaskStatus::LandingQueued => {
             set_status(
                 &state.db,
                 &task.id,
@@ -707,7 +757,7 @@ fn is_trunk_lease_reason(reason: &str) -> bool {
         .contains("held by another trunk task")
 }
 
-fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static str> {
+pub(crate) fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static str> {
     let reason = hold_reason.unwrap_or("");
     if is_trunk_blocked_reason(reason) {
         return if is_trunk_lease_reason(reason) {
@@ -717,6 +767,14 @@ fn classify_resolve_retry_cause(hold_reason: Option<&str>) -> Option<&'static st
         };
     }
     let lower = reason.to_ascii_lowercase();
+    let first_line = lower.lines().next().unwrap_or("");
+    if first_line.starts_with("check failed")
+        || first_line.starts_with("checks failed")
+        || first_line.starts_with("verification failed")
+        || first_line.starts_with("command timed out")
+    {
+        return Some("checksFailed");
+    }
     if lower.contains("conflict") {
         Some("conflicted")
     } else if lower.contains("check failed")
@@ -2635,9 +2693,28 @@ fn resolve_conflict_inner(state: &RpcState, task: &Task) -> Result<Value, String
 
     let now = now_ms();
     let target = landing_target_for(task, &project);
-    let instruction = format!(
-        "The landing failed because `{branch}` does not rebase cleanly onto `{target}`. Run `git rebase {target}`, resolve every conflict, keep both sides where compatible, re-run the project checks, and report the task complete again."
-    );
+    let checks = project_check_commands(&project);
+    let check_step = if checks.is_empty() {
+        "Run the relevant project checks after the final commit state is ready, and fix any failure before reporting complete.".to_string()
+    } else {
+        let joined = checks
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Run every project check ({joined}) after the final commit state is ready, and fix any failure before reporting complete."
+        )
+    };
+    let instruction = if project.vcs == "jj" {
+        format!(
+            "The landing failed because `{branch}` does not rebase cleanly onto `{target}`. Run `jj rebase -b {branch} -d {target}`, resolve every stored conflict in the working files, and confirm `jj log -r 'conflicts()'` is empty. Keep both sides of the change wherever they are compatible — the other side is work that has already landed. Once conflicts are resolved, describe your work on `{branch}` (`jj describe -m \"<message>\"` and `jj bookmark set {branch} -r @`). Do not `jj abandon` commits already on `{target}`, force-push, or use a destructive reset. {check_step} Confirm zero stored conflicts remain, then report the task complete again."
+        )
+    } else {
+        format!(
+            "The landing failed because `{branch}` does not rebase cleanly onto `{target}`. Run `git rebase {target}`, resolve every conflict, and finish the rebase. Keep both sides of the change wherever they are compatible — the other side is work that has already landed. Do not rewrite commits already on `{target}`, force-push, or use a destructive reset. {check_step} Confirm there are no conflict markers and the tree is clean, commit or amend any fixes, then report the task complete again."
+        )
+    };
     append_task_message(&state.db, &task.id, "human", &instruction, None, None, None, now)
         .map_err(err_str)?;
 
@@ -2680,8 +2757,21 @@ fn resolve_checks_inner(state: &RpcState, task: &Task) -> Result<Value, String> 
         .as_deref()
         .unwrap_or("Project checks failed");
     let branch = task.branch.as_deref().unwrap_or("the task branch");
+    let checks = project_check_commands(&project);
+    let check_step = if checks.is_empty() {
+        "Then rerun the failing command in full and do not report complete until it exits 0.".to_string()
+    } else {
+        let joined = checks
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Then run every project check in full, exactly as written ({joined}), in this workspace, and do not report complete until each one exits 0."
+        )
+    };
     let instruction = format!(
-        "The landing failed because project verification checks failed on `{branch}`:\n\n{detail}\n\nFix the failing check, re-run the full project checks, commit or amend the fix on `{branch}`, and report the task complete again."
+        "The landing failed because project verification checks failed on `{branch}`:\n\n{detail}\n\nStart from the failure named above and fix the cause. {check_step} Commit or amend the fixes on `{branch}` only after the checks pass, then report the task complete again."
     );
     append_task_message(&state.db, &task.id, "human", &instruction, None, None, None, now)
         .map_err(err_str)?;
@@ -2724,14 +2814,156 @@ fn resolve_commit_inner(state: &RpcState, task: &Task) -> Result<Value, String> 
         .as_deref()
         .unwrap_or("Uncommitted changes remain");
     let branch = task.branch.as_deref().unwrap_or("the task branch");
-    let instruction = format!(
-        "The landing could not proceed because changes on `{branch}` are uncommitted:\n\n{detail}\n\nCommit all intended changes on `{branch}`, then report the task complete again."
-    );
+    let instruction = if project.vcs == "jj" {
+        format!(
+            "The landing could not proceed because changes on `{branch}` are undescribed or uncommitted:\n\n{detail}\n\nWorking-copy edits in jj auto-snapshot into `@`, but undescribed work cannot land. Review your changes, describe them (`jj describe -m \"<message>\"`), and point bookmark `{branch}` (`jj bookmark set {branch} -r @`). Do not `jj abandon` commits already on the landing target, force-push, or use a destructive reset. Ensure all intended changes are described on `{branch}`, then report the task complete again."
+        )
+    } else {
+        format!(
+            "The landing could not proceed because changes on `{branch}` are uncommitted:\n\n{detail}\n\nCommit all intended changes on `{branch}`, then report the task complete again."
+        )
+    };
     append_task_message(&state.db, &task.id, "human", &instruction, None, None, None, now)
         .map_err(err_str)?;
     let resumed = requeue_task(state, &updated, now)?;
     let out = broadcast_task(state, &resumed);
     Ok(json!({ "task": out, "started": true }))
+}
+
+fn resolve_trunk_cause_inner(
+    state: &RpcState,
+    task: &Task,
+    cause: &str,
+    preserved_hold_reason: Option<&str>,
+    now: i64,
+) -> Result<Value, String> {
+    let detail = preserved_hold_reason.unwrap_or(cause);
+    let instruction = if cause == "trunkBlocked" {
+        if let Ok(Some(project)) = project_for_task(state, task) {
+            let target = landing_target_for(task, &project);
+            let vcs_inspect = if project.vcs == "jj" {
+                format!(
+                    "`jj -R \"{}\" status`, `jj -R \"{}\" diff`, and `jj -R \"{}\" log -n 4`",
+                    project.root, project.root, project.root
+                )
+            } else {
+                format!(
+                    "`git -C \"{}\" status` and `git -C \"{}\" diff`",
+                    project.root, project.root
+                )
+            };
+            let switch_cmd = if project.vcs == "jj" {
+                format!(
+                    "`jj -R \"{}\" new {target}` (never force or `jj abandon` existing target commits)",
+                    project.root
+                )
+            } else {
+                format!(
+                    "`git -C \"{}\" switch {target}` (never `--force`)",
+                    project.root
+                )
+            };
+            format!(
+                "The landing could not proceed because the trunk checkout (`{}`) is not ready to receive `{target}`:\n\n{detail}\n\nInspect `{}` first ({vcs_inspect}) and resolve safe blockers:\n- Stale generated/build/cache artifacts: remove them.\n- Wrong branch or detached HEAD with no real uncommitted edits: switch back to `{target}` with {switch_cmd}.\n- Real or ambiguous uncommitted work by a person: NEVER discard (`reset --hard`, `checkout --`, `jj abandon`), overwrite, or commit someone else's edits without permission; stop and ask via `ask_human` / `await_human`.\n\nVerify `{}` is clean and on `{target}` before reporting complete again.",
+                project.root, project.root, project.root
+            )
+        } else {
+            format!(
+                "Retry landing failed: {detail}\n\nResolve the trunk blocker and report the task complete again."
+            )
+        }
+    } else {
+        format!(
+            "Retry landing failed: {detail}\n\nResolve the trunk blocker and report the task complete again."
+        )
+    };
+    append_task_message(&state.db, &task.id, "human", &instruction, None, None, None, now)
+        .map_err(err_str)?;
+    let resumed = requeue_task(state, task, now)?;
+    let out = broadcast_task(state, &resumed);
+    Ok(json!({ "task": out, "started": true }))
+}
+
+fn dispatch_resolve_cause(
+    state: &RpcState,
+    task: &Task,
+    cause: &str,
+    preserved_hold_reason: Option<&str>,
+    now: i64,
+) -> Result<Value, String> {
+    match cause {
+        "conflicted" => resolve_conflict_inner(state, task),
+        "checksFailed" => resolve_checks_inner(state, task),
+        "uncommitted" => resolve_commit_inner(state, task),
+        "trunkMoved" | "trunkBlocked" => {
+            resolve_trunk_cause_inner(state, task, cause, preserved_hold_reason, now)
+        }
+        _ => Ok(json!({
+            "task": task_json(state, task),
+            "started": false,
+            "reason": "this landing failure needs human review",
+        })),
+    }
+}
+
+/// Automatically attempt one resolve-and-retry cycle for a freshly held failed landing.
+///
+/// Mirrors `resolveRetryOnTask(taskId, true)` in `src/daemon/resolutions.ts`:
+/// - Honors `Settings.autoResolveRetry` (default `true`).
+/// - Capped at one automatic retry per task via `tasks.resolve_retry_asked_at`.
+/// - Persists `resolve_retry_asked_at` before dispatching so a failed dispatch still spends the
+///   one automatic chance.
+pub(crate) fn try_auto_resolve_retry(
+    state: &RpcState,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<&'static str>, String> {
+    let Some(mut task) = state.db.get_task(task_id).map_err(err_str)? else {
+        return Ok(None);
+    };
+    if matches!(task.status.as_str(), "running" | "assigned") {
+        return Ok(None);
+    }
+    if !is_auto_resolve_retry_enabled(state) || task.resolve_retry_asked_at.is_some() {
+        return Ok(None);
+    }
+    let preserved_hold_reason = task.hold_reason.clone();
+    let Some(cause) = classify_resolve_retry_cause(preserved_hold_reason.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(project) = project_for_task(state, &task)? else {
+        return Ok(None);
+    };
+    if !project_uses_git_branches(&project) {
+        return Ok(None);
+    }
+    if cause == "conflicted" && task.branch.is_none() {
+        return Ok(None);
+    }
+
+    // Persist before invoking the resolver so a failed dispatch still spends the one automatic retry.
+    task.resolve_retry_asked_at = Some(now);
+    task.updated_at = now;
+    state.db.update_task(&task).map_err(err_str)?;
+
+    append_task_message(
+        &state.db,
+        &task.id,
+        "system",
+        "Retrying once automatically",
+        None,
+        None,
+        Some("Retrying with the failure details. A second failure will wait for your review."),
+        now,
+    )
+    .map_err(err_str)?;
+
+    let res = dispatch_resolve_cause(state, &task, cause, preserved_hold_reason.as_deref(), now)?;
+    if res.get("started").and_then(Value::as_bool) == Some(true) {
+        Ok(Some(cause))
+    } else {
+        Ok(None)
+    }
 }
 
 fn rpc_task_resolve_conflict(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -2780,31 +3012,7 @@ pub(crate) fn rpc_task_resolve_retry(state: &RpcState, params: Option<&Value>) -
     };
 
     let now = now_ms();
-    task.resolve_retry_asked_at = Some(now);
-    task.updated_at = now;
-    state.db.update_task(&task).map_err(err_str)?;
-
-    match cause {
-        "conflicted" => resolve_conflict_inner(state, &task),
-        "checksFailed" => resolve_checks_inner(state, &task),
-        "uncommitted" => resolve_commit_inner(state, &task),
-        "trunkMoved" | "trunkBlocked" => {
-            let instruction = format!(
-                "Retry landing failed: {}\n\nResolve the trunk blocker and report the task complete again.",
-                preserved_hold_reason.as_deref().unwrap_or(cause)
-            );
-            append_task_message(&state.db, &task.id, "human", &instruction, None, None, None, now)
-                .map_err(err_str)?;
-            let resumed = requeue_task(state, &task, now)?;
-            let out = broadcast_task(state, &resumed);
-            Ok(json!({ "task": out, "started": true }))
-        }
-        _ => Ok(json!({
-            "task": task_json(state, &task),
-            "started": false,
-            "reason": "this landing failure needs human review",
-        })),
-    }
+    dispatch_resolve_cause(state, &task, cause, preserved_hold_reason.as_deref(), now)
 }
 
 // --------------------------------------------------------------------------- 28..30. debate / debateState / estimatePreview
@@ -3325,6 +3533,50 @@ mod tests {
         assert_eq!(
             classify_resolve_retry_cause(Some("command timed out after 300000ms: npm test")),
             Some("checksFailed")
+        );
+    }
+
+    #[test]
+    fn classify_resolve_retry_cause_prefers_check_failure_header_over_conflict_in_output_tail() {
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "check failed (exit 1): npm test\nFAIL rebase_conflict_test"
+            )),
+            Some("checksFailed")
+        );
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "command timed out after 60000ms: npm test\nwaiting on conflict test"
+            )),
+            Some("checksFailed")
+        );
+    }
+
+    #[test]
+    fn classify_resolve_retry_cause_classifies_all_known_reasons() {
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "rebase conflict landing 'warmstart/t1' onto 'main': error: could not apply abc"
+            )),
+            Some("conflicted")
+        );
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "trunk checkout has uncommitted changes; clean 'main' before landing"
+            )),
+            Some("trunkBlocked")
+        );
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "the workspace holding 'warmstart/t1' has uncommitted changes"
+            )),
+            Some("uncommitted")
+        );
+        assert_eq!(
+            classify_resolve_retry_cause(Some(
+                "empty_commit_guard: branch 'warmstart/t1' has no commits ahead of 'main'"
+            )),
+            None
         );
     }
 }
