@@ -3450,6 +3450,121 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn auto_med_dispatches_the_available_preset_when_the_other_pool_is_full() {
+        use crate::runtime::prompt_dispatch::DispatchOptions;
+        use crate::scheduler_loop::run_tick_once;
+        use warmstart_protocol::{QuotaSnapshot, QuotaSource, QuotaWindow};
+        use warmstart_scheduler::TickAction;
+
+        let t = TestState::new();
+        let state = &t.state;
+        let db = &state.db;
+        t.insert_worker("w", "antigravity-cli", Some("gemini-4-neon"));
+        let mut worker = db.get_worker("w").unwrap().unwrap();
+        worker.enabled = true;
+        worker.default_effort = Some("medium".into());
+        worker.identity_json = Some(
+            json!({
+                "loggedIn": true,
+                "availableModels": ["gemini-4-neon", "gemini-helium", "claude-opus-5-5"],
+                "discoveredModels": [
+                    {"id":"gemini-4-neon", "effortLevels":["medium", "high"]},
+                    {"id":"gemini-helium", "effortLevels":["high"]}
+                ]
+            })
+            .to_string(),
+        );
+        worker.orchestrator_presets_json = Some(
+            json!([{
+                "id":"orchestrator:neon", "label":"Neon High",
+                "plannerModel":"gemini-4-neon", "plannerEffort":"high",
+                "executorModel":"gemini-helium", "executorEffort":"high"
+            }])
+            .to_string(),
+        );
+        // The previous worker table is stale relative to Settings → Auto model.
+        worker.model_routes_json = Some(
+            json!([
+                {"model":"gemini-4-neon", "effort":"medium", "tags":["Med"], "auto":true}
+            ])
+            .to_string(),
+        );
+        db.update_worker(&worker).unwrap();
+        let now = now_ms();
+        db.put_setting(
+            "autoModelTiers",
+            &json!([
+                {"tag":"Low", "entries":[{"model":"gemini-helium", "effort":"high"}]},
+                {"tag":"Med", "entries":[
+                    {"model":"claude-opus-5-5", "effort":"medium"},
+                    {"model":"orchestrator:neon", "effort":null}
+                ]}
+            ]),
+            now,
+        )
+        .unwrap();
+        let window = |group: &str, percent| QuotaWindow {
+            id: format!("5h:{group}"),
+            label: group.into(),
+            group: Some(group.into()),
+            percent,
+            resets_at: Some(now + 3_600_000),
+            duration_ms: Some(18_000_000),
+        };
+        db.put_quota_snapshot(&QuotaSnapshot {
+            worker_id: "w".into(),
+            sampled_at: now,
+            source: QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+            windows: vec![window("gemini", 8.0), window("claude-and-gpt", 100.0)],
+        })
+        .unwrap();
+        let capture = t.dir.join("argv.json");
+        *state.dispatch_override.lock().unwrap() = Some(DispatchOptions {
+            binary_override: Some(warmstart_os::which("node").expect("node fixture")),
+            extra_args: vec![
+                "-e".into(),
+                "require('fs').writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))".into(),
+                "--".into(),
+                capture.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        });
+        let task = rpc_task_create(
+            state,
+            Some(&json!({
+                "title":"Auto Med", "constraints":{
+                    "workerId":"w", "adapterId":"antigravity-cli", "modelTags":["Med"]
+                }
+            })),
+            "work",
+        )
+        .unwrap();
+        assert_eq!(task["constraints"]["modelTags"], json!(["Med"]));
+        let tick = run_tick_once(state).unwrap();
+        assert_eq!(tick.dispatched, 1, "{}", tick.note);
+        let [TickAction::Dispatch { choice, .. }] = tick.plan.actions.as_slice() else {
+            panic!("expected one dispatch");
+        };
+        assert_eq!(choice.model.as_deref(), Some("orchestrator:neon"));
+        assert_eq!(choice.effort, None);
+        assert_eq!(choice.scored.len(), 1);
+        assert!(choice.refusals.iter().any(|r| r.why.contains("100%")));
+        for _ in 0..100 {
+            if let Ok(args) = std::fs::read(&capture) {
+                if let Ok(argv) = serde_json::from_slice::<Vec<String>>(&args) {
+                    assert!(argv.iter().any(|s| s == "--settings"), "{argv:?}");
+                    assert!(!argv.iter().any(|s| s == "--effort"), "{argv:?}");
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("mock CLI did not record argv");
+    }
+
     #[test]
     fn effort_without_model_checks_inherited_and_refuses_missing_or_unsupported() {
         let t = TestState::new();

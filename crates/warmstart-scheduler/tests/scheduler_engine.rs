@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use warmstart_core::credits::CreditStatus;
+use warmstart_core::modelroutes::read_routes;
 use warmstart_core::routing::RoutingBasis;
 use warmstart_cost::quota::{stamp_quota_freshness, DatedQuota, LiveRateLimit};
 use warmstart_protocol::{ObjectivePreset, QuotaSnapshot, QuotaSource, QuotaWindow};
@@ -35,6 +36,10 @@ fn base_task(id: &str, seq: i64, priority: Priority) -> TaskCandidate {
         pinned_adapter_id: None,
         pinned_model: None,
         pinned_effort: None,
+        models_by_worker: Default::default(),
+        efforts_by_worker: Default::default(),
+        model_tags: vec![],
+        inherit_model: false,
         needs: vec![],
     }
 }
@@ -110,6 +115,8 @@ fn base_worker(id: &str, label: &str, adapter_id: &str) -> WorkerCandidate {
         credits: None,
         warm_session: None,
         resumable_session: None,
+        inherited_model: Some("m-std".into()),
+        model_routes: vec![],
         models: vec![model_slot("m-std", None, Some(0.6), Some(0.05))],
     }
 }
@@ -120,6 +127,93 @@ fn settings(model_routing_active: bool) -> SchedulerSettings {
         spend_credits_past_limit: false,
         model_routing_active,
     }
+}
+
+#[test]
+fn auto_never_scores_a_model_the_account_does_not_offer() {
+    let mut worker = base_worker("w", "Worker", "ad");
+    worker.models[0].offered = false;
+    let choice = select_target(&base_task("t", 1, Priority::P2), &[worker], &settings(false), NOW);
+    assert_eq!(choice.worker_id, None);
+    assert!(choice.scored.is_empty());
+}
+
+#[test]
+fn tagged_auto_filters_pairs_before_the_cap_and_keeps_the_matching_effort() {
+    let mut worker = base_worker("w", "Worker", "ad");
+    worker.models = (0..10)
+        .map(|i| model_slot(&format!("other-{i}"), None, None, None))
+        .collect();
+    let mut model = model_slot("target", None, None, None);
+    model.effort = Some("high".into());
+    worker.models.push(model);
+    worker.model_routes = read_routes(&serde_json::json!([
+        {"model":"other-0", "effort":"low", "auto":false, "tags":["Med","ZDR"]},
+        {"model":"other-1", "effort":"bad", "auto":true, "tags":["Med","ZDR"]},
+        {"model":"target", "effort":"high", "auto":true, "tags":["High","ZDR"]},
+        {"model":"target", "effort":"medium", "auto":true, "tags":["Med","ZDR"]}
+    ]));
+    let mut task = base_task("t", 1, Priority::P2);
+    task.model_tags = vec!["tier:med".into(), "zdr".into()];
+    task.pinned_effort = Some("high".into());
+    let choice = select_target(&task, &[worker.clone()], &settings(false), NOW);
+    assert_eq!(choice.scored.len(), 1);
+    assert_eq!(choice.model.as_deref(), Some("target"));
+    assert_eq!(choice.effort.as_deref(), Some("medium"));
+
+    worker.models.last_mut().unwrap().offered = false;
+    let held = select_target(&task, &[worker], &settings(false), NOW);
+    assert!(held.worker_id.is_none());
+    assert!(
+        held.reason.contains("no routable model/effort pair"),
+        "{}",
+        held.reason
+    );
+    assert!(held.reason.to_lowercase().contains("med"));
+}
+
+#[test]
+fn without_auto_rows_only_the_inherited_pair_can_supply_tags() {
+    let mut worker = base_worker("w", "Worker", "ad");
+    worker.models[0].effort = Some("low".into());
+    worker.model_routes = read_routes(&serde_json::json!([
+        {"model":"m-std", "auto":false, "effort":"high", "tags":["Med","Audio"]},
+        {"model":"m-std", "auto":false, "effort":"low", "tags":["Med"]}
+    ]));
+    let mut task = base_task("t", 1, Priority::P2);
+    task.model_tags = vec!["Med".into(), "Audio".into()];
+    let workers = [worker];
+    let held = select_target(&task, &workers, &settings(false), NOW);
+    assert!(held.worker_id.is_none());
+    assert!(held.reason.contains("Med + Audio"));
+    task.model_tags.pop();
+    let choice = select_target(&task, &workers, &settings(false), NOW);
+    assert_eq!(choice.effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn auto_inherit_and_pin_use_distinct_pairs() {
+    let mut worker = base_worker("w", "Worker", "ad");
+    worker.models[0].effort = Some("low".into());
+    worker.models.push(model_slot("other", None, None, None));
+    worker.model_routes = read_routes(&serde_json::json!([
+        {"model":"other", "auto":true, "effort":"high", "tags":["High"]}
+    ]));
+    let workers = [worker];
+    let mut task = base_task("t", 1, Priority::P2);
+    let pick = |task: &TaskCandidate| select_target(task, &workers, &settings(false), NOW);
+    let auto = pick(&task);
+    assert_eq!(auto.model.as_deref(), Some("other"));
+    assert_eq!(auto.effort.as_deref(), Some("high"));
+    task.inherit_model = true;
+    let inherited = pick(&task);
+    assert_eq!(inherited.model.as_deref(), Some("m-std"));
+    assert_eq!(inherited.effort.as_deref(), Some("low"));
+    task.pinned_model = Some("other".into());
+    task.pinned_effort = Some("medium".into());
+    let pinned = pick(&task);
+    assert_eq!(pinned.model.as_deref(), Some("other"));
+    assert_eq!(pinned.effort.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -165,6 +259,7 @@ fn pace_aware_selection_routes_new_work_to_spare_bucket_over_hot_bucket() {
 #[test]
 fn fitness_never_excludes_a_candidate() {
     let mut low_fit = base_worker("w-low", "LowFit", "ad-a");
+    low_fit.inherited_model = Some("m-small".into());
     low_fit.models = vec![model_slot("m-small", None, Some(0.10), Some(0.01))];
 
     let mut task = base_task("t-hard", 2, Priority::P1);
@@ -240,6 +335,9 @@ fn vendor_pool_refusal_blocks_until_newer_fresh_reading_clears_it() {
         model_slot("m-claude", Some("claude"), Some(0.8), Some(0.05)),
         model_slot("m-gemini", Some("gemini"), Some(0.8), Some(0.05)),
     ];
+    w.model_routes = read_routes(&serde_json::json!([
+        {"model":"m-claude","auto":true}, {"model":"m-gemini","auto":true}
+    ]));
     w.rate_limits = vec![LiveRateLimit {
         status: "rejected".into(),
         window_id: "pool:claude".into(),

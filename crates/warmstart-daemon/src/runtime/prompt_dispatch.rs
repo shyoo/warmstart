@@ -1166,17 +1166,17 @@ pub fn dispatch_planned_task(
     };
 
     let info = adapter.info();
+    // The scheduler has resolved worker defaults already. A routed pair may intentionally
+    // omit effort even on a worker whose own default uses one.
     let effective_model = model
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| worker.default_model.clone());
+        .map(ToOwned::to_owned);
     let mut effective_effort = if info.capabilities.selectable_effort.value {
         effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| worker.default_effort.clone())
     } else {
         None
     };

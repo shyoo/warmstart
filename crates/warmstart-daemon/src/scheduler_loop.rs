@@ -18,7 +18,13 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use warmstart_adapters::{AdapterRegistry, HeadlessAuthority, Transport};
 use warmstart_core::credits::CreditStatus;
-use warmstart_cost::stamp_quota_freshness;
+use warmstart_core::modelroutes::{
+    read_auto_model_tiers, read_routes, routes_from_auto_model_tiers, AutoModelTier, ModelRoute,
+};
+use warmstart_core::modeltags::{clean_tags_json, upgrade_legacy_class};
+use warmstart_core::orchestrator::{is_orchestrator_model_id, read_orchestrator_presets};
+use warmstart_core::tasks::{resolve_model_choice, ModelChoiceWorker};
+use warmstart_cost::{stamp_quota_freshness, CostModel};
 use warmstart_db::{Db, Worker};
 use warmstart_protocol::{Objective, TaskStatus};
 use warmstart_scheduler::eligibility::{
@@ -354,6 +360,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
 
         let constraints: Value =
             serde_json::from_str(&task.constraints_json).unwrap_or_else(|_| json!({}));
+        let constraints = upgrade_legacy_class(constraints, "modelClass", "modelTags");
         let requires: Vec<String> =
             serde_json::from_str(&task.requires_json).unwrap_or_default();
         let project_objective = task
@@ -382,7 +389,8 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                 .get("workerId")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            allowed_worker_ids: Vec::new(),
+            allowed_worker_ids: serde_json::from_value(constraints["workerIds"].clone())
+                .unwrap_or_default(),
             pinned_adapter_id: constraints
                 .get("adapterId")
                 .and_then(Value::as_str)
@@ -395,6 +403,12 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                 .get("effort")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            models_by_worker: serde_json::from_value(constraints["modelsByWorker"].clone())
+                .unwrap_or_default(),
+            efforts_by_worker: serde_json::from_value(constraints["effortsByWorker"].clone())
+                .unwrap_or_default(),
+            model_tags: clean_tags_json(&constraints["modelTags"]),
+            inherit_model: constraints["modelPolicy"] == "inherit",
             needs: requires,
         });
     }
@@ -414,12 +428,28 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         })
         .map_err(|e| e.to_string())?;
 
+    let tiers = state
+        .db
+        .get_setting::<Value>("autoModelTiers")
+        .map_err(|e| e.to_string())?
+        .filter(|(v, _)| v.is_array())
+        .map(|(v, _)| read_auto_model_tiers(&v));
+    // Eligibility and dispatch must see the same executable, including a fixture override.
+    let opts = state
+        .dispatch_override
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
     let mut worker_candidates = Vec::with_capacity(worker_ids.len());
     for wid in worker_ids {
         let Some(w) = state.db.get_worker(&wid).map_err(|e| e.to_string())? else {
             continue;
         };
-        let account = build_dispatch_eligibility(&w, &state.adapters);
+        let mut account = build_dispatch_eligibility(&w, &state.adapters);
+        if let Some(binary) = &opts.binary_override {
+            account.adapter.installed = binary.is_file();
+        }
         let slots_in_use = state.sessions.sessions_for_worker(&w.id).len();
         let quota = state
             .db
@@ -433,176 +463,20 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             .as_deref()
             .and_then(|raw| serde_json::from_str::<CreditStatus>(raw).ok());
 
-        let models = match state.adapters.get(&w.adapter_id) {
-            Ok(ad) => {
-                let info = ad.info();
-                let cm_id = &info.policy.cost_model_id;
-                match state.cost_models.get(cm_id) {
-                    Some(cm) => {
-                        let ident_json: Option<Value> = w
-                            .identity_json
-                            .as_deref()
-                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-                        let available_models: Option<Vec<String>> = ident_json
-                            .as_ref()
-                            .and_then(|v| v.get("availableModels"))
-                            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                            .filter(|v| !v.is_empty());
-                        let is_offered_to_worker = |mid: &str| -> bool {
-                            available_models
-                                .as_ref()
-                                .is_none_or(|avail| avail.iter().any(|a| a == mid))
-                        };
-
-                        let mut slots: Vec<CandidateModelSlot> = cm
-                            .offered_model_ids()
-                            .into_iter()
-                            .filter_map(|mid| {
-                                let spec = cm.model_spec(mid)?;
-                                let has_efforts = !spec.effort_levels.is_empty()
-                                    && !warmstart_core::orchestrator::is_orchestrator_model_id(
-                                        Some(mid),
-                                    );
-                                Some(CandidateModelSlot {
-                                    model: Some(mid.to_string()),
-                                    effort: if has_efforts {
-                                        w.default_effort.clone()
-                                    } else {
-                                        None
-                                    },
-                                    pool: spec.pool.clone(),
-                                    offered: is_offered_to_worker(mid),
-                                    priceable: true,
-                                    supported_efforts: Some(if has_efforts {
-                                        spec.effort_levels
-                                    } else {
-                                        Vec::new()
-                                    }),
-                                    estimated_usd: None,
-                                    estimated_priced_tokens: None,
-                                    blended_fitness: None,
-                                    pace_factor: None,
-                                    pace_basis: "no live usage pace".to_string(),
-                                    prepaid: PrepaidTermInput::default(),
-                                })
-                            })
-                            .collect();
-
-                        // Include CLI-discovered models from `worker.identity_json`.
-                        if let Some(arr) = ident_json
-                            .as_ref()
-                            .and_then(|v| v.get("discoveredModels"))
-                            .and_then(Value::as_array)
-                        {
-                            for item in arr {
-                                let Some(mid) = item
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                else {
-                                    continue;
-                                };
-                                if slots
-                                    .iter()
-                                    .any(|s| s.model.as_deref() == Some(mid))
-                                {
-                                    continue;
-                                }
-                                let efforts: Vec<String> = item
-                                    .get("effortLevels")
-                                    .and_then(Value::as_array)
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(ToOwned::to_owned)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if let Some(spec) = cm.discovered_model_spec(mid, efforts) {
-                                    let has_efforts = !spec.effort_levels.is_empty()
-                                        && !warmstart_core::orchestrator::is_orchestrator_model_id(
-                                            Some(&spec.id),
-                                        );
-                                    slots.push(CandidateModelSlot {
-                                        model: Some(spec.id),
-                                        effort: if has_efforts {
-                                            w.default_effort.clone()
-                                        } else {
-                                            None
-                                        },
-                                        pool: spec.pool,
-                                        offered: is_offered_to_worker(mid),
-                                        priceable: true,
-                                        supported_efforts: Some(if has_efforts {
-                                            spec.effort_levels
-                                        } else {
-                                            Vec::new()
-                                        }),
-                                        estimated_usd: None,
-                                        estimated_priced_tokens: None,
-                                        blended_fitness: None,
-                                        pace_factor: None,
-                                        pace_basis: "no live usage pace".to_string(),
-                                        prepaid: PrepaidTermInput::default(),
-                                    });
-                                }
-                            }
-                        }
-
-                        // Include custom orchestrator presets from `worker.orchestrator_presets_json`.
-                        if info.capabilities.custom_orchestrator.value {
-                            if let Some(raw_presets) = w.orchestrator_presets_json.as_deref() {
-                                if let Ok(v) = serde_json::from_str::<Value>(raw_presets) {
-                                    for p in warmstart_core::orchestrator::read_orchestrator_presets(&v) {
-                                        if slots
-                                            .iter()
-                                            .any(|s| s.model.as_deref() == Some(p.id.as_str()))
-                                        {
-                                            continue;
-                                        }
-                                        let planner_slot = slots
-                                            .iter()
-                                            .find(|s| s.model.as_deref() == Some(p.planner_model.as_str()));
-                                        let exec_slot = slots
-                                            .iter()
-                                            .find(|s| s.model.as_deref() == Some(p.executor_model.as_str()));
-                                        let offered = planner_slot.is_some_and(|s| s.offered)
-                                            && exec_slot.is_some_and(|s| s.offered);
-                                        let pool = planner_slot
-                                            .and_then(|s| s.pool.clone())
-                                            .or_else(|| exec_slot.and_then(|s| s.pool.clone()));
-                                        slots.push(CandidateModelSlot {
-                                            model: Some(p.id),
-                                            effort: None,
-                                            pool,
-                                            offered,
-                                            priceable: true,
-                                            supported_efforts: Some(Vec::new()),
-                                            estimated_usd: None,
-                                            estimated_priced_tokens: None,
-                                            blended_fitness: None,
-                                            pace_factor: None,
-                                            pace_basis: "no live usage pace".to_string(),
-                                            prepaid: PrepaidTermInput::default(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        if slots.is_empty() {
-                            vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())]
-                        } else {
-                            slots
-                        }
-                    }
-                    None => vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())],
-                }
-            }
-            Err(_) => vec![default_model_slot(w.default_model.clone(), w.default_effort.clone())],
-        };
+        let info = state.adapters.get(&w.adapter_id).ok().map(|a| a.info());
+        let cm = info.and_then(|i| state.cost_models.get(&i.policy.cost_model_id));
+        let (models, model_routes, inherited_model) = worker_models(
+            &w,
+            cm,
+            tiers.as_deref(),
+            info.is_some_and(|i| i.capabilities.custom_orchestrator.value),
+            account.adapter.selectable_effort,
+            quota.as_ref().map(|q| &q.snapshot),
+        );
 
         worker_candidates.push(WorkerCandidate {
+            model_routes,
+            inherited_model,
             account,
             adapter_id: w.adapter_id,
             max_concurrent: w.max_concurrent.max(1) as usize,
@@ -671,12 +545,6 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                 task_seq,
                 choice,
             } => {
-                let opts = state
-                    .dispatch_override
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_default();
                 let Some(worker_id) = choice.worker_id.as_deref() else {
                     notes.push(format!("t{task_seq} held: scheduler chose no worker id"));
                     continue;
@@ -688,7 +556,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                     worker_id,
                     choice.model.as_deref(),
                     choice.effort.as_deref(),
-                    opts,
+                    opts.clone(),
                 ) {
                     Ok(outcome) => {
                         let decision_id = format!("rd-{}", Uuid::new_v4().simple());
@@ -780,11 +648,136 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
     })
 }
 
-fn default_model_slot(model: Option<String>, effort: Option<String>) -> CandidateModelSlot {
-    let is_orch = warmstart_core::orchestrator::is_orchestrator_model_id(model.as_deref());
+/// Keep the catalog for explicit pins, separately from the pairs Auto may score.
+fn worker_models(
+    w: &Worker,
+    cm: Option<&CostModel>,
+    tiers: Option<&[AutoModelTier]>,
+    custom_orchestrator: bool,
+    selectable_effort: bool,
+    quota: Option<&warmstart_protocol::QuotaSnapshot>,
+) -> (Vec<CandidateModelSlot>, Vec<ModelRoute>, Option<String>) {
+    let identity = w
+        .identity_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default();
+    let plan =
+        serde_json::from_value::<warmstart_core::modelroutes::WorkerRouteIdentity>(identity.clone()).ok();
+    let offered = |id: &str| {
+        plan.as_ref()
+            .and_then(|p| p.available_models.as_ref())
+            .is_none_or(|ids| ids.is_empty() || ids.iter().any(|v| v == id))
+    };
+    let mut slots = Vec::new();
+    let presets = w
+        .orchestrator_presets_json
+        .as_deref()
+        .filter(|_| custom_orchestrator)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .map(|v| read_orchestrator_presets(&v))
+        .unwrap_or_default();
+
+    if let Some(cm) = cm {
+        let slot_for = |spec: warmstart_cost::ModelSpec| {
+            let mut slot = model_slot(Some(spec.id.clone()));
+            slot.offered = offered(&spec.id);
+            slot.pool = spec.pool;
+            if !is_orchestrator_model_id(Some(&spec.id)) {
+                slot.supported_efforts = Some(spec.effort_levels);
+            }
+            slot.pace_basis = "no live usage pace".into();
+            slot
+        };
+        slots.extend(
+            cm.offered_model_ids()
+                .into_iter()
+                .filter_map(|id| cm.model_spec(id))
+                .map(slot_for),
+        );
+
+        for item in identity["discoveredModels"].as_array().into_iter().flatten() {
+            let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let efforts = serde_json::from_value::<Vec<String>>(item["effortLevels"].clone()).ok();
+            if let Some(slot) = slots.iter_mut().find(|s| s.model.as_deref() == Some(id)) {
+                // Live capabilities can change before the bundled catalog is updated.
+                if efforts.is_some() && !is_orchestrator_model_id(Some(id)) {
+                    slot.supported_efforts = efforts;
+                }
+            } else if let Some(spec) = cm.discovered_model_spec(id, efforts.unwrap_or_default()) {
+                slots.push(slot_for(spec));
+            }
+        }
+
+        for p in &presets {
+            let role = |id: &str, effort: Option<&String>| {
+                slots.iter().find(|s| {
+                    s.model.as_deref() == Some(id) && s.offered && effort.is_none_or(|e| s.supports_effort(e))
+                })
+            };
+            let planner = role(&p.planner_model, p.planner_effort.as_ref());
+            let executor = role(&p.executor_model, p.executor_effort.as_ref());
+            let mut slot = model_slot(Some(p.id.clone()));
+            slot.offered = planner.is_some() && executor.is_some();
+            slot.pool = planner
+                .and_then(|s| s.pool.clone())
+                .or_else(|| executor.and_then(|s| s.pool.clone()));
+            slot.pace_basis = "no live usage pace".into();
+            slots.push(slot);
+        }
+    }
+
+    let stored = w
+        .model_routes_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .map(|v| read_routes(&v))
+        .unwrap_or_default();
+    let routes = if let Some(tiers) = tiers {
+        // Settings can be newer than the worker table. Retain feature tags on the same pair.
+        let known = slots.iter().filter_map(|s| s.model.clone()).collect();
+        routes_from_auto_model_tiers(tiers, Some(&known), Some(&stored))
+    } else {
+        stored
+    };
+    let worker = ModelChoiceWorker {
+        identity: plan,
+        default_model: w.default_model.clone(),
+        default_effort: w.default_effort.clone(),
+        default_models: w
+            .default_models_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok()),
+        model_routes: Some(routes),
+        orchestrator_presets: Some(presets),
+        ..Default::default()
+    };
+    let inherited = resolve_model_choice(None, Some(&worker), selectable_effort, quota);
+    if slots.is_empty() || inherited.model.is_none() {
+        slots.push(model_slot(inherited.model.clone()));
+    }
+    for slot in &mut slots {
+        if slot.model.is_some()
+            && selectable_effort
+            && slot.supported_efforts.as_ref().is_none_or(|v| !v.is_empty())
+        {
+            slot.effort = if slot.model == inherited.model {
+                inherited.effort.clone()
+            } else {
+                w.default_effort.clone()
+            };
+        }
+    }
+    (slots, worker.model_routes.unwrap_or_default(), inherited.model)
+}
+
+fn model_slot(model: Option<String>) -> CandidateModelSlot {
+    let is_orch = is_orchestrator_model_id(model.as_deref());
     CandidateModelSlot {
         model,
-        effort: if is_orch { None } else { effort },
+        effort: None,
         pool: None,
         offered: true,
         priceable: true,
@@ -930,6 +923,32 @@ mod tests {
             pricing_override_json: None,
             orchestrator_presets_json: None,
         }
+    }
+
+    #[test]
+    fn live_model_and_effort_lists_constrain_the_bundled_catalog() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../costmodels");
+        let catalog = warmstart_cost::CostModelCatalog::load_from_dir(&dir).unwrap();
+        let cm = catalog.get("google.antigravity.2026-08").unwrap();
+        let identity = json!({
+            "availableModels": ["gemini-4-hydrogen"],
+            "discoveredModels": [{"id":"gemini-4-hydrogen", "effortLevels":["high"]}]
+        });
+        let mut worker = sample_worker("antigravity-cli", true, Some(&identity.to_string()));
+        worker.default_model = Some("gemini-4-argon".into());
+        worker.default_effort = Some("medium".into());
+        worker.model_routes_json = Some(json!([
+            {"model":"gemini-4-hydrogen", "auto":true, "tags":["Med"], "effort":"high"}
+        ]).to_string());
+        let (slots, routes, inherited) = worker_models(&worker, Some(cm), None, true, true, None);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].effort.as_deref(), Some("high"));
+        assert_eq!(inherited, None);
+        let slot = |id| slots.iter().find(|s| s.model.as_deref() == id).unwrap();
+        assert!(!slot(Some("gemini-4-argon")).offered);
+        assert!(!slot(Some("gemini-4-hydrogen")).supports_effort("medium"));
+        assert!(slot(Some("gemini-4-hydrogen")).supports_effort("high"));
+        assert_eq!(slot(None).effort, None);
     }
 
     #[test]

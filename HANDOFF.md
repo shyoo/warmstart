@@ -5,12 +5,13 @@ Vite builds the desktop and phone frontends. Existing version-101 databases and 
 directories remain supported by the Rust daemon. Older schemas need the v0.3.18 migration step
 documented in [Data model](docs/data-model.md).
 
-The Windows smoke suite verifies desktop startup, bundled resources, a PTY echo and graceful
-shutdown in a temporary profile. See [Testing](docs/testing.md) for the checks and what they cover.
-Drive project and thread interaction changes in the real WebView.
+Auto Model now filters by saved tier and available model/effort pairs before scoring. The t1724
+fixture dispatched Neon without a top-level effort when the Claude pool was full. It used a mock
+CLI and left the original task untouched. On Windows 11 (2026-12-28, t1726), `cargo test --workspace`
+passed 478 tests (1 ignored) and `npm test` passed 1,410 (1 skipped, 14.83s).
 
-Baseline (2026-12-28, Windows 11): `npm run test:all` passed with 1,410 frontend tests (1 skipped,
-14.28s), 472 Rust workspace tests (1 ignored), 55 Tauri host tests, 57 daemon integration checks,
+The earlier `npm run test:all` baseline (2026-12-28, Windows 11) passed 55 Tauri host tests,
+57 daemon integration checks,
 and 8 debug desktop smoke checks. The release build passed the same 8 smoke checks. The desktop
 and mobile builds, lint, CLI/MCP, RPC catalog, and packager configuration checks passed. In the
 release Windows WebView, a fixture thread kept the latest activity clock at 08:24 AM as t1722's

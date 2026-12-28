@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use warmstart_core::capacity::capacity_hold_reason;
 use warmstart_core::credits::{credits_purse_empty, CreditStatus};
+use warmstart_core::modelroutes::ModelRoute;
+use warmstart_core::modeltags::{inferred_tags, matches_model_tags, tags_label};
 use warmstart_core::routing::{RoutingBasis, RoutingCandidate};
 use warmstart_cost::quota::{
     pool_verdict, select_active_refusal, windows_for_pool, DatedQuota, LiveRateLimit,
@@ -53,6 +55,14 @@ pub struct TaskCandidate {
     pub pinned_adapter_id: Option<String>,
     pub pinned_model: Option<String>,
     pub pinned_effort: Option<String>,
+    #[serde(default)]
+    pub models_by_worker: BTreeMap<String, String>,
+    #[serde(default)]
+    pub efforts_by_worker: BTreeMap<String, String>,
+    #[serde(default)]
+    pub model_tags: Vec<String>,
+    #[serde(default)]
+    pub inherit_model: bool,
     pub needs: Vec<String>,
 }
 
@@ -74,6 +84,14 @@ pub struct CandidateModelSlot {
     pub prepaid: PrepaidTermInput,
 }
 
+impl CandidateModelSlot {
+    pub fn supports_effort(&self, effort: &str) -> bool {
+        self.supported_efforts
+            .as_ref()
+            .is_none_or(|levels| levels.iter().any(|e| e == effort))
+    }
+}
+
 /// All scheduling inputs for one worker account (already loaded by the caller/store).
 #[derive(Debug, Clone)]
 pub struct WorkerCandidate {
@@ -92,7 +110,11 @@ pub struct WorkerCandidate {
     pub warm_session: Option<HeldSessionInfo>,
     /// Closed-but-reopenable conversation for the current task.
     pub resumable_session: Option<HeldSessionInfo>,
+    /// Catalog metadata, including models that can only be explicitly pinned.
     pub models: Vec<CandidateModelSlot>,
+    pub model_routes: Vec<ModelRoute>,
+    /// Resolved against this account's quota. None means the CLI default.
+    pub inherited_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -217,7 +239,7 @@ fn why_credits_did_not_lift(label: &str, credits: Option<&CreditStatus>, switch_
 
 struct RawCandidate<'a> {
     worker: &'a WorkerCandidate,
-    slot: &'a CandidateModelSlot,
+    slot: CandidateModelSlot,
     held: Option<HeldSessionInfo>,
     trusted_windows: Vec<warmstart_protocol::QuotaWindow>,
     quota_unverified: bool,
@@ -229,6 +251,116 @@ struct Ranked<'a> {
     warm: bool,
     quota_unverified: bool,
     breakdown: ScoreBreakdown,
+}
+
+/// Resolve the task's pairs before quota, scoring or the per-worker candidate cap.
+fn routable_slots(task: &TaskCandidate, worker: &WorkerCandidate) -> Result<Vec<CandidateModelSlot>, String> {
+    let label = &worker.account.label;
+    let pin = task
+        .models_by_worker
+        .get(&worker.account.id)
+        .or(task.pinned_model.as_ref());
+    let asked = task
+        .efforts_by_worker
+        .get(&worker.account.id)
+        .or(task.pinned_effort.as_ref());
+    let tags = &task.model_tags;
+    let selectable = worker.account.adapter.selectable_effort;
+    let routes = &worker.model_routes;
+    let mut out: Vec<CandidateModelSlot> = Vec::new();
+    if pin.is_none() && !task.inherit_model && routes.iter().any(|r| r.auto) {
+        for row in routes
+            .iter()
+            .filter(|r| r.auto && matches_model_tags(Some(&r.tags), Some(tags)))
+        {
+            let Some(slot) = worker
+                .models
+                .iter()
+                .find(|s| s.model.as_ref() == Some(&row.model) && s.offered && s.priceable)
+            else {
+                continue;
+            };
+            // A stale task effort may only win on a tagged task if its own row matched.
+            let effort = if tags.is_empty() {
+                asked.or(row.effort.as_ref())
+            } else {
+                row.effort.as_ref()
+            };
+            if effort.is_some_and(|e| !selectable || !slot.supports_effort(e)) {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|s| s.model == slot.model) {
+                if asked.is_some() && asked == effort {
+                    existing.effort = effort.cloned();
+                }
+            } else if out.len() < MAX_CANDIDATE_MODELS_PER_WORKER {
+                out.push(CandidateModelSlot {
+                    effort: effort.cloned(),
+                    ..slot.clone()
+                });
+            }
+        }
+    } else {
+        let model = pin.or(worker.inherited_model.as_ref());
+        let name = model.map_or("CLI default", String::as_str);
+        let slot = worker
+            .models
+            .iter()
+            .find(|s| s.model.as_ref() == model && s.priceable)
+            .ok_or_else(|| {
+                format!(
+                    "{label} cannot run model '{name}': model cannot be priced for {}",
+                    worker.account.adapter.label
+                )
+            })?;
+        if !slot.offered {
+            return Err(format!("{label} does not offer model '{name}'"));
+        }
+        let effort = if pin.is_none() && !tags.is_empty() {
+            // No Auto rows: test the inherited pair itself, including its effort.
+            slot.effort.as_ref()
+        } else {
+            asked.or(slot.effort.as_ref())
+        };
+        if let Some(eff) = effort {
+            if !selectable {
+                return Err(format!(
+                    "{label} takes no effort flag, so '{name}' cannot run at effort '{eff}'"
+                ));
+            }
+            if !slot.supports_effort(eff) {
+                return Err(format!("{label} cannot run '{name}' at effort '{eff}'"));
+            }
+        }
+        let matches = tags.is_empty()
+            || model.is_some_and(|m| {
+                if routes.iter().any(|r| &r.model == m) {
+                    routes.iter().any(|r| {
+                        &r.model == m
+                            && r.effort.as_ref() == effort
+                            && matches_model_tags(Some(&r.tags), Some(tags))
+                    })
+                } else {
+                    matches_model_tags(Some(&inferred_tags(Some(m))), Some(tags))
+                }
+            });
+        if matches {
+            out.push(CandidateModelSlot {
+                effort: effort.cloned(),
+                ..slot.clone()
+            });
+        }
+    }
+    if !out.is_empty() {
+        Ok(out)
+    } else if tags.is_empty() {
+        Err(format!("{label} has no routable model"))
+    } else {
+        Err(format!(
+            "{label}: no routable model/effort pair with {}",
+            tags_label(tags)
+        ))
+    }
 }
 
 /// Zero-token target selection matching `chooseTarget` in `src/daemon/scoring.ts`.
@@ -352,94 +484,13 @@ pub fn select_target(
             continue;
         }
 
-        // Filter model slots by explicit pin / offer / effort capability.
-        let filtered_slots: Vec<&CandidateModelSlot> = if let Some(ref pinned_model) = task.pinned_model {
-            let matching: Vec<&CandidateModelSlot> = worker
-                .models
-                .iter()
-                .filter(|s| s.model.as_deref() == Some(pinned_model.as_str()))
-                .collect();
-            let Some(slot) = matching.first().copied() else {
-                refuse(
-                    worker,
-                    WorkerRefusalKind::Account,
-                    format!(
-                        "{} cannot run model '{pinned_model}': model cannot be priced for {}",
-                        worker.account.label, worker.account.adapter.label
-                    ),
-                    true,
-                );
-                continue;
-            };
-            if !slot.priceable {
-                refuse(
-                    worker,
-                    WorkerRefusalKind::Account,
-                    format!(
-                        "{} cannot run model '{pinned_model}': model cannot be priced for {}",
-                        worker.account.label, worker.account.adapter.label
-                    ),
-                    true,
-                );
+        let filtered_slots = match routable_slots(task, worker) {
+            Ok(slots) => slots,
+            Err(reason) => {
+                refuse(worker, WorkerRefusalKind::Account, reason, true);
                 continue;
             }
-            if !slot.offered {
-                refuse(
-                    worker,
-                    WorkerRefusalKind::Account,
-                    format!("{} does not offer model '{pinned_model}'", worker.account.label),
-                    true,
-                );
-                continue;
-            }
-            if let Some(ref eff) = task.pinned_effort {
-                if !worker.account.adapter.selectable_effort {
-                    refuse(
-                        worker,
-                        WorkerRefusalKind::Account,
-                        format!(
-                            "{} takes no effort flag, so '{pinned_model}' cannot run at effort '{eff}'",
-                            worker.account.label
-                        ),
-                        true,
-                    );
-                    continue;
-                }
-                if slot
-                    .supported_efforts
-                    .as_ref()
-                    .is_some_and(|list| !list.iter().any(|e| e == eff))
-                {
-                    refuse(
-                        worker,
-                        WorkerRefusalKind::Account,
-                        format!(
-                            "{} cannot run '{pinned_model}' at effort '{eff}'",
-                            worker.account.label
-                        ),
-                        true,
-                    );
-                    continue;
-                }
-            }
-            vec![slot]
-        } else {
-            worker
-                .models
-                .iter()
-                .take(MAX_CANDIDATE_MODELS_PER_WORKER)
-                .collect()
         };
-
-        if filtered_slots.is_empty() {
-            refuse(
-                worker,
-                WorkerRefusalKind::Account,
-                format!("{} has no routable model", worker.account.label),
-                true,
-            );
-            continue;
-        }
 
         let fresh_quota = worker
             .quota
@@ -683,7 +734,7 @@ pub fn select_target(
             let breakdown = score_candidate(&input, &w, now_ms);
             Ranked {
                 worker: c.worker,
-                slot: c.slot,
+                slot: &c.slot,
                 warm: c.held.is_some(),
                 quota_unverified: c.quota_unverified,
                 breakdown,
