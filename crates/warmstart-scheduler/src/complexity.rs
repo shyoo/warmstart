@@ -141,8 +141,8 @@ pub fn complexity_of(input: &ComplexityInput<'_>) -> ComplexityResult {
     let fan_val = (input.fan_out.min(3) as f64) / 3.0;
     let w_fan = 0.08 * scale_rest;
 
-    let is_plan = input.kind == "plan";
-    let kind_val = if is_plan { 1.0 } else { 0.0 };
+    let is_plan_like = matches!(input.kind, "plan" | "debate");
+    let kind_val = if is_plan_like { 1.0 } else { 0.0 };
     let w_kind = 0.05 * scale_rest;
 
     let mut score = w_size * size_val
@@ -153,8 +153,8 @@ pub fn complexity_of(input: &ComplexityInput<'_>) -> ComplexityResult {
         + w_fan * fan_val
         + w_kind * kind_val;
 
-    // `plan` tasks never score `low`, however thin the prompt.
-    if is_plan && score < LOW_UPPER {
+    // `plan` and `debate` organizer tasks never score `low`, however thin the prompt.
+    if is_plan_like && score < LOW_UPPER {
         score = LOW_UPPER;
     }
 
@@ -181,8 +181,13 @@ pub fn complexity_of(input: &ComplexityInput<'_>) -> ComplexityResult {
     if input.fan_out > 0 {
         contribs.push((w_fan * fan_val, format!("{} dependent(s)", input.fan_out)));
     }
-    if is_plan {
-        contribs.push((w_kind * kind_val, "plan task".to_string()));
+    if is_plan_like {
+        let label = if input.kind == "debate" {
+            "debate task"
+        } else {
+            "plan task"
+        };
+        contribs.push((w_kind * kind_val, label.to_string()));
     }
     contribs.sort_by(|a, b| b.0.total_cmp(&a.0));
     let top: Vec<String> = contribs
@@ -223,6 +228,25 @@ mod tests {
         });
         assert!(res.score >= LOW_UPPER);
         assert_ne!(res.band, ComplexityBand::Low);
+    }
+
+    #[test]
+    fn debate_organizer_never_scores_low() {
+        let work = complexity_of(&ComplexityInput {
+            title: "Debate it",
+            kind: "work",
+            ..Default::default()
+        });
+        assert_eq!(work.band, ComplexityBand::Low);
+
+        let debate = complexity_of(&ComplexityInput {
+            title: "Debate it",
+            kind: "debate",
+            ..Default::default()
+        });
+        assert!(debate.score >= LOW_UPPER);
+        assert_ne!(debate.band, ComplexityBand::Low);
+        assert!(debate.basis.contains("debate task"), "got {}", debate.basis);
     }
 
     #[test]

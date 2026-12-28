@@ -403,7 +403,7 @@ fn rpc_project_set_policy(state: &RpcState, params: Option<&Value>) -> Result<Va
     Ok(out)
 }
 
-fn project_pool_dir(project: &Project) -> PathBuf {
+pub(crate) fn project_pool_dir(project: &Project) -> PathBuf {
     let config: Value = serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
     let configured = config
         .get("workspaces")
@@ -436,8 +436,23 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
     .unwrap_or_else(|_| "{}".into());
     let resource_id = format!("workspace:{}", project.id);
 
-    if project.vcs == "git" && root.join(".git").exists() {
+    if project.vcs == "jj" && root.join(".jj").exists() {
+        let backend = JjBackend;
+        let pool_lock = state.runtime_tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
+            if let Err(err) = pool.ensure(size, "HEAD") {
+                tracing::warn!("could not materialize jj workspaces for {}: {err}", project.name);
+            }
+        }
+    } else if project.vcs == "git" && root.join(".git").exists() {
         let backend = GitBackend;
+        let pool_lock = state.runtime_tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
             if let Err(err) = pool.ensure(size, "HEAD") {
                 tracing::warn!("could not materialize git worktrees for {}: {err}", project.name);

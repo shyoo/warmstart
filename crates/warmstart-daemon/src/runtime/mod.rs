@@ -56,6 +56,9 @@ struct TrackerInner {
     pending_epoch_wrapups: HashMap<String, PendingEpochWrapup>,
     /// Active controller chat stream listeners keyed by `session_id`.
     active_chat_listeners: HashSet<String>,
+    /// Per-project locks serializing `WorktreePool::ensure` calls so concurrent dispatches or
+    /// `project.setPolicy` never race inside `jj workspace add` / `git worktree add`.
+    pool_locks: HashMap<String, Arc<Mutex<()>>>,
 }
 
 /// RAII guard releasing a [`RuntimeTracker`] workspace lease on drop.
@@ -89,11 +92,30 @@ impl Drop for WorkspaceLeaseGuard {
 #[derive(Clone, Default)]
 pub struct RuntimeTracker {
     inner: Arc<Mutex<TrackerInner>>,
+    scheduler_tick_lock: Arc<Mutex<()>>,
 }
 
 impl RuntimeTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return the per-project mutex that serializes `WorktreePool::ensure`.
+    pub fn project_pool_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .pool_locks
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Return the process-wide mutex that serializes scheduler ticks.
+    pub fn scheduler_tick_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.scheduler_tick_lock)
     }
 
     /// Acquire the trunk lease for `project_id` on behalf of `task_id`.

@@ -1437,10 +1437,23 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| json!({ "round": 1 }));
     let current_round = debate.get("round").and_then(Value::as_i64).unwrap_or(1);
-    let max_rounds = debate.get("maxRounds").and_then(Value::as_i64).unwrap_or(0);
+    let max_rounds = debate
+        .get("maxRounds")
+        .or_else(|| debate.get("rounds"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let exchange = debate
+        .get("exchange")
+        .and_then(Value::as_str)
+        .unwrap_or("digest");
+    let roster_len = debate
+        .get("seats")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
     let now = now_ms();
 
-    let seats = state
+    let mut seats = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
@@ -1456,6 +1469,9 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
             Ok(out)
         })
         .map_err(err_str)?;
+    if roster_len > 0 && seats.len() > roster_len {
+        seats.truncate(roster_len);
+    }
 
     if wants_continue {
         if max_rounds > 0 && current_round >= max_rounds {
@@ -1471,6 +1487,28 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
             }));
         }
 
+        let prior_positions: Vec<Option<String>> = seats
+            .iter()
+            .map(|(seat_id, _)| {
+                state
+                    .db
+                    .read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "select text from task_messages
+                              where task_id = ? and role = 'agent'
+                              order by ts desc, id desc limit 1",
+                        )?;
+                        let mut rows = stmt.query((seat_id,))?;
+                        match rows.next()? {
+                            Some(r) => Ok(Some(r.get::<_, String>(0)?)),
+                            None => Ok(None),
+                        }
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+
         let new_round = current_round + 1;
         let briefs = params.and_then(|p| p.get("briefs")).and_then(Value::as_array);
 
@@ -1479,7 +1517,9 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
                 .and_then(|arr| {
                     arr.iter()
                         .find(|item| {
-                            item.get("taskId").and_then(Value::as_str) == Some(seat_id.as_str())
+                            item.get("seat").and_then(Value::as_i64) == Some((idx + 1) as i64)
+                                || item.get("taskId").and_then(Value::as_str)
+                                    == Some(seat_id.as_str())
                                 || item.get("seq").and_then(Value::as_i64) == Some(*seat_seq)
                         })
                         .or_else(|| arr.get(idx))
@@ -1493,10 +1533,36 @@ fn rpc_agent_debate_round(state: &RpcState, params: Option<&Value>) -> Result<Va
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let msg = match brief_text {
+            let mut msg_parts = vec![match brief_text {
                 Some(text) => format!("Round {new_round} brief:\n{text}"),
                 None => format!("Round {new_round} is open. Share your updated position."),
-            };
+            }];
+            if let Some(own) = prior_positions.get(idx).and_then(Option::as_deref) {
+                msg_parts.push(format!(
+                    "Your own position from the previous round, verbatim:\n{own}"
+                ));
+            }
+            if exchange == "full" {
+                let others: Vec<String> = seats
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != idx)
+                    .map(|(j, (_, other_seq))| {
+                        let body = prior_positions
+                            .get(j)
+                            .and_then(Option::as_deref)
+                            .unwrap_or("(no position recorded)");
+                        format!("--- Seat {} (t{other_seq}) said:\n{body}", j + 1)
+                    })
+                    .collect();
+                if !others.is_empty() {
+                    msg_parts.push(format!(
+                        "What the others argued, verbatim and unedited:\n\n{}",
+                        others.join("\n\n")
+                    ));
+                }
+            }
+            let msg = msg_parts.join("\n\n");
             append_task_message(&state.db, seat_id, "human", &msg, Some(&run_id), Some("debate_brief"), None, now)
                 .map_err(err_str)?;
             let updated_seat = set_status(

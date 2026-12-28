@@ -325,8 +325,23 @@ impl JjBackend {
 }
 
 impl VcsBackend for JjBackend {
+    fn resolve_revision(&self, root: &Path, rev: &str) -> Result<String> {
+        if let Some(sha) = crate::git::revision(root, rev)? {
+            return Ok(sha);
+        }
+        if rev == "HEAD" || rev == "@" {
+            let wc = read_revision(root, "@", true)?;
+            if !wc.sha.is_empty() && !wc.sha.bytes().all(|b| b == b'0') {
+                if let Some(sha) = crate::git::revision(root, &wc.sha)? {
+                    return Ok(sha);
+                }
+            }
+        }
+        Err(VcsError::Message(format!("{rev} does not resolve to a commit")))
+    }
+
     fn add_workspace(&self, root: &Path, path: &Path, base: &str) -> Result<()> {
-        let sha = require_revision(root, base)?;
+        let sha = self.resolve_revision(root, base)?;
         let path = std::path::absolute(path)?;
         let name = path
             .file_name()
@@ -404,7 +419,7 @@ impl VcsBackend for JjBackend {
                 "bookmark",
                 "create",
                 "-r",
-                &require_revision(root, base)?,
+                &self.resolve_revision(root, base)?,
                 "--",
                 branch,
             ],
@@ -420,7 +435,7 @@ impl VcsBackend for JjBackend {
                     "branch already exists: {branch}"
                 )));
             }
-            jj(path, true, &["new", &require_revision(path, base)?])?;
+            jj(path, true, &["new", &self.resolve_revision(path, base)?])?;
             jj(path, true, &["bookmark", "create", "-r", "@", "--", branch])?;
         } else {
             // A quoted bookmark revset detects divergent bookmarks rather than trusting a Git ref.
@@ -447,15 +462,18 @@ impl VcsBackend for JjBackend {
             return Ok(());
         }
         let parent = read_revision(path, "@-", false)?;
-        let base = require_revision(path, base)?;
-        if parent.sha != base && is_ancestor(path, &parent.sha, &base)? {
+        let base = self.resolve_revision(path, base)?;
+        if parent.sha != base
+            && !parent.sha.bytes().all(|b| b == b'0')
+            && is_ancestor(path, &parent.sha, &base)?
+        {
             jj(path, true, &["rebase", "-r", "@", "-d", &base])?;
         }
         Ok(())
     }
 
     fn detach_workspace(&self, path: &Path, base: &str) -> Result<()> {
-        jj(path, true, &["new", &require_revision(path, base)?])?;
+        jj(path, true, &["new", &self.resolve_revision(path, base)?])?;
         Ok(())
     }
 

@@ -508,3 +508,115 @@ fn jj_init_colocated_excludes_valid_and_broken_windows_junctions() {
     let _ = fs::remove_dir(repo.join(".agent"));
     let _ = fs::remove_dir(repo.join(".agents"));
 }
+
+#[test]
+fn jj_worktree_pool_works_with_unborn_git_head() {
+    let exe = if cfg!(windows) { "jj.exe" } else { "jj" };
+    if warmstart_os::which(exe).is_none() {
+        eprintln!("skipping live jj test: jj 0.46+ is required");
+        return;
+    }
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let serial = NEXT_REPO.fetch_add(1, Ordering::Relaxed);
+    let sandbox = warmstart_os::canonical_path(temp.join(format!("wvcs-u-{}-{serial}", std::process::id())));
+    let repo = sandbox.join("repo");
+    let pool_dir = sandbox.join("repo_workspaces");
+    fs::create_dir_all(repo.join("transient_docs")).unwrap();
+    git_text(&repo, &["init"]);
+    fs::write(repo.join("transient_docs/plan.md"), "# Overlay FS Plan\n").unwrap();
+    // Initialize colocated jj directly with zero git commits or bookmarks (unborn HEAD).
+    let init_out = std::process::Command::new(exe)
+        .args(["--no-pager", "--color=never", "git", "init", "--colocate", "."])
+        .current_dir(&repo)
+        .output()
+        .expect("jj git init --colocate");
+    assert!(
+        init_out.status.success(),
+        "jj git init --colocate failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    // Snapshot working copy into @ without creating any git commit or bookmark.
+    let status_out = std::process::Command::new(exe)
+        .args(["--no-pager", "--color=never", "status"])
+        .current_dir(&repo)
+        .output()
+        .expect("jj status");
+    assert!(status_out.status.success());
+
+    // Confirm Git HEAD is truly unborn.
+    let head_check = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .current_dir(&repo)
+        .output()
+        .expect("git rev-parse");
+    assert!(!head_check.status.success(), "expected unborn git HEAD");
+
+    let backend = JjBackend;
+    let mut pool = WorktreePool::new(&backend, &repo, &pool_dir).unwrap();
+    let slots = pool.ensure(2, "HEAD").unwrap();
+    assert_eq!(slots.len(), 2);
+    assert!(slots[0].join("transient_docs/plan.md").exists());
+    assert!(slots[1].join("transient_docs/plan.md").exists());
+
+    // Missing explicit branch name must still error.
+    assert!(pool.ensure(1, "nonexistent-branch").is_err());
+
+    pool.prepare(1, "warmstart/t1738", "HEAD").unwrap();
+    pool.prepare(2, "warmstart/t1739", "HEAD").unwrap();
+    assert_eq!(
+        fs::read_to_string(slots[0].join("transient_docs/plan.md")).unwrap(),
+        "# Overlay FS Plan\n"
+    );
+    assert_eq!(
+        fs::read_to_string(slots[1].join("transient_docs/plan.md")).unwrap(),
+        "# Overlay FS Plan\n"
+    );
+
+    fs::write(slots[0].join("notes.md"), "seat 1 note\n").unwrap();
+    let rescued = pool.park(1, "HEAD").unwrap();
+    assert!(matches!(
+        rescued,
+        Some(Rescue::Commit {
+            branch: Some(_),
+            files: 1,
+            ..
+        })
+    ));
+    assert!(backend.current_branch(&slots[0]).unwrap().is_none());
+
+    // Re-preparing seat 1's branch in slot 2 brings both the original plan and rescued note.
+    pool.prepare(2, "warmstart/t1738", "HEAD").unwrap();
+    assert_eq!(
+        fs::read_to_string(slots[1].join("transient_docs/plan.md")).unwrap(),
+        "# Overlay FS Plan\n"
+    );
+    assert_eq!(
+        fs::read_to_string(slots[1].join("notes.md")).unwrap(),
+        "seat 1 note\n"
+    );
+
+    let _ = fs::remove_dir_all(&sandbox);
+}
+
+#[test]
+fn git_worktree_pool_errors_on_unborn_head() {
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let serial = NEXT_REPO.fetch_add(1, Ordering::Relaxed);
+    let sandbox = warmstart_os::canonical_path(temp.join(format!("wvcs-gu-{}-{serial}", std::process::id())));
+    let repo = sandbox.join("repo");
+    let pool_dir = sandbox.join("repo_workspaces");
+    fs::create_dir_all(&repo).unwrap();
+    git_text(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("plan.md"), "# Plan\n").unwrap();
+
+    let mut pool = WorktreePool::new(&GitBackend, &repo, &pool_dir).unwrap();
+    let err = pool.ensure(1, "HEAD").unwrap_err();
+    assert!(
+        err.to_string().contains("HEAD does not resolve to a commit"),
+        "unexpected error: {err}"
+    );
+    assert!(!pool_dir.exists());
+    assert_eq!(fs::read_to_string(repo.join("plan.md")).unwrap(), "# Plan\n");
+
+    let _ = fs::remove_dir_all(&sandbox);
+}

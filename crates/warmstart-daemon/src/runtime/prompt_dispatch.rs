@@ -372,6 +372,52 @@ pub fn build_task_prompt(
     let mut sections: Vec<String> = Vec::new();
     sections.push(format!("# Task t{}: {}", task.seq, task.title));
 
+    let reports_only = task.finish_policy == "report-only";
+    let debate_val: Option<Value> = if task.kind == "debate" {
+        task.debate_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    } else {
+        None
+    };
+    let debate_verdict = debate_val
+        .as_ref()
+        .and_then(|d| d.get("verdict"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let debate_seats: Vec<(String, i64, String)> = if let Some(ref d) = debate_val {
+        let roster_len = d
+            .get("seats")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let mut children: Vec<(String, i64, String)> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id, seq, status from tasks
+                      where parent_task_id = ? and deleted_at is null
+                      order by seq asc",
+                )?;
+                let mut out = Vec::new();
+                let mut rows = stmt.query((&task.id,))?;
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+                Ok(out)
+            })
+            .unwrap_or_default();
+        if roster_len > 0 && children.len() > roster_len {
+            children.truncate(roster_len);
+        }
+        children
+    } else {
+        Vec::new()
+    };
+    let is_debate_arbitrating =
+        debate_val.is_some() && debate_verdict.is_none() && !debate_seats.is_empty();
+
     // Workspace contract.
     let mut ws_lines = Vec::new();
     ws_lines.push("## Workspace".to_string());
@@ -386,10 +432,17 @@ pub fn build_task_prompt(
             "You are working directly in the trunk checkout at `{}` under a one-holder trunk lease (target `{target}`).",
             workspace_path.display()
         ));
-        ws_lines.push(
-            "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
-                .to_string(),
-        );
+        if reports_only || is_debate_arbitrating {
+            ws_lines.push(
+                "This is a read-only report/arbitration turn — do not edit, commit, or push files."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
+                    .to_string(),
+            );
+        }
     } else {
         let branch_name = task
             .branch
@@ -407,15 +460,34 @@ pub fn build_task_prompt(
                 workspace_path.display()
             ));
         }
+        if reports_only {
+            ws_lines.push(
+                "This is a report-only task whose deliverable is your answer on the thread. Do not edit, commit, or push files."
+                    .to_string(),
+            );
+        } else if is_debate_arbitrating {
+            ws_lines.push(
+                "You are arbitrating this debate — do not edit, commit, or push files during arbitration."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "Commit your work on this branch and do not push or modify the main checkout directly."
+                    .to_string(),
+            );
+        }
+    }
+    if is_debate_arbitrating {
         ws_lines.push(
-            "Commit your work on this branch and do not push or modify the main checkout directly."
+            "When ready, call `debate_round` once with either `continue` or `converged` (see Debate Arbitration below)."
+                .to_string(),
+        );
+    } else {
+        ws_lines.push(
+            "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
                 .to_string(),
         );
     }
-    ws_lines.push(
-        "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
-            .to_string(),
-    );
     ws_lines.push(
         "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
             .to_string(),
@@ -424,6 +496,82 @@ pub fn build_task_prompt(
         ws_lines.push(hint);
     }
     sections.push(ws_lines.join("\n"));
+
+    if let Some(ref verdict) = debate_verdict {
+        let guidance = match verdict.as_str() {
+            "execute" | "implement" => {
+                "The operator chose EXECUTE AS AGREED. Implement the reported agreement on this branch, verify your work, commit cleanly, and call `task_complete` with a one-line summary."
+            }
+            "split" | "delegate" => {
+                "The operator chose SPLIT THE WORK. Call `task_split` once with concrete, self-contained pieces that can each be executed independently, then stop and wait for them to settle."
+            }
+            "discuss" => {
+                "The operator chose ASK FOLLOW-UP QUESTIONS. Continue as a conversation, answering one turn at a time; do not call `task_complete` on your own judgement."
+            }
+            "complete" => {
+                "The operator chose MARK COMPLETED. The agreement is the deliverable; nothing more is to be built. Call `task_complete` with the agreement summary."
+            }
+            "stop" => {
+                "The operator chose STOP THE WORK. Stop here; do not edit files or commit anything."
+            }
+            _ => "Proceed according to the operator's debate verdict.",
+        };
+        sections.push(format!("## Debate Verdict\n{guidance}"));
+    } else if is_debate_arbitrating {
+        let d = debate_val.as_ref().expect("checked above");
+        let round = d.get("round").and_then(Value::as_i64).unwrap_or(1);
+        let rounds = d
+            .get("rounds")
+            .or_else(|| d.get("maxRounds"))
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        let mut arb_lines = vec![
+            "## Debate Arbitration".to_string(),
+            format!(
+                "You are the ORGANIZER of a debate. Round {round} of at most {rounds} has finished across {} seat(s). Their latest positions, verbatim:",
+                debate_seats.len()
+            ),
+        ];
+        for (idx, (seat_id, seat_seq, seat_status)) in debate_seats.iter().enumerate() {
+            let latest_pos: Option<String> = state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select text from task_messages
+                          where task_id = ? and role = 'agent'
+                          order by ts desc, id desc limit 1",
+                    )?;
+                    let mut rows = stmt.query((seat_id,))?;
+                    match rows.next()? {
+                        Some(r) => Ok(Some(r.get::<_, String>(0)?)),
+                        None => Ok(None),
+                    }
+                })
+                .ok()
+                .flatten();
+            let body = latest_pos.unwrap_or_else(|| format!("(no position — ended {seat_status})"));
+            arb_lines.push(format!(
+                "--- Seat {} · t{seat_seq} · {seat_status}\n{body}",
+                idx + 1
+            ));
+        }
+        arb_lines.push("Call `debate_round` ONCE with one of:".to_string());
+        if round < rounds {
+            arb_lines.push(
+                "- `{ continue: true, briefs: [{ seat: 1, text: \"...\" }, ...] }` — one brief per seat naming the specific disagreement to address next."
+                    .to_string(),
+            );
+        } else {
+            arb_lines.push(format!(
+                "- Continuing is not available: this debate was authorised for {rounds} round(s) and this was the last one. Converge."
+            ));
+        }
+        arb_lines.push(
+            "- `{ converged: true, agreement, dissent, confidence, unresolved }` — weigh arguments on evidence (not vote counting) and record dissent explicitly."
+                .to_string(),
+        );
+        sections.push(arb_lines.join("\n\n"));
+    }
 
     // Cold successor recap.
     if !prior_runs.is_empty() {
@@ -609,7 +757,7 @@ fn claim_worktree_workspace_with_guard(
     preferred_slot: Option<&Path>,
 ) -> Result<(ClaimedWorkspace, WorkspaceLeaseGuard), WorkspaceHold> {
     let root = PathBuf::from(&project.root);
-    let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
+    let pool_dir = crate::rpc::projects::project_pool_dir(project);
     let pool_size = resolve_pool_size(state, project);
     let branch = task
         .branch
@@ -627,9 +775,28 @@ fn claim_worktree_workspace_with_guard(
     let mut pool = WorktreePool::new(backend, &root, &pool_dir).map_err(|e| WorkspaceHold {
         reason: format!("could not open workspace pool for '{}': {e}", project.name),
     })?;
-    let slots = pool.ensure(pool_size, &base).map_err(|e| WorkspaceHold {
-        reason: format!("could not ensure workspace pool for '{}': {e}", project.name),
-    })?;
+    let slots = {
+        let pool_lock = tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.ensure(pool_size, &base).map_err(|e| {
+            let detail = e.to_string();
+            if project.vcs == "git" && base == "HEAD" && detail.contains("does not resolve to a commit")
+            {
+                WorkspaceHold {
+                    reason: format!(
+                        "could not ensure workspace pool for '{}': repository has no commits yet (HEAD is unborn) — create an initial commit, or switch the task or project workspace mode to 'trunk'",
+                        project.name
+                    ),
+                }
+            } else {
+                WorkspaceHold {
+                    reason: format!("could not ensure workspace pool for '{}': {detail}", project.name),
+                }
+            }
+        })?
+    };
 
     let live_cwds: Vec<PathBuf> = state
         .sessions

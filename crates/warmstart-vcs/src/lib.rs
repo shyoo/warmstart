@@ -77,6 +77,9 @@ fn rescue_message(files: usize) -> String {
 /// Operations needed by the pool and landing code. The caller holds the relevant workspace
 /// lease during mutation and supplies the base selected by the task's finish policy.
 pub trait VcsBackend {
+    fn resolve_revision(&self, root: &Path, rev: &str) -> Result<String> {
+        crate::git::require_revision(root, rev)
+    }
     fn add_workspace(&self, root: &Path, path: &Path, base: &str) -> Result<()>;
     fn list_workspaces(&self, root: &Path) -> Result<Vec<WorkspaceEntry>>;
     fn current_branch(&self, path: &Path) -> Result<Option<String>>;

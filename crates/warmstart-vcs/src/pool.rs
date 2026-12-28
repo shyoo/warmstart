@@ -6,7 +6,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use warmstart_os::fspath::same_path;
 
-use crate::git::require_revision;
 use crate::{Rescue, Result, VcsBackend, VcsError, WorkspaceEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +63,7 @@ impl<'a> WorktreePool<'a> {
         if size == 0 {
             return Ok(Vec::new());
         }
-        let base = require_revision(&self.root, base)?;
+        let base = self.backend.resolve_revision(&self.root, base)?;
         let entries = self.backend.list_workspaces(&self.root)?;
         fs::create_dir_all(&self.directory)?;
         let slots = (1..=size).map(|index| self.slot(index)).collect::<Vec<_>>();
@@ -99,7 +98,7 @@ impl<'a> WorktreePool<'a> {
                 )));
             }
         }
-        let base = require_revision(&self.root, base)?;
+        let base = self.backend.resolve_revision(&self.root, base)?;
         let exists = self.backend.branch_exists(&self.root, branch)?;
         let rescue = self.backend.rescue_dirty(&slot, branch)?;
         self.backend
@@ -115,7 +114,7 @@ impl<'a> WorktreePool<'a> {
     pub fn park(&mut self, index: usize, base: &str) -> Result<Option<Rescue>> {
         let slot = self.slot(index);
         self.require_member(&slot, &self.backend.list_workspaces(&self.root)?)?;
-        let sha = require_revision(&self.root, base)?;
+        let sha = self.backend.resolve_revision(&self.root, base)?;
         let rescue = self.backend.rescue_dirty(&slot, base)?;
         self.backend.detach_workspace(&slot, &sha)?;
         Ok(rescue)

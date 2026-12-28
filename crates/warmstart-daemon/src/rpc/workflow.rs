@@ -1564,8 +1564,30 @@ fn finish_question_answer(
                     }
                 } else if answered.origin == "debate" {
                     let chosen = option_ids.first().copied();
+                    let persist_verdict = |verdict: &str| {
+                        if let Ok(Some(mut task)) = state.db.get_task(task_id) {
+                            let mut debate: Value = task
+                                .debate_json
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str(raw).ok())
+                                .unwrap_or_else(|| json!({}));
+                            if let Some(obj) = debate.as_object_mut() {
+                                obj.insert("verdict".to_string(), json!(verdict));
+                                if let Ok(serialized) = serde_json::to_string(&debate) {
+                                    task.debate_json = Some(serialized);
+                                    task.updated_at = now;
+                                    let _ = state.db.update_task(&task);
+                                }
+                            }
+                        }
+                    };
                     match chosen {
                         Some("implement") | Some("execute") | Some("delegate") | Some("split") => {
+                            let verdict = match chosen {
+                                Some("delegate") | Some("split") => "split",
+                                _ => "execute",
+                            };
+                            persist_verdict(verdict);
                             if let Ok(Some(task)) = state.db.get_task(task_id) {
                                 if task.status == "awaiting_human" || task.status == "blocked" {
                                     let _ = set_status(
@@ -1585,11 +1607,15 @@ fn finish_question_answer(
                                         state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
                                     }
                                     state.nudge_scheduler();
+                                } else {
+                                    let task_out = task_to_json(state, &task);
+                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
                                 }
                             }
                             debate_handled = true;
                         }
                         Some("complete") => {
+                            persist_verdict("complete");
                             if let Ok(t_updated) = set_status(
                                 &state.db,
                                 task_id,
@@ -1608,6 +1634,7 @@ fn finish_question_answer(
                             debate_handled = true;
                         }
                         Some("stop") => {
+                            persist_verdict("stop");
                             if let Ok(t_updated) = set_status(
                                 &state.db,
                                 task_id,
@@ -1627,6 +1654,7 @@ fn finish_question_answer(
                             debate_handled = true;
                         }
                         Some("discuss") => {
+                            persist_verdict("discuss");
                             let _ = state.db.write(|tx| {
                                 tx.execute(
                                     "update tasks set kind = 'conversation', updated_at = ? where id = ?",

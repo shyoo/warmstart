@@ -240,6 +240,10 @@ pub fn run_tick_once(state: &RpcState) -> Result<TickOutcome, String> {
 }
 
 fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOutcome, String> {
+    let tick_lock = state.runtime_tracker.scheduler_tick_lock();
+    let _tick_guard = tick_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = now_ms();
     let timer = state.timings.begin("scheduler.tick");
 

@@ -6,6 +6,20 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Debate start & unborn-HEAD `jj` workspaces (t1740)** fixes LoomFS debate tasks failing with
+`HEAD does not resolve to a commit` on colocated `jj` repos whose files live in `@` before the first
+Git commit: `VcsBackend::resolve_revision` now lets `JjBackend` fall back from unborn `HEAD`/`@` to
+the snapshotted `@` commit object (verified in Git, guarding `root()` all-zero SHAs), and
+`WorktreePool` delegates base resolution through the backend. Plain unborn Git repos keep the
+worktree invariant with an actionable hold suggesting an initial commit or `trunk` mode. Also
+reuses `project_pool_dir` in dispatch, materializes `jj` pools in `ensure_workspace_pool`, updates
+`build_task_prompt` for `report-only` seats and debate arbitration/verdict turns, fixes
+`agent.debateRound` (`rounds` cap, `roster_len` slicing, 1-based `seat` brief matching, and
+`exchange: "full"` peer positions), persists `debate_json["verdict"]` in `question.answer`, and
+keeps `kind: "debate"` organizers from scoring `Low` in `complexity.rs`. Also serializes
+per-project `WorktreePool::ensure` calls and scheduler ticks in `RuntimeTracker` so concurrent
+dispatches or `project.setPolicy` cannot race inside `jj workspace add` / `git worktree add`.
+
 **Smart Route (t1736)** adds an opt-in (`smartRouteEnabled`, default `false`) two-stage routing
 layer with zero schema migration: before a task's first dispatch with `modelPolicy: 'smart'`, the
 tool-less Judgment & summary model receives editable per-tier and general rules
