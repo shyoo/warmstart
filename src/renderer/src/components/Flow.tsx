@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DaemonEvent } from '@shared/protocol'
-import type { FlowWorkspace, Task, TaskStatus } from '@shared/tasks'
+import type { FlowWorkspace, Task, TaskPage, TaskStatus } from '@shared/tasks'
 import { rpc, useDaemonEvents, useDaemonStatus, useNow, type FleetEntry } from '../lib/daemon'
 import { duration } from '../lib/format'
 import { currentTaskEventSeq, observeTasks, patchTask, refreshGate } from '../lib/refresh'
@@ -270,6 +270,7 @@ export function Flow({ projectId, fleet, onOpenTask }: {
   onOpenTask: (taskId: string) => void
 }): React.JSX.Element {
   const [tasks, setTasks] = useState<Task[]>([])
+  const [taskCounts, setTaskCounts] = useState<TaskPage['counts'] | null>(null)
   const [workspaces, setWorkspaces] = useState<FlowWorkspace[]>([])
   const [error, setError] = useState<string | null>(null)
   /** The ticket under the pointer or keyboard focus, whose detail the strip below the board shows. */
@@ -299,17 +300,20 @@ export function Flow({ projectId, fleet, onOpenTask }: {
       try {
         // ⛔ Both together. A board drawn from tasks alone is the version that could not say which
         // workspace a running ticket was in — the whole point of this view.
+        // Bound completed rows to MAX_COMPLETED_CARDS and fetch exact bucket totals via task.page (t1717).
         const reqSeq = currentTaskEventSeq()
         const reqTarget = currentTargetId()
-        const [list, bound] = await Promise.all([
-          rpc('task.list', { projectId: requestedProjectId }),
-          rpc('project.flow', { projectId: requestedProjectId })
+        const [list, bound, page] = await Promise.all([
+          rpc('task.list', { projectId: requestedProjectId, completedLimit: MAX_COMPLETED_CARDS }),
+          rpc('project.flow', { projectId: requestedProjectId }),
+          rpc('task.page', { projectId: requestedProjectId, views: ['done'], limit: 1 }).catch(() => null)
         ])
         if (!mountedRef.current || projectIdRef.current !== requestedProjectId) return
         const merged = mergeFlowTaskPatches(list, taskPatchesRef.current, requestedProjectId)
         observeTasks(merged, reqSeq, reqTarget)
         knownTaskIdsRef.current = new Set(merged.map((t) => t.id))
         setTasks(merged)
+        setTaskCounts(page?.counts ?? null)
         setWorkspaces(bound)
         setError(null)
       } catch (err) {
@@ -598,6 +602,10 @@ ${ws.branch}` : ''}`}
     )
   }
 
+  const totalTaskCount = taskCounts
+    ? taskCounts.active + taskCounts.needs_you + taskCounts.blocked + taskCounts.done + taskCounts.failed
+    : tasks.length
+
   return (
     <section className="flow panel panel--wide">
       <header className="panel-head">
@@ -605,7 +613,7 @@ ${ws.branch}` : ''}`}
           <h2>Flow</h2>
           <p className="panel-sub">Visual pipeline for project tasks: queued on the left, active in worker workspaces in the middle, and completed on the right.</p>
         </div>
-        <span className="tag">{tasks.length} tasks</span>
+        <span className="tag">{totalTaskCount} tasks</span>
       </header>
       {error ? <div className="alert">{error}</div> : (
         <>
@@ -614,7 +622,19 @@ ${ws.branch}` : ''}`}
               const laneTasks = tasks.filter((task) => laneFor(task) === lane.id)
               const isRunningLane = lane.id === 'running'
               const visibleTasks = visibleTasksForLane(lane.id, laneTasks)
-              const hiddenCount = laneTasks.length - visibleTasks.length
+              const finishedActiveInRunning =
+                lane.id === 'finished'
+                  ? tasks.filter(
+                      (task) =>
+                        (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') &&
+                        laneFor(task) === 'running'
+                    ).length
+                  : 0
+              const laneTotal =
+                lane.id === 'finished' && taskCounts
+                  ? Math.max(laneTasks.length, taskCounts.done + taskCounts.failed - finishedActiveInRunning)
+                  : laneTasks.length
+              const hiddenCount = Math.max(0, laneTotal - visibleTasks.length)
               return (
                 <div className={`flow-lane flow-lane--${lane.id}`} key={lane.id}>
                   {isRunningLane ? (
@@ -686,7 +706,7 @@ ${ws.branch}` : ''}`}
                   )}
                   <div className="flow-lane-label">
                     <span>{lane.label}</span>
-                    <b>{isRunningLane ? grading.length + landingUnbound.length + unbound.length + runningRows.filter((row) => row.activeTask !== null).length : laneTasks.length}</b>
+                    <b>{isRunningLane ? grading.length + landingUnbound.length + unbound.length + runningRows.filter((row) => row.activeTask !== null).length : laneTotal}</b>
                   </div>
                 </div>
               )

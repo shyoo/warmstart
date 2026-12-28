@@ -33,8 +33,10 @@ use crate::RunnerError;
 
 /// Bounded scrollback retained per session (256 KB, matching `sessions.ts`).
 pub const SCROLLBACK_BYTES: usize = 256 * 1024;
+/// Bounded scrollback retained per exited session for post-exit inspection.
+const FINISHED_SCROLLBACK_BYTES: usize = 64 * 1024;
 /// Maximum number of exited sessions whose scrollback and diagnostics are kept in memory.
-pub const FINISHED_SESSIONS_LIMIT: usize = 12;
+pub const FINISHED_SESSIONS_LIMIT: usize = 6;
 /// Bounded non-protocol diagnostic tail per stream session.
 pub const DIAGNOSTIC_LINES: usize = 5;
 pub const DIAGNOSTIC_CHARS: usize = 300;
@@ -755,6 +757,14 @@ impl SessionRegistry {
 
             // Retain bounded scrollback & diagnostics for post-exit inspection.
             if !live.scrollback.is_empty() {
+                if live.scrollback.len() > FINISHED_SCROLLBACK_BYTES {
+                    let mut start = live.scrollback.len() - FINISHED_SCROLLBACK_BYTES;
+                    while !live.scrollback.is_char_boundary(start) && start < live.scrollback.len()
+                    {
+                        start += 1;
+                    }
+                    live.scrollback.drain(..start);
+                }
                 live.scrollback.shrink_to_fit();
                 inner
                     .finished_scrollback

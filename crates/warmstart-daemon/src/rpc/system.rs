@@ -1093,9 +1093,16 @@ fn rpc_resource_list(state: &RpcState) -> Result<Value, String> {
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, project_id, kind, label, capacity, members_json, meta_json
-                   from resources
-                  order by label asc, id asc",
+                "select r.id, r.project_id, r.kind, r.label, r.capacity, r.members_json, r.meta_json
+                   from resources r
+                  where not (
+                    r.id like 'session:%'
+                    and not exists (
+                      select 1 from resource_claims c
+                       where c.resource_id = r.id and c.released_at is null
+                    )
+                  )
+                  order by r.label asc, r.id asc",
             )?;
             let mut list = Vec::new();
             let mut iter = stmt.query_map([], |r| {

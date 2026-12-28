@@ -2229,7 +2229,7 @@ export interface RpcMap {
    */
   'project.poolStorage': { params: { id: string; forceProbe?: boolean }; result: PoolStorageReport }
 
-  'task.list': { params: { projectId?: string; includeDeleted?: boolean } | void; result: Task[] }
+  'task.list': { params: { projectId?: string; includeDeleted?: boolean; completedLimit?: number } | void; result: Task[] }
   /** The phone overview's bounded, reverse-chronological project timeline. */
   'project.activity': { params: { projectId: string; limit?: number }; result: ProjectActivity[] }
   /**

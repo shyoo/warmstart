@@ -81,7 +81,7 @@ pub struct RpcState {
     pub adapters: Arc<AdapterRegistry>,
     pub sessions: Arc<SessionRegistry>,
     pub timings: Arc<TimingMetrics>,
-    pub events_tx: broadcast::Sender<String>,
+    pub events_tx: broadcast::Sender<Arc<str>>,
     pub version: String,
     pub started_at: i64,
     pub shutdown_tx: watch::Sender<bool>,
@@ -106,7 +106,7 @@ impl RpcState {
         adapters: Arc<AdapterRegistry>,
         sessions: Arc<SessionRegistry>,
         timings: Arc<TimingMetrics>,
-        events_tx: broadcast::Sender<String>,
+        events_tx: broadcast::Sender<Arc<str>>,
         version: String,
         started_at: i64,
         shutdown_tx: watch::Sender<bool>,
@@ -141,7 +141,7 @@ impl RpcState {
         let timer = self.timings.begin("event broadcast");
         if let Ok(payload) = serde_json::to_string(event) {
             let bytes = payload.len() as u64;
-            let _ = self.events_tx.send(payload);
+            let _ = self.events_tx.send(Arc::from(payload));
             timer.finish(false, Some(bytes));
         } else {
             timer.finish(true, None);

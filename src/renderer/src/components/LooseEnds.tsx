@@ -195,7 +195,7 @@ export function LooseEnds(): React.JSX.Element | null {
                       onClick={() =>
                         void act(async () => {
                           setBusy(end.id)
-                          const task = (await rpc('task.list', {})).find((t) => t.seq === end.taskSeq)
+                          const task = (await rpc('task.list', { projectId: end.projectId })).find((t) => t.seq === end.taskSeq)
                           if (!task) return 'Task no longer exists'
                           const r = await rpc('task.land', { id: task.id })
                           return r.landed ? `Landed t${end.taskSeq}` : `Not landed — ${r.reason}`

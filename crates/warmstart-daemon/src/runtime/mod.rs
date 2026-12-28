@@ -25,6 +25,8 @@ pub mod watchdogs;
 struct TrackerInner {
     /// Active trunk leases: `project_id -> task_id`.
     trunk_leases: HashMap<String, String>,
+    /// Active per-project landing locks: `project_id -> task_id`.
+    project_landings: HashMap<String, String>,
     /// Tasks with an active or queued landing (exempt from false stall confirmations, t1663).
     landing_tasks: HashSet<String>,
     /// Tasks whose active turn is being paused to deliver a reply and resume the conversation.
@@ -160,6 +162,84 @@ impl RuntimeTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.landing_tasks.contains(task_id)
+    }
+
+    /// Return the task id currently holding the per-project landing lock for `project_id`, if any.
+    pub fn project_landing_holder(&self, project_id: &str) -> Option<String> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.project_landings.get(project_id).cloned()
+    }
+
+    /// Atomically acquire the per-project landing lock (and optionally the trunk lease) and mark
+    /// `task_id` as actively landing.
+    ///
+    /// Returns `Ok(true)` when newly claimed, `Ok(false)` when `task_id` already holds this
+    /// project landing lock (re-entrant), or `Err(holder_task_id)` when another task owns either
+    /// the project landing lock or (when `acquire_trunk` is true) the project trunk lease.
+    pub fn try_begin_project_landing(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        acquire_trunk: bool,
+    ) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let already_held = inner
+            .project_landings
+            .get(project_id)
+            .is_some_and(|holder| holder == task_id);
+        if let Some(holder) = inner.project_landings.get(project_id) {
+            if holder != task_id {
+                return Err(holder.clone());
+            }
+        }
+        if acquire_trunk {
+            if let Some(holder) = inner.trunk_leases.get(project_id) {
+                if holder != task_id {
+                    return Err(holder.clone());
+                }
+            }
+        }
+        inner
+            .project_landings
+            .insert(project_id.to_string(), task_id.to_string());
+        if acquire_trunk {
+            inner
+                .trunk_leases
+                .insert(project_id.to_string(), task_id.to_string());
+        }
+        let inserted_flag = inner.landing_tasks.insert(task_id.to_string());
+        Ok(!already_held || inserted_flag)
+    }
+
+    /// Release the per-project landing lock (and optionally trunk lease) and clear the active
+    /// landing flag for `task_id`.
+    pub fn end_project_landing(&self, project_id: &str, task_id: &str, release_trunk: bool) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.landing_tasks.remove(task_id);
+        if inner
+            .project_landings
+            .get(project_id)
+            .is_some_and(|holder| holder == task_id)
+        {
+            inner.project_landings.remove(project_id);
+        }
+        if release_trunk
+            && inner
+                .trunk_leases
+                .get(project_id)
+                .is_some_and(|holder| holder == task_id)
+        {
+            inner.trunk_leases.remove(project_id);
+        }
     }
 
     /// Atomically mark `task_id` as restarting to deliver a mid-turn reply.
@@ -301,7 +381,6 @@ mod tests {
         tracker.clear_landing("task-1");
         assert!(!tracker.is_task_landing("task-1"));
     }
-
     #[test]
     fn workspace_lease_supports_reentrancy_contention_and_release() {
         use std::path::PathBuf;
@@ -354,5 +433,49 @@ mod tests {
         tracker.release_workspace(&ws2, "dispatch:t2");
         assert!(!tracker.is_workspace_leased(&ws1));
         assert!(!tracker.is_workspace_leased(&ws2));
+    }
+
+    #[test]
+    fn project_landing_serializes_and_respects_trunk_lease() {
+        let tracker = RuntimeTracker::new();
+        assert_eq!(tracker.try_begin_project_landing("p1", "t1", true), Ok(true));
+        assert!(tracker.is_task_landing("t1"));
+        assert_eq!(tracker.project_landing_holder("p1").as_deref(), Some("t1"));
+        assert_eq!(tracker.trunk_holder("p1").as_deref(), Some("t1"));
+
+        // Re-entrant for the same holder reports Ok(false) so duplicate spawners stand down.
+        assert_eq!(tracker.try_begin_project_landing("p1", "t1", true), Ok(false));
+
+        // Contended for a second task even without trunk lease requirement.
+        assert_eq!(
+            tracker.try_begin_project_landing("p1", "t2", false),
+            Err("t1".to_string())
+        );
+        assert!(!tracker.is_task_landing("t2"));
+
+        // Non-holder release is a no-op.
+        tracker.end_project_landing("p1", "t2", true);
+        assert_eq!(tracker.project_landing_holder("p1").as_deref(), Some("t1"));
+        assert!(tracker.is_task_landing("t1"));
+
+        // Different project can land independently.
+        assert_eq!(tracker.try_begin_project_landing("p2", "t3", false), Ok(true));
+        assert_eq!(tracker.trunk_holder("p2"), None);
+        tracker.end_project_landing("p2", "t3", false);
+
+        // Release frees both landing lock and trunk lease.
+        tracker.end_project_landing("p1", "t1", true);
+        assert_eq!(tracker.project_landing_holder("p1"), None);
+        assert_eq!(tracker.trunk_holder("p1"), None);
+        assert!(!tracker.is_task_landing("t1"));
+
+        // An active trunk task blocks a trunk-requiring landing.
+        assert!(tracker.try_acquire_trunk("p1", "trunk-task").is_ok());
+        assert_eq!(
+            tracker.try_begin_project_landing("p1", "t2", true),
+            Err("trunk-task".to_string())
+        );
+        assert!(!tracker.is_task_landing("t2"));
+        assert_eq!(tracker.project_landing_holder("p1"), None);
     }
 }

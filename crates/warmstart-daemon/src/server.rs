@@ -344,7 +344,7 @@ async fn handle_events(
 
 async fn pump_events(
     mut socket: WebSocket,
-    mut events_rx: tokio::sync::broadcast::Receiver<String>,
+    mut events_rx: tokio::sync::broadcast::Receiver<Arc<str>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -352,7 +352,7 @@ async fn pump_events(
             msg = events_rx.recv() => {
                 match msg {
                     Ok(payload) => {
-                        if socket.send(Message::Text(payload.into())).await.is_err() {
+                        if socket.send(Message::Text(payload.as_ref().into())).await.is_err() {
                             break;
                         }
                     }
@@ -466,7 +466,7 @@ mod tests {
 
         // Overflow the 2-slot broadcast buffer without draining the socket.
         for i in 0..64 {
-            let _ = events_tx.send(json!({ "type": "task.activity", "i": i }).to_string());
+            let _ = events_tx.send(Arc::from(json!({ "type": "task.activity", "i": i }).to_string()));
         }
 
         let closed = tokio::time::timeout(std::time::Duration::from_secs(3), async {

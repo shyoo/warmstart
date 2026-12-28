@@ -159,6 +159,18 @@ impl Db {
         }
     }
 
+    /// Ask SQLite to release cached page memory on the writer and every idle reader connection.
+    pub fn shrink_memory(&self) {
+        if let Ok(writer) = self.writer.lock() {
+            let _ = writer.execute_batch("pragma shrink_memory;");
+        }
+        if let Ok(idle) = self.readers.idle.lock() {
+            for reader in idle.iter() {
+                let _ = reader.execute_batch("pragma shrink_memory;");
+            }
+        }
+    }
+
     /// Repair paths after the data directory has been adopted, before serving RPCs. Supply all
     /// previous default directories. When the operator overrides the data directory, supply none.
     pub fn repoint_isolation_roots(

@@ -402,7 +402,9 @@ fn park_orphaned_run_tasks(
 
         match orphaned_sids {
             Ok(Some(sids)) => {
-                tracker.release_all_trunks_for_task(task_id);
+                if !tracker.is_task_landing(task_id) {
+                    tracker.release_all_trunks_for_task(task_id);
+                }
                 for sid in sids {
                     crate::runtime::helpers::remove_mcp_config(&state.data_dir, &sid);
                 }

@@ -81,31 +81,100 @@ fn rpc_task_list(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
         _ => None,
     };
     let include_deleted = opt_bool(params, "includeDeleted").unwrap_or(false);
+    let completed_limit = opt_i64(params, "completedLimit").map(|n| n.max(0) as usize);
 
     let tasks: Vec<Task> = state
         .db
         .read(|conn| {
-            let mut sql = String::from("select * from tasks where 1=1");
+            let mut base_clauses = Vec::new();
             if !include_deleted {
-                sql.push_str(" and deleted_at is null");
+                base_clauses.push("deleted_at is null");
             }
             match &project_filter {
-                Some(None) => sql.push_str(" and project_id is null"),
-                Some(Some(_)) => sql.push_str(" and project_id = ?"),
+                Some(None) => base_clauses.push("project_id is null"),
+                Some(Some(_)) => base_clauses.push("project_id = ?1"),
                 None => {}
             }
-            sql.push_str(" order by seq asc");
-            let mut stmt = conn.prepare(&sql)?;
-            let mut mapped = Vec::new();
-            if let Some(Some(pid)) = &project_filter {
-                let mut iter = stmt.query_map([pid], Task::from_row)?;
-                for item in &mut iter {
-                    mapped.push(item?);
-                }
+            let base_where = if base_clauses.is_empty() {
+                String::new()
             } else {
-                let mut iter = stmt.query_map([], Task::from_row)?;
-                for item in &mut iter {
-                    mapped.push(item?);
+                format!(" and {}", base_clauses.join(" and "))
+            };
+
+            let mut mapped = Vec::new();
+            match completed_limit {
+                None => {
+                    let sql = format!("select * from tasks where 1=1{base_where} order by seq asc");
+                    let mut stmt = conn.prepare(&sql)?;
+                    if let Some(Some(pid)) = &project_filter {
+                        let mut iter = stmt.query_map([pid], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    } else {
+                        let mut iter = stmt.query_map([], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    }
+                }
+                Some(0) => {
+                    let sql = format!(
+                        "select * from tasks where status not in ('completed', 'cancelled'){base_where} order by seq asc"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    if let Some(Some(pid)) = &project_filter {
+                        let mut iter = stmt.query_map([pid], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    } else {
+                        let mut iter = stmt.query_map([], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    }
+                }
+                Some(limit) => {
+                    let limit_i64 = limit as i64;
+                    let open_sql = format!(
+                        "select * from tasks where status not in ('completed', 'cancelled'){base_where} order by seq asc"
+                    );
+                    let mut open_stmt = conn.prepare(&open_sql)?;
+                    if let Some(Some(pid)) = &project_filter {
+                        let mut iter = open_stmt.query_map([pid], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    } else {
+                        let mut iter = open_stmt.query_map([], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    }
+
+                    let done_sql = if matches!(&project_filter, Some(Some(_))) {
+                        format!(
+                            "select * from tasks where status in ('completed', 'cancelled'){base_where} order by updated_at desc, seq desc limit ?2"
+                        )
+                    } else {
+                        format!(
+                            "select * from tasks where status in ('completed', 'cancelled'){base_where} order by updated_at desc, seq desc limit ?1"
+                        )
+                    };
+                    let mut done_stmt = conn.prepare(&done_sql)?;
+                    if let Some(Some(pid)) = &project_filter {
+                        let mut iter = done_stmt.query_map((pid, limit_i64), Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    } else {
+                        let mut iter = done_stmt.query_map([limit_i64], Task::from_row)?;
+                        for item in &mut iter {
+                            mapped.push(item?);
+                        }
+                    }
+                    mapped.sort_by_key(|t| t.seq);
                 }
             }
             Ok(mapped)

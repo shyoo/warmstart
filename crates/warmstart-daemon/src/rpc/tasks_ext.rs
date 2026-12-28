@@ -2204,21 +2204,108 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
         return fail("this task has no branch to land".to_string(), task);
     };
 
+    match state
+        .runtime_tracker
+        .try_begin_project_landing(&project.id, &task.id, true)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(json!({
+                "task": task_json(state, task),
+                "landed": false,
+                "reason": "task is already landing"
+            }));
+        }
+        Err(holder) => {
+            let reason = crate::runtime::auto_land::format_landing_queue_reason(state, &holder);
+            let queued_task = set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::LandingQueued,
+                StatusExtra {
+                    assignee: Some(None),
+                    hold_reason: Some(Some(reason.clone())),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(err_str)?;
+            if task.status != "landing_queued" {
+                let _ = append_task_message(
+                    &state.db,
+                    &task.id,
+                    "system",
+                    &reason,
+                    None,
+                    Some("landing_queued"),
+                    None,
+                    now,
+                );
+            }
+            let out = broadcast_task(state, &queued_task);
+            return Ok(json!({ "task": out, "landed": false, "queued": true, "reason": reason }));
+        }
+    }
+    struct AttemptLandingGuard<'a> {
+        state: &'a RpcState,
+        project_id: &'a str,
+        task_id: &'a str,
+        armed: bool,
+    }
+    impl AttemptLandingGuard<'_> {
+        fn release(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.state
+                    .runtime_tracker
+                    .end_project_landing(self.project_id, self.task_id, true);
+            }
+        }
+    }
+    impl Drop for AttemptLandingGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.state
+                    .runtime_tracker
+                    .end_project_landing(self.project_id, self.task_id, true);
+                if let Ok(Some(fresh)) = self.state.db.get_task(self.task_id) {
+                    broadcast_task(self.state, &fresh);
+                }
+                self.state.nudge_scheduler();
+            }
+        }
+    }
+    let mut landing_guard = AttemptLandingGuard {
+        state,
+        project_id: &project.id,
+        task_id: &task.id,
+        armed: true,
+    };
+    let fail_guarded = |reason: String, t: &Task, guard: &mut AttemptLandingGuard<'_>| {
+        guard.release();
+        let res = fail(reason, t);
+        state.nudge_scheduler();
+        res
+    };
+    broadcast_task(state, task);
+
     let root = Path::new(&project.root);
     let backend = GitBackend;
     let target = landing_target_for(task, &project);
     let ref_name = match landed_ref(&backend, root, &target) {
         Ok(r) => r,
-        Err(e) => return fail(e.to_string(), task),
+        Err(e) => return fail_guarded(e.to_string(), task, &mut landing_guard),
     };
     let unique = match commits_only_on(&backend, root, branch, &target, &[]) {
         Ok(n) => n,
-        Err(e) => return fail(e.to_string(), task),
+        Err(e) => return fail_guarded(e.to_string(), task, &mut landing_guard),
     };
     if unique == 0 {
-        return fail(
+        return fail_guarded(
             format!("branch '{branch}' has no commits beyond '{ref_name}'"),
             task,
+            &mut landing_guard,
         );
     }
 
@@ -2228,29 +2315,31 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
         if let Some(refusal) = origin_refusal(root, OriginAction::Push, |_| trust, None)
             .map_err(err_str)?
         {
-            return fail(refusal, task);
+            return fail_guarded(refusal, task, &mut landing_guard);
         }
     }
 
     // Refuse merging into a dirty trunk or a trunk sitting on another branch.
     let current = backend.current_branch(root).ok().flatten();
     if current.as_deref() != Some(target.as_str()) {
-        return fail(
+        return fail_guarded(
             format!(
                 "trunk checkout is on '{}' instead of '{target}'",
                 current.as_deref().unwrap_or("detached HEAD")
             ),
             task,
+            &mut landing_guard,
         );
     }
     let changes = backend.changes(root).map_err(err_str)?;
     if !changes.dirty_files.is_empty() || !changes.untracked_files.is_empty() {
-        return fail(
+        return fail_guarded(
             format!(
                 "trunk has {} uncommitted file(s); clean the trunk before landing",
                 changes.dirty_files.len() + changes.untracked_files.len()
             ),
             task,
+            &mut landing_guard,
         );
     }
 
@@ -2271,7 +2360,11 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
 
     if let Err(err) = git(root, &["merge", "--no-edit", branch]) {
         let _ = git(root, &["merge", "--abort"]);
-        return fail(format!("merge conflict landing '{branch}' onto '{target}': {err}"), task);
+        return fail_guarded(
+            format!("merge conflict landing '{branch}' onto '{target}': {err}"),
+            task,
+            &mut landing_guard,
+        );
     }
 
     let head_sha = try_git_text(root, &["rev-parse", "HEAD"])
@@ -2337,6 +2430,7 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
     )
     .map_err(err_str)?;
 
+    landing_guard.release();
     let out = broadcast_task(state, &landed_task);
     state.nudge_scheduler();
     Ok(json!({ "task": out, "landed": true }))

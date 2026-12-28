@@ -340,18 +340,41 @@ function dependenciesOf(taskId: string): string[] {
   ).map((r) => r.depends_on)
 }
 
-export function listTasks(opts: { includeDeleted?: boolean; projectId?: string } = {}): Task[] {
+export function listTasks(
+  opts: { includeDeleted?: boolean; projectId?: string; completedLimit?: number } = {}
+): Task[] {
   const clauses: string[] = []
-  const args: string[] = []
+  const args: Array<string | number> = []
   if (!opts.includeDeleted) clauses.push('deleted_at is null')
   if (opts.projectId) {
     clauses.push('project_id = ?')
     args.push(opts.projectId)
   }
-  const where = clauses.length ? `where ${clauses.map((c) => `t.${c}`).join(' and ')}` : ''
-  return toTasks(
-    rows<TaskRow>(db().prepare(`${TASK_SELECT} ${where} order by t.created_at asc, t.seq asc`).all(...args))
+  const whereBase = clauses.map((c) => `t.${c}`)
+  if (opts.completedLimit === undefined) {
+    const where = whereBase.length ? `where ${whereBase.join(' and ')}` : ''
+    return toTasks(
+      rows<TaskRow>(db().prepare(`${TASK_SELECT} ${where} order by t.created_at asc, t.seq asc`).all(...args))
+    )
+  }
+  const limit = Math.max(0, Math.floor(opts.completedLimit))
+  const openWhere = `where ${["t.status not in ('completed', 'cancelled')", ...whereBase].join(' and ')}`
+  const openRows = rows<TaskRow>(
+    db().prepare(`${TASK_SELECT} ${openWhere} order by t.created_at asc, t.seq asc`).all(...args)
   )
+  if (limit === 0) {
+    return toTasks(openRows)
+  }
+  const doneWhere = `where ${["t.status in ('completed', 'cancelled')", ...whereBase].join(' and ')}`
+  const doneRows = rows<TaskRow>(
+    db()
+      .prepare(`${TASK_SELECT} ${doneWhere} order by t.updated_at desc, t.seq desc limit ?`)
+      .all(...args, limit)
+  )
+  const combined = [...openRows, ...doneRows].sort(
+    (a, b) => a.created_at - b.created_at || a.seq - b.seq
+  )
+  return toTasks(combined)
 }
 
 /** All non-deleted direct child tasks of a parent, ordered by sequence number ascending. */

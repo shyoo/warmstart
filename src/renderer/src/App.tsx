@@ -156,6 +156,49 @@ export interface OpenTaskRequest {
   at: number
 }
 
+function pruneClosedTasks(tasks: Task[]): Task[] {
+  let pruned: Task[] | null = null
+  for (let i = 0; i < tasks.length; i += 1) {
+    const t = tasks[i]
+    if (t && (t.deletedAt !== null || t.status === 'completed' || t.status === 'cancelled')) {
+      pruned = pruned ?? tasks.slice(0, i)
+    } else if (pruned && t) {
+      pruned.push(t)
+    }
+  }
+  return pruned ?? tasks
+}
+
+function ClockedFleetStrip(props: Omit<React.ComponentProps<typeof FleetStrip>, 'now'>): React.JSX.Element {
+  const now = useNow()
+  return <FleetStrip {...props} now={now} />
+}
+
+function ClockedAttention(props: Omit<React.ComponentProps<typeof Attention>, 'now'>): React.JSX.Element {
+  const now = useNow()
+  return <Attention {...props} now={now} />
+}
+
+function ClockedController(): React.JSX.Element {
+  const now = useNow()
+  return <Controller now={now} />
+}
+
+function ClockedRoutingModel(props: Omit<React.ComponentProps<typeof RoutingModel>, 'now'>): React.JSX.Element {
+  const now = useNow()
+  return <RoutingModel {...props} now={now} />
+}
+
+function ClockedLogs(): React.JSX.Element {
+  const now = useNow()
+  return <Logs now={now} />
+}
+
+function ClockedGlobalSettings(props: Omit<React.ComponentProps<typeof GlobalSettings>, 'now'>): React.JSX.Element {
+  const now = useNow()
+  return <GlobalSettings {...props} now={now} />
+}
+
 export function App({
   openTask,
   onOpenTaskHandled
@@ -171,7 +214,6 @@ export function App({
   const connected = status.state === 'connected'
   const { fleet, refresh, applyWorker } = useFleet(connected)
   const counts = fleetCounts(fleet)
-  const now = useNow()
   const qualityBatchRunning = useQualityBatchRunning(connected)
   const [route, setRouteNow] = useState<Route>({ kind: 'overview', page: 'dashboard' })
   /**
@@ -342,13 +384,16 @@ export function App({
       snapshotRunning.current = true
       taskPatches.current.clear(); resourcePatches.current.clear()
       try {
-        const [resources, all] = await Promise.all([rpc('resource.list'), rpc('task.list', {})])
+        const [resources, all] = await Promise.all([
+          rpc('resource.list'),
+          rpc('task.list', { completedLimit: 0 })
+        ])
         let merged = all
         for (const task of taskPatches.current.values()) merged = patchTask(merged, task)
         rememberTaskProjects(merged, true, target.id)
         setCompletedProjects(projectCompletions.current.observe(merged, !completionSnapshotLoaded.current))
         completionSnapshotLoaded.current = true
-        setTasks(merged)
+        setTasks(pruneClosedTasks(merged))
         taskSnapshotReadyRef.current = true
         setTaskSnapshotReady(true)
         const byId = new Map(resources.map((r) => [r.resource.id, r]))
@@ -425,7 +470,7 @@ export function App({
       const fresh = observed.filter((t) => !isObservedTaskStale(t.id, startedAtSeq, reqTarget))
       if (fresh.length === 0) return
       setCompletedProjects(projectCompletions.current.observe(fresh, false))
-      setTasks((prev) => reconcileObservedTasksForTarget(prev, fresh, startedAtSeq, reqTarget).tasks)
+      setTasks((prev) => pruneClosedTasks(reconcileObservedTasksForTarget(prev, fresh, startedAtSeq, reqTarget).tasks))
     })
   }, [target.id])
 
@@ -435,7 +480,7 @@ export function App({
       rememberTaskProjects([event.task], false, target.id)
       setCompletedProjects(projectCompletions.current.observe([event.task], !completionSnapshotLoaded.current))
       if (snapshotRunning.current) taskPatches.current.set(event.task.id, event.task)
-      setTasks((prev) => patchTask(prev, event.task))
+      setTasks((prev) => pruneClosedTasks(patchTask(prev, event.task)))
     } else if (event.type === 'resource.changed') {
       if (snapshotRunning.current) resourcePatches.current.set(event.availability.resource.id, event.availability)
       setResources((prev) => [...prev.filter((r) => r.resource.id !== event.availability.resource.id), event.availability])
@@ -461,10 +506,17 @@ export function App({
   useEffect(() => {
     if (!openTask) return
     const task = tasks.find((t) => t.id === openTask.taskId)
-    if (!task) return
+    if (task) {
+      onOpenTaskHandled()
+      setRoute(routeForTask(task))
+      return
+    }
+    if (!taskSnapshotReady) return
     onOpenTaskHandled()
-    setRoute(routeForTask(task))
-  }, [openTask, tasks, setRoute, onOpenTaskHandled])
+    void rpc('task.get', { id: openTask.taskId })
+      .then((got) => setRoute(got ? routeForTask(got.task) : { kind: 'unassigned', taskId: openTask.taskId }))
+      .catch(() => setRoute({ kind: 'unassigned', taskId: openTask.taskId }))
+  }, [openTask, tasks, taskSnapshotReady, setRoute, onOpenTaskHandled])
 
   /**
    * ⛔ Re-reads the data, never reloads the window. A reload would drop every open terminal's
@@ -955,8 +1007,8 @@ export function App({
             else — so the one call it can make is passed in rather than reached for. The reading
             comes back as a `quota.changed` event the fleet subscription already handles, which is
             why nothing here is done with the result. */}
-        <FleetStrip fleet={fleet} now={now} onProbe={(id) => rpc('worker.probe', { id })} />
-        {connected && <Attention now={now} tasks={tasks} ready={taskSnapshotReady} onOpenTask={openTaskById} />}
+        <ClockedFleetStrip fleet={fleet} onProbe={(id) => rpc('worker.probe', { id })} />
+        {connected && <ClockedAttention tasks={tasks} ready={taskSnapshotReady} onOpenTask={openTaskById} />}
 
         <div className="content">
           {!connected ? (
@@ -969,14 +1021,13 @@ export function App({
               {route.kind === 'overview' && route.page === 'dashboard' ? (
             <Overview />
           ) : route.kind === 'overview' && route.page === 'controller' ? (
-            <Controller now={now} />
+            <ClockedController />
           ) : route.kind === 'analytics' && route.page === 'routing-model' ? (
-            <RoutingModel
+            <ClockedRoutingModel
               tab={route.tab}
               // ⚠️ `setRouteNow`, not `setRoute`: switching tab inside a page is a move, and pushing
               // every one onto history would make Back walk the tabs instead of leaving the page.
               setTab={(tab) => setRouteNow({ kind: 'analytics', page: 'routing-model', tab })}
-              now={now}
               onOpenQualityReview={() => setRoute({ kind: 'analytics', page: 'quality-review' })}
             />
           ) : route.kind === 'analytics' && route.page === 'statistics' ? (
@@ -1044,14 +1095,13 @@ export function App({
               />
             )
           ) : route.kind === 'history' && route.page === 'logs' ? (
-            <Logs now={now} />
+            <ClockedLogs />
           ) : route.kind === 'settings' && route.page === 'workers' ? (
             <Workers fleet={fleet} refresh={refresh} applyWorker={applyWorker} />
           ) : route.kind === 'settings' && route.page === 'auto-model' ? (
             <AutoModelSettings fleet={fleet} refresh={refresh} />
           ) : route.kind === 'settings' && route.page === 'global' ? (
-            <GlobalSettings
-              now={now}
+            <ClockedGlobalSettings
               projects={projects}
               resources={resources}
               refreshProjects={refreshProjects}

@@ -54,7 +54,7 @@ impl Drop for TempDir {
 struct TestEnv {
     tmp: TempDir,
     state: RpcState,
-    events_rx: broadcast::Receiver<String>,
+    events_rx: broadcast::Receiver<Arc<str>>,
 }
 
 impl TestEnv {

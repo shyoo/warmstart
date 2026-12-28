@@ -12,8 +12,8 @@ use warmstart_db::Task;
 use warmstart_protocol::{ObjectivePreset, TaskStatus};
 use warmstart_workflow::lifecycle::{
     add_dependency, admit, append_task_message, attach_dependency, complete_by_signal,
-    create_task, detach_dependency, resume_task, set_status, DependencyRequirement, StatusExtra,
-    TaskCreateInput,
+    complete_run_for_landing, create_task, detach_dependency, resume_task, set_status,
+    DependencyRequirement, StatusExtra, TaskCreateInput,
 };
 use warmstart_workflow::parse_status;
 use warmstart_workflow::questions::{create_question, NewQuestionInput};
@@ -440,8 +440,13 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         }));
     }
 
-    let updated = complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now)
-        .map_err(err_str)?;
+    let needs_auto_land = crate::runtime::auto_land::task_needs_auto_land(state, &task);
+    let updated = if needs_auto_land {
+        complete_run_for_landing(&state.db, &task_id, Some(&run_id), summary, now)
+            .map_err(err_str)?
+    } else {
+        complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now).map_err(err_str)?
+    };
     if let Some(aj) = crate::runtime::turn_handler::consume_run_activity_json(state, &run_id) {
         let _ = state.db.write(|tx| {
             tx.execute(
@@ -461,7 +466,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     );
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    if updated.kind == "work" && updated.project_id.is_some() && updated.branch.is_some() {
+    if needs_auto_land {
         crate::runtime::auto_land::spawn_land_completed_task(
             state,
             &state.runtime_tracker,

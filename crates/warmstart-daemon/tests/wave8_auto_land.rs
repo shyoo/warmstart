@@ -50,7 +50,7 @@ impl Drop for TempDir {
 struct TestEnv {
     tmp: TempDir,
     state: RpcState,
-    events_rx: broadcast::Receiver<String>,
+    events_rx: broadcast::Receiver<Arc<str>>,
 }
 
 impl TestEnv {
@@ -753,7 +753,8 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
         .try_acquire_trunk(&project_id, "holder-task")
         .expect("hold trunk");
 
-    assert!(spawn_land_completed_task(
+    // Contended trunk queues immediately with landing=false without spawning a landing worker (t1717).
+    assert!(!spawn_land_completed_task(
         &env.state,
         &tracker,
         &cache,
@@ -847,7 +848,8 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
     )
     .expect("create leave-branch task");
 
-    assert!(spawn_land_completed_task(
+    // LeaveBranch never marks landing or spawns a landing worker (t1717).
+    assert!(!spawn_land_completed_task(
         &env.state,
         &tracker,
         &cache,
@@ -855,26 +857,10 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
         10_000,
         2_000,
     ));
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut leave_flags = Vec::new();
-    while leave_flags.is_empty() && std::time::Instant::now() < deadline {
-        for ev in env.drain_events() {
-            if ev["type"] == "task.changed" && ev["task"]["id"] == leave_task.id {
-                if let Some(flag) = ev["task"]["landing"].as_bool() {
-                    leave_flags.push(flag);
-                }
-            }
-        }
-        if leave_flags.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
     assert!(!tracker.is_task_landing(&leave_task.id));
-    assert_eq!(
-        leave_flags,
-        vec![false],
-        "LeaveBranch early exit must broadcast landing=false"
+    assert!(
+        env.drain_events().iter().all(|ev| !(ev["type"] == "task.changed" && ev["task"]["id"] == leave_task.id && ev["task"]["landing"] == true)),
+        "LeaveBranch must never emit landing=true"
     );
 
     // 2. Check failure moves to awaiting_human and emits [true, false], ending with landing=false.

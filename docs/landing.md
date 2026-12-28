@@ -1248,7 +1248,15 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   (`crates/warmstart-daemon/src/runtime/auto_land.rs`, `scheduler_loop.rs`) enforces the same
   30-minute per-command timeout (`DEFAULT_CHECK_TIMEOUT_MS`), splits flat `check` arrays into
   sequential singleton stages, serializes check runs across projects with a process-wide lock, and
-  bounds post-kill pipe draining to 2s while preserving the captured output tail on timeout. While a task is inside `landTask`,
+  bounds post-kill pipe draining to 2s while preserving the captured output tail on timeout. Per-project
+  landings are strictly serialized by `RuntimeTracker::try_begin_project_landing` (atomic
+  `project_landings` + optional `trunk_leases` + `landing_tasks` check, also acquired by manual
+  `task.land` / `attempt_land_task`); contended tasks enter `landing_queued` with `landing: false`
+  and `hold_reason` naming the active holder (`t<seq>`), `spawn_queued_landings` dispatches at most
+  one queued task per project (lowest `seq`), `SessionExit` never releases a trunk lease owned by an
+  active landing or already-ended run, and `drop(guard)` nudges the scheduler immediately. Work tasks
+  requiring automatic landing transition via `complete_run_for_landing` to `landing_queued` (not
+  `completed`) so dependent tasks stay `blocked` until landing succeeds (`t1717`). While a task is inside `landTask`,
   `landingstate.ts` publishes live in-memory `LandingProgress` (rebasing, queued behind another
   landing's checks with its active project/task/command, running check `k/n`, merging, pushing,
   post-landing), and the stall watchdog stands down so an agent waiting on `checksInFlight` inside

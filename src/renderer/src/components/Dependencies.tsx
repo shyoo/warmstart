@@ -37,7 +37,7 @@ export function useTaskCandidates(): { tasks: Task[]; reload: () => Promise<void
   const [tasks, setTasks] = useState<Task[]>([])
   const reload = useCallback(async () => {
     try {
-      const got = await rpc('task.list', {})
+      const got = await rpc('task.list', { completedLimit: 0 })
       setTasks([...got].sort((a, b) => b.seq - a.seq))
     } catch {
       // A picker with nothing in it is a picker that offers no dependency, which is the same thing

@@ -811,6 +811,7 @@ impl SchedulerLoop {
                 crate::runtime::watchdogs::WatchdogState::default(),
             ));
             let quota_sweep_in_flight = Arc::new(AtomicBool::new(false));
+            let mut ticks_since_shrink: u32 = 0;
 
             loop {
                 tokio::select! {
@@ -838,6 +839,11 @@ impl SchedulerLoop {
                         in_flight.store(false, Ordering::Release);
                     });
                 }
+                ticks_since_shrink = ticks_since_shrink.saturating_add(1);
+                let do_shrink = ticks_since_shrink >= 30;
+                if do_shrink {
+                    ticks_since_shrink = 0;
+                }
                 let tick_state = state.clone();
                 let tick_watchdogs = Arc::clone(&watchdog_state);
                 let _ = tokio::task::spawn_blocking(move || {
@@ -856,6 +862,9 @@ impl SchedulerLoop {
                     }
                     if let Err(err) = run_tick_once_inner(&tick_state, true) {
                         tracing::warn!("scheduler tick failed: {err}");
+                    }
+                    if do_shrink {
+                        tick_state.db.shrink_memory();
                     }
                 })
                 .await;

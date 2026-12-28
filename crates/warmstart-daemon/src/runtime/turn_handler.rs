@@ -16,7 +16,7 @@ use warmstart_cost::{CostModelCatalog, PriceVerdict, RunUsage};
 use warmstart_protocol::TaskStatus;
 use warmstart_runner::RunnerEvent;
 use warmstart_workflow::lifecycle::{
-    append_task_message, complete_by_signal, set_status, StatusExtra,
+    append_task_message, complete_by_signal, complete_run_for_landing, set_status, StatusExtra,
 };
 use warmstart_workflow::questions::{
     create_question, get_question, open_questions, open_questions_for_session, park_question,
@@ -266,7 +266,7 @@ fn settle_conversation_stream_result(
             }
         }
         acc.settled_run_id = Some(run.id.clone());
-        acc.closing_reply.clear();
+        acc.closing_reply = String::new();
         if matches!(task.status.as_str(), "completed" | "cancelled" | "failed") {
             state.sessions.close_session(session_id);
         }
@@ -337,7 +337,7 @@ fn settle_conversation_stream_result(
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
             tracker.release_all_trunks_for_task(&task.id);
             acc.settled_run_id = Some(run.id.clone());
-            acc.closing_reply.clear();
+            acc.closing_reply = String::new();
             let short_q: String = asked.question.chars().take(400).collect();
             let reason = format!("The agent stopped to ask you something: \"{short_q}\"");
             let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(reason), now);
@@ -368,7 +368,7 @@ fn settle_conversation_stream_result(
                 release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
                 tracker.release_all_trunks_for_task(&task.id);
                 acc.settled_run_id = Some(run.id.clone());
-                acc.closing_reply.clear();
+                acc.closing_reply = String::new();
                 if let Ok(updated) = set_status(
                     &state.db,
                     &task.id,
@@ -388,7 +388,12 @@ fn settle_conversation_stream_result(
                     };
                 }
             }
-            let _ = complete_by_signal(&state.db, &task.id, Some(&run.id), &done.summary, now);
+            let needs_auto_land = crate::runtime::auto_land::task_needs_auto_land(state, &task);
+            let _ = if needs_auto_land {
+                complete_run_for_landing(&state.db, &task.id, Some(&run.id), &done.summary, now)
+            } else {
+                complete_by_signal(&state.db, &task.id, Some(&run.id), &done.summary, now)
+            };
             let act_json = consume_run_activity_json(state, &run.id);
             if let Some(ref aj) = act_json {
                 let _ = state.db.write(|tx| {
@@ -402,14 +407,16 @@ fn settle_conversation_stream_result(
             crate::rpc::workflow::void_open_questions_for_task(state, &task.id, "task completed", now);
             stamp_closing_plan_and_quota(state, &run.id, now);
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
-            tracker.release_all_trunks_for_task(&task.id);
+            if !tracker.is_task_landing(&task.id) {
+                tracker.release_all_trunks_for_task(&task.id);
+            }
             acc.settled_run_id = Some(run.id.clone());
-            acc.closing_reply.clear();
+            acc.closing_reply = String::new();
             if let Ok(Some(updated)) = state.db.get_task(&task.id) {
                 broadcast_task_changed(state, &updated);
             }
             state.sessions.close_session(session_id);
-            if task.kind == "work" {
+            if needs_auto_land {
                 return TurnOutcome::NeedsAutoLand { task_id: task.id };
             }
             return TurnOutcome::Updated;
@@ -439,7 +446,7 @@ fn settle_conversation_stream_result(
         release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
         tracker.release_all_trunks_for_task(&task.id);
         acc.settled_run_id = Some(run.id.clone());
-        acc.closing_reply.clear();
+        acc.closing_reply = String::new();
         let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, Some(why), now);
         state.sessions.close_session(session_id);
         return out;
@@ -467,7 +474,7 @@ fn settle_conversation_stream_result(
     release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
     tracker.release_all_trunks_for_task(&task.id);
     acc.settled_run_id = Some(run.id.clone());
-    acc.closing_reply.clear();
+    acc.closing_reply = String::new();
 
     if count_queued_followups(state, &task.id) > 0 {
         if let Ok(updated) = set_status(
@@ -704,9 +711,9 @@ fn handle_session_exit(
     };
 
     release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
-    // Avoid releasing a trunk lease acquired by a freshly dispatched automatic retry run
-    // when a delayed SessionExit arrives for an already-ended prior run.
-    if !(run_already_ended && matches!(task.status.as_str(), "running" | "assigned")) {
+    // Avoid releasing a trunk lease acquired by an active landing or a freshly dispatched retry
+    // when a delayed SessionExit arrives for an already-ended run (t1717).
+    if !run_already_ended && !tracker.is_task_landing(&task.id) {
         tracker.release_all_trunks_for_task(&task.id);
     }
 
@@ -794,10 +801,18 @@ fn handle_session_exit(
     state.sessions.peephole.forget_reply(&run.id);
 
     if task_already_completed {
-        if task.kind == "work"
+        let should_land = task.kind == "work"
             && task.landed_head_sha.is_none()
             && !tracker.is_task_landing(&task.id)
-        {
+            && (task.status == "landing_queued"
+                || (task.branch.is_none()
+                    && !matches!(task.finish_policy.as_str(), "await-human" | "report-only"))
+                || crate::runtime::auto_land::task_needs_auto_land(state, &task))
+            && task
+                .project_id
+                .as_deref()
+                .is_none_or(|pid| tracker.project_landing_holder(pid).is_none());
+        if should_land {
             return TurnOutcome::NeedsAutoLand { task_id: task.id };
         }
         return TurnOutcome::Updated;

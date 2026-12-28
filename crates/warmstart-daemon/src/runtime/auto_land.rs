@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use uuid::Uuid;
-use warmstart_db::Project;
+use warmstart_db::{Project, Task};
 use warmstart_os::{canonical_path, hide_window, path_key, same_path, spawn_env};
 use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{
@@ -195,7 +195,8 @@ pub enum AutoLandResult {
     },
 }
 
-/// RAII guard clearing the landing mark and releasing an acquired trunk lease on every exit path.
+/// RAII guard clearing the landing mark and releasing the per-project landing lock (and optional
+/// trunk lease) on every exit path.
 struct LandingGuard<'a> {
     tracker: &'a RuntimeTracker,
     project_id: &'a str,
@@ -222,10 +223,8 @@ impl<'a> LandingGuard<'a> {
 
 impl Drop for LandingGuard<'_> {
     fn drop(&mut self) {
-        self.tracker.clear_landing(self.task_id);
-        if self.holds_trunk {
-            self.tracker.release_trunk(self.project_id, self.task_id);
-        }
+        self.tracker
+            .end_project_landing(self.project_id, self.task_id, self.holds_trunk);
     }
 }
 
@@ -888,6 +887,70 @@ fn resolve_target(task_target: Option<&str>, project_cfg: &Value) -> String {
         .to_string()
 }
 
+pub(crate) fn format_landing_queue_reason(state: &RpcState, holder_id: &str) -> String {
+    let label = state
+        .db
+        .get_task(holder_id)
+        .ok()
+        .flatten()
+        .map(|t| format!("t{}", t.seq))
+        .unwrap_or_else(|| holder_id.to_string());
+    format!("waiting for trunk held by {label}")
+}
+
+/// Returns `true` when `task` is a work task with a branch and project whose effective finish
+/// policy performs automatic landing or verification (so completion must wait for landing).
+pub fn task_needs_auto_land(state: &RpcState, task: &Task) -> bool {
+    if task.kind != "work" {
+        return false;
+    }
+    let has_branch = task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_branch {
+        return false;
+    }
+    let Ok(project) = load_project_for_task(state, task.project_id.as_deref()) else {
+        return false;
+    };
+    let project_cfg: Value =
+        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+    resolve_strategy(state, &task.finish_policy, &project_cfg) != LandingStrategy::LeaveBranch
+}
+
+fn blocked_dependent_ids(state: &RpcState, task_id: &str) -> Vec<String> {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select t.id
+                   from task_deps d
+                   join tasks t on t.id = d.task_id
+                  where d.depends_on = ? and t.deleted_at is null and t.status = 'blocked'",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(row.get::<_, String>(0)?);
+            }
+            Ok(ids)
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn broadcast_unblocked_dependents(state: &RpcState, blocked_before: &[String]) {
+    for dep_id in blocked_before {
+        if let Ok(Some(dep)) = state.db.get_task(dep_id) {
+            if dep.status != "blocked" {
+                let out = task_to_json(state, &dep);
+                state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            }
+        }
+    }
+}
+
 fn broadcast_task(state: &RpcState, task_id: &str) {
     if let Ok(Some(updated)) = state.db.get_task(task_id) {
         let out = task_to_json(state, &updated);
@@ -1289,6 +1352,23 @@ fn land_completed_task_inner(
 
     if strategy == LandingStrategy::LeaveBranch {
         drop(slot_guard);
+        if task.status == "landing_queued" {
+            let blocked_before = blocked_dependent_ids(state, task_id);
+            let _ = set_status(
+                &state.db,
+                task_id,
+                TaskStatus::Completed,
+                StatusExtra {
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            );
+            broadcast_task(state, task_id);
+            broadcast_unblocked_dependents(state, &blocked_before);
+            state.nudge_scheduler();
+        }
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
             branch,
@@ -1296,20 +1376,18 @@ fn land_completed_task_inner(
     }
 
     let requires_trunk = strategy.requires_trunk_lease();
-    if requires_trunk {
-        if let Err(holder) = tracker.try_acquire_trunk(&project.id, task_id) {
-            if let Some(mut g) = slot_guard {
-                g.release_without_broadcast();
-            }
-            let reason = format!("waiting for trunk held by {holder}");
-            return queue_task(state, task_id, &task.status, &reason, now);
+    if let Err(holder) = tracker.try_begin_project_landing(&project.id, task_id, requires_trunk) {
+        if let Some(mut g) = slot_guard {
+            g.release_without_broadcast();
         }
+        let reason = format_landing_queue_reason(state, &holder);
+        return queue_task(state, task_id, &task.status, &reason, now);
     }
 
     let started = Instant::now();
     let guard = LandingGuard::enter(tracker, &project.id, task_id, requires_trunk);
     // Transfer sole ownership of clearing the landing mark from LandingSlotGuard to LandingGuard
-    // so drop(guard) before the final broadcast cannot race with a second clear_landing().
+    // so drop(guard) before the final broadcast cannot race with a second release.
     if let Some(mut g) = slot_guard {
         g.disarm();
     }
@@ -1346,6 +1424,7 @@ fn land_completed_task_inner(
             Ok(Some(cause)) => {
                 // `try_auto_resolve_retry` already broadcast `task.changed` with `status: "ready"`
                 // and `landing: false`.
+                state.nudge_scheduler();
                 return Ok(AutoLandResult::AutoRetried {
                     task_id: task_id.clone(),
                     cause: cause.to_string(),
@@ -1359,6 +1438,7 @@ fn land_completed_task_inner(
         }
     }
     broadcast_task(state, task_id);
+    state.nudge_scheduler();
     result
 }
 
@@ -1470,6 +1550,7 @@ fn land_completed_task_guarded(
     }
 
     if strategy == LandingStrategy::CommitAndVerify {
+        let blocked_before = blocked_dependent_ids(state, task_id);
         set_status(
             &state.db,
             task_id,
@@ -1482,6 +1563,7 @@ fn land_completed_task_guarded(
             finish_now,
         )
         .map_err(|e| e.to_string())?;
+        broadcast_unblocked_dependents(state, &blocked_before);
         let headline = if verified {
             format!("Verified on `{branch}`; nothing landed")
         } else {
@@ -1582,6 +1664,7 @@ fn land_completed_task_guarded(
         finish_now,
     )?;
 
+    let blocked_before = blocked_dependent_ids(state, task_id);
     set_status(
         &state.db,
         task_id,
@@ -1594,6 +1677,7 @@ fn land_completed_task_guarded(
         finish_now,
     )
     .map_err(|e| e.to_string())?;
+    broadcast_unblocked_dependents(state, &blocked_before);
 
     let short = &head_sha[..head_sha.len().min(8)];
     let headline = if pushed {
@@ -1672,13 +1756,24 @@ fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Ve
         })
         .unwrap_or_default();
 
+    let mut seen_projects = HashSet::new();
     let mut eligible = Vec::new();
     for (task_id, project_id) in queued {
         if let Some(ref pid) = project_id {
-            if let Some(holder) = tracker.trunk_holder(pid) {
-                if holder != task_id {
-                    continue;
-                }
+            if tracker
+                .project_landing_holder(pid)
+                .is_some_and(|holder| holder != task_id)
+            {
+                continue;
+            }
+            if tracker
+                .trunk_holder(pid)
+                .is_some_and(|holder| holder != task_id)
+            {
+                continue;
+            }
+            if !seen_projects.insert(pid.clone()) {
+                continue;
             }
         }
         eligible.push(task_id);
@@ -1710,7 +1805,9 @@ pub fn retry_queued_landings(
 struct LandingSlotGuard {
     state: RpcState,
     tracker: RuntimeTracker,
+    project_id: Option<String>,
     task_id: String,
+    holds_trunk: bool,
     armed: bool,
 }
 
@@ -1719,12 +1816,21 @@ impl LandingSlotGuard {
         self.armed = false;
     }
 
+    fn release_inner(&mut self) {
+        if let Some(ref pid) = self.project_id {
+            self.tracker
+                .end_project_landing(pid, &self.task_id, self.holds_trunk);
+        } else {
+            self.tracker.clear_landing(&self.task_id);
+        }
+    }
+
     /// Clear the landing mark before a caller-owned `task.changed` broadcast so no duplicate
     /// event is emitted while guaranteeing observers see `landing: false`.
     fn release_without_broadcast(&mut self) {
         if self.armed {
             self.armed = false;
-            self.tracker.clear_landing(&self.task_id);
+            self.release_inner();
         }
     }
 }
@@ -1732,14 +1838,16 @@ impl LandingSlotGuard {
 impl Drop for LandingSlotGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.tracker.clear_landing(&self.task_id);
+            self.armed = false;
+            self.release_inner();
             broadcast_task(&self.state, &self.task_id);
         }
     }
 }
 
-/// Atomically reserve the landing slot for `task_id` and run `land_completed_task` on a blocking
-/// worker thread so slow check commands never stall async workers or race a duplicate landing.
+/// Atomically reserve the per-project landing slot for `task_id` and run `land_completed_task`
+/// on a blocking worker thread so slow check commands never stall async workers or race another
+/// landing in the same project.
 pub fn spawn_land_completed_task(
     state: &RpcState,
     tracker: &RuntimeTracker,
@@ -1751,18 +1859,68 @@ pub fn spawn_land_completed_task(
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return false;
     };
-    if !tracker.try_mark_landing(&task_id) {
+    let task_opt = state.db.get_task(&task_id).ok().flatten();
+    let (project_id, holds_trunk) = if let Some(ref task) = task_opt {
+        if let Ok(project) = load_project_for_task(state, task.project_id.as_deref()) {
+            let cfg: Value =
+                serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+            let strategy = resolve_strategy(state, &task.finish_policy, &cfg);
+            if strategy == LandingStrategy::LeaveBranch {
+                if task.status == "landing_queued" {
+                    let blocked_before = blocked_dependent_ids(state, &task_id);
+                    let _ = set_status(
+                        &state.db,
+                        &task_id,
+                        TaskStatus::Completed,
+                        StatusExtra {
+                            hold_reason: Some(None),
+                            hold_until: Some(None),
+                            ..Default::default()
+                        },
+                        now,
+                    );
+                    broadcast_task(state, &task_id);
+                    broadcast_unblocked_dependents(state, &blocked_before);
+                    state.nudge_scheduler();
+                }
+                return false;
+            }
+            (Some(project.id), strategy.requires_trunk_lease())
+        } else {
+            (task.project_id.clone(), false)
+        }
+    } else {
+        (None, false)
+    };
+
+    if let Some(ref pid) = project_id {
+        match tracker.try_begin_project_landing(pid, &task_id, holds_trunk) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(holder) => {
+                if let Some(ref task) = task_opt {
+                    let reason = format_landing_queue_reason(state, &holder);
+                    let _ = queue_task(state, &task_id, &task.status, &reason, now);
+                }
+                return false;
+            }
+        }
+    } else if !tracker.try_mark_landing(&task_id) {
         return false;
     }
+
     let task_state = state.clone();
     let task_tracker = tracker.clone();
     let task_cache = cache.clone();
     let task_id_clone = task_id.clone();
+    let guard_project_id = project_id;
     handle.spawn_blocking(move || {
         let slot_guard = LandingSlotGuard {
             state: task_state.clone(),
             tracker: task_tracker.clone(),
+            project_id: guard_project_id,
             task_id: task_id_clone.clone(),
+            holds_trunk,
             armed: true,
         };
         if let Err(err) = land_completed_task_inner(

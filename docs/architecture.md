@@ -766,6 +766,14 @@ shell in `src-tauri/` (excluded from the root `Cargo.toml` workspace so it build
   WebView2 `SetMemoryUsageTargetLevel`/`TrySuspend`/`Resume` on focus/minimize/tray hide (skipped
   under `WARMSTART_HEADLESS=1`), isolates `WEBVIEW2_USER_DATA_FOLDER` under `<dataDir>/ui/EBWebView`
   whenever `WARMSTART_DATA_DIR` is overridden, and runs a 2-thread Tokio pool (daemon: `2..=4`).
+  Memory hygiene (`t1717`): `task.list` accepts optional `completedLimit` so `App.tsx`/`Dependencies.tsx`
+  fetch open tasks only (`completedLimit: 0`) and `Flow.tsx` fetches `MAX_COMPLETED_CARDS` closed rows
+  plus exact totals from `task.page`; `App.tsx` prunes closed tasks on live updates and isolates 1s
+  `useNow()` clocks in local wrapper components; `resource.list` filters dead `session:*` rows with
+  no open claims (rows stay in SQLite because `resource_claims` cascades on delete); the daemon
+  broadcasts events as `Arc<str>`, frees `closing_reply` backing buffers on turn settle, caps
+  retained finished sessions at `6` (64 KB scrollback), and calls `Db::shrink_memory()` every 30
+  scheduler ticks.
 - **Default-on native binary resolution & Node fallback (Wave 9)**: `src/main/daemon.ts`
   (`resolveRustDaemonBinary`) and `src/daemon/rustbin.ts` (`resolveRustBinary`) prefer native
   `warmstart-daemon`, `warmstart-agent`, and `warmstart-mcp` binaries by default whenever present

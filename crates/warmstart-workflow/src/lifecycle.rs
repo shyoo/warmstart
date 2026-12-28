@@ -723,15 +723,13 @@ pub fn admit_scheduled(db: &Db, now_ms: i64) -> Result<usize> {
     Ok(released)
 }
 
-/// Complete a task via the explicit `task_complete` signal — the **sole** completion path.
-///
-/// Closes the specified run (if any), appends a message recording the summary, and transitions
-/// the task to [`TaskStatus::Completed`] via [`set_status`] (which admits dependents).
-pub fn complete_by_signal(
+fn complete_run_signal(
     db: &Db,
     task_id: &str,
     run_id: Option<&str>,
     summary: &str,
+    target_status: TaskStatus,
+    extra: StatusExtra,
     now_ms: i64,
 ) -> Result<Task> {
     let trimmed = summary.trim();
@@ -769,11 +767,52 @@ pub fn complete_by_signal(
         now_ms,
     )?;
 
-    set_status(
+    set_status(db, task_id, target_status, extra, now_ms)
+}
+
+/// Complete a task via the explicit `task_complete` signal — the **sole** completion path.
+///
+/// Closes the specified run (if any), appends a message recording the summary, and transitions
+/// the task to [`TaskStatus::Completed`] via [`set_status`] (which admits dependents).
+pub fn complete_by_signal(
+    db: &Db,
+    task_id: &str,
+    run_id: Option<&str>,
+    summary: &str,
+    now_ms: i64,
+) -> Result<Task> {
+    complete_run_signal(
         db,
         task_id,
+        run_id,
+        summary,
         TaskStatus::Completed,
         StatusExtra {
+            hold_reason: Some(None),
+            hold_until: Some(None),
+            ..Default::default()
+        },
+        now_ms,
+    )
+}
+
+/// Close a completed run and transition the task to [`TaskStatus::LandingQueued`] so dependent
+/// tasks stay `blocked` until auto-landing finishes and transitions the task to `completed`.
+pub fn complete_run_for_landing(
+    db: &Db,
+    task_id: &str,
+    run_id: Option<&str>,
+    summary: &str,
+    now_ms: i64,
+) -> Result<Task> {
+    complete_run_signal(
+        db,
+        task_id,
+        run_id,
+        summary,
+        TaskStatus::LandingQueued,
+        StatusExtra {
+            assignee: Some(None),
             hold_reason: Some(None),
             hold_until: Some(None),
             ..Default::default()

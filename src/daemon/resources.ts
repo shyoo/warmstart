@@ -130,7 +130,10 @@ export function availability(resourceId: string): ResourceAvailability | null {
 export function allAvailability(): ResourceAvailability[] {
   return listResources()
     .map((r) => availability(r.id))
-    .filter((a): a is ResourceAvailability => a !== null)
+    .filter(
+      (a): a is ResourceAvailability =>
+        a !== null && !(a.resource.id.startsWith('session:') && a.claims.length === 0)
+    )
 }
 
 /**

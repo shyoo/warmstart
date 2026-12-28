@@ -137,6 +137,10 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     let max_concurrent = opt_i64(params, "maxConcurrent").unwrap_or(1).max(1);
     let default_model = opt_str(params, "defaultModel").map(ToOwned::to_owned);
     let default_effort = opt_str(params, "defaultEffort").map(ToOwned::to_owned);
+    let default_models_json = match params.and_then(|p| p.get("defaultModels")) {
+        Some(v) => parse_default_models_json(v)?,
+        None => None,
+    };
     let now = now_ms();
 
     let mut worker = state
@@ -167,6 +171,9 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     if default_effort.is_some() {
         worker.default_effort = default_effort;
     }
+    if default_models_json.is_some() {
+        worker.default_models_json = default_models_json;
+    }
     let identity = probe_identity_for_worker(state, &worker, None);
     worker.identity_json = Some(identity.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
@@ -174,6 +181,74 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     let out = worker_to_json(&worker);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     Ok(out)
+}
+
+fn parse_default_models_json(v: &Value) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            let mut cleaned = BTreeMap::new();
+            for (pool, val) in obj {
+                match val {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            cleaned.insert(pool.clone(), trimmed.to_string());
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "defaultModels.{pool} must be a string or null"
+                        ));
+                    }
+                }
+            }
+            if cleaned.is_empty() {
+                Ok(None)
+            } else {
+                serde_json::to_string(&cleaned).map(Some).map_err(err_str)
+            }
+        }
+        _ => Err("defaultModels must be an object or null".to_string()),
+    }
+}
+
+fn opt_nullable_trimmed(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_pricing_override_json(v: &Value) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            let label = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 100)
+                .ok_or_else(|| {
+                    "Custom pricing needs a plan label and a positive monthly USD price".to_string()
+                })?;
+            let monthly_usd = obj
+                .get("monthlyUsd")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| {
+                    "Custom pricing needs a plan label and a positive monthly USD price".to_string()
+                })?;
+            serde_json::to_string(&json!({
+                "label": label,
+                "monthlyUsd": monthly_usd,
+            }))
+            .map(Some)
+            .map_err(err_str)
+        }
+        _ => Err("pricingOverride must be an object or null".to_string()),
+    }
 }
 
 fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -197,10 +272,49 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         worker.max_concurrent = max_c.max(1);
     }
     if let Some(v) = params.and_then(|p| p.get("defaultModel")) {
-        worker.default_model = v.as_str().map(ToOwned::to_owned);
+        worker.default_model = opt_nullable_trimmed(v);
     }
     if let Some(v) = params.and_then(|p| p.get("defaultEffort")) {
-        worker.default_effort = v.as_str().map(ToOwned::to_owned);
+        worker.default_effort = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("defaultModels")) {
+        worker.default_models_json = parse_default_models_json(v)?;
+    }
+    if let Some(v) = params.and_then(|p| p.get("modelRoutes")) {
+        match v {
+            Value::Null => {
+                worker.model_routes_json = None;
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    worker.model_routes_json = None;
+                } else {
+                    worker.model_routes_json = Some(serde_json::to_string(arr).map_err(err_str)?);
+                }
+            }
+            _ => return Err("modelRoutes must be an array or null".to_string()),
+        }
+    }
+    if let Some(v) = params.and_then(|p| p.get("judgmentModel")) {
+        worker.judgment_model = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("judgmentEffort")) {
+        worker.judgment_effort = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("gradingModel")) {
+        worker.grading_model = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("gradingEffort")) {
+        worker.grading_effort = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("summarisingModel")) {
+        worker.summarising_model = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("summarisingEffort")) {
+        worker.summarising_effort = opt_nullable_trimmed(v);
+    }
+    if let Some(v) = params.and_then(|p| p.get("pricingOverride")) {
+        worker.pricing_override_json = parse_pricing_override_json(v)?;
     }
     if let Some(role) = opt_str(params, "role") {
         match role {
@@ -215,13 +329,27 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         worker.grading_enabled = grading;
     }
     if let Some(v) = params.and_then(|p| p.get("orchestratorPresets")) {
+        let old_preset_ids: std::collections::HashSet<String> = worker
+            .orchestrator_presets_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .map(|parsed| {
+                warmstart_core::orchestrator::read_orchestrator_presets(&parsed)
+                    .into_iter()
+                    .map(|p| p.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_preset_ids: std::collections::HashSet<String>;
         match v {
             Value::Null => {
                 worker.orchestrator_presets_json = None;
+                next_preset_ids = std::collections::HashSet::new();
             }
             Value::Array(arr) => {
                 if arr.is_empty() {
                     worker.orchestrator_presets_json = None;
+                    next_preset_ids = std::collections::HashSet::new();
                 } else {
                     let supports_custom = state
                         .adapters
@@ -241,11 +369,71 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
                                 .to_string(),
                         );
                     }
+                    next_preset_ids = presets.iter().map(|p| p.id.clone()).collect();
                     worker.orchestrator_presets_json =
                         Some(serde_json::to_string(&presets).map_err(err_str)?);
                 }
             }
             _ => return Err("orchestratorPresets must be an array or null".to_string()),
+        }
+        let removed_preset_ids: std::collections::HashSet<&str> = old_preset_ids
+            .iter()
+            .filter(|pid| !next_preset_ids.contains(*pid))
+            .map(String::as_str)
+            .collect();
+        if !removed_preset_ids.is_empty() {
+            if worker
+                .default_model
+                .as_deref()
+                .is_some_and(|m| removed_preset_ids.contains(m))
+            {
+                worker.default_model = None;
+                worker.default_effort = None;
+            }
+            if let Some(raw) = worker.default_models_json.take() {
+                if let Ok(mut map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                    map.retain(|_, m| !removed_preset_ids.contains(m.as_str()));
+                    if !map.is_empty() {
+                        worker.default_models_json = serde_json::to_string(&map).ok();
+                    }
+                }
+            }
+            if let Some(raw) = worker.model_routes_json.take() {
+                if let Ok(mut arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+                    arr.retain(|row| {
+                        row.get("model")
+                            .and_then(Value::as_str)
+                            .is_none_or(|m| !removed_preset_ids.contains(m))
+                    });
+                    if !arr.is_empty() {
+                        worker.model_routes_json = serde_json::to_string(&arr).ok();
+                    }
+                }
+            }
+            if worker
+                .judgment_model
+                .as_deref()
+                .is_some_and(|m| removed_preset_ids.contains(m))
+            {
+                worker.judgment_model = None;
+                worker.judgment_effort = None;
+            }
+            if worker
+                .grading_model
+                .as_deref()
+                .is_some_and(|m| removed_preset_ids.contains(m))
+            {
+                worker.grading_model = None;
+                worker.grading_effort = None;
+            }
+            if worker
+                .summarising_model
+                .as_deref()
+                .is_some_and(|m| removed_preset_ids.contains(m))
+            {
+                worker.summarising_model = None;
+                worker.summarising_effort = None;
+            }
         }
     }
     state.db.update_worker(&worker).map_err(err_str)?;

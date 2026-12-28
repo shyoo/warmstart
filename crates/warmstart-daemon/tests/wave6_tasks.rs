@@ -86,7 +86,7 @@ async fn rpc_ok(
     val["result"].clone()
 }
 
-fn drain_events(rx: &mut broadcast::Receiver<String>) -> Vec<Value> {
+fn drain_events(rx: &mut broadcast::Receiver<std::sync::Arc<str>>) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(raw) = rx.try_recv() {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {

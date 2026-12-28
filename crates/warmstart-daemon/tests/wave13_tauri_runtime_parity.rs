@@ -716,7 +716,8 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         },
         now + 2_000,
     );
-    assert_eq!(out2, TurnOutcome::NeedsAutoLand { task_id: tid2.clone() });
+    // Branchless work tasks complete directly without invoking auto-land (t1717).
+    assert_eq!(out2, TurnOutcome::Updated);
     assert_eq!(daemon.db.get_task(&tid2).unwrap().unwrap().status, "completed");
     let _ = handle_runner_event(
         &daemon.rpc_state,
@@ -886,7 +887,7 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         },
         now + 5_100,
     );
-    assert_eq!(res5, TurnOutcome::NeedsAutoLand { task_id: tid5.clone() });
+    assert_eq!(res5, TurnOutcome::Updated);
     let _ = handle_runner_event(
         &daemon.rpc_state,
         &tracker,
