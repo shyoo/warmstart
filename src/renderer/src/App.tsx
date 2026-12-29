@@ -55,6 +55,9 @@ import {
 import {
   openTasks,
   projectSidebarActive,
+  hasUnreadTurn,
+  readSeenTurns,
+  writeSeenTurns,
   readCollapsedProjects,
   readProjectFilter,
   sidebarProjects,
@@ -273,6 +276,26 @@ export function App({
   const [projectDrop, setProjectDrop] = useState<{ id: string; after: boolean } | null>(null)
   const [resources, setResources] = useState<ResourceAvailability[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
+  const [seenTurns, setSeenTurns] = useState(readSeenTurns)
+  const visibleThreadTask = route.kind === 'project' && route.tab === 'thread'
+    ? tasks.find((task) => task.id === route.taskId)
+    : undefined
+  const seenTaskId = visibleThreadTask?.id
+  const seenTurnEnd = visibleThreadTask?.status === 'idle' ? visibleThreadTask.lastRunEndedAt : null
+
+  useEffect(() => {
+    if (!seenTaskId || seenTurnEnd === null) return
+    const acknowledge = (): void => {
+      if (document.visibilityState !== 'visible') return
+      setSeenTurns((seen) => seenTurnEnd > (seen[seenTaskId] ?? 0)
+        ? { ...seen, [seenTaskId]: seenTurnEnd }
+        : seen)
+    }
+    acknowledge()
+    document.addEventListener('visibilitychange', acknowledge)
+    return () => document.removeEventListener('visibilitychange', acknowledge)
+  }, [seenTaskId, seenTurnEnd])
+  useEffect(() => writeSeenTurns(seenTurns), [seenTurns])
   const [taskSnapshotReady, setTaskSnapshotReady] = useState(false)
   const taskSnapshotReadyRef = useRef(false)
   const projectCompletions = useRef(new ProjectCompletions())
@@ -894,6 +917,9 @@ export function App({
                         <TaskTypeIcon task={task} />
                         <span className="nav-task-title">{taskLabelShort(task, 48)}</span>
                         {isWorking(task) && <Working />}
+                        {hasUnreadTurn(task, seenTurns) && (
+                          <span className="nav-task-unread" role="img" aria-label="Unread reply" title="Unread reply" />
+                        )}
                       </button>
                     ))}
                   {!folded && hidden > 0 && (

@@ -369,6 +369,10 @@ verdict on the work, and an operator who changes their mind should not have to r
 delete the record to say so — until it reaches `completed`, everything blocked behind it stays
 blocked.
 
+**`idle`** — a turn ended successfully and the task stays open for another reply.
+
+**`waiting_workers`** — the parent is waiting for a subtask watch update or a reply.
+
 **`awaiting_human`** — the task needs a person. Its question lands in **My Queue**. The session
 holding the context is a prime candidate for a keepalive, because human latency routinely straddles
 the one-hour cache TTL — and a reply into a warm session costs `0.1·C` against `2.0·C` into a dead

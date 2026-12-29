@@ -125,7 +125,7 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
         <p className="m-task-sub">
           <span className="m-task-seq">t{task.seq}</span>
           <span className={`m-status m-status--${statusTone(task.landing ? 'landing' : task.status)}`}>
-            {task.landing ? 'landing' : task.status.replace(/_/g, ' ')}
+            {task.landing ? 'landing' : task.status === 'waiting_workers' ? 'waiting for workers' : task.status.replace(/_/g, ' ')}
           </span>
           {task.branch && <span className="m-branch">{task.branch}</span>}
         </p>

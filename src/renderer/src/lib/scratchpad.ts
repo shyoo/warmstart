@@ -381,7 +381,7 @@ type TaskRow = Pick<Task, 'id' | 'seq' | 'kind' | 'status' | 'deletedAt' | 'upda
 /**
  * The task threads a card can be sent to: this project's, still going, newest first.
  *
- * ⚠️ The sidebar's rule (`lib/sidebartasks.ts`): a conversation rests at `awaiting_human` between
+ * ⚠️ The sidebar's rule (`lib/sidebartasks.ts`): a conversation rests at `idle` between
  * turns and is still open there, and a failed one is still a thread to reply to. A message to one
  * that stopped starts a new run on the same thread, which is what sending means. Every task kind
  * has a replyable thread; restricting this to kind `conversation` hides ordinary work (t1072).

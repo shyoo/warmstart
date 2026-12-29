@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_all_twenty_three_worker_tools_without_approve() {
+    fn exposes_worker_tools_without_approve() {
         let mut names: Vec<&str> = WORKER_TOOLS.iter().map(|t| t.name).collect();
         names.sort();
         let mut expected = vec![
@@ -777,6 +777,8 @@ mod tests {
             "task_read",
             "task_resume",
             "task_split",
+            "turn_complete",
+            "wait_workers",
         ];
         expected.sort();
         assert_eq!(names, expected);

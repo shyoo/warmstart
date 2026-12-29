@@ -3,11 +3,11 @@
 //!
 //! Ported from `src/daemon/subtaskbrief.ts` (`delegation_brief_alarms`, Migration 97).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
-use warmstart_db::{Db, Task};
-use warmstart_workflow::lifecycle::{append_task_message, unmet_prerequisites};
+use warmstart_db::{Connection, Db, DbError, Task};
+use warmstart_workflow::lifecycle::{append_task_message_in, unmet_prerequisites};
 use warmstart_workflow::split::delegation_of_child;
 
 use crate::rpc::RpcState;
@@ -20,6 +20,8 @@ pub const MAX_ALARM_INTERVAL_MINUTES: i64 = 1_440;
 pub struct SubtaskBriefAlarmState {
     pub task_id: String,
     pub enabled: bool,
+    pub worker_watch: bool,
+    stalled_children: BTreeMap<String, i64>,
     pub interval_minutes: i64,
     pub early_on_settle: bool,
     pub last_brief_at: Option<i64>,
@@ -37,7 +39,8 @@ impl SubtaskBriefAlarmState {
             "intervalMinutes": self.interval_minutes,
             "earlyOnSettle": self.early_on_settle,
             "lastBriefAt": self.last_brief_at,
-            "nextBriefAt": self.next_brief_at,
+            "nextBriefAt": (self.interval_minutes > 0).then_some(self.next_brief_at),
+            "watchMode": self.worker_watch.then_some(if self.early_on_settle { "progressive" } else { "batch" }),
             "reportedSettledIds": self.reported_settled_ids,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
@@ -103,6 +106,14 @@ fn merge_reported_settled(existing: &[String], additional: &[String]) -> Vec<Str
 
 fn clamp_interval_minutes(raw: i64) -> i64 {
     raw.clamp(MIN_ALARM_INTERVAL_MINUTES, MAX_ALARM_INTERVAL_MINUTES)
+}
+
+fn next_alarm_at(now: i64, interval_minutes: i64) -> i64 {
+    if interval_minutes == 0 {
+        i64::MAX
+    } else {
+        now + interval_minutes * 60_000
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -344,6 +355,14 @@ fn format_alarm_footer(alarm: Option<&SubtaskBriefAlarmState>, now: i64) -> Stri
             a.interval_minutes,
             if a.early_on_settle { "on" } else { "off" }
         ),
+        Some(a) if a.interval_minutes == 0 => format!(
+            "Watching workers in {} mode (periodic updates off)",
+            if a.early_on_settle {
+                "progressive"
+            } else {
+                "batch"
+            }
+        ),
         Some(a) => {
             let diff_ms = (a.next_brief_at - now).max(0);
             let mins_remaining = (diff_ms + 59_999) / 60_000;
@@ -372,56 +391,33 @@ pub fn get_subtask_brief_alarm(
     db: &Db,
     task_id: &str,
 ) -> Result<Option<SubtaskBriefAlarmState>, String> {
-    let row = db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select task_id, enabled, interval_minutes, early_on_settle,
-                        last_brief_at, next_brief_at, reported_settled_json,
-                        created_at, updated_at
-                   from delegation_brief_alarms
-                  where task_id = ?",
-            )?;
-            let mut rows = stmt.query((task_id,))?;
-            match rows.next()? {
-                Some(r) => Ok(Some((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                ))),
-                None => Ok(None),
-            }
-        })
-        .map_err(|e| e.to_string())?;
+    db.read(|conn| {
+        let mut stmt = conn.prepare(
+            "select task_id, enabled, interval_minutes, early_on_settle,
+                    last_brief_at, next_brief_at, reported_settled_json,
+                    created_at, updated_at, worker_watch, stalled_children_json
+               from delegation_brief_alarms where task_id = ?",
+        )?;
+        let mut rows = stmt.query((task_id,))?;
+        Ok(rows.next()?.map(read_alarm).transpose()?)
+    })
+    .map_err(|e| e.to_string())
+}
 
-    Ok(row.map(
-        |(
-            task_id,
-            enabled,
-            interval_minutes,
-            early_on_settle,
-            last_brief_at,
-            next_brief_at,
-            reported_json,
-            created_at,
-            updated_at,
-        )| SubtaskBriefAlarmState {
-            task_id,
-            enabled: enabled != 0,
-            interval_minutes,
-            early_on_settle: early_on_settle != 0,
-            last_brief_at,
-            next_brief_at,
-            reported_settled_ids: parse_reported_settled(&reported_json),
-            created_at,
-            updated_at,
-        },
-    ))
+fn read_alarm(r: &warmstart_db::Row<'_>) -> Result<SubtaskBriefAlarmState, warmstart_db::DbError> {
+    Ok(SubtaskBriefAlarmState {
+        task_id: r.get(0)?,
+        enabled: r.get::<_, i64>(1)? != 0,
+        interval_minutes: r.get(2)?,
+        early_on_settle: r.get::<_, i64>(3)? != 0,
+        last_brief_at: r.get(4)?,
+        next_brief_at: r.get(5)?,
+        reported_settled_ids: parse_reported_settled(&r.get::<_, String>(6)?),
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        worker_watch: r.get::<_, i64>(9)? != 0,
+        stalled_children: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+    })
 }
 
 /// Enable, update, or disable the subtask brief alarm for `task_id`.
@@ -461,7 +457,7 @@ pub fn set_subtask_brief_alarm(
 
     let last_brief_at = existing.as_ref().and_then(|e| e.last_brief_at);
     let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
-    let next_brief_at = now + interval_minutes * 60_000;
+    let next_brief_at = next_alarm_at(now, interval_minutes);
     let enabled_int = if enabled { 1i64 } else { 0i64 };
     let early_int = if early_on_settle { 1i64 } else { 0i64 };
 
@@ -550,8 +546,10 @@ pub fn build_subtask_brief(
             .map(|child| format_subtask_line(&state.db, child, now))
             .collect()
     };
-    lines.push(String::new());
-    lines.push(format_alarm_footer(alarm.as_ref(), now));
+    if counts.open > 0 || counts.total == 0 {
+        lines.push(String::new());
+        lines.push(format_alarm_footer(alarm.as_ref(), now));
+    }
 
     let body = lines.join("\n");
     let reply = format!("{headline}\n{body}");
@@ -599,85 +597,11 @@ pub fn on_subtask_settled_for_brief(state: &RpcState, child_task_id: &str, now: 
         serde_json::to_string(&next_reported).unwrap_or_else(|_| "[]".to_string());
 
     if open == 0 {
-        let changed = state
-            .db
-            .write(|tx| {
-                Ok(tx.execute(
-                    "update delegation_brief_alarms
-                        set enabled = 0, reported_settled_json = ?, updated_at = ?
-                      where task_id = ? and enabled = 1",
-                    (&next_reported_json, now, &alarm.task_id),
-                )?)
-            })
-            .unwrap_or(0);
-        if changed == 0 {
-            return false;
-        }
-        if matches!(delegation_of_child(&state.db, child_task_id), Ok(Some(_))) {
-            return false;
-        }
-
-        let Ok(Some(parent)) = state.db.get_task(&alarm.task_id) else {
-            return false;
-        };
-        if parent.deleted_at.is_some()
-            || parent.status == "paused_user"
-            || is_settled_status(&parent.status)
-        {
-            return false;
-        }
-
-        let brief = build_subtask_brief(state, &parent.id, true, now);
-        let headline = format!(
-            "Final subtask brief (t{} {}): {}",
-            child.seq,
-            child.status,
-            format_settled_counts_suffix(brief.counts)
-        );
-        let Ok(msg_id) = append_task_message(
-            &state.db,
-            &parent.id,
-            "system",
-            &headline,
-            None,
-            Some("delegation.brief"),
-            Some(&brief.body),
-            now,
-        ) else {
-            return false;
-        };
-        crate::rpc::tasks::anchor_thread_message(state, &parent.id, msg_id);
-        let live_text = format!("{headline}\n{}", brief.body);
-        crate::runtime::delegation::wake_parent_for_delegation_message(
-            state, &parent.id, msg_id, &live_text, now,
-        );
-        return true;
+        let delegated = matches!(delegation_of_child(&state.db, child_task_id), Ok(Some(_)));
+        return finish_watch(state, &alarm, &next_reported_json, delegated, now);
     }
 
     if !alarm.early_on_settle || alarm.reported_settled_ids.iter().any(|id| id == &child.id) {
-        return false;
-    }
-
-    let next_brief_at = now + alarm.interval_minutes * 60_000;
-    let changed = state
-        .db
-        .write(|tx| {
-            Ok(tx.execute(
-                "update delegation_brief_alarms
-                    set reported_settled_json = ?, last_brief_at = ?, next_brief_at = ?, updated_at = ?
-                  where task_id = ? and enabled = 1 and updated_at = ?",
-                (
-                    &next_reported_json,
-                    now,
-                    next_brief_at,
-                    now,
-                    &alarm.task_id,
-                    alarm.updated_at,
-                ),
-            )?)
-        })
-        .unwrap_or(0);
-    if changed == 0 {
         return false;
     }
 
@@ -690,7 +614,6 @@ pub fn on_subtask_settled_for_brief(state: &RpcState, child_task_id: &str, now: 
     {
         return false;
     }
-
     let brief = build_subtask_brief(state, &parent.id, true, now);
     let headline = format!(
         "Early subtask brief (t{} {}): {} open, {}",
@@ -699,24 +622,186 @@ pub fn on_subtask_settled_for_brief(state: &RpcState, child_task_id: &str, now: 
         brief.counts.open,
         format_settled_counts_suffix(brief.counts)
     );
-    let Ok(msg_id) = append_task_message(
-        &state.db,
+    let next_brief_at = if alarm.worker_watch {
+        alarm.next_brief_at
+    } else {
+        next_alarm_at(now, alarm.interval_minutes)
+    };
+    let previous = serde_json::to_string(&alarm.reported_settled_ids).unwrap_or_default();
+    record_watch_brief(
+        state,
         &parent.id,
-        "system",
+        "delegation.brief",
         &headline,
-        None,
-        Some("delegation.brief"),
-        Some(&brief.body),
+        &brief.body,
         now,
-    ) else {
+        |tx| {
+            Ok(tx.execute(
+                "update delegation_brief_alarms
+                set reported_settled_json = ?, last_brief_at = ?, next_brief_at = ?, updated_at = ?
+              where task_id = ? and enabled = 1 and updated_at = ? and next_brief_at = ?
+                and json(reported_settled_json) = json(?)",
+                (
+                    &next_reported_json,
+                    now,
+                    next_brief_at,
+                    now,
+                    &alarm.task_id,
+                    alarm.updated_at,
+                    alarm.next_brief_at,
+                    &previous,
+                ),
+            )?)
+        },
+    )
+}
+
+fn finish_watch(
+    state: &RpcState,
+    alarm: &SubtaskBriefAlarmState,
+    reported_json: &str,
+    delegated: bool,
+    now: i64,
+) -> bool {
+    let disarm = |tx: &Connection| -> Result<usize, DbError> {
+        Ok(tx.execute(
+            "update delegation_brief_alarms set enabled = 0, reported_settled_json = ?, updated_at = ?
+             where task_id = ? and enabled = 1 and updated_at = ?",
+            (reported_json, now, &alarm.task_id, alarm.updated_at),
+        )?)
+    };
+    let Ok(Some(parent)) = state.db.get_task(&alarm.task_id) else {
         return false;
     };
-    crate::rpc::tasks::anchor_thread_message(state, &parent.id, msg_id);
-    let live_text = format!("{headline}\n{}", brief.body);
+    if (delegated && !alarm.worker_watch)
+        || parent.deleted_at.is_some()
+        || parent.status == "paused_user"
+        || is_settled_status(&parent.status)
+    {
+        if state.db.write(|tx| disarm(tx)).unwrap_or(0) > 0 {
+            let out = crate::rpc::tasks::task_to_json(state, &parent);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        }
+        return false;
+    }
+    let brief = build_subtask_brief(state, &parent.id, true, now);
+    let event = if delegated {
+        "delegation.settled"
+    } else {
+        "delegation.brief"
+    };
+    let headline = format!(
+        "Final subtask brief: {}",
+        format_settled_counts_suffix(brief.counts)
+    );
+    let detail = format!("{}\n\nUse task_read for details. Review completed branches and integrate the work you want before landing.", brief.body);
+    record_watch_brief(state, &parent.id, event, &headline, &detail, now, disarm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_watch_brief(
+    state: &RpcState,
+    parent_id: &str,
+    event: &str,
+    headline: &str,
+    detail: &str,
+    now: i64,
+    update_alarm: impl FnOnce(&Connection) -> Result<usize, DbError>,
+) -> bool {
+    let Ok(Some(msg_id)) = state.db.write(|tx| {
+        if update_alarm(tx)? == 0 {
+            return Ok(None);
+        }
+        append_task_message_in(
+            tx,
+            parent_id,
+            "system",
+            headline,
+            None,
+            Some(event),
+            Some(detail),
+            false,
+            now,
+        )
+        .map(Some)
+    }) else {
+        return false;
+    };
+    crate::rpc::tasks::anchor_thread_message(state, parent_id, msg_id);
+    let live_text = format!("{headline}\n{detail}");
     crate::runtime::delegation::wake_parent_for_delegation_message(
-        state, &parent.id, msg_id, &live_text, now,
+        state, parent_id, msg_id, &live_text, now,
     );
     true
+}
+
+/// Alert once per quiet streak. Use transcript activity and task state changes as evidence.
+fn report_stalled_children(
+    state: &RpcState,
+    alarm: &SubtaskBriefAlarmState,
+    children: &[Task],
+    now: i64,
+) -> bool {
+    const STALL_MS: i64 = 60 * 60_000;
+    let mut latest = BTreeMap::new();
+    let mut newly_stalled = Vec::new();
+    for child in children
+        .iter()
+        .filter(|child| !is_settled_status(&child.status))
+    {
+        let activity = state
+            .sessions
+            .peephole
+            .last_activity_at(&child.id)
+            .unwrap_or(child.updated_at)
+            .max(child.updated_at)
+            .max(
+                alarm
+                    .stalled_children
+                    .get(&child.id)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        if now.saturating_sub(activity) < STALL_MS {
+            continue;
+        }
+        latest.insert(child.id.clone(), activity);
+        if alarm.stalled_children.get(&child.id) != Some(&activity) {
+            newly_stalled.push(format!(
+                "t{} ({}, {}m without activity)",
+                child.seq,
+                child.status,
+                (now - activity) / 60_000
+            ));
+        }
+    }
+    if latest == alarm.stalled_children {
+        return false;
+    }
+    let encoded = serde_json::to_string(&latest).unwrap_or_default();
+    let previous = serde_json::to_string(&alarm.stalled_children).unwrap_or_default();
+    let record_streaks = |tx: &Connection| -> Result<usize, DbError> {
+        Ok(tx.execute(
+            "update delegation_brief_alarms set stalled_children_json = ?
+             where task_id = ? and enabled = 1 and json(stalled_children_json) = json(?)",
+            (&encoded, &alarm.task_id, &previous),
+        )?)
+    };
+    if newly_stalled.is_empty() {
+        let _ = state.db.write(|tx| record_streaks(tx));
+        return false;
+    }
+    let headline = format!("Possible subtask stall: {}", newly_stalled.join(", "));
+    let brief = build_subtask_brief(state, &alarm.task_id, true, now);
+    record_watch_brief(
+        state,
+        &alarm.task_id,
+        "delegation.brief",
+        &headline,
+        &brief.body,
+        now,
+        record_streaks,
+    )
 }
 
 /// Zero-token periodic sweep called on the scheduler tick.
@@ -730,25 +815,14 @@ pub fn check_subtask_brief_alarms(state: &RpcState, now: i64) -> usize {
             let mut stmt = conn.prepare(
                 "select task_id, enabled, interval_minutes, early_on_settle,
                         last_brief_at, next_brief_at, reported_settled_json,
-                        created_at, updated_at
+                        created_at, updated_at, worker_watch, stalled_children_json
                    from delegation_brief_alarms
                   where enabled = 1",
             )?;
             let mut rows = stmt.query(())?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                let reported_json: String = r.get(6)?;
-                out.push(SubtaskBriefAlarmState {
-                    task_id: r.get(0)?,
-                    enabled: r.get::<_, i64>(1)? != 0,
-                    interval_minutes: r.get(2)?,
-                    early_on_settle: r.get::<_, i64>(3)? != 0,
-                    last_brief_at: r.get(4)?,
-                    next_brief_at: r.get(5)?,
-                    reported_settled_ids: parse_reported_settled(&reported_json),
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                });
+                out.push(read_alarm(r)?);
             }
             Ok(out)
         })
@@ -784,7 +858,16 @@ pub fn check_subtask_brief_alarms(state: &RpcState, now: i64) -> usize {
             .collect();
 
         if open == 0 {
-            if let Some(child) = unreported_settled
+            if alarm.worker_watch {
+                let ids: Vec<&str> = children.iter().map(|c| c.id.as_str()).collect();
+                let reported = serde_json::to_string(&ids).unwrap_or_default();
+                let delegated = children
+                    .iter()
+                    .any(|c| matches!(delegation_of_child(&state.db, &c.id), Ok(Some(_))));
+                if finish_watch(state, &alarm, &reported, delegated, now) {
+                    fired += 1;
+                }
+            } else if let Some(child) = unreported_settled
                 .iter()
                 .rev()
                 .find(|c| !matches!(delegation_of_child(&state.db, &c.id), Ok(Some(_))))
@@ -811,48 +894,38 @@ pub fn check_subtask_brief_alarms(state: &RpcState, now: i64) -> usize {
             continue;
         }
 
+        if alarm.worker_watch
+            && parent.status != "paused_user"
+            && report_stalled_children(state, &alarm, &children, now)
+        {
+            fired += 1;
+        }
         if alarm.next_brief_at <= now {
-            let next_brief_at = now + alarm.interval_minutes * 60_000;
-            let changed = state
-                .db
-                .write(|tx| {
-                    Ok(tx.execute(
-                        "update delegation_brief_alarms
-                            set last_brief_at = ?, next_brief_at = ?, updated_at = ?
-                          where task_id = ? and enabled = 1 and next_brief_at <= ?",
-                        (now, next_brief_at, now, &alarm.task_id, now),
-                    )?)
-                })
-                .unwrap_or(0);
-            if changed == 0 {
-                continue;
-            }
-            if parent.status == "paused_user" {
-                continue;
-            }
-
-            let brief = build_subtask_brief(state, &parent.id, true, now);
-            let Ok(msg_id) = append_task_message(
-                &state.db,
-                &parent.id,
-                "system",
-                &brief.headline,
-                None,
-                Some("delegation.brief"),
-                Some(&brief.body),
-                now,
-            ) else {
-                continue;
+            let next_brief_at = next_alarm_at(now, alarm.interval_minutes);
+            let advance_timer = |tx: &Connection| -> Result<usize, DbError> {
+                Ok(tx.execute(
+                    "update delegation_brief_alarms
+                        set last_brief_at = ?, next_brief_at = ?, updated_at = ?
+                      where task_id = ? and enabled = 1 and next_brief_at = ?",
+                    (now, next_brief_at, now, &alarm.task_id, alarm.next_brief_at),
+                )?)
             };
-            crate::rpc::tasks::anchor_thread_message(state, &parent.id, msg_id);
-            crate::runtime::delegation::wake_parent_for_delegation_message(
+            if parent.status == "paused_user" {
+                let _ = state.db.write(|tx| advance_timer(tx));
+                continue;
+            }
+            let brief = build_subtask_brief(state, &parent.id, true, now);
+            if record_watch_brief(
                 state,
                 &parent.id,
-                msg_id,
-                &brief.reply,
+                "delegation.brief",
+                &brief.headline,
+                &brief.body,
                 now,
-            );
-            fired += 1;
+                advance_timer,
+            ) {
+                fired += 1;
+            }
         } else if alarm.early_on_settle {
             if let Some(child) = unreported_settled.last() {
                 if on_subtask_settled_for_brief(state, &child.id, now) {

@@ -539,10 +539,7 @@ fn settle_conversation_stream_result(
             tracker.release_all_trunks_for_task(&task.id);
         }
         state.sessions.close_session(session_id);
-        if task.status == "awaiting_human"
-            && !other_open
-            && should_requeue_for_delegation_wake(state, &task.id)
-        {
+        if !other_open && should_resume_ended_turn(state, &task) {
             if let Ok(updated) = set_status(
                 &state.db,
                 &task.id,
@@ -577,11 +574,11 @@ fn settle_conversation_stream_result(
         return TurnOutcome::Updated;
     }
 
-    if task.status != "running" {
+    if !matches!(task.status.as_str(), "running" | "waiting_workers") {
         return TurnOutcome::Updated;
     }
 
-    if !acc.is_error {
+    if !acc.is_error && task.status == "running" {
         if let Some(outcome) = try_settle_terminal_contracts(
             state,
             tracker,
@@ -699,25 +696,8 @@ fn settle_conversation_stream_result(
         }
     }
 
-    let hold_reason = if task.kind == "conversation" {
-        None
-    } else {
-        let note = "Turn ended without calling task_complete; handed back for review.".to_string();
-        if effective_reply.is_empty() {
-            let _ = append_task_message(
-                &state.db,
-                &task.id,
-                "system",
-                &note,
-                Some(&run.id),
-                None,
-                None,
-                now,
-            );
-        }
-        Some(note)
-    };
-    let out = park_task(state, &task.id, TaskStatus::AwaitingHuman, hold_reason, now);
+    let target = peaceful_rest_status(state, &task.id);
+    let out = park_task(state, &task.id, target, None, now);
     let kept_for_wrapup = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
         state,
         tracker,
@@ -1110,6 +1090,24 @@ fn try_settle_terminal_contracts(
                     task_id: updated.id,
                 });
             }
+        }
+        if task.kind == "conversation" && task.finish_policy == "inherit" {
+            close_run_row_with_note(state, run_id, "ended", Some(&done.summary), now);
+            stamp_closing_plan_and_quota(state, run_id, now);
+            release_session_claims(
+                state,
+                session_id,
+                Some(&task.id),
+                task.project_id.as_deref(),
+                now,
+            );
+            tracker.release_all_trunks_for_task(&task.id);
+            let target = peaceful_rest_status(state, &task.id);
+            let outcome = park_task(state, &task.id, target, None, now);
+            if close_session_on_settle {
+                state.sessions.close_session(session_id);
+            }
+            return Some(outcome);
         }
         let awaits_human = crate::runtime::auto_land::task_awaits_human_on_complete(state, task);
         if awaits_human {
@@ -1752,7 +1750,8 @@ fn handle_session_exit(
         return TurnOutcome::Ignored;
     };
 
-    let release_trunk = !run_already_ended
+    let release_trunk = (!run_already_ended
+        || matches!(task.status.as_str(), "idle" | "waiting_workers"))
         && !tracker.is_task_landing(&task.id)
         && !has_other_open_run(state, &task.id, &run.id);
     let freed_claim_task = release_session_claims(
@@ -2068,10 +2067,7 @@ fn handle_session_exit(
                 broadcast_task_changed(state, &fresh);
             }
         }
-        if task.status == "awaiting_human"
-            && !has_other_open_run(state, &task.id, &run.id)
-            && should_requeue_for_delegation_wake(state, &task.id)
-        {
+        if !has_other_open_run(state, &task.id, &run.id) && should_resume_ended_turn(state, &task) {
             if let Ok(updated) = set_status(
                 &state.db,
                 &task.id,
@@ -2140,8 +2136,17 @@ fn handle_session_exit(
         }
     }
 
+    if !deliberate_close
+        && !session_failed
+        && (task.status == "waiting_workers"
+            || (exit_code == Some(0) && (acc.result_seen || posted_closing)))
+    {
+        let target = peaceful_rest_status(state, &task.id);
+        return park_task(state, &task.id, target, None, now);
+    }
+
     // Completion invariant (AGENTS.md): a clean exit without `task_complete` NEVER completes a task.
-    let target_status = if task.kind == "conversation" {
+    let target_status = if task.kind == "conversation" && !session_failed {
         TaskStatus::PausedUser
     } else {
         TaskStatus::AwaitingHuman
@@ -2255,11 +2260,29 @@ fn park_task(
         status,
         StatusExtra {
             hold_reason: Some(reason),
+            assignee: matches!(status, TaskStatus::Idle | TaskStatus::WaitingWorkers)
+                .then_some(None),
             ..Default::default()
         },
         now,
     ) {
         Ok(updated) => {
+            // A brief may have arrived after the run closed but before the task parked.
+            if matches!(status, TaskStatus::Idle | TaskStatus::WaitingWorkers)
+                && should_resume_ended_turn(state, &updated)
+            {
+                if let Ok(task) =
+                    warmstart_workflow::lifecycle::resume_task(&state.db, task_id, now)
+                {
+                    broadcast_task_changed(state, &task);
+                    if task.status == "ready" {
+                        state.nudge_scheduler();
+                    }
+                    return TurnOutcome::Requeued {
+                        task_id: updated.id,
+                    };
+                }
+            }
             broadcast_task_changed(state, &updated);
             TurnOutcome::Parked {
                 task_id: updated.id,
@@ -2503,6 +2526,40 @@ pub(crate) fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, c
             Ok(false)
         })
         .unwrap_or(false)
+}
+
+pub(crate) fn peaceful_rest_status(state: &RpcState, task_id: &str) -> TaskStatus {
+    if state.db.read(|conn| {
+        Ok(conn.query_row(
+            "select exists(select 1 from delegation_brief_alarms a where a.task_id = ? and a.enabled = 1
+                and (a.worker_watch = 1 or exists(select 1 from tasks c where c.parent_task_id = a.task_id
+                    and c.deleted_at is null and c.status not in ('completed', 'cancelled', 'failed'))))",
+            (task_id,),
+            |row| row.get::<_, bool>(0),
+        )?)
+    }).unwrap_or(false)
+    {
+        TaskStatus::WaitingWorkers
+    } else {
+        TaskStatus::Idle
+    }
+}
+
+fn should_resume_ended_turn(state: &RpcState, task: &warmstart_db::Task) -> bool {
+    match task.status.as_str() {
+        "idle" | "waiting_workers" => {
+            count_queued_followups(state, &task.id) > 0
+                || should_requeue_for_delegation_wake(state, &task.id)
+        }
+        "awaiting_human" => {
+            !crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &task.id)
+                .ok()
+                .flatten()
+                .is_some_and(|alarm| alarm.worker_watch)
+                && should_requeue_for_delegation_wake(state, &task.id)
+        }
+        _ => false,
+    }
 }
 
 fn should_requeue_for_delegation_wake(state: &RpcState, task_id: &str) -> bool {

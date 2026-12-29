@@ -531,7 +531,7 @@ describe('project work state for left pane indicators', () => {
 
 describe('projectTaskCounts for sidebar project numbers', () => {
   it('returns zeros when there are no tasks', () => {
-    expect(projectTaskCounts([])).toEqual({ running: 0, awaiting: 0, failed: 0, waiting: 0, idle: 0 })
+    expect(projectTaskCounts([])).toEqual({ running: 0, awaiting: 0, failed: 0, waiting: 0, workers: 0, idle: 0 })
   })
 
   it('ignores completed, cancelled, and deleted tasks, and counts failed tasks', () => {
@@ -542,7 +542,7 @@ describe('projectTaskCounts for sidebar project numbers', () => {
       { status: 'running', deletedAt: Date.now() },
       { status: 'awaiting_human', deletedAt: Date.now() }
     ]
-    expect(projectTaskCounts(tasks)).toEqual({ running: 0, awaiting: 0, failed: 1, waiting: 0, idle: 0 })
+    expect(projectTaskCounts(tasks)).toEqual({ running: 0, awaiting: 0, failed: 1, waiting: 0, workers: 0, idle: 0 })
   })
 
   it('splits tasks into agent / human / failed / parked buckets by status colour', () => {
@@ -554,9 +554,11 @@ describe('projectTaskCounts for sidebar project numbers', () => {
       { status: 'paused_quota', deletedAt: null },
       { status: 'paused_user', deletedAt: null },
       { status: 'blocked', deletedAt: null },
+      { status: 'idle', deletedAt: null },
+      { status: 'waiting_workers', deletedAt: null },
       { status: 'completed', deletedAt: null }
     ]
-    expect(projectTaskCounts(tasks)).toEqual({ running: 2, awaiting: 1, failed: 1, waiting: 3, idle: 3 })
+    expect(projectTaskCounts(tasks)).toEqual({ running: 2, awaiting: 1, failed: 1, waiting: 4, workers: 1, idle: 4 })
   })
 
   it('counts grading and landing tasks as running', () => {
@@ -565,7 +567,7 @@ describe('projectTaskCounts for sidebar project numbers', () => {
       { status: 'ready', gradingWorkerId: 'worker-1', deletedAt: null },
       { status: 'awaiting_human', deletedAt: null }
     ]
-    expect(projectTaskCounts(tasks)).toEqual({ running: 2, awaiting: 1, failed: 0, waiting: 0, idle: 0 })
+    expect(projectTaskCounts(tasks)).toEqual({ running: 2, awaiting: 1, failed: 0, waiting: 0, workers: 0, idle: 0 })
   })
 })
 
@@ -598,7 +600,7 @@ describe('routeForTask', () => {
 
 describe('ProjectTaskCount', () => {
   const render = (running: number, awaiting: number, failed: number, waiting: number) =>
-    renderToStaticMarkup(createElement(ProjectTaskCount, { counts: { running, awaiting, failed, waiting, idle: waiting } }))
+    renderToStaticMarkup(createElement(ProjectTaskCount, { counts: { running, awaiting, failed, waiting, workers: 0, idle: waiting } }))
 
   it('shows no count when every bucket is empty', () => {
     expect(render(0, 0, 0, 0)).toBe('')

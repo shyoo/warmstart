@@ -251,8 +251,8 @@ after the record that ended it.
 `streamPrompts: 'once'` CLI (codex `exec`) exits when the turn ends, and the first refusal above —
 the conversation must still be open — is then permanent. An agent there that says it will keep
 working in the background and report back is making a promise nothing can keep: the task rests at
-`awaiting_human` and the next turn starts only when the person replies. The conversation prompt
-says so in those words, decided from `capabilities.streamPrompts` and never from an adapter name.
+`idle` after an ordinary successful reply. A worker watch can wake it for another run while
+the task is at `waiting_workers`. A human reply can resume it from either state.
 
 ## What a returning agent is told, and what it is not
 

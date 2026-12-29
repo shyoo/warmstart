@@ -335,7 +335,7 @@ fn agent_cli_clause(has_project: bool) -> String {
     };
     format!(
         "Warmstart shell CLI `warmstart-agent` mirrors worker tools (`warmstart-agent help`, `warmstart-agent help <tool>`): \
-         tasks (task_read, task_list, task_create, task_resume, task_modify, task_split, delegation_status, subtask_brief, subtask_brief_alarm, handoff, land_work, debate_round), \
+         tasks (task_read, task_list, task_create, task_resume, task_modify, task_split, delegation_status, subtask_brief, subtask_brief_alarm, wait_workers, turn_complete, handoff, land_work, debate_round), \
          projects (project_list, project_add), {settings_part}, and folders (request_directory, directory_add). \
          For multi-line or large JSON payloads, pass `--args-file <path>` (or `--args-file -` to pipe JSON on stdin). \
          Stop immediately when a reply says STOP, and fall back to the text contracts if `warmstart-agent` is unreachable."
@@ -674,6 +674,12 @@ pub(crate) fn build_workspace_contract_section(
             );
         }
     }
+    if caps.mcp || caps.agent_cli {
+        let prefix = if caps.mcp { "" } else { "warmstart-agent " };
+        ws_lines.push(format!(
+            "`{prefix}task_split` starts a worker watch automatically. Set watch_mode to batch (default, wake after all subtasks settle) or progressive (wake on each settlement). Set interval_minutes (for example 20 or 30) for periodic updates in either mode. `{prefix}wait_workers` sets or updates the watch on existing subtasks. Warmstart alerts on 60 minutes without activity. Use `{prefix}subtask_brief` for a snapshot or `{prefix}task_read` for individual details."
+        ));
+    }
     if caps.mcp {
         if is_debate_arbitrating {
             ws_lines.push(
@@ -682,7 +688,7 @@ pub(crate) fn build_workspace_contract_section(
             );
         } else {
             ws_lines.push(
-                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
+                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) for a decision. Reserve `await_human` for a step only a person can take. For an ordinary reply that leaves the task open, end your reply normally or call `turn_complete`. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
                     .to_string(),
             );
         }
@@ -698,7 +704,7 @@ pub(crate) fn build_workspace_contract_section(
             );
         } else {
             ws_lines.push(
-                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
+                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) for a decision. Reserve `warmstart-agent await_human` for a step only a person can take. For an ordinary reply that leaves the task open, end your reply normally or run `warmstart-agent turn_complete`. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
                     .to_string(),
             );
         }

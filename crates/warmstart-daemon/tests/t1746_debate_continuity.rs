@@ -260,7 +260,7 @@ Unresolved: WinFsp mount-point canonicalization latency.";
         outcome,
         TurnOutcome::Parked {
             task_id: s1.clone(),
-            status: "awaiting_human".to_string(),
+            status: "idle".to_string(),
         }
     );
     let run = daemon.db.get_run(&run1).unwrap().unwrap();
@@ -609,7 +609,7 @@ async fn false_positive_guards_and_claude_conversation_contract() {
         out_f,
         TurnOutcome::Parked {
             task_id: t_fence.clone(),
-            status: "awaiting_human".to_string(),
+            status: "idle".to_string(),
         }
     );
     assert_ne!(daemon.db.get_task(&t_fence).unwrap().unwrap().status, "completed");
@@ -640,7 +640,7 @@ async fn false_positive_guards_and_claude_conversation_contract() {
         out_m,
         TurnOutcome::Parked {
             task_id: t_mid.clone(),
-            status: "awaiting_human".to_string(),
+            status: "idle".to_string(),
         }
     );
 
@@ -693,7 +693,7 @@ async fn false_positive_guards_and_claude_conversation_contract() {
         out_cp,
         TurnOutcome::Parked {
             task_id: t_claude_plain.clone(),
-            status: "awaiting_human".to_string(),
+            status: "idle".to_string(),
         }
     );
 
@@ -749,7 +749,7 @@ async fn delta_peephole_closing_reply_survives_session_exit_before_activity_cons
         out,
         TurnOutcome::Parked {
             task_id: tid.clone(),
-            status: "awaiting_human".to_string(),
+            status: "idle".to_string(),
         }
     );
     let msgs = agent_messages(&daemon, &tid);

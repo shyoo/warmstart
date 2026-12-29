@@ -213,6 +213,8 @@ pub const ALL_KNOWN_METHODS: &[(&str, RemoteAccess)] = &[
     ("agent.createTask", RemoteAccess::Deny),
     ("agent.handoff", RemoteAccess::Deny),
     ("agent.awaitHuman", RemoteAccess::Deny),
+    ("agent.turnComplete", RemoteAccess::Deny),
+    ("agent.waitWorkers", RemoteAccess::Deny),
     ("agent.requestDirectory", RemoteAccess::Deny),
     ("agent.addDirectory", RemoteAccess::Deny),
     ("agent.projectAdd", RemoteAccess::Deny),

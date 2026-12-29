@@ -495,6 +495,8 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
         json!({
             "sessionId": parent_sid,
             "token": tok,
+            "watchMode": "progressive",
+            "intervalMinutes": 30,
             "pieces": [
                 { "title": "Piece one", "instruction": "Build one" },
                 { "title": "Piece two", "instruction": "Build two" }
@@ -505,38 +507,16 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
     let p1 = split["childIds"][0].as_str().unwrap().to_string();
     let p2 = split["childIds"][1].as_str().unwrap().to_string();
 
-    // Before arming, task.get reports subtaskBriefAlarm as null.
-    let detail_before = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
-    assert!(
-        detail_before["subtaskBriefAlarm"].is_null(),
-        "expected subtaskBriefAlarm null initially, got: {}",
-        detail_before["subtaskBriefAlarm"]
-    );
-
-    // Arm brief alarm with early_on_settle.
-    let alarm_res = call_rpc(
-        &daemon,
-        "agent.subtaskBriefAlarm",
-        json!({ "sessionId": parent_sid, "intervalMinutes": 30, "earlyOnSettle": true }),
-    );
-    assert_eq!(alarm_res["ok"], json!(true));
-
-    // Partial update preserves intervalMinutes & earlyOnSettle.
-    let partial = call_rpc(
-        &daemon,
-        "agent.subtaskBriefAlarm",
-        json!({ "sessionId": parent_sid, "enabled": true }),
-    );
-    assert_eq!(partial["alarm"]["intervalMinutes"], json!(30));
-    assert_eq!(partial["alarm"]["earlyOnSettle"], json!(true));
-
     let detail_armed = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
-    assert_eq!(detail_armed["subtaskBriefAlarm"]["enabled"], json!(true));
-    assert_eq!(detail_armed["subtaskBriefAlarm"]["intervalMinutes"], json!(30));
+    assert_eq!(detail_armed["task"]["status"], "waiting_workers");
+    assert_eq!(detail_armed["subtaskBriefAlarm"]["enabled"], true);
+    assert_eq!(
+        detail_armed["subtaskBriefAlarm"]["watchMode"],
+        "progressive"
+    );
+    assert_eq!(detail_armed["subtaskBriefAlarm"]["intervalMinutes"], 30);
 
-    // Parent rests at awaiting_human.
     close_run(&daemon, &parent_rid, &parent_sid, "ended");
-    set_status(&daemon.db, &parent.id, TaskStatus::AwaitingHuman, StatusExtra::default(), now_ms()).unwrap();
 
     // Piece 1 completes -> early brief fires and wakes parent; alarm stays enabled.
     call_rpc(&daemon, "task.update", json!({ "id": p1, "status": "completed" }));
@@ -547,7 +527,14 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
     assert!(get_subtask_brief_alarm(&daemon.db, &parent.id).unwrap().unwrap().enabled);
 
     // Parent rests again.
-    set_status(&daemon.db, &parent.id, TaskStatus::AwaitingHuman, StatusExtra::default(), now_ms()).unwrap();
+    set_status(
+        &daemon.db,
+        &parent.id,
+        TaskStatus::WaitingWorkers,
+        StatusExtra::default(),
+        now_ms(),
+    )
+    .unwrap();
 
     // Piece 2 completes -> alarm auto-disables and defers to delegation.settled (no duplicate brief).
     call_rpc(&daemon, "task.update", json!({ "id": p2, "status": "completed" }));
@@ -824,5 +811,130 @@ async fn open_question_guard_and_midturn_settlement_requeue() {
     assert!(matches!(outcome, TurnOutcome::Requeued { .. }), "expected Requeued, got {outcome:?}");
     assert_eq!(daemon.db.get_task(&m_parent.id).unwrap().unwrap().status, "ready");
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_watch_timers_and_stalls_wake_once_without_intermediate_settlement() {
+    let tmp = TempDir::new("batch");
+    let daemon = start_test_daemon(&tmp).await;
+    let worker = seed_worker(&daemon, &tmp, "claude-code", "batch-worker");
+    let now = now_ms();
+    let parent = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Batch parent".to_string(),
+            status: Some(TaskStatus::Running),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let child = |title: &str| {
+        create_task(
+            &daemon.db,
+            TaskCreateInput {
+                title: title.to_string(),
+                parent_task_id: Some(parent.id.clone()),
+                status: Some(TaskStatus::Ready),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()
+    };
+    let first = child("Fast subtask");
+    let quiet = child("Quiet subtask");
+    let (sid, _) = seed_open_run(&daemon, &parent.id, &worker.id, "claude-code", &tmp.0, None);
+    let wait = call_rpc(
+        &daemon,
+        "agent.waitWorkers",
+        json!({
+            "sessionId": sid, "watchMode": "batch", "intervalMinutes": 20,
+        }),
+    );
+    assert_eq!(wait["status"], "waiting_workers");
+    let alarm = get_subtask_brief_alarm(&daemon.db, &parent.id)
+        .unwrap()
+        .unwrap();
+    let mut turns = TurnTracker::new();
+    let result = handle_runner_event(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: sid,
+            event: json!({ "kind": "result", "text": "Waiting for both subtasks." }),
+        },
+        alarm.updated_at + 1,
+    );
+    assert_eq!(
+        result,
+        TurnOutcome::Parked {
+            task_id: parent.id.clone(),
+            status: "waiting_workers".to_string(),
+        }
+    );
+    call_rpc(
+        &daemon,
+        "task.resolve",
+        json!({ "id": first.id, "note": "done" }),
+    );
+    assert_eq!(count_events(&daemon, &parent.id, "delegation.brief"), 0);
+    assert_eq!(
+        daemon.db.get_task(&parent.id).unwrap().unwrap().status,
+        "waiting_workers"
+    );
+
+    assert_eq!(
+        check_subtask_brief_alarms(&daemon.rpc_state, alarm.next_brief_at),
+        1
+    );
+    assert_eq!(
+        daemon.db.get_task(&parent.id).unwrap().unwrap().status,
+        "ready"
+    );
+    assert_eq!(
+        check_subtask_brief_alarms(&daemon.rpc_state, alarm.next_brief_at),
+        0
+    );
+
+    // Disable periodic updates on a subsequent turn. The inactivity alarm still applies.
+    let (sid, _) = seed_open_run(&daemon, &parent.id, &worker.id, "claude-code", &tmp.0, None);
+    let wait = call_rpc(
+        &daemon,
+        "agent.waitWorkers",
+        json!({ "sessionId": sid, "intervalMinutes": 0 }),
+    );
+    assert_eq!(wait["status"], "waiting_workers");
+    let detail = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
+    assert!(detail["subtaskBriefAlarm"]["nextBriefAt"].is_null());
+    assert_eq!(detail["subtaskBriefAlarm"]["watchMode"], "batch");
+    let end = call_rpc(&daemon, "agent.turnComplete", json!({ "sessionId": sid }));
+    assert_eq!(end["status"], "waiting_workers");
+
+    let stall = quiet.updated_at + 60 * 60_000;
+    assert_eq!(check_subtask_brief_alarms(&daemon.rpc_state, stall - 1), 0);
+    assert_eq!(check_subtask_brief_alarms(&daemon.rpc_state, stall), 1);
+    assert_eq!(
+        check_subtask_brief_alarms(&daemon.rpc_state, stall + 1000),
+        0
+    );
+    assert!(brief_messages(&daemon, &parent.id)[1]
+        .1
+        .contains("Possible subtask stall"));
+
+    call_rpc(
+        &daemon,
+        "task.resolve",
+        json!({ "id": quiet.id, "note": "done" }),
+    );
+    assert_eq!(count_events(&daemon, &parent.id, "delegation.brief"), 3);
+    assert!(
+        !get_subtask_brief_alarm(&daemon.db, &parent.id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
     daemon.shutdown().await;
 }

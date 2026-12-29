@@ -413,12 +413,14 @@ pub fn reconcile_tasks_on_startup(db: &Db, now: i64) -> ReconcileTasksReport {
             let mut stmt = conn.prepare(
                 "select id, status, hold_reason from tasks
                   where deleted_at is null
-                    and status in ('landing_queued', 'awaiting_human')
+                    and status in ('landing_queued', 'awaiting_human', 'waiting_workers', 'idle')
                     and exists (
                         select 1 from task_messages m
-                         where m.task_id = tasks.id
-                           and m.role = 'human'
-                           and m.delivered_at is null
+                         where m.task_id = tasks.id and m.delivered_at is null
+                           and ((m.role = 'human' and (m.queued = 1
+                                 or tasks.status in ('landing_queued', 'awaiting_human')))
+                                or (m.role = 'system' and m.event in ('delegation.brief', 'delegation.settled')
+                                    and tasks.status in ('waiting_workers', 'idle')))
                     )",
             )?;
             let mut rows = stmt.query(())?;
@@ -451,9 +453,10 @@ pub fn reconcile_tasks_on_startup(db: &Db, now: i64) -> ReconcileTasksReport {
             if transitioned && admit(db, &task_id, now).is_ok() {
                 report.woke_followups += 1;
             }
-        } else if hold_reason
-            .as_deref()
-            .is_some_and(crate::rpc::tasks_ext::is_trunk_blocked_reason)
+        } else if (matches!(status.as_str(), "waiting_workers" | "idle")
+            || hold_reason
+                .as_deref()
+                .is_some_and(crate::rpc::tasks_ext::is_trunk_blocked_reason))
             && resume_task(db, &task_id, now).is_ok()
         {
             report.woke_followups += 1;

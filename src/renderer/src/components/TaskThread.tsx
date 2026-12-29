@@ -537,7 +537,7 @@ function TaskDetail({
   }
   // ⭐ One read of the workspace and one worker/model/effort pick, shared by the settle strip above
   // the composer and the composer's own buttons (t669).
-  const resting = task.status === 'awaiting_human' || task.status === 'paused_user'
+  const resting = task.status === 'awaiting_human' || task.status === 'paused_user' || task.status === 'idle' || task.status === 'waiting_workers'
   const orchestrating = isTaskOrchestrating(children, subtaskBriefAlarm)
   const hold = holdGlance(task, now)
   const work = usePendingWork(task, resting, orchestrating)

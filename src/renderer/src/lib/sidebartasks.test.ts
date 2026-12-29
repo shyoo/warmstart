@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Task, TaskStatus } from '@shared/tasks'
 import {
+  hasUnreadTurn,
   openTasks,
   projectSidebarActive,
   readCollapsedProjects,
@@ -154,4 +155,12 @@ describe('sidebar selection for an open task', () => {
     expect(projectSidebarActive({ kind: 'project', id: 'p1', tab: 'tasks' }, 'p1', listed)).toBe(true)
     expect(projectSidebarActive({ kind: 'project', id: 'p1', tab: 'thread', taskId: 'not-listed' }, 'p1', listed)).toBe(true)
   })
+})
+
+it('marks an idle turn unread until that reply has been seen', () => {
+  const task = { id: 'reply', status: 'idle', lastRunEndedAt: 200 } as const
+  expect(hasUnreadTurn(task, { reply: 100 })).toBe(true)
+  expect(hasUnreadTurn(task, { reply: 200 })).toBe(false)
+  expect(hasUnreadTurn({ ...task, status: 'waiting_workers' }, {})).toBe(false)
+  expect(hasUnreadTurn({ ...task, lastRunEndedAt: null }, {})).toBe(false)
 })

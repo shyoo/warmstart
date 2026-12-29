@@ -9,7 +9,7 @@ import { assigneeLabel } from '../lib/taskview'
 import { AgentIcon } from './AgentIcon'
 import { errorMessage } from '@shared/errors.js'
 
-export type FlowLane = 'ready' | 'queued' | 'dispatching' | 'running' | 'awaiting' | 'finished'
+export type FlowLane = 'ready' | 'queued' | 'dispatching' | 'running' | 'awaiting' | 'resting' | 'finished'
 
 export const LANES: Array<{ id: FlowLane; label: string; statuses: readonly TaskStatus[] }> = [
   { id: 'ready', label: 'ready', statuses: ['ready'] },
@@ -17,6 +17,7 @@ export const LANES: Array<{ id: FlowLane; label: string; statuses: readonly Task
   { id: 'dispatching', label: 'dispatching', statuses: ['assigned'] },
   { id: 'running', label: 'running', statuses: ['running', 'cancelling'] },
   { id: 'awaiting', label: 'awaiting', statuses: ['awaiting_human', 'paused_user'] },
+  { id: 'resting', label: 'resting', statuses: ['waiting_workers', 'idle'] },
   { id: 'finished', label: 'finished', statuses: ['completed', 'failed', 'cancelled'] }
 ]
 

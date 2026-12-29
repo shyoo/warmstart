@@ -623,7 +623,7 @@ export interface ProjectCreateResult {
  * told to run to the end and commit in one turn if it can, which is right for unattended progress
  * and wrong for the case a person is sitting there: every turn ends in a landing decision nobody
  * asked for. A conversation keeps the thread, the session, the branch and the workspace between
- * turns, ends each turn back at `awaiting_human`, and commits only when a person presses the
+ * turns, rests at `idle` between ordinary turns, and commits only when a person presses the
  * button. It is not a different scheduler path — it is `work` with a different closing instruction
  * and a stickier route. See `isOpenConversation`.
  *
@@ -892,6 +892,8 @@ export type TaskStatus =
   | 'assigned'
   | 'running'
   | 'awaiting_human'
+  | 'waiting_workers'
+  | 'idle'
   | 'paused_quota'
   | 'paused_user'
   /**
@@ -918,16 +920,18 @@ export const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['
  * Kept in lockstep with `TaskStatus::sort_rank` in `crates/warmstart-protocol/src/lib.rs`.
  */
 export const TASK_STATUS_SORT_RANK: Record<TaskStatus, number> = {
-  running: 13,
-  assigned: 12,
-  landing_queued: 11,
-  cancelling: 10,
-  ready: 9,
-  awaiting_human: 8,
-  paused_user: 7,
-  paused_quota: 6,
-  blocked: 5,
-  scheduled: 4,
+  running: 15,
+  assigned: 14,
+  landing_queued: 13,
+  cancelling: 12,
+  ready: 11,
+  awaiting_human: 10,
+  waiting_workers: 9,
+  paused_user: 8,
+  paused_quota: 7,
+  blocked: 6,
+  scheduled: 5,
+  idle: 4,
   failed: 3,
   cancelled: 2,
   completed: 1
@@ -961,6 +965,7 @@ export const TASK_VIEWS = {
   active: ['ready', 'scheduled', 'assigned', 'running', 'landing_queued', 'cancelling'],
   needs_you: ['awaiting_human', 'paused_user'],
   blocked: ['blocked', 'paused_quota'],
+  resting: ['waiting_workers', 'idle'],
   done: ['completed'],
   failed: ['failed', 'cancelled']
 } as const satisfies Record<string, readonly TaskStatus[]>
@@ -974,6 +979,7 @@ export const TASK_VIEW_ORDER: Array<{ id: TaskView; label: string }> = [
   // the fleet will restart it, so it is the only bucket whose contents are *your* backlog.
   { id: 'needs_you', label: 'Needs you' },
   { id: 'blocked', label: 'Blocked' },
+  { id: 'resting', label: 'Resting' },
   { id: 'done', label: 'Done' },
   { id: 'failed', label: 'Failed' }
 ]

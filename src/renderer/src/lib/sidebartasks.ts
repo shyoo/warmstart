@@ -5,9 +5,7 @@ import { appKey } from './storagekeys'
  * The tasks a project lists under itself in the sidebar (t479 for conversations, 2026-09-16;
  * widened to every kind at t901, 2026-10-03).
  *
- * ⛔ **Unfinished, not running.** A conversation ends every turn back at `awaiting_human` — that is
- * what the kind *is* — so "the ones that are running" would drop a conversation the moment the agent
- * stopped to wait for a reply, which is exactly when the person wants to switch to it. What takes a
+ * An idle conversation remains available as soon as the agent stops to wait for a reply. What takes a
  * task off this list is the person finishing it, cancelling it or deleting it; a paused, queued,
  * blocked, failed or quota-held one is still work they are in the middle of. (Operator's decision,
  * t479; every kind, t901.)
@@ -59,6 +57,33 @@ export function openTasks<T extends SidebarRow>(
  * the default is open, so a project seen for the first time shows what it has. ⛔ The key keeps
  * its t479 name: renaming it would unfold every project somebody had folded.
  */
+const READ_TURNS_KEY = appKey('sidebarReadTurns')
+
+export function readSeenTurns(): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(READ_TURNS_KEY) ?? '{}')
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'number'))
+  } catch {
+    return {}
+  }
+}
+
+export function writeSeenTurns(seen: Record<string, number>): void {
+  try {
+    localStorage.setItem(READ_TURNS_KEY, JSON.stringify(seen))
+  } catch {
+    // The open window can still acknowledge replies when local storage is unavailable.
+  }
+}
+
+export function hasUnreadTurn(
+  task: Pick<Task, 'id' | 'status' | 'lastRunEndedAt'>,
+  seen: Record<string, number>
+): boolean {
+  return task.status === 'idle' && task.lastRunEndedAt !== null && task.lastRunEndedAt > (seen[task.id] ?? 0)
+}
+
 const COLLAPSED_KEY = appKey('sidebarConversationsCollapsed')
 
 export function readCollapsedProjects(): Set<string> {

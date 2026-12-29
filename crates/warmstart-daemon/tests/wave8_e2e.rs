@@ -2,7 +2,7 @@
 //! 1. `scheduler.tick` -> `prompt_dispatch` (worktree claim, scrubbed env, `/agent` token, stdin)
 //!    -> mock CLI stream events + commit + `POST /agent` `agent.complete` -> `turn_handler`
 //!    -> `auto_land` (checks + merge onto `main` + `task_commits` + branch cleanup).
-//! 2. Clean exit (code 0) WITHOUT `agent.complete` parks work task as `awaiting_human` (never `completed`).
+//! 2. A successful reply without `agent.complete` parks the open task at `idle`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -439,7 +439,7 @@ async fn stream_usage_cumulative_replace_in_turn_handler() {
 }
 
 #[tokio::test]
-async fn e2e_clean_exit_without_task_complete_parks_awaiting_human() {
+async fn e2e_successful_turn_without_task_complete_parks_idle() {
     let tmp = TempDir::new("silent-exit");
     let daemon = start_test_daemon(&tmp).await;
     let client = reqwest::Client::new();
@@ -545,13 +545,13 @@ rl.once('line', () => {
             Some(json!({ "id": task_id })),
         )
         .await;
-        if detail["task"]["status"] == "awaiting_human" {
+        if detail["task"]["status"] == "idle" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    assert_eq!(detail["task"]["status"], "awaiting_human", "{detail}");
+    assert_eq!(detail["task"]["status"], "idle", "{detail}");
     assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), initial_head);
 
     daemon.shutdown().await;

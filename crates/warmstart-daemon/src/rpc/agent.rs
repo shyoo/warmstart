@@ -18,9 +18,9 @@ use warmstart_workflow::lifecycle::{
 use warmstart_workflow::parse_status;
 use warmstart_workflow::questions::{create_question, NewQuestionInput};
 use warmstart_workflow::split::{
-    apply_split, delegation_refusal, delegation_status_for, delegations_for,
-    ensure_delegation_token, validate_split, verify_delegation_token, Mandate, SplitPiece,
-    SplitPlan,
+    apply_watched_split, arm_worker_watch, delegation_refusal, delegation_status_for,
+    delegations_for, ensure_delegation_token, validate_split, verify_delegation_token, Mandate,
+    SplitPiece, SplitPlan, WorkerWatch,
 };
 
 use super::projects::project_to_json;
@@ -315,6 +315,8 @@ pub(crate) fn dispatch(
     match method {
         "agent.complete" => rpc_agent_complete(state, params),
         "agent.awaitHuman" => rpc_agent_await_human(state, params),
+        "agent.turnComplete" => rpc_agent_end_turn(state, params, true),
+        "agent.waitWorkers" => rpc_agent_wait_workers(state, params),
         "agent.createTask" => rpc_agent_create_task(state, params),
         "agent.split" => rpc_agent_split_sync(state, params),
         "agent.depend" => rpc_agent_depend(state, params),
@@ -379,6 +381,13 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
     if task.status == "awaiting_human" {
         return Ok(json!({ "ok": true }));
+    }
+
+    if task.status == "waiting_workers"
+        || (task.kind == "conversation" && task.finish_policy == "inherit")
+    {
+        let end = json!({ "sessionId": session_id, "reason": summary });
+        return rpc_agent_end_turn(state, Some(&end), true);
     }
 
     let now = now_ms();
@@ -540,11 +549,23 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
 }
 
 fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    rpc_agent_end_turn(state, params, false)
+}
+
+fn rpc_agent_end_turn(
+    state: &RpcState,
+    params: Option<&Value>,
+    peaceful: bool,
+) -> Result<Value, String> {
     let session_id = req_str(params, "sessionId")?;
     let reason = opt_str(params, "reason")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Waiting for operator input");
+        .unwrap_or(if peaceful {
+            "Turn complete"
+        } else {
+            "Waiting for operator input"
+        });
     let handoff_state = opt_str(params, "state")
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -552,9 +573,18 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
     let Some((run_id, task_id, _worker_id)) = open_run_for_session(state, session_id)? else {
         return Ok(json!({
             "ok": false,
-            "reply": "This session has no open run, so it cannot hand over to a person.",
+            "reply": "This session has no open run.",
         }));
     };
+    if peaceful
+        && !warmstart_workflow::questions::open_questions(&state.db, Some(&task_id))
+            .map_err(err_str)?
+            .is_empty()
+    {
+        return Ok(
+            json!({ "ok": false, "reply": "This task is waiting for an answer to an open question." }),
+        );
+    }
 
     let now = now_ms();
     let promoted = crate::runtime::turn_handler::maybe_promote_pre_tool_report(
@@ -569,8 +599,8 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         .db
         .write(|tx| {
             tx.execute(
-                "update runs set ended_at = coalesce(ended_at, ?), outcome = 'blocked', note = ?, activity_json = coalesce(?, activity_json) where id = ?",
-                (now, reason, act_json.as_deref(), &run_id),
+                "update runs set ended_at = coalesce(ended_at, ?), outcome = ?, note = ?, activity_json = coalesce(?, activity_json) where id = ?",
+                (now, if peaceful { "ended" } else { "blocked" }, reason, act_json.as_deref(), &run_id),
             )?;
             if let Some(handoff) = handoff_state {
                 tx.execute(
@@ -588,19 +618,29 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         "agent",
         reason,
         Some(&run_id),
-        Some("await_human"),
+        Some(if peaceful {
+            "turn_complete"
+        } else {
+            "await_human"
+        }),
         None,
         now,
     ) {
         super::tasks::anchor_thread_message(state, &task_id, mid);
     }
 
+    let target = if peaceful {
+        crate::runtime::turn_handler::peaceful_rest_status(state, &task_id)
+    } else {
+        TaskStatus::AwaitingHuman
+    };
     let updated = set_status(
         &state.db,
         &task_id,
-        TaskStatus::AwaitingHuman,
+        target,
         StatusExtra {
-            hold_reason: Some(Some(reason.to_string())),
+            assignee: peaceful.then_some(None),
+            hold_reason: Some((!peaceful).then(|| reason.to_string())),
             ..Default::default()
         },
         now,
@@ -610,7 +650,11 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         state,
         &task_id,
         &["decompose", "route", "smart_route", "gate"],
-        "the task is awaiting_human",
+        if peaceful {
+            "the turn ended"
+        } else {
+            "the task is awaiting_human"
+        },
         now,
     );
 
@@ -620,7 +664,11 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         "ok": true,
         "taskId": updated.id,
         "status": updated.status,
-        "reply": "Handed back to the operator. If you have not yet presented your full findings or questions in your message, write them in your closing reply now and stop; otherwise stop here and do no more work.",
+        "reply": if peaceful {
+            "Turn ended. Write any final reply and stop here."
+        } else {
+            "Handed back to the operator. If you have not yet presented your full findings or questions in your message, write them in your closing reply now and stop; otherwise stop here and do no more work."
+        },
     }))
 }
 
@@ -946,7 +994,80 @@ fn parse_split_plan(params: Option<&Value>, parent: &Task) -> Result<SplitPlan, 
     })
 }
 
-fn format_split_reply(parent: &Task, applied: &warmstart_workflow::split::AppliedSplit, delegation: bool) -> String {
+fn parse_worker_watch(
+    params: Option<&Value>,
+    existing: Option<crate::runtime::subtask_brief::SubtaskBriefAlarmState>,
+) -> Result<WorkerWatch, String> {
+    let progressive = match opt_str(params, "watchMode") {
+        Some("progressive") => true,
+        Some("batch") => false,
+        Some(_) => return Err("watch_mode must be progressive or batch".to_string()),
+        None => existing.as_ref().is_some_and(|alarm| alarm.early_on_settle),
+    };
+    let interval_minutes = match params.and_then(|p| p.get("intervalMinutes")) {
+        Some(value) => value
+            .as_i64()
+            .ok_or("interval_minutes must be an integer")?,
+        None => existing.as_ref().map_or(0, |alarm| alarm.interval_minutes),
+    };
+    if interval_minutes != 0 && !(5..=1440).contains(&interval_minutes) {
+        return Err("interval_minutes must be 0 or between 5 and 1440".to_string());
+    }
+    Ok(WorkerWatch {
+        progressive,
+        interval_minutes,
+    })
+}
+
+fn broadcast_worker_wait(state: &RpcState, task_id: &str) -> Result<(), String> {
+    let task = state
+        .db
+        .get_task(task_id)
+        .map_err(err_str)?
+        .ok_or("task not found")?;
+    state.broadcast(&json!({ "type": "task.changed", "task": task_to_json(state, &task) }));
+    Ok(())
+}
+
+fn rpc_agent_wait_workers(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let session_id = req_str(params, "sessionId")?;
+    let Some((_, task_id, _)) = open_run_for_session(state, session_id)? else {
+        return Err("This session has no open run.".to_string());
+    };
+    let existing = crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &task_id)?;
+    let watch = parse_worker_watch(params, existing)?;
+    let now = now_ms();
+    let armed = state
+        .db
+        .write(|tx| {
+            let open: bool = tx.query_row(
+                "select exists(select 1 from tasks where parent_task_id = ? and deleted_at is null
+             and status not in ('completed', 'failed', 'cancelled'))",
+                (&task_id,),
+                |row| row.get(0),
+            )?;
+            if open {
+                arm_worker_watch(tx, &task_id, watch, now)?;
+            }
+            Ok(open)
+        })
+        .map_err(err_str)?;
+    if !armed {
+        return Ok(
+            json!({ "ok": false, "reply": "There are no unsettled subtasks. Use task_read or subtask_brief to review them." }),
+        );
+    }
+    broadcast_worker_wait(state, &task_id)?;
+    Ok(json!({
+        "ok": true, "taskId": task_id, "status": "waiting_workers",
+        "reply": "Watching subtasks. End your turn and continue when an update arrives.",
+    }))
+}
+
+fn format_split_reply(
+    applied: &warmstart_workflow::split::AppliedSplit,
+    delegation: bool,
+) -> String {
     let listed = applied
         .child_seqs
         .iter()
@@ -955,18 +1076,14 @@ fn format_split_reply(parent: &Task, applied: &warmstart_workflow::split::Applie
         .join(", ");
     if delegation {
         let one = applied.child_seqs.len() == 1;
-        let wait_clause = if parent.kind == "conversation" {
-            "The conversation stays open while they run and you will be woken with a `delegation.settled` report once every piece settles."
-        } else {
-            "This task is now waiting until every piece settles; stop here and you will be started again with a `delegation.settled` report."
-        };
+        let wait_clause = "This task is now waiting for workers. End your turn and continue when a watch update arrives.";
         format!(
             "Delegated as {listed}. Each piece runs with `commit-and-verify` on its own branch cut from yours — nothing is merged or pushed automatically. Do not redo the delegated work yourself. {wait_clause}{}",
             if one { "" } else { " Review and merge each branch you want when they settle." }
         )
     } else {
         format!(
-            "Split into {listed}. This task is now waiting for all pieces to settle; stop here and you will be resumed to review and integrate them."
+            "Split into {listed}. This task is now waiting for workers. End your turn and continue when a watch update arrives."
         )
     }
 }
@@ -1032,6 +1149,7 @@ fn validate_split_for_session(
 }
 
 fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let watch = parse_worker_watch(params, None)?;
     let ValidatedAgentSplit {
         session_id,
         task_id,
@@ -1060,9 +1178,9 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
     if cmd_delegate || token_ok {
         plan.requested = true;
     }
-    let parent_for_reply = state.db.get_task(&task_id).map_err(err_str)?;
     let now = now_ms();
-    let applied = apply_split(&state.db, &task_id, &plan, now).map_err(err_str)?;
+    let applied = apply_watched_split(&state.db, &task_id, &plan, watch, now).map_err(err_str)?;
+    broadcast_worker_wait(state, &task_id)?;
     settle_overtaken_consults(
         state,
         &task_id,
@@ -1070,10 +1188,7 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         "the plan task was split",
         now,
     );
-    let reply = parent_for_reply
-        .as_ref()
-        .map(|p| format_split_reply(p, &applied, plan.delegation))
-        .unwrap_or_else(|| format!("Filed {:?}.", applied.child_seqs));
+    let reply = format_split_reply(&applied, plan.delegation);
     state.broadcast(&json!({
         "type": "task.split",
         "sessionId": session_id,
@@ -1086,6 +1201,7 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         "seqs": applied.child_seqs,
         "childIds": applied.child_ids,
         "delegationId": applied.delegation_id,
+        "status": "waiting_workers",
         "reply": reply,
     }))
 }
@@ -1094,6 +1210,7 @@ pub(crate) async fn rpc_agent_split_async(
     state: &RpcState,
     params: Option<&Value>,
 ) -> Result<Value, String> {
+    let watch = parse_worker_watch(params, None)?;
     let ValidatedAgentSplit {
         session_id,
         task_id,
@@ -1185,9 +1302,9 @@ pub(crate) async fn rpc_agent_split_async(
         }
     }
 
-    let parent_for_reply = state.db.get_task(&task_id).map_err(err_str)?;
     let now = now_ms();
-    let applied = apply_split(&state.db, &task_id, &plan, now).map_err(err_str)?;
+    let applied = apply_watched_split(&state.db, &task_id, &plan, watch, now).map_err(err_str)?;
+    broadcast_worker_wait(state, &task_id)?;
     settle_overtaken_consults(
         state,
         &task_id,
@@ -1195,10 +1312,7 @@ pub(crate) async fn rpc_agent_split_async(
         "the plan task was split",
         now,
     );
-    let reply = parent_for_reply
-        .as_ref()
-        .map(|p| format_split_reply(p, &applied, plan.delegation))
-        .unwrap_or_else(|| format!("Filed {:?}.", applied.child_seqs));
+    let reply = format_split_reply(&applied, plan.delegation);
     state.broadcast(&json!({
         "type": "task.split",
         "sessionId": session_id,
@@ -1211,6 +1325,7 @@ pub(crate) async fn rpc_agent_split_async(
         "seqs": applied.child_seqs,
         "childIds": applied.child_ids,
         "delegationId": applied.delegation_id,
+        "status": "waiting_workers",
         "reply": reply,
     }))
 }
@@ -1528,6 +1643,8 @@ const VALID_AGENT_TASK_STATUSES: &[&str] = &[
     "assigned",
     "running",
     "awaiting_human",
+    "waiting_workers",
+    "idle",
     "paused_quota",
     "paused_user",
     "landing_queued",
@@ -2854,7 +2971,7 @@ fn rpc_agent_delegation_status(state: &RpcState, params: Option<&Value>) -> Resu
     if let Some(ref tok) = token {
         reply_lines.push(String::new());
         reply_lines.push(format!(
-            "Pass token \"{tok}\" to `task_split` (or `--token {tok}` with `warmstart-agent task_split`) with 1+ pieces targeting allowed tiers/models to delegate immediately. Pieces run as `commit-and-verify` on their own branches cut from yours and wake you via `delegation.settled` when all pieces settle."
+            "Pass token \"{tok}\" to `task_split` (or `--token {tok}` with `warmstart-agent task_split`) with 1+ pieces targeting allowed tiers/models to delegate immediately. Pieces run as `commit-and-verify` on their own branches cut from yours. Set watch_mode to progressive for each settlement or batch for the final update."
         ));
     }
 

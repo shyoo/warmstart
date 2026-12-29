@@ -44,7 +44,7 @@ import { Fragment, type MouseEvent, type KeyboardEvent } from 'react'
  *   on a row that needs no act trains a person to ignore the one that does (t668).
  * - `done` (green) and `error` (red).
  */
-export type StatusAttention = 'agent' | 'human' | 'waiting' | 'done' | 'error'
+export type StatusAttention = 'agent' | 'human' | 'waiting' | 'workers' | 'done' | 'error'
 
 export const STATUS_ATTENTION: Record<string, StatusAttention> = {
   landing: 'agent',
@@ -57,6 +57,8 @@ export const STATUS_ATTENTION: Record<string, StatusAttention> = {
   completed: 'done',
   failed: 'error',
   awaiting_human: 'human',
+  waiting_workers: 'workers',
+  idle: 'waiting',
   blocked: 'waiting',
   scheduled: 'waiting',
   paused_user: 'waiting',
@@ -69,6 +71,7 @@ const ATTENTION_TONE: Record<StatusAttention, string> = {
   agent: 'state-running',
   human: 'state-warn',
   waiting: 'state-idle',
+  workers: 'state-workers',
   done: 'state-ok',
   error: 'state-danger'
 }
@@ -78,6 +81,7 @@ export const ATTENTION_HINT: Record<StatusAttention, string> = {
   agent: 'Agent working — no action needed',
   human: 'Waiting on you — human action needed',
   waiting: 'Parked — no action needed; resumes on its own trigger',
+  workers: 'Waiting for subtasks',
   done: 'Finished',
   error: 'Failed'
 }
@@ -94,7 +98,7 @@ export const STATUS_TONE: Record<string, string> = Object.fromEntries(
  * state a task is in while a workspace is being claimed, a branch checked out and the project's
  * prepare hook run — which is *dispatching*, and is the part of the wait that most needs a name.
  */
-export const STATUS_LABEL: Record<string, string> = { assigned: 'dispatching', landing_queued: 'queued to land' }
+export const STATUS_LABEL: Record<string, string> = { assigned: 'dispatching', landing_queued: 'queued to land', waiting_workers: 'waiting for workers' }
 
 /**
  * The same rename, asked per task, because one status covers two situations a person tells apart.
@@ -147,6 +151,7 @@ export function statusHintFor(
   if (task.landing && task.landingProgress) return formatLandingProgress(task.landingProgress, now)
   if (turnEnded(task)) return TURN_ENDED_HINT
   const attention = statusAttention(task)
+  if (task.status === 'idle' && attention === 'waiting') return 'Turn ended. Reply to continue.'
   return attention ? ATTENTION_HINT[attention] : undefined
 }
 
@@ -230,6 +235,7 @@ export const CANCELLABLE = new Set([
   'assigned',
   'running',
   'awaiting_human',
+  'waiting_workers',
   'paused_quota',
   'landing_queued'
 ])
@@ -252,7 +258,7 @@ export const CANCELLABLE = new Set([
  * the moment its prerequisites land, with no further say from anybody — so the only moment to take
  * it off that track is before the prerequisites finish, which is exactly while it reads `blocked`.
  */
-export const STOPPABLE = new Set(['ready', 'blocked', 'scheduled', 'assigned', 'running', 'awaiting_human'])
+export const STOPPABLE = new Set(['ready', 'blocked', 'scheduled', 'assigned', 'running', 'awaiting_human', 'waiting_workers'])
 
 /**
  * Whether a task is held by quota or warning of quota preemption, needing operator attention / override.
@@ -337,12 +343,14 @@ export function projectTaskCounts(
   awaiting: number
   failed: number
   waiting: number
+  workers: number
   idle: number
 } {
   let running = 0
   let awaiting = 0
   let failed = 0
   let waiting = 0
+  let workers = 0
   for (const t of tasks) {
     if (t.deletedAt) continue
     if (t.status === 'failed') {
@@ -353,9 +361,10 @@ export function projectTaskCounts(
     const attention = statusAttention(t)
     if (attention === 'agent') running++
     else if (attention === 'human') awaiting++
+    else if (attention === 'workers') workers++
     else if (attention === 'waiting') waiting++
   }
-  return { running, awaiting, failed, waiting, idle: waiting }
+  return { running, awaiting, failed, waiting, workers, idle: waiting }
 }
 
 /** Unfinished buckets appear in the project's sidebar count: [running]/[human_waiting]/[failed]/[idle] */
@@ -363,6 +372,7 @@ export function ProjectTaskCount({ counts }: { counts: ReturnType<typeof project
   const visible = ([
     ['running', counts.running],
     ['awaiting', counts.awaiting],
+    ['workers', counts.workers],
     ['failed', counts.failed],
     ['waiting', counts.waiting]
   ] as const).filter(([, count]) => count > 0)
@@ -371,7 +381,7 @@ export function ProjectTaskCount({ counts }: { counts: ReturnType<typeof project
   return (
     <span
       className="nav-count num"
-      title={`${counts.running} running · ${counts.awaiting} awaiting you (human action needed) · ${counts.failed} failed · ${counts.waiting} idle (paused, blocked, quota-held or scheduled)`}
+      title={`${counts.running} running · ${counts.awaiting} awaiting you (human action needed) · ${counts.workers} waiting for workers · ${counts.failed} failed · ${counts.waiting} idle or held`}
     >
       {visible.map(([bucket, count], index) => (
         <Fragment key={bucket}>

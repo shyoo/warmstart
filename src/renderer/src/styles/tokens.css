@@ -85,6 +85,7 @@
 
   /* State only. Nothing decorative gets to be saturated. */
   --state-running: #9ab6ff;
+  --state-workers: #c1a2f4;
   --state-ok: #6cc98a;
   --state-warn: #e0af68;
   --state-danger: #f07178;
@@ -126,6 +127,7 @@
     --color-bubble-system: #e5e8ed;
 
     --state-running: #2756be;
+    --state-workers: #7145aa;
     --state-ok: #247442;
     --state-warn: #8c570d;
     --state-danger: #c8323c;
@@ -157,6 +159,7 @@
     --color-accent-dim: #3d5a94;
     --color-on-accent: #0b0f17;
     --state-running: #9ab6ff;
+    --state-workers: #c1a2f4;
     --state-ok: #6cc98a;
     --state-warn: #e0af68;
     --state-danger: #f07178;
@@ -188,6 +191,7 @@
   --color-bubble-agent: #f0f3f7;
   --color-bubble-system: #e5e8ed;
   --state-running: #2756be;
+    --state-workers: #7145aa;
   --state-ok: #247442;
   --state-warn: #8c570d;
   --state-danger: #c8323c;
@@ -218,6 +222,7 @@
   --color-accent-dim: #3d5a94;
   --color-on-accent: #0b0f17;
   --state-running: #9ab6ff;
+  --state-workers: #c1a2f4;
   --state-ok: #6cc98a;
   --state-warn: #e0af68;
   --state-danger: #f07178;

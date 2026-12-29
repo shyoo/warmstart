@@ -65,6 +65,16 @@ fn migrate_104_worker_default_efforts(tx: &Transaction<'_>) -> rusqlite::Result<
     Ok(())
 }
 
+fn migrate_106_worker_watches(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "delegation_brief_alarms", "worker_watch")? {
+        tx.execute_batch("alter table delegation_brief_alarms add column worker_watch integer not null default 0;")?;
+    }
+    if !has_column(tx, "delegation_brief_alarms", "stalled_children_json")? {
+        tx.execute_batch("alter table delegation_brief_alarms add column stalled_children_json text not null default '{}';")?;
+    }
+    Ok(())
+}
+
 fn migrate_105_backfill_opening_prompts(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "update task_messages set role = 'human' where role = 'user';
@@ -116,6 +126,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 105,
         apply: migrate_105_backfill_opening_prompts,
+    },
+    Migration {
+        version: 106,
+        apply: migrate_106_worker_watches,
     },
 ];
 
@@ -235,7 +249,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 105);
+        assert_eq!(version, 106);
 
         // Rewind to 101 and replay to prove Migrations 102-105 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
@@ -243,7 +257,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 105);
+        assert_eq!(version_after, 106);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -310,7 +324,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 105);
+        assert_eq!(version_after, 106);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m103_test_{}",
@@ -358,7 +372,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 105);
+        assert_eq!(version_after, 106);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m104_test_{}",
@@ -481,7 +495,7 @@ mod tests {
         let v_after: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v_after, 105);
+        assert_eq!(v_after, 106);
 
         // Verify t-1754 backfilled at sort_order = 0 with ts = delivered_at = created_at.
         let t1754_msgs: Vec<(String, String, i64, Option<i64>, i64)> = {

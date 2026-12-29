@@ -278,6 +278,8 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         // ---- agent.* surface
         "agent.complete"
         | "agent.awaitHuman"
+        | "agent.turnComplete"
+        | "agent.waitWorkers"
         | "agent.createTask"
         | "agent.split"
         | "agent.depend"

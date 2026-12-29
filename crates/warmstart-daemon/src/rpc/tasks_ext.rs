@@ -57,6 +57,7 @@ const VIEW_ACTIVE: [&str; 6] = [
 ];
 const VIEW_NEEDS_YOU: [&str; 2] = ["awaiting_human", "paused_user"];
 const VIEW_BLOCKED: [&str; 2] = ["blocked", "paused_quota"];
+const VIEW_RESTING: [&str; 2] = ["waiting_workers", "idle"];
 const VIEW_DONE: [&str; 1] = ["completed"];
 
 pub(crate) fn dispatch(
@@ -636,6 +637,8 @@ fn view_of_status(status: &str) -> &'static str {
         "needs_you"
     } else if VIEW_BLOCKED.contains(&status) {
         "blocked"
+    } else if VIEW_RESTING.contains(&status) {
+        "resting"
     } else if VIEW_DONE.contains(&status) {
         "done"
     } else {
@@ -648,6 +651,7 @@ fn validate_view(view: &str) -> Result<&'static str, String> {
         "active" => Ok("active"),
         "needs_you" => Ok("needs_you"),
         "blocked" => Ok("blocked"),
+        "resting" => Ok("resting"),
         "done" => Ok("done"),
         "failed" => Ok("failed"),
         other => Err(format!("unknown task view '{other}'")),
@@ -715,6 +719,8 @@ fn requeue_task(state: &RpcState, task: &Task, now: i64) -> Result<Task, String>
         | TaskStatus::Cancelled
         | TaskStatus::PausedQuota
         | TaskStatus::Failed
+        | TaskStatus::WaitingWorkers
+        | TaskStatus::Idle
         | TaskStatus::AwaitingHuman => resume_task(&state.db, &task.id, now).map_err(err_str)?,
         TaskStatus::Completed | TaskStatus::LandingQueued => {
             set_status(
@@ -861,6 +867,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
     let mut c_active = 0usize;
     let mut c_needs_you = 0usize;
     let mut c_blocked = 0usize;
+    let mut c_resting = 0usize;
     let mut c_done = 0usize;
     let mut c_failed = 0usize;
     for t in &all_tasks {
@@ -868,6 +875,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             "active" => c_active += 1,
             "needs_you" => c_needs_you += 1,
             "blocked" => c_blocked += 1,
+            "resting" => c_resting += 1,
             "done" => c_done += 1,
             _ => c_failed += 1,
         }
@@ -997,6 +1005,7 @@ fn rpc_task_page(state: &RpcState, params: Option<&Value>) -> Result<Value, Stri
             "active": c_active,
             "needs_you": c_needs_you,
             "blocked": c_blocked,
+            "resting": c_resting,
             "done": c_done,
             "failed": c_failed,
         }

@@ -2043,6 +2043,8 @@ body {
   font-weight: 600;
 }
 
+.nav-count-workers { color: var(--state-workers); }
+
 .nav-count-waiting {
   color: var(--state-idle);
   font-weight: 600;
@@ -2092,6 +2094,15 @@ body {
    Written after the hover/active rule and one class more specific, so the colour survives both. */
 .nav-item--task[data-attention='agent'] .task-type-icon { color: var(--state-running); }
 .nav-item--task[data-attention='human'] .task-type-icon { color: var(--state-warn); }
+.nav-item--task[data-attention='workers'] .task-type-icon { color: var(--state-workers); }
+
+.nav-task-unread {
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--state-idle);
+}
+
 .nav-item--task[data-attention='waiting'] .task-type-icon { color: var(--state-idle); }
 .nav-item--task[data-attention='error'] .task-type-icon { color: var(--state-danger); }
 .nav-item--task[data-attention='done'] .task-type-icon { color: var(--state-ok); }
@@ -2252,6 +2263,7 @@ body {
 .flow-ticket:focus-visible { background: color-mix(in srgb, var(--flow-tone) 23%, var(--color-surface)); }
 .flow-ticket:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 .flow-ticket--running, .flow-ticket--assigned, .flow-ticket--ready { --flow-tone: var(--state-running); }
+.flow-ticket--waiting_workers { --flow-tone: var(--state-workers); }
 .flow-ticket--awaiting_human { --flow-tone: var(--state-human); }
 .flow-ticket--paused_user, .flow-ticket--paused_quota, .flow-ticket--landing_queued, .flow-ticket--cancelling { --flow-tone: var(--state-warn); }
 .flow-ticket--completed { --flow-tone: var(--state-ok); }
@@ -5407,6 +5419,8 @@ textarea:focus-visible,
     opacity: 0.8;
   }
 }
+
+.state-workers { color: var(--state-workers); }
 
 .state-running {
   color: var(--state-running);

@@ -78,6 +78,7 @@ html, body, #root { height: 100%; margin: 0; }
 .m-activity-body { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-activity-body strong { color: var(--color-accent); }
 /* The event in the desktop status language: starts blue, completions green, a human wait violet. */
+.m-activity--workers .m-activity-event { color: var(--state-workers); }
 .m-activity--active .m-activity-event { color: var(--state-running); }
 .m-activity--human .m-activity-event { color: var(--state-human); }
 .m-activity--warning .m-activity-event { color: var(--state-warn); }
@@ -108,6 +109,7 @@ html, body, #root { height: 100%; margin: 0; }
 .m-task-go { flex: none; color: var(--color-text-dim, #8a8f98); font-size: 15px; }
 .m-task-foot { display: flex; justify-content: space-between; align-items: center; }
 .m-status { border-radius: 999px; padding: 4px 8px; font-size: 10px; line-height: 1; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.m-status--workers { color: var(--state-workers); background: color-mix(in srgb, var(--state-workers) 13%, transparent); }
 .m-status--active { color: var(--state-running); background: color-mix(in srgb, var(--state-running) 13%, transparent); }
 .m-status--human { color: var(--state-human); background: color-mix(in srgb, var(--state-human) 13%, transparent); }
 .m-status--warning { color: var(--state-warn); background: color-mix(in srgb, var(--state-warn) 13%, transparent); }

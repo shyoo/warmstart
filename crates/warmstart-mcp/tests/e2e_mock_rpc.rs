@@ -361,7 +361,7 @@ fn worker_tier_end_to_end_against_mock_rpc() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 26);
     assert!(tools.contains(&"task_list"));
     assert!(tools.contains(&"task_resume"));
     assert!(tools.contains(&"task_modify"));

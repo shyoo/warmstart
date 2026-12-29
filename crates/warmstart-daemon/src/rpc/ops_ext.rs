@@ -1161,7 +1161,8 @@ fn rpc_agent_subtask_brief(state: &RpcState, params: Option<&Value>) -> Result<V
         let is_closed = matches!(status.as_str(), "completed" | "failed" | "cancelled");
         match status.as_str() {
             "running" | "assigned" => running += 1,
-            "blocked" | "awaiting_human" | "paused_user" | "paused_quota" => {
+            "blocked" | "awaiting_human" | "idle" | "waiting_workers" | "paused_user"
+            | "paused_quota" => {
                 open += 1;
                 waiting += 1;
             }
@@ -1229,12 +1230,22 @@ fn rpc_agent_subtask_brief_alarm(
         }));
     };
 
+    let enabled = opt_bool(params, "enabled");
+    if enabled == Some(false)
+        && crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &parent_task_id)?
+            .is_some_and(|alarm| alarm.enabled && alarm.worker_watch)
+    {
+        return Ok(json!({
+            "ok": false,
+            "reply": "A worker watch is active. Use wait_workers with interval_minutes: 0 to turn off periodic updates while keeping settlement notifications.",
+        }));
+    }
     let now = now_ms();
     let alarm = crate::runtime::subtask_brief::set_subtask_brief_alarm(
         &state.db,
         &parent_task_id,
         crate::runtime::subtask_brief::SetSubtaskBriefAlarmOptions {
-            enabled: opt_bool(params, "enabled"),
+            enabled,
             interval_minutes: opt_i64(params, "intervalMinutes"),
             early_on_settle: opt_bool(params, "earlyOnSettle"),
         },
@@ -1246,7 +1257,9 @@ fn rpc_agent_subtask_brief_alarm(
         state.broadcast(&json!({ "type": "task.changed", "task": out }));
     }
 
-    let reply = if alarm.enabled {
+    let reply = if alarm.enabled && alarm.interval_minutes == 0 {
+        "Periodic updates are off. The worker watch is active.".to_string()
+    } else if alarm.enabled {
         format!(
             "Subtask brief alarm set to every {} minute(s) (earlyOnSettle: {}).",
             alarm.interval_minutes, alarm.early_on_settle

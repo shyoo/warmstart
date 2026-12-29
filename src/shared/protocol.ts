@@ -3429,6 +3429,14 @@ export interface RpcMap {
    * `blocked`. What it buys is that an agent stopping is *recorded* rather than inferred from a
    * session going quiet — without it, a run stays open and the task reads `running` for ever.
    */
+  'agent.turnComplete': {
+    params: { sessionId: string; reason?: string }
+    result: { ok: boolean; taskId?: string; status?: TaskStatus; reply: string }
+  }
+  'agent.waitWorkers': {
+    params: { sessionId: string; watchMode?: 'progressive' | 'batch'; intervalMinutes?: number }
+    result: { ok: boolean; taskId?: string; status?: TaskStatus; reply: string }
+  }
   'agent.awaitHuman': {
     params: { sessionId: string; reason: string; state?: string }
     result: { ok: boolean; reply: string }
@@ -3556,8 +3564,10 @@ export interface RpcMap {
       approval?: string
       /** Session delegation token issued by `delegation_status` to authorize and auto-approve this split. */
       token?: string
+      watchMode?: 'progressive' | 'batch'
+      intervalMinutes?: number
     }
-    result: { ok: boolean; reply: string; seqs?: number[] }
+    result: { ok: boolean; reply: string; seqs?: number[]; status?: 'waiting_workers' }
   }
   /**
    * Look up available models per capability tier, whether delegation is enabled for this session,
@@ -3864,7 +3874,8 @@ export interface SubtaskBriefAlarmState {
   intervalMinutes: number
   earlyOnSettle: boolean
   lastBriefAt: number | null
-  nextBriefAt: number
+  nextBriefAt: number | null
+  watchMode?: 'progressive' | 'batch' | null
   reportedSettledIds: string[]
   createdAt: number
   updatedAt: number

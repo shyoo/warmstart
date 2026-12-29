@@ -7,6 +7,14 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Worker watches and idle replies (t1785)** add purple `waiting_workers` when splitting or
+calling `wait_workers`, with progressive or batch settlement updates, optional periodic briefs,
+and one alert after 60 minutes of inactivity per child and quiet period (Migration 106).
+Ordinary replies and `turn_complete` keep the task open at `idle` with a per-desktop gray unread
+dot. Explicit human questions and actionable holds still use `awaiting_human`.
+On Windows (2026-12-28), subtask watch tests (6/6), turn lifecycle tests (5/5),
+TypeScript (1,474 passed, 1 skipped), RPC contract (65/65), and browser smoke (12/12) passed.
+
 **Fix cumulative `context_tokens` triggering spurious Codex epoch rollovers (t1782 ← t1747)** fixes
 `t1747`'s `Epoch 2 started — rolled over at 2.0M tokens (threshold 500k)` banner when the actual
 single-request context was **98,252** tokens (`model_context_window: 475,000`): Codex's

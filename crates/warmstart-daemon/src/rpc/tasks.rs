@@ -1986,9 +1986,10 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     let active_turn = matches!(
         current,
         TaskStatus::Running | TaskStatus::Assigned | TaskStatus::Cancelling
-    );
+    ) || (current == TaskStatus::WaitingWorkers
+        && latest_open_run_and_session(state, &task.id).is_some());
 
-    if delivery == "queue" {
+    if delivery == "queue" || (active_turn && current == TaskStatus::WaitingWorkers) {
         let msg_id = append_task_message_queued(
             &state.db,
             &task.id,
@@ -2425,6 +2426,8 @@ fn requeue_resting_for_message(
         | TaskStatus::Cancelled
         | TaskStatus::PausedQuota
         | TaskStatus::Failed
+        | TaskStatus::WaitingWorkers
+        | TaskStatus::Idle
         | TaskStatus::AwaitingHuman => {
             crate::runtime::turn_handler::close_ended_sessions_for_task(state, &task.id, now);
             let next = resume_task(&state.db, &task.id, now).map_err(err_str)?;

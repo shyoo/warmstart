@@ -713,9 +713,8 @@ async fn delegation_status_and_async_agent_split_work_with_single_fire_wakeup() 
     let constraints: Value = serde_json::from_str(&child.constraints_json).unwrap();
     assert_eq!(constraints["modelTags"], json!(["tier:low"]));
 
-    // Parent should be parked blocked waiting on its delegated piece.
+    // Parent enters the worker watch as soon as its piece is filed.
     let parent_after_split = daemon.db.get_task(&parent.id).unwrap().unwrap();
-    assert_eq!(parent_after_split.status, "blocked");
     // Close parent's run so the wakeup can transition it to ready.
     daemon.rpc_state.sessions.close_session(&sess_id);
     daemon
@@ -728,6 +727,8 @@ async fn delegation_status_and_async_agent_split_work_with_single_fire_wakeup() 
             Ok(())
         })
         .unwrap();
+
+    assert_eq!(parent_after_split.status, "waiting_workers");
 
     // 3. Give the child a branch commit and settle it via `land_completed_task` (commit-and-verify).
     let child_branch = "warmstart/t201-cli-parser";

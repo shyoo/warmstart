@@ -648,7 +648,7 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         (task.id, sid, rid)
     };
 
-    // Case 1: clean reply with no terminal contract closes run and parks awaiting_human without duplicate on exit.
+    // Case 1: clean reply closes the run, parks at idle, and posts no duplicate on exit.
     let (tid1, sid1, rid1) = seed("plain", "work");
     let out1 = handle_runner_event(
         &daemon.rpc_state,
@@ -664,7 +664,7 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         out1,
         TurnOutcome::Parked {
             task_id: tid1.clone(),
-            status: "awaiting_human".to_string()
+            status: "idle".to_string()
         }
     );
     assert!(daemon.db.get_run(&rid1).unwrap().unwrap().ended_at.is_some());
@@ -679,13 +679,8 @@ async fn conversation_stream_result_settles_turn_without_hanging() {
         },
         now + 1_100,
     );
-    assert_eq!(
-        exit1,
-        TurnOutcome::Parked {
-            task_id: tid1.clone(),
-            status: "awaiting_human".to_string()
-        }
-    );
+    assert_eq!(exit1, TurnOutcome::Updated);
+    assert_eq!(daemon.db.get_task(&tid1).unwrap().unwrap().status, "idle");
     let sys_count1: i64 = daemon
         .db
         .read(|conn| {

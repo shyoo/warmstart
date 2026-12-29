@@ -197,7 +197,7 @@ impl TestEnv {
 }
 
 #[test]
-fn await_human_policy_and_open_conversation_rest_at_awaiting_human_on_complete() {
+fn await_human_policy_and_open_conversation_keep_dependents_blocked() {
     let env = TestEnv::new("await-human-policy");
     let (repo_merge, proj_merge) = env.init_repo("merge-repo", "commit-and-merge");
     let (repo_ah, proj_ah) = env.init_repo("ah-repo", "await-human");
@@ -249,12 +249,17 @@ fn await_human_policy_and_open_conversation_rest_at_awaiting_human_on_complete()
         let rid = format!("run-{label}");
         env.seed_running_session_and_run(&prereq.id, proj_id, "w1", &sid, &rid, repo);
 
+        let expected = if kind == "conversation" {
+            "idle"
+        } else {
+            "awaiting_human"
+        };
         if via_rpc {
             let res = env.call(
                 "agent.complete",
                 Some(json!({ "sessionId": sid, "summary": format!("Done {label}") })),
             );
-            assert_eq!(res["status"], "awaiting_human", "case {label}");
+            assert_eq!(res["status"], expected, "case {label}");
         } else {
             let mut turns = TurnTracker::new();
             let outcome = handle_runner_event(
@@ -281,8 +286,12 @@ fn await_human_policy_and_open_conversation_rest_at_awaiting_human_on_complete()
         }
 
         let prereq_row = env.state.db.get_task(&prereq.id).unwrap().unwrap();
-        assert_eq!(prereq_row.status, "awaiting_human", "case {label}");
-        assert_eq!(prereq_row.assignee.as_deref(), Some("human"), "case {label}");
+        assert_eq!(prereq_row.status, expected, "case {label}");
+        assert_eq!(
+            prereq_row.assignee.as_deref(),
+            (kind != "conversation").then_some("human"),
+            "case {label}"
+        );
 
         let tick = run_tick_once(&env.state).expect("scheduler tick");
         assert_eq!(tick.dispatched, 0, "case {label}");

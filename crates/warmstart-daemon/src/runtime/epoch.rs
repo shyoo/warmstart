@@ -1178,8 +1178,13 @@ pub fn build_live_orchestration_snapshot(state: &RpcState, task: &Task) -> Strin
         .ok()
         .flatten();
     if let Some((interval, early, _next)) = alarm {
+        let timer = if interval == 0 {
+            "periodic updates off".to_string()
+        } else {
+            format!("every {interval} min")
+        };
         sections.push(format!(
-            "### Delegation Brief Alarm\n- Active: every {interval} min (early on settle: {})",
+            "### Delegation Brief Alarm\n- Active: {timer} (early on settle: {})",
             if early != 0 { "yes" } else { "no" }
         ));
     }

@@ -68,6 +68,8 @@ export function Decide({
   /** A task nothing is currently moving: reassigning one has to dispatch it as well. */
   const resting =
     task.status === 'awaiting_human' ||
+    task.status === 'idle' ||
+    task.status === 'waiting_workers' ||
     task.status === 'paused_user' ||
     task.status === 'paused_quota' ||
     task.status === 'failed'

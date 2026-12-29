@@ -30,6 +30,8 @@ pub fn is_terminal_or_held(status: TaskStatus) -> bool {
             | TaskStatus::Running
             | TaskStatus::Assigned
             | TaskStatus::AwaitingHuman
+            | TaskStatus::WaitingWorkers
+            | TaskStatus::Idle
             | TaskStatus::PausedQuota
             | TaskStatus::PausedUser
             | TaskStatus::LandingQueued
@@ -310,32 +312,49 @@ pub fn append_task_message_queued(
     queued: bool,
     now_ms: i64,
 ) -> Result<i64> {
-    let msg_id = db.write(|tx| {
-        let sort_order: i64 = tx
-            .query_row(
-                "select coalesce(max(coalesce(sort_order, id)), 0) + 1 from task_messages where task_id = ?",
-                (task_id,),
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        tx.execute(
-            "insert into task_messages (task_id, role, text, run_id, ts, event, detail, queued, sort_order)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                task_id,
-                role,
-                text,
-                run_id,
-                now_ms,
-                event,
-                detail,
-                if queued { 1 } else { 0 },
-                sort_order,
-            ),
-        )?;
-        Ok(tx.last_insert_rowid())
-    })?;
-    Ok(msg_id)
+    Ok(db.write(|tx| {
+        append_task_message_in(
+            tx, task_id, role, text, run_id, event, detail, queued, now_ms,
+        )
+    })?)
+}
+
+/// Append a thread message in the same transaction as the event it describes.
+#[allow(clippy::too_many_arguments)]
+pub fn append_task_message_in(
+    tx: &warmstart_db::Connection,
+    task_id: &str,
+    role: &str,
+    text: &str,
+    run_id: Option<&str>,
+    event: Option<&str>,
+    detail: Option<&str>,
+    queued: bool,
+    now_ms: i64,
+) -> std::result::Result<i64, warmstart_db::DbError> {
+    let sort_order: i64 = tx
+        .query_row(
+            "select coalesce(max(coalesce(sort_order, id)), 0) + 1 from task_messages where task_id = ?",
+            (task_id,),
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    tx.execute(
+        "insert into task_messages (task_id, role, text, run_id, ts, event, detail, queued, sort_order)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            task_id,
+            role,
+            text,
+            run_id,
+            now_ms,
+            event,
+            detail,
+            if queued { 1 } else { 0 },
+            sort_order,
+        ),
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// Mark the given `task_messages` ids delivered in FIFO `(sort_order, id)` order.
@@ -501,7 +520,10 @@ pub fn unmet_prerequisites(db: &Db, task_id: &str) -> Result<Vec<TaskDependency>
             "select d.task_id, d.depends_on, d.require, t.status, t.deleted_at
                from task_deps d
                left join tasks t on t.id = d.depends_on
-              where d.task_id = ?",
+              where d.task_id = ?
+                and not (t.parent_task_id is d.task_id and d.require = 'settled'
+                    and exists (select 1 from delegation_brief_alarms a
+                        where a.task_id = d.task_id and a.worker_watch = 1 and a.enabled = 1))",
         )?;
         let mut rows = stmt.query((task_id,))?;
         let mut out = Vec::new();
@@ -1084,6 +1106,8 @@ pub fn resume_task(db: &Db, task_id: &str, now_ms: i64) -> Result<Task> {
             | TaskStatus::PausedQuota
             | TaskStatus::Failed
             | TaskStatus::AwaitingHuman
+            | TaskStatus::WaitingWorkers
+            | TaskStatus::Idle
     ) {
         return Err(WorkflowError::Conflict(format!(
             "cannot resume task {task_id} from status {}",

@@ -160,7 +160,10 @@ pub(crate) fn wake_parent_for_delegation_message(
     }
 
     if matches!(parent.status.as_str(), "running" | "assigned") || has_open_run(state, &parent.id) {
-        if let Some(live) = crate::rpc::tasks::latest_open_run_and_session(state, &parent.id) {
+        let live = (parent.status != "waiting_workers")
+            .then(|| crate::rpc::tasks::latest_open_run_and_session(state, &parent.id))
+            .flatten();
+        if let Some(live) = live {
             if let Ok(ad) = state.adapters.get(&live.adapter_id) {
                 let caps = &ad.info().capabilities;
                 if caps.stream_prompts.value == StreamPrompts::Conversation
@@ -188,11 +191,18 @@ pub(crate) fn wake_parent_for_delegation_message(
         return;
     }
 
-    if matches!(parent.status.as_str(), "awaiting_human" | "blocked") {
+    if matches!(
+        parent.status.as_str(),
+        "awaiting_human" | "blocked" | "waiting_workers" | "idle"
+    ) {
         if parent.status == "awaiting_human"
-            && !open_questions(&state.db, Some(&parent.id))
+            && (!open_questions(&state.db, Some(&parent.id))
                 .unwrap_or_default()
                 .is_empty()
+                || crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &parent.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|alarm| alarm.worker_watch))
         {
             let out = task_to_json(state, &parent);
             state.broadcast(&json!({ "type": "task.changed", "task": out }));
@@ -260,7 +270,12 @@ pub fn maybe_report_settled_delegations(state: &RpcState, child_task_id: &str, n
     let Ok(Some(parent)) = state.db.get_task(&delegation.task_id) else {
         return;
     };
-    if parent.deleted_at.is_some() {
+    if parent.deleted_at.is_some()
+        || crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &parent.id)
+            .ok()
+            .flatten()
+            .is_some_and(|alarm| alarm.worker_watch)
+    {
         return;
     }
 

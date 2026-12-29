@@ -826,9 +826,24 @@ fn worker_tool_defs() -> Vec<ToolDef> {
             ),
         ),
         def(
+            "turn_complete",
+            "End this turn",
+            "Finish the current reply and leave the task open. The task rests at Idle or continues waiting for workers if a watch is armed. Use task_complete when the task itself is finished.",
+            obj_schema(json!({ "summary": { "type": "string", "description": "Optional short turn summary." } }), &[]),
+        ),
+        def(
+            "wait_workers",
+            "Wait for subtasks",
+            "End this turn waiting for direct subtasks. Progressive wakes on each settlement, batch wakes when all settle. Either mode can send periodic updates and alerts after 60 minutes without activity. Use task_read for individual details or subtask_brief for a snapshot.",
+            obj_schema(json!({
+                "watch_mode": { "type": "string", "enum": ["progressive", "batch"], "description": "Settlement mode (default batch on a new watch)." },
+                "interval_minutes": { "type": "integer", "description": "Optional periodic update, 5–1440 minutes. Zero turns periodic updates off." }
+            }), &[]),
+        ),
+        def(
             "await_human",
             "Hand the task back to a person and stop",
-            "Call this when you have gone as far as you can and the rest genuinely needs a person: a step only they can take, a decision that is theirs to make, or work they have said they will close out themselves. It is NOT a way to finish early \u{2014} if the work is done, call `task_complete`; if you only need an answer to carry on, call `ask_human`, which waits and lets you continue. This one ends the run. Nothing is landed, committed or discarded, and the task rests where a person can see your reason and reply. Stopping without calling this leaves the task reading as still running.",
+            "Call this when you have gone as far as you can and the rest genuinely needs a person: a step only they can take, a decision that is theirs to make, or work they have said they will close out themselves. It is NOT a way to finish early \u{2014} if the work is done, call `task_complete`; if you only need an answer to carry on, call `ask_human`, which waits and lets you continue. This one ends the run. Nothing is landed, committed or discarded, and the task rests where a person can see your reason and reply. For a routine end of turn, simply reply or use `turn_complete`.",
             obj_schema(
                 json!({
                     "reason": { "type": "string", "description": "One line: what a person now has to decide or do. They see exactly this on the task." },
@@ -935,7 +950,9 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                         }
                     },
                     "approval": { "type": "string", "description": "Instead of `pieces`: the approval card id an earlier task_split reply or the operator\u{2019}s approval gave you, once they have answered it. Files exactly the pieces they approved; do not send them again." },
-                    "token": { "type": "string", "description": "Session delegation token obtained from `delegation_status`. When delegation is enabled and all pieces target allowed tiers or models, passing this token auto-approves the delegation." }
+                    "token": { "type": "string", "description": "Session delegation token obtained from `delegation_status`. When delegation is enabled and all pieces target allowed tiers or models, passing this token auto-approves the delegation." },
+                    "watch_mode": { "type": "string", "enum": ["progressive", "batch"], "description": "Wake on each settlement or once all settle (default batch)." },
+                    "interval_minutes": { "type": "integer", "description": "Optional periodic updates, 5–1440 minutes. Zero turns periodic updates off." }
                 }),
                 &[],
             ),
@@ -1399,8 +1416,37 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
             insert_if_non_empty(&mut params, "prTitle", pr_title);
             insert_if_non_empty(&mut params, "prBody", pr_body);
             match ctx.held_call("agent.complete", Value::Object(params)) {
+                Ok(result)
+                    if matches!(result["status"].as_str(), Some("idle" | "waiting_workers")) =>
+                {
+                    reply_from_rpc(&result)
+                }
                 Ok(_) => ToolResult::text("Recorded. The controller is landing the work."),
                 Err(err) => ToolResult::failed(format!("Could not report completion: {err}")),
+            }
+        }
+        "turn_complete" => {
+            let summary = match opt_str(name, args, "summary") {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            match ctx.held_call(
+                "agent.turnComplete",
+                json!({ "sessionId": ctx.session_id, "reason": summary }),
+            ) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "wait_workers" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            if let Err(error) = insert_watch_args(name, args, &mut params) {
+                return error;
+            }
+            match ctx.held_call("agent.waitWorkers", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
             }
         }
         "await_human" => {
@@ -1861,6 +1907,19 @@ fn handle_ask_human(ctx: &ToolContext<'_>, tool: &str, args: &Map<String, Value>
     }
 }
 
+fn insert_watch_args(
+    tool: &str,
+    args: &Map<String, Value>,
+    params: &mut Map<String, Value>,
+) -> Result<(), ToolResult> {
+    let mode = opt_enum(tool, args, "watch_mode", &["progressive", "batch"])?;
+    insert_if_non_empty(params, "watchMode", mode);
+    if let Some(interval) = opt_i64(tool, args, "interval_minutes")? {
+        params.insert("intervalMinutes".into(), json!(interval));
+    }
+    Ok(())
+}
+
 fn handle_task_split(ctx: &ToolContext<'_>, tool: &str, args: &Map<String, Value>) -> ToolResult {
     let approval = match opt_str(tool, args, "approval") {
         Ok(v) => v,
@@ -1925,6 +1984,9 @@ fn handle_task_split(ctx: &ToolContext<'_>, tool: &str, args: &Map<String, Value
     insert_if_non_empty(&mut params, "token", token);
     params.insert("pieces".into(), Value::Array(pieces_out));
 
+    if let Err(error) = insert_watch_args(tool, args, &mut params) {
+        return error;
+    }
     match ctx.held_call("agent.split", Value::Object(params)) {
         Ok(res) => reply_from_rpc(&res),
         Err(err) => ToolResult::failed(err),
@@ -2490,7 +2552,7 @@ mod tests {
         let worker_names: Vec<String> = list_tools(Tier::Worker).into_iter().map(|t| t.name).collect();
         let controller_names: Vec<String> = list_tools(Tier::Controller).into_iter().map(|t| t.name).collect();
 
-        assert_eq!(worker_names.len(), 24);
+        assert_eq!(worker_names.len(), 26);
         assert_eq!(controller_names.len(), 14);
         assert_eq!(worker_names[0], "approve");
         assert_eq!(controller_names[0], "approve");
@@ -2516,6 +2578,8 @@ mod tests {
             "project_list",
             "task_create",
             "task_split",
+            "turn_complete",
+            "wait_workers",
             "delegation_status",
             "subtask_brief",
             "subtask_brief_alarm",

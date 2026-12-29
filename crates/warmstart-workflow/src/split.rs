@@ -698,7 +698,56 @@ pub fn apply_split(
     plan: &SplitPlan,
     now_ms: i64,
 ) -> Result<AppliedSplit> {
-    apply_split_inner(db, parent_id, plan, now_ms, || Ok(()))
+    apply_split_inner(db, parent_id, plan, now_ms, None, || Ok(()))
+}
+
+/// A settlement watch may also request periodic progress. Zero disables the timer.
+#[derive(Clone, Copy)]
+pub struct WorkerWatch {
+    pub progressive: bool,
+    pub interval_minutes: i64,
+}
+
+pub fn arm_worker_watch(
+    tx: &warmstart_db::Connection,
+    task_id: &str,
+    watch: WorkerWatch,
+    now: i64,
+) -> std::result::Result<(), warmstart_db::DbError> {
+    let next = if watch.interval_minutes == 0 {
+        i64::MAX
+    } else {
+        now + watch.interval_minutes * 60_000
+    };
+    tx.execute(
+        "insert into delegation_brief_alarms
+            (task_id, enabled, interval_minutes, early_on_settle, next_brief_at,
+             created_at, updated_at, worker_watch, reported_settled_json)
+         values (?1, 1, ?2, ?3, ?4, ?5, ?5, 1,
+            (select json_group_array(id) from tasks where parent_task_id = ?1
+             and deleted_at is null and status in ('completed', 'cancelled', 'failed')))
+         on conflict(task_id) do update set enabled = 1, worker_watch = 1,
+            interval_minutes = excluded.interval_minutes, early_on_settle = excluded.early_on_settle,
+            next_brief_at = excluded.next_brief_at, updated_at = excluded.updated_at,
+            reported_settled_json = excluded.reported_settled_json",
+        (task_id, watch.interval_minutes, watch.progressive, next, now),
+    )?;
+    tx.execute(
+        "update tasks set status = 'waiting_workers', hold_reason = null,
+            hold_until = null, updated_at = ? where id = ?",
+        (now, task_id),
+    )?;
+    Ok(())
+}
+
+pub fn apply_watched_split(
+    db: &Db,
+    parent_id: &str,
+    plan: &SplitPlan,
+    watch: WorkerWatch,
+    now_ms: i64,
+) -> Result<AppliedSplit> {
+    apply_split_inner(db, parent_id, plan, now_ms, Some(watch), || Ok(()))
 }
 
 fn apply_split_inner<F>(
@@ -706,6 +755,7 @@ fn apply_split_inner<F>(
     parent_id: &str,
     plan: &SplitPlan,
     now_ms: i64,
+    watch: Option<WorkerWatch>,
     before_commit_hook: F,
 ) -> Result<AppliedSplit>
 where
@@ -815,17 +865,14 @@ where
             }
         }
 
-        // Parent waits on every child with `settled`.
-        for cid in &child_ids {
-            tx.execute(
-                "insert into task_deps (task_id, depends_on, require)
-                 values (?, ?, ?)",
-                (
-                    &parent.id,
-                    cid,
-                    DependencyRequirement::Settled.as_str(),
-                ),
-            )?;
+        // A watched split uses notifications so the parent can run between settlements.
+        if watch.is_none() {
+            for cid in &child_ids {
+                tx.execute(
+                    "insert into task_deps (task_id, depends_on, require) values (?, ?, ?)",
+                    (&parent.id, cid, DependencyRequirement::Settled.as_str()),
+                )?;
+            }
         }
 
         if let Some(did) = delegation_id.as_deref() {
@@ -868,8 +915,9 @@ where
 
         before_commit_hook()?;
 
-        // Park non-conversation parents as `blocked` until children settle.
-        if parent.kind != "conversation" {
+        if let Some(watch) = watch {
+            arm_worker_watch(tx, &parent.id, watch, now_ms)?;
+        } else if parent.kind != "conversation" {
             let hold_reason = if validated.delegation {
                 let listed = seqs
                     .iter()
@@ -1172,7 +1220,7 @@ mod tests {
             ],
         };
 
-        let res = apply_split_inner(&db, &parent.id, &plan, 1001, || {
+        let res = apply_split_inner(&db, &parent.id, &plan, 1001, None, || {
             Err(warmstart_db::DbError::WriterPoisoned)
         });
         assert!(res.is_err());

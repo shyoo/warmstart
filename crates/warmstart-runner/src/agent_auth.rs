@@ -36,6 +36,8 @@ pub const AGENT_METHODS: &[&str] = &[
     "agent.subtaskBriefAlarm",
     "agent.complete",
     "agent.awaitHuman",
+    "agent.turnComplete",
+    "agent.waitWorkers",
     "agent.createTask",
     "agent.split",
     "agent.depend",

@@ -487,10 +487,45 @@ pub fn execute_tool(
             if let Some(b) = pr_body.filter(|s| !s.is_empty()) {
                 params.insert("prBody".into(), json!(b));
             }
-            Ok(match call_rpc(client, "agent.complete", Value::Object(params))? {
-                Ok(_) => ToolResult::ok("Recorded. The controller is landing the work."),
-                Err(msg) => ToolResult::err(format!("Could not report completion: Error: {msg}")),
-            })
+            Ok(
+                match call_rpc(client, "agent.complete", Value::Object(params))? {
+                    Ok(result)
+                        if matches!(
+                            result["status"].as_str(),
+                            Some("idle" | "waiting_workers")
+                        ) =>
+                    {
+                        reply_ok_result(&result)
+                    }
+                    Ok(_) => ToolResult::ok("Recorded. The controller is landing the work."),
+                    Err(msg) => {
+                        ToolResult::err(format!("Could not report completion: Error: {msg}"))
+                    }
+                },
+            )
+        }
+        "turn_complete" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_nonempty_str(&mut params, args, "summary", "reason");
+            Ok(
+                match call_rpc(client, "agent.turnComplete", Value::Object(params))? {
+                    Ok(val) => reply_ok_result(&val),
+                    Err(msg) => ToolResult::err(msg),
+                },
+            )
+        }
+        "wait_workers" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_defined(&mut params, args, "watch_mode", "watchMode");
+            insert_if_defined(&mut params, args, "interval_minutes", "intervalMinutes");
+            Ok(
+                match call_rpc(client, "agent.waitWorkers", Value::Object(params))? {
+                    Ok(val) => reply_ok_result(&val),
+                    Err(msg) => ToolResult::err(msg),
+                },
+            )
         }
         "await_human" => {
             let mut params = Map::new();
@@ -689,6 +724,8 @@ pub fn execute_tool(
             params.insert("sessionId".into(), json!(""));
             insert_if_nonempty_str(&mut params, args, "approval", "approval");
             insert_if_nonempty_str(&mut params, args, "token", "token");
+            insert_if_defined(&mut params, args, "watch_mode", "watchMode");
+            insert_if_defined(&mut params, args, "interval_minutes", "intervalMinutes");
             let pieces: Vec<Value> = args
                 .get("pieces")
                 .and_then(Value::as_array)
@@ -991,9 +1028,26 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
         ],
     },
     ToolSpec {
+        name: "turn_complete",
+        title: "End this turn",
+        description: "Finish this turn and leave the task open. The task rests at Idle or keeps waiting for workers when a watch is armed.",
+        fields: &[
+            FieldSpec { key: "summary", field_type: FieldType::String, required: false, nullable: false, description: "Optional short turn summary." },
+        ],
+    },
+    ToolSpec {
+        name: "wait_workers",
+        title: "Wait for subtasks",
+        description: "Watch direct subtasks in progressive or batch mode. Either mode supports periodic updates and alerts after 60 minutes without activity. Read individual details with task_read.",
+        fields: &[
+            FieldSpec { key: "watch_mode", field_type: FieldType::Enum(&["progressive", "batch"]), required: false, nullable: false, description: "Wake on each settlement (progressive) or when all settle (batch)." },
+            FieldSpec { key: "interval_minutes", field_type: FieldType::Int, required: false, nullable: false, description: "Optional minutes between progress updates (5–1440, or 0 for no periodic updates)." },
+        ],
+    },
+    ToolSpec {
         name: "await_human",
         title: "Hand the task back to a person and stop",
-        description: "Call this when you have gone as far as you can and the rest genuinely needs a person: a step only they can take, a decision that is theirs to make, or work they have said they will close out themselves. It is NOT a way to finish early — if the work is done, call `task_complete`; if you only need an answer to carry on, call `ask_human`, which waits and lets you continue. This one ends the run. Nothing is landed, committed or discarded, and the task rests where a person can see your reason and reply. Stopping without calling this leaves the task reading as still running.",
+        description: "Call this when you have gone as far as you can and the rest genuinely needs a person: a step only they can take, a decision that is theirs to make, or work they have said they will close out themselves. It is NOT a way to finish early — if the work is done, call `task_complete`; if you only need an answer to carry on, call `ask_human`, which waits and lets you continue. This one ends the run. Nothing is landed, committed or discarded, and the task rests where a person can see your reason and reply. For a routine end of turn, simply reply or use `turn_complete`.",
         fields: &[
             FieldSpec { key: "reason", field_type: FieldType::String, required: true, nullable: false, description: "One line: what a person now has to decide or do. They see exactly this on the task." },
             FieldSpec { key: "state", field_type: FieldType::String, required: false, nullable: false, description: "Where things stand — what is done, what is not, and where the work is. Recorded as the handoff, so a successor does not pay to rediscover the state of the branch." },
@@ -1060,6 +1114,8 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
         title: "Delegate work to other agents, or break a plan into subtasks",
         description: "File work for other agents in one call, as concrete pieces each with its own full instruction. A Plan & Split uses it to file its plan; any other task or conversation uses it to delegate, when delegation is on for it (you are refused with the reason when it is not). The operator approves the pieces before anything is filed — unless they asked for this delegation with /delegate — so make each piece legible on a card. Each piece must be completable by an agent that has NOT read this conversation, so its instruction has to carry its own context: what to change, where, and what done looks like. Pieces without dependency edges may run in parallel. If the plan calls for sequential execution or landing, encode that order with depends_on; otherwise add an edge only where it is genuinely needed, because it costs a subtask’s wait. HOW MANY PIECES is decided by the task, not by you, and your own instructions say which: a Plan & Split files two or more and you are woken again when every piece has settled; a delegation files one or more, each committed on its own branch for you to review and merge when you are told they have settled. After this returns, do what its reply says — the delegated work is no longer yours to do.",
         fields: &[
+            FieldSpec { key: "watch_mode", field_type: FieldType::Enum(&["progressive", "batch"]), required: false, nullable: false, description: "Wake on each settlement (progressive) or when all settle (batch)." },
+            FieldSpec { key: "interval_minutes", field_type: FieldType::Int, required: false, nullable: false, description: "Optional minutes between progress updates (5–1440, or 0 for no periodic updates)." },
             FieldSpec { key: "pieces", field_type: FieldType::SplitPieces, required: false, nullable: false, description: "As many pieces as this task allows: two or more for a Plan & Split, one or more for a delegation. Anything else is refused with the reason." },
             FieldSpec { key: "approval", field_type: FieldType::String, required: false, nullable: false, description: "Instead of `pieces`: the approval card id an earlier task_split reply or the operator’s approval gave you, once they have answered it. Files exactly the pieces they approved; do not send them again." },
             FieldSpec { key: "token", field_type: FieldType::String, required: false, nullable: false, description: "Session delegation token obtained from `delegation_status`. When delegation is enabled and all pieces target allowed tiers or models, passing this token auto-approves the delegation." },
@@ -1089,7 +1145,7 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
         description: "Enable, update, or disable automatic subtask progress briefs for this task. When enabled, the daemon posts a brief every `interval_minutes` (default 30, clamped 5..1440) and, when `early_on_settle` is true (default), posts an early brief as soon as any subtask settles while others are still running so you can launch follow-up waves early.",
         fields: &[
             FieldSpec { key: "enabled", field_type: FieldType::Boolean, required: false, nullable: false, description: "Enable (true, default) or disable (false) the subtask brief alarm." },
-            FieldSpec { key: "interval_minutes", field_type: FieldType::Number, required: false, nullable: false, description: "Periodic brief interval in minutes (default 30, clamped to 5..1440)." },
+            FieldSpec { key: "interval_minutes", field_type: FieldType::Int, required: false, nullable: false, description: "Periodic brief interval in minutes (default 30, clamped to 5..1440)." },
             FieldSpec { key: "early_on_settle", field_type: FieldType::Boolean, required: false, nullable: false, description: "Post an early brief when a subtask settles while others are still running (default true)." },
         ],
     },
