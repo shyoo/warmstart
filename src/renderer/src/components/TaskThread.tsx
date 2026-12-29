@@ -835,7 +835,6 @@ function TaskDetail({
               inheritedFinish={detail.inheritedFinish}
               inheritedWorkspaceMode={detail.inheritedWorkspaceMode}
               landingTarget={detail.landingTarget ?? null}
-              now={now}
               onRefresh={refresh}
             />
           )}

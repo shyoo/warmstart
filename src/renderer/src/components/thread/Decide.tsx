@@ -666,7 +666,6 @@ export function Decide({
   inheritedFinish,
   inheritedWorkspaceMode,
   landingTarget,
-  now,
   onRefresh
 }: {
   task: Task
@@ -692,8 +691,6 @@ export function Decide({
   inheritedWorkspaceMode?: WorkspaceMode
   /** The branch this task lands onto, so each level's label names it rather than a generic trunk. */
   landingTarget?: string | null
-  /** Current clock timestamp (ms) for live landing progress elapsed formatting. */
-  now?: number
   onRefresh: () => Promise<void>
 }): React.JSX.Element | null {
   const [activeAction, setActiveAction] = useState<'land' | 'commit' | 'reland' | 'resolve' | null>(null)
@@ -703,7 +700,6 @@ export function Decide({
     setCommitError(null)
   }, [task.id])
   const landing = Boolean(task.landing)
-  const landingActive = landing || activeAction === 'land' || activeAction === 'reland'
   // ⛔ Disable on `task.landing` as well as local `busy`: navigating away and back, or a landing
   // started from another client/background path, remounts `Decide` with `busy = false` while the
   // daemon is still rebasing, checking, or merging the branch (t1453).
@@ -884,7 +880,7 @@ export function Decide({
     return `Landing is already in progress.${detail} ${text}`
   }
   const anyAction = controls.commit || unlandedNow || resolveCauses.length > 0 || (canReland && !unlandedNow)
-  if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine && !landingActive) return null
+  if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine) return null
 
   return (
     <div className="decide decide--strip">
@@ -942,11 +938,6 @@ export function Decide({
         </div>
       )}
 
-      {landingActive && (
-        <div className="decide-note" role="status">
-          {formatLandingProgress(task.landingProgress, now)}
-        </div>
-      )}
       {uncommittedNow && (
         <div className="decide-note decide-warn">
           ⚠️ {uncommittedShort} —{' '}

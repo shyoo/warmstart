@@ -569,7 +569,7 @@ describe('live landing feedback in settle strip (t1770)', () => {
       ...over
     }) as Task
 
-  it('shows Landing… label and default role="status" progress note while landing', () => {
+  it('shows Landing… label without duplicating the thread landing progress note', () => {
     const markup = renderToStaticMarkup(
       <Decide
         task={landingTask()}
@@ -581,18 +581,17 @@ describe('live landing feedback in settle strip (t1770)', () => {
     )
     expect(markup).toContain('aria-label="Land this conversation"')
     expect(markup).toContain('>Landing…</button>')
-    expect(markup).toContain('role="status"')
-    expect(markup).toContain('Landing — rebasing, verifying and merging…')
+    expect(markup).not.toContain('role="status"')
+    expect(markup).not.toContain('Landing — rebasing, verifying and merging…')
   })
 
-  it('formats active landingProgress with phase, command, and elapsed time', () => {
-    const now = 1_700_000_012_000
+  it('keeps active landingProgress in the disabled button tooltip without duplicating a status line', () => {
     const markup = renderToStaticMarkup(
       <Decide
         task={landingTask({
           landingProgress: {
             phase: 'running_checks',
-            startedAt: now - 5_000,
+            startedAt: 1_700_000_007_000,
             command: 'cargo xtask verify-landing',
             step: 1,
             totalSteps: 2
@@ -601,15 +600,15 @@ describe('live landing feedback in settle strip (t1770)', () => {
         blocking={0}
         work={workState(true)}
         choice={choice()}
-        now={now}
         onRefresh={async () => {}}
       />
     )
-    expect(markup).toContain('role="status"')
-    expect(markup).toContain('Running check 1/2: cargo xtask verify-landing · 5s')
+    expect(markup).toContain('Running check 1/2: cargo xtask verify-landing')
+    expect(markup).not.toContain('role="status"')
+    expect(markup).not.toContain('class="decide-note"')
   })
 
-  it('stays mounted with role="status" note when unlandedCommits drops to 0 mid-landing', () => {
+  it('unmounts when unlandedCommits drops to 0 mid-landing with no other actions or notes', () => {
     const markup = renderToStaticMarkup(
       <Decide
         task={landingTask({
@@ -621,12 +620,9 @@ describe('live landing feedback in settle strip (t1770)', () => {
         blocking={0}
         work={workState(false)}
         choice={choice()}
-        now={1_700_000_003_000}
         onRefresh={async () => {}}
       />
     )
-    expect(markup).not.toBe('')
-    expect(markup).toContain('role="status"')
-    expect(markup).toContain('Merging into target… · 3s')
+    expect(markup).toBe('')
   })
 })
