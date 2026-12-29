@@ -331,7 +331,7 @@ export function useTaskDiffSummary(
   return enabled ? { summary, error } : { summary: null, error: null }
 }
 
-/** Visible chip strip for markdown documents created or changed in a task; opens each directly in Rendered view. */
+/** Collapsible chip strip for markdown documents created or changed in a task; folded by default so long lists stay compact. */
 export function TaskArtifacts({
   taskId,
   artifacts
@@ -342,14 +342,17 @@ export function TaskArtifacts({
   const pane = useDiffPane()
   if (artifacts.length === 0) return null
   return (
-    <div className="diff-panel-artifacts">
-      <div className="diff-artifacts-label">
+    <details className="diff-panel-artifacts">
+      <summary className="diff-artifacts-label">
+        <span className="diff-artifacts-caret" aria-hidden="true">
+          ▶
+        </span>
         <svg className="diff-artifact-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5">
           <path d="M3 2.5A1.5 1.5 0 0 1 4.5 1h5l3.5 3.5v9A1.5 1.5 0 0 1 11.5 15h-7A1.5 1.5 0 0 1 3 13.5v-11z" />
           <path d="M9.5 1v3.5H13" />
         </svg>
         <span>Artifacts ({artifacts.length})</span>
-      </div>
+      </summary>
       <div className="diff-artifacts-chips">
         {artifacts.map((art) => (
           <button
@@ -371,7 +374,7 @@ export function TaskArtifacts({
           </button>
         ))}
       </div>
-    </div>
+    </details>
   )
 }
 

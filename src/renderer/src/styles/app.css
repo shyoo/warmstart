@@ -9774,9 +9774,17 @@ textarea:focus-visible,
 }
 
 .detail-side .diff-panel-artifacts {
-  padding: var(--sp-3);
+  padding: 0;
   background: var(--color-surface);
   border-radius: var(--radius);
+}
+
+.detail-side .diff-artifacts-label {
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.detail-side .diff-artifacts-chips {
+  padding: 0 var(--sp-3) var(--sp-3);
 }
 
 .diff-panel-summary {
@@ -10156,7 +10164,7 @@ textarea:focus-visible,
 
 .diff-panel-artifacts {
   margin: var(--sp-2) 0;
-  padding: var(--sp-2);
+  padding: 0;
   background: var(--color-surface-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
@@ -10166,12 +10174,35 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: var(--sp-1);
+  padding: var(--sp-2);
   font-size: var(--text-meta);
   font-weight: 600;
   color: var(--color-text-dim);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  margin-bottom: var(--sp-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.diff-artifacts-label::-webkit-details-marker {
+  display: none;
+}
+
+.diff-artifacts-label:hover {
+  color: var(--color-text);
+}
+
+.diff-artifacts-caret {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 8px;
+  line-height: 1;
+  transition: transform var(--motion-fast) var(--ease);
+}
+
+.diff-panel-artifacts[open] > .diff-artifacts-label .diff-artifacts-caret {
+  transform: rotate(90deg);
 }
 
 .diff-artifact-icon {
@@ -10182,6 +10213,7 @@ textarea:focus-visible,
   display: flex;
   flex-wrap: wrap;
   gap: var(--sp-1);
+  padding: 0 var(--sp-2) var(--sp-2);
 }
 
 .artifact-chip {

@@ -8,6 +8,8 @@ backfill, Migration 104's `workers.default_efforts_json`, Migration 103's
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Fold Artifacts disclosure by default (t1808)** wraps `TaskArtifacts` in a collapsed-by-default `<details className="diff-panel-artifacts">` with a `<summary className="diff-artifacts-label">` and rotating caret matching `SideTimeline`, preventing long artifact lists from crowding the right status pane ([`DiffPanel.tsx`](src/renderer/src/components/thread/DiffPanel.tsx), [`app.css`](src/renderer/src/styles/app.css), [`docs/ui.md`](docs/ui.md)).
+
 **Fix CPU/IO thrashing, restore file logging & prune data artifacts (t1806)** fixes the Warmstart
 performance issues diagnosed from live traces: (1) removed `--disable-gpu --disable-software-rasterizer
 --in-process-gpu --num-raster-threads=1` from [`tauri.conf.json`](src-tauri/tauri.conf.json) (which
@@ -25,16 +27,7 @@ orphaned `-wal`/`-shm`, 14 daily logs, 2 finalized installers) and `DailyFileLog
 [`main.rs`](crates/warmstart-daemon/src/main.rs)), plus `prune_old_installers` in
 [`updates.rs`](src-tauri/src/updates.rs).
 
-**Defer epoch rollover until next user message or dispatch (t1795)** removes the two eager parking-time
-`maybe_trigger_turn_end_rollout(..., requeue_after_rollout: false, ...)` calls in
-[`turn_handler.rs`](crates/warmstart-daemon/src/runtime/turn_handler.rs) (`StreamEvent::Result` idle
-park and clean `SessionExit` park) so a task no longer posts `Epoch N started` (or keeps a session
-open for wrap-up) right after its last turn finishes while waiting on the user. Queued follow-ups,
-delegation wakes, and pre-dispatch (`check_pre_dispatch_rollout` when the user sends a message or
-resumes) still roll over cleanly with persisted `compactions` and `sessions.context_tokens`. Updated
-[`epoch.rs`](crates/warmstart-daemon/src/runtime/epoch.rs) docs, [`docs/sessions.md`](docs/sessions.md),
-and added `t1795_rollout_waits_for_next_user_message_instead_of_parking_turn_end` in
-[`t1728_epoch_rollout.rs`](crates/warmstart-daemon/tests/t1728_epoch_rollout.rs).
+**Defer epoch rollover until next user message or dispatch (t1795)** removes the two eager parking-time `maybe_trigger_turn_end_rollout(..., requeue_after_rollout: false, ...)` calls in [`turn_handler.rs`](crates/warmstart-daemon/src/runtime/turn_handler.rs) so tasks no longer post `Epoch N started` right after finishing while waiting on the user. Queued follow-ups, delegation wakes, and pre-dispatch (`check_pre_dispatch_rollout`) still roll over cleanly (`docs/sessions.md`, `t1795_rollout_waits_for_next_user_message_instead_of_parking_turn_end` in [`t1728_epoch_rollout.rs`](crates/warmstart-daemon/tests/t1728_epoch_rollout.rs)).
 
 **Remove duplicate landing progress line in Decide strip (t1794)** removes the duplicate `role="status"` `formatLandingProgress` note (plus unused `landingActive` and `now` prop) from [`Decide.tsx`](src/renderer/src/components/thread/Decide.tsx) and its call site in [`TaskThread.tsx`](src/renderer/src/components/TaskThread.tsx), since the thread's live `msg--landing` bubble already displays the progress directly above it (button stays `Landing…` and tooltips keep progress detail).
 

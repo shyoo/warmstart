@@ -1467,8 +1467,8 @@ function TaskDetail({
             )}
           </div>
 
-          {/* ⛔ In the status pane, outside the collapsed `DiffPanel`, so markdown deliverables and
-              branch changes sit beside the thread rather than crowding between messages and compose. */}
+          {/* ⛔ In the status pane, outside the collapsed `DiffPanel` (and folded by default itself),
+              so markdown deliverables and branch changes sit beside the thread without crowding it. */}
           <TaskArtifacts taskId={task.id} artifacts={artifacts} />
 
           {/* ⛔ **Wherever there is a change, not only at the gate.** Drawn on `awaiting_human`
