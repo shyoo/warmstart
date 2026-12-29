@@ -141,9 +141,10 @@ and the continuous `task_messages` thread intact.
 - **Policy resolution (`Task → Project → Fleet`).** Unified context strategy (`epoch` · `compact` ·
   `off`), enabled by default for `conversation` tasks (`epochRolloutMode: "conversations"`). Default
   threshold is **500k tokens**, clamped to **65%** of the model's `context_window` when known
-  (`null` windows are never invented). Optional `rolloutOnVendorCompact` triggers rollout at the
-  next turn boundary after observing a vendor auto-compaction/checkpoint (for example Antigravity
-  around ~260k).
+  (`null` windows are never invented). Optional `rolloutOnVendorCompact` triggers rollout when the
+  next turn is queued or dispatched (user message, queued follow-up, resume, or delegation wake)
+  after observing a vendor auto-compaction/checkpoint (for example Antigravity around ~260k) —
+  never eagerly while a task parks idle after its last turn finishes (t1795).
 - **Hybrid brief generation & anti-loop guard.** When Epoch N's cache is still warm
   (`cache_expires_at > now + 15s`) and `briefMode` is `hybrid`, Warmstart marks the epoch
   `rolling_out` before sending one bounded graceful wrap-up turn (90s timeout, preferring a fresh

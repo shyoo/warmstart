@@ -698,20 +698,10 @@ fn settle_conversation_stream_result(
 
     let target = peaceful_rest_status(state, &task.id);
     let out = park_task(state, &task.id, target, None, now);
-    let kept_for_wrapup = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
-        state,
-        tracker,
-        &task,
-        session_id,
-        acc.vendor_compact_seen,
-        false,
-        true,
-        now,
-    );
+    // Defer epoch rollover until a new turn is actually requested (user message, resume, queued
+    // follow-up, or delegation wake) rather than creating the next epoch while the task parks.
     acc.vendor_compact_seen = false;
-    if !kept_for_wrapup {
-        state.sessions.close_session(session_id);
-    }
+    state.sessions.close_session(session_id);
     out
 }
 
@@ -2196,20 +2186,7 @@ fn handle_session_exit(
     ) {
         crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
     }
-    let parked = park_task(state, &task.id, target_status, Some(reason), now);
-    if !session_failed && !deliberate_close {
-        let _ = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
-            state,
-            tracker,
-            &task,
-            session_id,
-            acc.vendor_compact_seen,
-            false,
-            false,
-            now,
-        );
-    }
-    parked
+    park_task(state, &task.id, target_status, Some(reason), now)
 }
 
 pub(crate) fn stamp_closing_plan_and_quota(state: &RpcState, run_id: &str, now: i64) {

@@ -7,6 +7,17 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Defer epoch rollover until next user message or dispatch (t1795)** removes the two eager parking-time
+`maybe_trigger_turn_end_rollout(..., requeue_after_rollout: false, ...)` calls in
+[`turn_handler.rs`](crates/warmstart-daemon/src/runtime/turn_handler.rs) (`StreamEvent::Result` idle
+park and clean `SessionExit` park) so a task no longer posts `Epoch N started` (or keeps a session
+open for wrap-up) right after its last turn finishes while waiting on the user. Queued follow-ups,
+delegation wakes, and pre-dispatch (`check_pre_dispatch_rollout` when the user sends a message or
+resumes) still roll over cleanly with persisted `compactions` and `sessions.context_tokens`. Updated
+[`epoch.rs`](crates/warmstart-daemon/src/runtime/epoch.rs) docs, [`docs/sessions.md`](docs/sessions.md),
+and added `t1795_rollout_waits_for_next_user_message_instead_of_parking_turn_end` in
+[`t1728_epoch_rollout.rs`](crates/warmstart-daemon/tests/t1728_epoch_rollout.rs).
+
 **Remove duplicate landing progress line in Decide strip (t1794)** removes the duplicate `role="status"` `formatLandingProgress` note (plus unused `landingActive` and `now` prop) from [`Decide.tsx`](src/renderer/src/components/thread/Decide.tsx) and its call site in [`TaskThread.tsx`](src/renderer/src/components/TaskThread.tsx), since the thread's live `msg--landing` bubble already displays the progress directly above it (button stays `Landing…` and tooltips keep progress detail).
 
 **Complete button for idle tasks (t1796)** restores the **Complete** button beside **Send** (and **Mark done** in the Tasks row menu) for `idle` tasks introduced by `t1785`: added `COMPLETABLE = new Set(['paused_user', 'idle'])` in [`taskview.tsx`](src/renderer/src/lib/taskview.tsx), wired it into `Compose` in [`TaskThread.tsx`](src/renderer/src/components/TaskThread.tsx) (keeping **Resume** scoped to `paused_user`/`failed`) and into `hasPriorActions` / **Mark done** in [`Tasks.tsx`](src/renderer/src/components/Tasks.tsx), and updated [`docs/ui.md`](docs/ui.md).

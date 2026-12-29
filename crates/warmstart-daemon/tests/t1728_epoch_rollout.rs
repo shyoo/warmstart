@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_daemon::runtime::epoch::{
     build_daemon_epoch_brief, build_epoch_cold_start_prompt, build_live_orchestration_snapshot,
-    complete_epoch_wrapup, effective_threshold_tokens, ensure_active_epoch,
-    finalize_epoch_rollout, manual_rollout_epoch, resolve_epoch_policy, should_auto_rollout,
-    EpochBriefMode, EpochStrategy,
+    check_pre_dispatch_rollout, complete_epoch_wrapup, effective_threshold_tokens,
+    ensure_active_epoch, finalize_epoch_rollout, manual_rollout_epoch, resolve_epoch_policy,
+    should_auto_rollout, EpochBriefMode, EpochStrategy, PreDispatchRollout,
 };
 use warmstart_daemon::runtime::turn_handler::{handle_runner_event, TurnTracker};
 use warmstart_daemon::runtime::{PendingEpochWrapup, RuntimeTracker};
@@ -796,6 +796,358 @@ async fn codex_final_cumulative_usage_does_not_trigger_spurious_rollout() {
     assert_eq!(decision.trigger, "threshold");
     assert_eq!(decision.trigger_context_tokens, Some(512_000));
     assert_eq!(decision.threshold_tokens, 500_000);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1795_rollout_waits_for_next_user_message_instead_of_parking_turn_end() {
+    let tmp = TempDir::new("t1795-lazy-rollout");
+    let proj_dir = tmp.0.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: Some(tmp.0.join("data")),
+        port: 0,
+        cost_models_dirs: vec![repo_costmodels_dir()],
+        ..Default::default()
+    })
+    .await
+    .expect("start daemon");
+    let state = &daemon.rpc_state;
+    let now = 1_798_600_000_000_i64;
+
+    let mut worker = state
+        .db
+        .insert_worker(&NewWorker {
+            id: "w-agy".into(),
+            adapter_id: "antigravity-cli".into(),
+            label: "Antigravity".into(),
+            isolation_root: tmp.0.join("iso").to_string_lossy().into_owned(),
+            created_at: now,
+        })
+        .unwrap();
+    worker.enabled = false;
+    state.db.update_worker(&worker).unwrap();
+
+    let proj = state
+        .db
+        .insert_project(&NewProject {
+            id: "p-t1795".into(),
+            name: "taxreturn4all".into(),
+            root: proj_dir.to_string_lossy().into_owned(),
+            vcs: "none".into(),
+            created_at: now,
+        })
+        .unwrap();
+    let mut task = create_task(
+        &state.db,
+        TaskCreateInput {
+            title: "Plan IRS assurance testing".into(),
+            project_id: Some(proj.id.clone()),
+            kind: "conversation".into(),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    task.status = "running".into();
+    state.db.update_task(&task).unwrap();
+    let ep1 = ensure_active_epoch(state, &task.id, now).unwrap();
+
+    // Seed an opening prompt and run/session in Epoch 1.
+    state
+        .db
+        .insert_session(&NewSession {
+            id: "sess-t1795-1".into(),
+            worker_id: worker.id.clone(),
+            adapter_id: "antigravity-cli".into(),
+            transport: "stream".into(),
+            cwd: proj_dir.to_string_lossy().into_owned(),
+            state: "live".into(),
+            started_at: now,
+            project_id: Some(proj.id.clone()),
+            model: Some("gemini-4-hydrogen".into()),
+            effort: None,
+        })
+        .unwrap();
+    state
+        .db
+        .insert_run(&NewRun {
+            id: "run-t1795-1".into(),
+            worker_id: worker.id.clone(),
+            started_at: now,
+            task_id: Some(task.id.clone()),
+            project_id: Some(proj.id.clone()),
+            session_id: Some("sess-t1795-1".into()),
+            adapter_id: Some("antigravity-cli".into()),
+            model: Some("gemini-4-hydrogen".into()),
+        })
+        .unwrap();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update runs set epoch_id = ? where id = 'run-t1795-1'",
+                (&ep1.id,),
+            )?;
+            tx.execute(
+                "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, queued, sort_order)
+                 values (?, 'human', 'Plan the IRS assurance integration.', null, ?, ?, 0, 0)",
+                (&task.id, now, now),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let tracker = RuntimeTracker::new();
+    let mut turns = TurnTracker::new();
+
+    // 1. Vendor auto-compact occurs during Turn 1 (post-compact context = 36k).
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-1".into(),
+            event: json!({
+                "kind": "compact",
+                "pre_tokens": 258_000,
+                "duration_ms": 1_200,
+                "trigger": "auto"
+            }),
+        },
+        now + 100,
+    );
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-1".into(),
+            event: json!({
+                "kind": "usage",
+                "final": false,
+                "usage": { "input": 36_000, "output": 200, "cacheRead": 0, "cacheWrite": 0 }
+            }),
+        },
+        now + 200,
+    );
+
+    // 2. Turn 1 finishes normally with NO queued user message.
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-1".into(),
+            event: json!({
+                "kind": "result",
+                "result": "How would you like to proceed?"
+            }),
+        },
+        now + 300,
+    );
+
+    // Task parks idle; Epoch 1 MUST remain active with zero epoch.rolled_over dividers.
+    let parked = state.db.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(parked.status, "idle");
+    let active_after_turn = state.db.active_task_epoch(&task.id).unwrap().unwrap();
+    assert_eq!(active_after_turn.id, ep1.id);
+    assert_eq!(active_after_turn.epoch_num, 1);
+    let get_before = rpc_call(daemon.port, &daemon.token, "task.get", json!({ "id": task.id })).await;
+    assert_eq!(get_before["ok"], true);
+    let dividers_before = get_before["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["event"] == "epoch.rolled_over")
+        .count();
+    assert_eq!(dividers_before, 0, "epoch must not roll over while task parks");
+
+    // 3. User now types a follow-up message.
+    let msg_res = rpc_call(
+        daemon.port,
+        &daemon.token,
+        "task.message",
+        json!({ "id": task.id, "text": "Start with Stage 1." }),
+    )
+    .await;
+    assert_eq!(msg_res["ok"], true);
+
+    // Pre-dispatch rollout (invoked when the user's message is dispatched) now starts Epoch 2.
+    let ep2 = match check_pre_dispatch_rollout(state, &tracker, &parked, now + 10_000) {
+        PreDispatchRollout::Proceed(ep) => ep,
+        PreDispatchRollout::Hold(reason) => panic!("expected Epoch 2 proceed, got hold: {reason}"),
+    };
+    assert_eq!(ep2.epoch_num, 2);
+    assert_eq!(ep2.trigger, "vendor_compact");
+    assert_eq!(ep2.trigger_context_tokens, Some(36_000));
+    let brief = ep2.handoff_brief.as_deref().expect("epoch 2 brief");
+    assert!(!brief.contains("Start with Stage 1."), "undelivered user message should not leak into brief");
+
+    let get_after = rpc_call(daemon.port, &daemon.token, "task.get", json!({ "id": task.id })).await;
+    assert_eq!(get_after["ok"], true);
+    let dividers_after: Vec<&Value> = get_after["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["event"] == "epoch.rolled_over")
+        .collect();
+    assert_eq!(dividers_after.len(), 1);
+    assert!(dividers_after[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Epoch 2 started"));
+
+    // 4. Clean SessionExit without result (and no queued follow-up) also stays in Epoch 2.
+    let mut task_running2 = state.db.get_task(&task.id).unwrap().unwrap();
+    task_running2.status = "running".into();
+    state.db.update_task(&task_running2).unwrap();
+    state
+        .db
+        .insert_session(&NewSession {
+            id: "sess-t1795-2".into(),
+            worker_id: worker.id.clone(),
+            adapter_id: "antigravity-cli".into(),
+            transport: "stream".into(),
+            cwd: proj_dir.to_string_lossy().into_owned(),
+            state: "live".into(),
+            started_at: now + 11_000,
+            project_id: Some(proj.id.clone()),
+            model: Some("gemini-4-hydrogen".into()),
+            effort: None,
+        })
+        .unwrap();
+    state
+        .db
+        .insert_run(&NewRun {
+            id: "run-t1795-2".into(),
+            worker_id: worker.id.clone(),
+            started_at: now + 11_000,
+            task_id: Some(task.id.clone()),
+            project_id: Some(proj.id.clone()),
+            session_id: Some("sess-t1795-2".into()),
+            adapter_id: Some("antigravity-cli".into()),
+            model: Some("gemini-4-hydrogen".into()),
+        })
+        .unwrap();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update runs set epoch_id = ? where id = 'run-t1795-2'",
+                (&ep2.id,),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-2".into(),
+            event: json!({
+                "kind": "usage",
+                "final": false,
+                "usage": { "input": 520_000, "output": 100, "cacheRead": 0, "cacheWrite": 0 }
+            }),
+        },
+        now + 11_100,
+    );
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionExit {
+            session_id: "sess-t1795-2".into(),
+            exit_code: Some(0),
+            deliberate_close: false,
+        },
+        now + 11_200,
+    );
+    let active_after_exit = state.db.active_task_epoch(&task.id).unwrap().unwrap();
+    assert_eq!(active_after_exit.epoch_num, 2, "clean exit must not eagerly start Epoch 3");
+
+    // 5. Queued human follow-up already waiting at turn end DOES roll over immediately.
+    let mut task_running3 = state.db.get_task(&task.id).unwrap().unwrap();
+    task_running3.status = "running".into();
+    state.db.update_task(&task_running3).unwrap();
+    state
+        .db
+        .insert_session(&NewSession {
+            id: "sess-t1795-3".into(),
+            worker_id: worker.id.clone(),
+            adapter_id: "antigravity-cli".into(),
+            transport: "stream".into(),
+            cwd: proj_dir.to_string_lossy().into_owned(),
+            state: "live".into(),
+            started_at: now + 11_250,
+            project_id: Some(proj.id.clone()),
+            model: Some("gemini-4-hydrogen".into()),
+            effort: None,
+        })
+        .unwrap();
+    state
+        .db
+        .insert_run(&NewRun {
+            id: "run-t1795-3".into(),
+            worker_id: worker.id.clone(),
+            started_at: now + 11_250,
+            task_id: Some(task.id.clone()),
+            project_id: Some(proj.id.clone()),
+            session_id: Some("sess-t1795-3".into()),
+            adapter_id: Some("antigravity-cli".into()),
+            model: Some("gemini-4-hydrogen".into()),
+        })
+        .unwrap();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update runs set epoch_id = ? where id = 'run-t1795-3'",
+                (&ep2.id,),
+            )?;
+            tx.execute(
+                "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, queued, sort_order)
+                 values (?, 'human', 'Queued follow-up while running.', null, ?, null, 1, 10)",
+                (&task.id, now + 11_300),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-3".into(),
+            event: json!({
+                "kind": "usage",
+                "final": false,
+                "usage": { "input": 520_000, "output": 100, "cacheRead": 0, "cacheWrite": 0 }
+            }),
+        },
+        now + 11_350,
+    );
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-t1795-3".into(),
+            event: json!({
+                "kind": "result",
+                "result": "Finished turn 3."
+            }),
+        },
+        now + 11_400,
+    );
+    let active_after_queued = state.db.active_task_epoch(&task.id).unwrap().unwrap();
+    assert_eq!(
+        active_after_queued.epoch_num, 3,
+        "queued follow-up at turn end should roll over before dispatching next turn"
+    );
 
     daemon.shutdown().await;
 }

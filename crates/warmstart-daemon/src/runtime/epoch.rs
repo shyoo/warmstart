@@ -2128,7 +2128,10 @@ fn spawn_dedicated_wrapup_session(
     Ok(spawned_sid)
 }
 
-/// Called at turn end inside `turn_handler.rs` before closing `session_id`.
+/// Called at turn end inside `turn_handler.rs` when another turn is already queued to dispatch
+/// immediately (queued human follow-up or delegation wake), before closing `session_id`.
+/// Parking turns defer rollover to [`check_pre_dispatch_rollout`] so a new epoch is never started
+/// until the user sends something (or the task is resumed/woken).
 ///
 /// Returns `true` when the caller must KEEP `session_id` open because a graceful Epoch Brief
 /// wrap-up turn (Path A) was written directly into the live `Conversation` session.
