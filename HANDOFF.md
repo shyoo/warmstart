@@ -7,43 +7,33 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
-**Stop queued-landing ↔ landing flapping race (t1772)** fixes `landing_queued` tasks (e.g. a
-`MergeBranch` child waiting on a running parent's pooled slot) actively spinning between `"queued to
-land"` and `"landing"`: (1) `land_completed_task_inner` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
-no longer calls `state.nudge_scheduler()` when returning `AutoLandResult::Queued`, breaking the 0ms
-retry spin loop. (2) Added read-only `workspace_contention_reason` + `list_workspaces_for_strategy`
-matching `park_pooled_holders_for_merge_branch` and `prepare_worktree_inner`: `eligible_queued_landing_ids`
-skips workspace-contended tasks (with a per-project cache) before `seen_projects.insert(...)` so
-siblings are not starved, and `spawn_land_completed_task` / direct `land_completed_task_inner` check
-it before entering `LandingGuard` or broadcasting `landing: true`. (3) `queue_task_inner` is now
-idempotent when `status == "landing_queued"` and `hold_reason` is unchanged, avoiding `updated_at`
-churn and redundant `task.changed` broadcasts. Added regression test
-`merge_branch_waiting_on_leased_parent_does_not_flap_or_starve_siblings` in
-`crates/warmstart-daemon/tests/t1761_delegation_and_aggregate_landing.rs`. On Windows (2026-12-28):
-`t1717_fixes` (5/5), `t1761_delegation_and_aggregate_landing` (7/7), `t1770_landing_feedback` (3/3),
-`wave8_auto_land` (14/14), and clippy on touched files (0 warnings) passed.
+**Fix cumulative `context_tokens` triggering spurious Codex epoch rollovers (t1782 ← t1747)** fixes
+`t1747`'s `Epoch 2 started — rolled over at 2.0M tokens (threshold 500k)` banner when the actual
+single-request context was **98,252** tokens (`model_context_window: 475,000`): Codex's
+`turn.completed` emits only `final: true` cumulative turn usage (`86,931 + 1,943,506 = 2,030,437`),
+and `turn_handler.rs` fell back to writing it into `sessions.context_tokens` whenever no non-final
+step `Usage` arrived (inflating all 14 >500k Codex sessions, up to `20.1M` vs `248.6k` actual).
+(1) `turn_handler.rs` no longer writes `final: true` cumulative `Usage` into `sessions.context_tokens`
+or `latest_context_tokens`, while keeping `runs.*_tokens`, `tokens_since_compact`, `model`, and
+cache-expiry updates intact. (2) Added `SessionContextReading` + `Adapter::read_session_context_tokens`
+([registry](crates/warmstart-adapters/src/registry.rs)), implemented on `OpenAiCompatible`
+([codex](crates/warmstart-adapters/src/adapters/codex.rs)) to read `last_token_usage` from
+`$CODEX_HOME/sessions/**/rollout-*-<vendor_session_id>.jsonl` (tail scan + full-file fallback,
+skipping `info: null`). (3) Added `refresh_session_context_from_adapter` (`transcript_tailer.rs`),
+called beside `poll_session` in `lifecycle.rs` on `Result` and `SessionExit` (zero adapter-name
+branching). On Windows (2026-12-28): `warmstart-adapters` (50/50, clippy `-D warnings`),
+`t1728_epoch_rollout` (4/4), `t1768_epoch_brief_completeness` (2/2), `wave10_transcript` (7/7),
+`warmstart-daemon` clippy (0 warnings in touched files), and `docs.test.ts` (6/6) passed.
 
-**Live landing progress & unified manual landing (t1770 ← t1754)** fixes clicking **Land** making the
-button vanish with no visible feedback (`t1754` ran on `88cb0f0e` before `t1764` added
-`landing.landed` messages, and the Rust daemon still lacked live `landingProgress`, inline settle
-feedback, and a unified manual `task.land` path): (1) `RuntimeTracker` (`runtime/mod.rs`) now tracks
-`LandingProgress` (`preparing`, `rebasing`, `queued_checks`, `running_checks`, `merging`, `pushing`),
-`active_check`, and `queued_check_waiters`; `task_to_json_with` (`rpc/tasks.rs`) emits
-`landingProgress` while `landing` is true. (2) `auto_land.rs` broadcasts live phase updates (with
-check-lock queue depth/command via `run_check_stages_with_env_progress`), loads fresh on-disk config
-in `land_completed_task_inner`, exports `jj` bookmarks in `land_completed_task_guarded`, and adds
-`land_completed_task_manual` (`allow_auto_retry = false`). (3) `tasks_ext.rs` exports `jj` bookmarks
-in `compute_pending_work` and replaces the legacy `attempt_land_task` merge stub by routing open
-conversations to `land_conversation_task` and other tasks to `land_completed_task_manual` (explicit
-`LeaveBranch` refusal). (4) `Decide.tsx` (`TaskThread.tsx` passes `now`) tracks `activeAction`,
-switches the button to `Landing…`, stays mounted with a `role="status"` progress note when
-`unlandedCommits` drops to `0` mid-landing, and checks `result.landed !== false` for landing levels
-(`landed?: boolean` added to `protocol.ts`). On Windows (2026-12-28): `runtime::tests` (5/5),
-`t1770_landing_feedback` (3/3), `t1764_conversation_landing` (4/4),
-`t1761_delegation_and_aggregate_landing` (6/6), `wave6_tasks` (8/8), `wave13_tauri_runtime_parity`
-(5/5), `wave8_auto_land` (14/14, updated for progressive `[true, ..., false]` broadcasts),
-`cargo clippy -p warmstart-daemon --all-targets` (0 warnings in touched files), `typecheck`, `lint`,
-`npm test` (1,473 passed, 1 skipped), and `test:contract` (65/65) all passed.
+**Stop queued-landing ↔ landing flapping race (t1772)** fixes `landing_queued` tasks (e.g. a
+`MergeBranch` child waiting on a running parent's pooled slot) spinning between `"queued to land"`
+and `"landing"`: `auto_land.rs` drops the `nudge_scheduler()` call on `AutoLandResult::Queued`,
+adds read-only `workspace_contention_reason` so `eligible_queued_landing_ids` skips contended tasks
+without starving siblings (and before `LandingGuard`/`landing: true`), and makes `queue_task_inner`
+idempotent when `hold_reason` is unchanged (`t1717_fixes` 5/5, `t1761` 7/7, `t1770` 3/3,
+`wave8_auto_land` 14/14).
+
+**Live landing progress & unified manual landing (t1770 ← t1754)** adds `LandingProgress` (`preparing`..`pushing`, `active_check`, `queued_check_waiters`) on `RuntimeTracker`/`task.get`, fresh on-disk config and `jj` bookmark export in `auto_land.rs`, `land_completed_task_manual` routed from `tasks_ext.rs`, and inline `Landing…` status + `landed !== false` handling in `Decide.tsx` (`t1770` 3/3, `t1764` 4/4, `t1761` 6/6, `wave8_auto_land` 14/14, `test:contract` 65/65).
 
 **Epoch brief completeness & cold-start contract (t1768 ← t1754)** fixes gutted/truncated Epoch
 briefs affecting both the UI disclosure (`epoch.rolled_over`) and the actual prompt sent to Epoch

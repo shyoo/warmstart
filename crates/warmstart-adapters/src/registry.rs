@@ -15,6 +15,15 @@ use crate::spec::AdapterInfo;
 use crate::stream::{DecodeOptions, StreamDecoder, StreamParser};
 use crate::AdapterError;
 
+/// Single-request context token reading recovered from an adapter's own on-disk session log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionContextReading {
+    /// Prompt/context tokens for the latest single model request (never turn-cumulative).
+    pub context_tokens: u64,
+    /// Vendor-reported model context window beside the usage record, when present.
+    pub model_context_window: Option<u64>,
+}
+
 /// One agent CLI.
 pub trait Adapter: Send + Sync {
     fn info(&self) -> &AdapterInfo;
@@ -53,6 +62,16 @@ pub trait Adapter: Send + Sync {
 
     /// Refuse a screen probe before spawning when local evidence says it would need sign-in.
     fn usage_probe_refusal(&self, _isolation_root: &Path) -> Option<&'static str> {
+        None
+    }
+
+    /// Read the latest single-request context token count from an adapter-managed session log when
+    /// stream `final` usage only carries cumulative turn totals.
+    fn read_session_context_tokens(
+        &self,
+        _isolation_root: &Path,
+        _vendor_session_id: &str,
+    ) -> Option<SessionContextReading> {
         None
     }
 

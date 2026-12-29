@@ -1,12 +1,15 @@
 //! `openai-compatible` — OpenAI's Codex CLI. Mirrors `src/daemon/adapters/openai-compatible.ts`.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::{s, strings};
 use crate::capabilities::*;
-use crate::registry::Adapter;
+use crate::registry::{Adapter, SessionContextReading};
 use crate::spawn::{finish_plan, path_arg, push_unique, InlineImage, PlanContext, SpawnPlan, SpawnRequest};
 use crate::spec::{AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, WrapUpProtocol};
 use crate::stream::*;
@@ -210,6 +213,136 @@ impl Adapter for OpenAiCompatible {
     fn encode_stream_prompt(&self, text: &str, _images: &[InlineImage]) -> String {
         text.to_string()
     }
+
+    /// Read the latest single-request `last_token_usage` from the session's Codex rollout JSONL.
+    /// `turn.completed` only reports cumulative `total_token_usage` across every step in the turn.
+    fn read_session_context_tokens(
+        &self,
+        isolation_root: &Path,
+        vendor_session_id: &str,
+    ) -> Option<SessionContextReading> {
+        let sid = vendor_session_id.trim();
+        if !is_safe_session_id(sid) {
+            return None;
+        }
+        let path = find_codex_rollout_file(&isolation_root.join("sessions"), sid, 6)?;
+        read_latest_rollout_context(&path)
+    }
+}
+
+const ROLLOUT_TAIL_BYTES: u64 = 256 * 1024;
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn find_codex_rollout_file(dir: &Path, session_id: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let suffix = format!("-{session_id}.jsonl");
+    let exact = format!("{session_id}.jsonl");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            dirs.push(path);
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(&suffix) || name == exact {
+                return Some(path);
+            }
+        }
+    }
+    // Codex nests rollouts under YYYY/MM/DD; walk newest names first.
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for sub in dirs {
+        if let Some(found) = find_codex_rollout_file(&sub, session_id, max_depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn parse_rollout_token_count_line(line: &[u8]) -> Option<SessionContextReading> {
+    if line.is_empty() || !line.windows(b"token_count".len()).any(|w| w == b"token_count") {
+        return None;
+    }
+    let record: Value = serde_json::from_slice(line).ok()?;
+    if record.get("type").and_then(Value::as_str) != Some("event_msg") {
+        return None;
+    }
+    let payload = record.get("payload")?.as_object()?;
+    if str_of(payload, "type") != Some("token_count") {
+        return None;
+    }
+    let info = obj(payload, "info")?;
+    let last = obj(info, "last_token_usage")?;
+    let usage = read_usage(last);
+    let context_tokens = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
+    if context_tokens == 0 {
+        return None;
+    }
+    let model_context_window = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    Some(SessionContextReading {
+        context_tokens,
+        model_context_window,
+    })
+}
+
+fn read_latest_rollout_context(path: &Path) -> Option<SessionContextReading> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let tail_start = len.saturating_sub(ROLLOUT_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_ok() {
+            let slice = if tail_start > 0 {
+                // Skip the first potentially truncated line after seeking into the file.
+                buf.iter()
+                    .position(|&b| b == b'\n')
+                    .map(|idx| &buf[idx + 1..])
+                    .unwrap_or(&[])
+            } else {
+                buf.as_slice()
+            };
+            for line in slice.split(|&b| b == b'\n').rev() {
+                if let Some(reading) = parse_rollout_token_count_line(line) {
+                    return Some(reading);
+                }
+            }
+            if tail_start == 0 {
+                return None;
+            }
+        }
+    }
+    // Fallback for huge trailing records (>256 KiB): stream from start and retain the latest match.
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut latest = None;
+    while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+        if let Some(reading) = parse_rollout_token_count_line(&line) {
+            latest = Some(reading);
+        }
+        line.clear();
+    }
+    latest
 }
 
 fn json_str(v: &str) -> String {

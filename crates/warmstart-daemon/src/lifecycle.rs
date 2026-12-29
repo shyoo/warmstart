@@ -1170,8 +1170,8 @@ fn process_runner_event(
         }
     }
 
-    // Ensure transcript-metered context_tokens & compactions are up to date before turn-end
-    // epoch threshold evaluation runs on StreamEvent::Result or SessionExit.
+    // Ensure transcript-metered and adapter-log context_tokens & compactions are up to date
+    // before turn-end epoch threshold evaluation runs on StreamEvent::Result or SessionExit.
     if let warmstart_runner::RunnerEvent::SessionStream {
         session_id,
         event: payload,
@@ -1189,6 +1189,9 @@ fn process_runner_event(
                 session_id,
                 crate::performance::now_ms(),
             );
+            let _ = crate::runtime::transcript_tailer::refresh_session_context_from_adapter(
+                state, session_id,
+            );
         }
     }
 
@@ -1199,6 +1202,9 @@ fn process_runner_event(
                 &state.transcript_tailer,
                 session_id,
                 crate::performance::now_ms(),
+            );
+            let _ = crate::runtime::transcript_tailer::refresh_session_context_from_adapter(
+                state, session_id,
             );
             Some(session_id.clone())
         }

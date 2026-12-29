@@ -300,8 +300,16 @@ fn handle_session_stream(
                     ad.info().capabilities.metering.value
                         == warmstart_adapters::capabilities::Metering::Stream
                 });
-            if is_stream_metered && (!is_final || acc.latest_context_tokens.is_none()) {
-                let ctx_tokens = usage.0.saturating_add(usage.2).saturating_add(usage.3);
+            if is_stream_metered {
+                // `final: true` Usage events carry cumulative turn/conversation totals, never a
+                // single-request context size. Only non-final step Usage events may update
+                // `sessions.context_tokens` directly from the stream; adapters whose stream only
+                // emits `final: true` totals supply per-request context via their on-disk log.
+                let ctx_tokens = if !is_final {
+                    usage.0.saturating_add(usage.2).saturating_add(usage.3)
+                } else {
+                    0
+                };
                 let since_total = usage.0.saturating_add(usage.1).saturating_add(usage.3);
                 let delta_since = if is_final {
                     (since_total - acc.stream_prev_since_compact).max(0)

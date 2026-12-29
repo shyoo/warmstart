@@ -577,6 +577,43 @@ fn list_price(cm: &CostModel, model: &str, totals: &UsageTotals) -> Option<f64> 
     Some(price)
 }
 
+/// Refresh `sessions.context_tokens` from an adapter's on-disk session log (when that adapter
+/// provides single-request context readings outside its stream `final` usage).
+pub fn refresh_session_context_from_adapter(state: &RpcState, session_id: &str) -> Option<i64> {
+    let session = state.db.get_session(session_id).ok().flatten()?;
+    let adapter = state.adapters.get(&session.adapter_id).ok()?;
+    let info = adapter.info();
+    if info.capabilities.metering.value != Metering::Stream {
+        return None;
+    }
+    let vendor_sid = session
+        .vendor_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let worker = state.db.get_worker(&session.worker_id).ok().flatten()?;
+    let root = worker.isolation_root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let reading = adapter.read_session_context_tokens(std::path::Path::new(root), vendor_sid)?;
+    if reading.context_tokens == 0 {
+        return None;
+    }
+    let ctx = reading.context_tokens.min(i64::MAX as u64) as i64;
+    if session.context_tokens != Some(ctx) {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update sessions set context_tokens = ? where id = ?",
+                (ctx, session_id),
+            )?;
+            Ok(())
+        });
+        broadcast_session(state, session_id, &info.policy.cost_model_id);
+    }
+    Some(ctx)
+}
+
 fn broadcast_run(state: &RpcState, run_id: &str) {
     if let Ok(Some(run)) = state.db.get_run(run_id) {
         state.broadcast(&json!({"type": "run.changed", "run": {

@@ -715,6 +715,81 @@ fn codex_failures_are_errors_but_reconnect_progress_is_not() {
     assert_eq!(last_result(&phased).0.as_deref(), Some("ANSWER"));
 }
 
+#[test]
+fn codex_reads_last_token_usage_from_rollout_not_cumulative_total() {
+    let dir = std::env::temp_dir().join(format!(
+        "warmstart-codex-rollout-ctx-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sid = "01a2bf98-9112-7761-9d40-8ca4b233c240";
+    let day_dir = dir.join("sessions/2026/12/28");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let rollout = day_dir.join(format!("rollout-2026-12-28T18-19-36-{sid}.jsonl"));
+
+    // Record 1: real token_count where total is 2,030,437 and last single request is 98,252.
+    let line1 = json!({
+        "timestamp": "2026-12-29T02:24:01.818Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 2030437,
+                    "cached_input_tokens": 1943506,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 8898
+                },
+                "last_token_usage": {
+                    "input_tokens": 98252,
+                    "cached_input_tokens": 97763,
+                    "cache_write_input_tokens": 500,
+                    "output_tokens": 456
+                },
+                "model_context_window": 475000
+            }
+        }
+    });
+    // Record 2: trailing rate-limit-only token_count with info: null must be skipped.
+    let line2 = json!({
+        "timestamp": "2026-12-29T02:24:02.000Z",
+        "type": "event_msg",
+        "payload": { "type": "token_count", "info": null }
+    });
+    std::fs::write(&rollout, format!("{line1}\n{line2}\n")).unwrap();
+
+    let reg = AdapterRegistry::builtin();
+    let adapter = reg.get("openai-compatible").unwrap();
+    let reading = adapter.read_session_context_tokens(&dir, sid).expect("reading");
+    assert_eq!(reading.context_tokens, 98_752); // 98252 (includes 97763 cached) + 500 cache_write
+    assert_eq!(reading.model_context_window, Some(475_000));
+
+    // Unsafe session id rejected.
+    assert!(adapter.read_session_context_tokens(&dir, "../escape").is_none());
+    assert!(adapter.read_session_context_tokens(&dir, "").is_none());
+
+    // Padding beyond the 256 KiB tail still falls back to full scan and finds line1.
+    let filler = format!("{}\n", json!({ "type": "other", "pad": "x".repeat(300 * 1024) }));
+    std::fs::write(&rollout, format!("{line1}\n{filler}")).unwrap();
+    let reading_fallback = adapter
+        .read_session_context_tokens(&dir, sid)
+        .expect("fallback reading");
+    assert_eq!(reading_fallback.context_tokens, 98_752);
+    assert_eq!(reading_fallback.model_context_window, Some(475_000));
+
+    // Non-Codex adapters return None by default.
+    assert!(reg
+        .get("antigravity-cli")
+        .unwrap()
+        .read_session_context_tokens(&dir, sid)
+        .is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ============================================================================ antigravity-cli
 
 #[test]

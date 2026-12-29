@@ -22,7 +22,7 @@ pub mod stream;
 pub mod trust;
 
 pub use capabilities::{AdapterCapabilities, Transport, Verification, VerificationLevel, Verified};
-pub use registry::{plan, stream_parser, Adapter, AdapterRegistry};
+pub use registry::{plan, stream_parser, Adapter, AdapterRegistry, SessionContextReading};
 pub use spawn::{
     parse_mcp_config, Attachment, AttachmentKind, InlineImage, McpServerSpec, OrchestratorPreset, PlanContext, SpawnPlan,
     SpawnRequest,

@@ -582,3 +582,220 @@ async fn rollout_lifecycle_anti_loop_snapshot_and_manual_rpc() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_final_cumulative_usage_does_not_trigger_spurious_rollout() {
+    let tmp = TempDir::new("codex-ctx");
+    let data_dir = tmp.0.join("data");
+    let proj_dir = tmp.0.join("proj");
+    let codex_home = tmp.0.join("codex-home");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let rollout_dir = codex_home.join("sessions/2026/12/28");
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+
+    let vendor_sid = "01a2bf98-9112-7761-9d40-8ca4b233c240";
+    let rollout_path = rollout_dir.join(format!("rollout-2026-12-28T18-19-36-{vendor_sid}.jsonl"));
+    let write_rollout = |total_in: u64, last_in: u64| {
+        let rec = json!({
+            "timestamp": "2026-12-29T02:24:01.818Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": total_in,
+                        "cached_input_tokens": total_in.saturating_sub(86_931),
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 8_898
+                    },
+                    "last_token_usage": {
+                        "input_tokens": last_in,
+                        "cached_input_tokens": last_in.saturating_sub(500),
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 456
+                    },
+                    "model_context_window": 475_000
+                }
+            }
+        });
+        std::fs::write(&rollout_path, format!("{rec}\n")).unwrap();
+    };
+    write_rollout(2_030_437, 98_252);
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: Some(data_dir.clone()),
+        port: 0,
+        cost_models_dirs: vec![repo_costmodels_dir()],
+        ..Default::default()
+    })
+    .await
+    .expect("start daemon");
+
+    let state = &daemon.rpc_state;
+    let tracker = RuntimeTracker::new();
+    let mut turns = TurnTracker::new();
+    let now = 1_798_511_000_000_i64;
+
+    state
+        .db
+        .insert_worker(&NewWorker {
+            id: "w-codex".into(),
+            label: "CodexFirst".into(),
+            adapter_id: "openai-compatible".into(),
+            isolation_root: codex_home.to_string_lossy().into_owned(),
+            created_at: now,
+        })
+        .unwrap();
+    let project = state
+        .db
+        .insert_project(&NewProject {
+            id: "p-codex".into(),
+            name: "awardtracker".into(),
+            root: proj_dir.to_string_lossy().into_owned(),
+            vcs: "git".into(),
+            created_at: now,
+        })
+        .unwrap();
+    let task = create_task(
+        &state.db,
+        TaskCreateInput {
+            project_id: Some(project.id.clone()),
+            title: "t1747 regression".into(),
+            kind: "conversation".into(),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let ep1 = ensure_active_epoch(state, &task.id, now).unwrap();
+
+    state
+        .db
+        .insert_session(&NewSession {
+            id: "sess-codex".into(),
+            worker_id: "w-codex".into(),
+            adapter_id: "openai-compatible".into(),
+            transport: "stream".into(),
+            project_id: Some(project.id.clone()),
+            cwd: proj_dir.to_string_lossy().into_owned(),
+            state: "live".into(),
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some("high".into()),
+            started_at: now,
+        })
+        .unwrap();
+    state
+        .db
+        .insert_run(&NewRun {
+            id: "run-codex".into(),
+            task_id: Some(task.id.clone()),
+            project_id: Some(project.id.clone()),
+            session_id: Some("sess-codex".into()),
+            worker_id: "w-codex".into(),
+            adapter_id: Some("openai-compatible".into()),
+            model: Some("gpt-6.2-sol".into()),
+            started_at: now,
+        })
+        .unwrap();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update runs set epoch_id = ? where id = 'run-codex'",
+                (&ep1.id,),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Codex Init records vendor_session_id.
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-codex".into(),
+            event: json!({
+                "kind": "init",
+                "session_id": vendor_sid,
+                "model": "gpt-6.2-sol"
+            }),
+        },
+        now + 100,
+    );
+
+    // 2. Codex turn.completed emits ONLY final: true cumulative Usage (86,931 + 1,943,506 = 2,030,437).
+    handle_runner_event(
+        state,
+        &tracker,
+        &mut turns,
+        &RunnerEvent::SessionStream {
+            session_id: "sess-codex".into(),
+            event: json!({
+                "kind": "usage",
+                "final": true,
+                "usage": {
+                    "input": 86_931,
+                    "output": 8_898,
+                    "cacheRead": 1_943_506,
+                    "cacheWrite": 0
+                }
+            }),
+        },
+        now + 200,
+    );
+    let sess = state.db.get_session("sess-codex").unwrap().unwrap();
+    assert_eq!(
+        sess.context_tokens, None,
+        "cumulative final Usage must never populate sessions.context_tokens"
+    );
+    assert!(sess.tokens_since_compact > 0);
+    assert!(sess.last_request_started_at.is_some());
+
+    // 3. Refreshing from the Codex rollout JSONL populates real last_token_usage (98,252).
+    let refreshed =
+        warmstart_daemon::runtime::transcript_tailer::refresh_session_context_from_adapter(
+            state,
+            "sess-codex",
+        );
+    assert_eq!(refreshed, Some(98_252));
+    let sess = state.db.get_session("sess-codex").unwrap().unwrap();
+    assert_eq!(sess.context_tokens, Some(98_252));
+
+    // Must NOT trigger auto-rollout at 98,252 < 500,000.
+    let task_fresh = state.db.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        resolve_epoch_policy(state, &task_fresh).strategy,
+        EpochStrategy::Epoch
+    );
+    assert!(
+        should_auto_rollout(state, &tracker, &task_fresh, &ep1, Some(&sess), false, now + 300)
+            .is_none()
+    );
+
+    // 4. When real single-request context reaches 512,000 >= 500,000, auto-rollout triggers cleanly.
+    write_rollout(8_000_000, 512_000);
+    let refreshed_high =
+        warmstart_daemon::runtime::transcript_tailer::refresh_session_context_from_adapter(
+            state,
+            "sess-codex",
+        );
+    assert_eq!(refreshed_high, Some(512_000));
+    let sess_high = state.db.get_session("sess-codex").unwrap().unwrap();
+    let decision = should_auto_rollout(
+        state,
+        &tracker,
+        &task_fresh,
+        &ep1,
+        Some(&sess_high),
+        false,
+        now + 400,
+    )
+    .expect("threshold rollout should fire on real context size");
+    assert_eq!(decision.trigger, "threshold");
+    assert_eq!(decision.trigger_context_tokens, Some(512_000));
+    assert_eq!(decision.threshold_tokens, 500_000);
+
+    daemon.shutdown().await;
+}
