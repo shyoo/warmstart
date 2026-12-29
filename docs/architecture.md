@@ -495,12 +495,13 @@ left `quotaRisk` with no reachable trigger and quota vanished from routing for t
   Work needs a **run** to be visible, gated and billed. `continueTask()` re-queues and the scheduler
   routes it; the same worker, workspace and session win because `warmSessionFor` scores them highest,
   not because anything hard-codes them.
-- ⛔ **`task_complete` is the only MCP completion signal; an adapter without MCP gets an equally exact
-  `TASK COMPLETE:` prompt contract.** A terminal status alone never proves success: t163 (2026-09-03)
-  returned `ERROR` after its completion prose. The scheduler accepts that error only beside the exact
-  contract line, never by reading intent from a paragraph. A run is one attempt — whether the *task*
-  is done is a separate question. `completed` on a run beside `awaiting_human` on its task is not a
-  contradiction, and the UI has to say so.
+- ⛔ **`task_complete` is the primary MCP/CLI completion signal; an explicit end-of-reply
+  `TASK COMPLETE:` line (outside code fences, markdown-tolerant) is honored as a fallback across
+  both `Conversation` and `Once` stream adapters.** A terminal status or bare exit alone never
+  proves success: t163 (2026-09-03) returned `ERROR` after its completion prose. The daemon accepts
+  the explicit contract line (and never infers completion from ordinary prose or mid-report mentions).
+  A run is one attempt — whether the *task* is done is a separate question. `completed` on a run
+  beside `awaiting_human` on its task is not a contradiction, and the UI has to say so.
 - ⛔ **A clock-issued compaction ends the run it interrupted when its boundary lands.** `/compact`
   takes over the active turn; after the boundary the CLI is waiting for input and the displaced turn
   can no longer report `task_complete`. The session is closed, the run is recorded as `blocked`, and
@@ -530,8 +531,8 @@ left `quotaRisk` with no reachable trigger and quota vanished from routing for t
   read *turn ended*, not *working* (t950). ⚠️ The action is `parkForHuman`, i.e. the `await_human` verdict
   the agent should have reached itself: run `blocked`, task at `awaiting_human` carrying the agent's
   complete final message, session kept warm, **nothing landed, committed, graded or discarded**. It reads no
-  completion out of prose — not even a literal `TASK COMPLETE:` line, which is a contract given to
-  adapters that cannot call the tool. Pinned by `idleturn.test.ts`.
+  completion out of ordinary prose — only `task_complete` or an explicit end-of-reply `TASK COMPLETE:`
+  line (outside code fences) completes a task. Pinned by `idleturn.test.ts`.
 - ⛔ **A turn that ended is not a task waiting on a person while the agent has jobs running** (t987 ←
   t962). Claude's stream carries `system/background_tasks_changed` — the CLI's complete list of
   background jobs, measured 2026-10-07 on 2.1.294 (one `sleep 12` with `run_in_background`): it arrives

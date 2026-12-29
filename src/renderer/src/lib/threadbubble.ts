@@ -80,7 +80,7 @@ export function isDuplicateRunAgentMessage(earlier: TaskMessage, later: TaskMess
   if (b.length >= DUPLICATE_PREFIX_MIN_CHARS && a.startsWith(b)) return true
   if (b.startsWith(a)) {
     const rest = b.slice(a.length).trim()
-    if (/^[ \t>*-]*(?:TASK COMPLETE:|NEEDS DECISION:)/i.test(rest)) return true
+    if (/^[ \t>#*_`-]*\b(?:TASK COMPLETE|NEEDS DECISION)[*_`]*[ \t]*[:：]/i.test(rest)) return true
   }
   return false
 }

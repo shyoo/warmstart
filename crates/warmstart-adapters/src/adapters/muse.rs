@@ -378,7 +378,7 @@ fn find_last_muse_row(screen: &str, heading: &str) -> Option<(f64, Option<String
                         let tail = after_ws[num_len..].trim_start();
                         if let Some(after_pct) = tail.strip_prefix('%') {
                             let tail2 = after_pct.trim_start();
-                            if tail2.len() >= 4 && tail2[..4].eq_ignore_ascii_case("used") {
+                            if tail2.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("used")) {
                                 let after_used = &tail2[4..];
                                 let reset_text = parse_muse_reset_clause(after_used);
                                 last = Some((percent, reset_text));
@@ -399,7 +399,7 @@ fn find_last_muse_row(screen: &str, heading: &str) -> Option<(f64, Option<String
 fn parse_muse_reset_clause(after_used: &str) -> Option<String> {
     let trimmed = after_used.trim_start();
     let after_dot = trimmed.strip_prefix('·')?.trim_start();
-    if after_dot.len() < 6 || !after_dot[..6].eq_ignore_ascii_case("resets") {
+    if !after_dot.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("resets")) {
         return None;
     }
     let rest = after_dot[6..].trim_start();
@@ -438,8 +438,9 @@ fn extract_clock_prefix(s: &str) -> Option<usize> {
     let after_time = &work[end..];
     let ws = after_time.len() - after_time.trim_start().len();
     let mer = &after_time[ws..];
-    if mer.len() >= 2
-        && (mer[..2].eq_ignore_ascii_case("AM") || mer[..2].eq_ignore_ascii_case("PM"))
+    if mer
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("AM") || p.eq_ignore_ascii_case("PM"))
     {
         end += ws + 2;
     }
@@ -456,8 +457,8 @@ fn parse_muse_reset_time(text: &str, now: i64) -> Option<i64> {
     if m_len != 2 {
         return None;
     }
-    let minute = rest[..2].parse::<u32>().ok()?;
-    let meridiem = rest[2..].trim().to_ascii_uppercase();
+    let minute = rest.get(..2)?.parse::<u32>().ok()?;
+    let meridiem = rest.get(2..)?.trim().to_ascii_uppercase();
     if meridiem == "PM" && hour != 12 {
         hour += 12;
     } else if meridiem == "AM" && hour == 12 {

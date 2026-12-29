@@ -397,16 +397,20 @@ describe('thread bubbles', () => {
       const exactDup = mkMsg({ id: 3, role: 'agent', text: full })
       const truncatedDup = mkMsg({ id: 4, role: 'agent', text: full.slice(0, 7998) })
       const contractDup = mkMsg({ id: 5, role: 'agent', text: `${full}\nTASK COMPLETE: Done.` })
+      const boldContractDup = mkMsg({ id: 8, role: 'agent', text: `${full}\n**TASK COMPLETE:** Done.` })
       const decisionDup = mkMsg({ id: 6, role: 'agent', text: `${full}\nNEEDS DECISION: Which branch?` })
       const first = mkMsg({ id: 2, role: 'agent', text: full })
 
       expect(isDuplicateRunAgentMessage(first, exactDup)).toBe(true)
       expect(isDuplicateRunAgentMessage(first, truncatedDup)).toBe(true)
       expect(isDuplicateRunAgentMessage(first, contractDup)).toBe(true)
+      expect(isDuplicateRunAgentMessage(first, boldContractDup)).toBe(true)
       expect(isDuplicateRunAgentMessage(first, decisionDup)).toBe(true)
 
       const completeMsg = mkMsg({ id: 7, role: 'agent', text: 'Done.', event: 'task_complete' as TaskMessage['event'] })
-      expect(dedupeThreadMessages([first, completeMsg, truncatedDup, exactDup, contractDup, decisionDup])).toEqual([
+      expect(
+        dedupeThreadMessages([first, completeMsg, truncatedDup, exactDup, contractDup, boldContractDup, decisionDup])
+      ).toEqual([
         first,
         completeMsg
       ])

@@ -161,12 +161,12 @@ fn pick_round_position(bucket: &[(Option<String>, String)]) -> Option<String> {
     match (latest_prose, latest_complete) {
         (Some(p), Some(c)) => {
             if p.len() >= c.len() {
-                Some(p.to_string())
+                Some(crate::runtime::turn_handler::strip_trailing_task_complete(p))
             } else {
                 Some(c.to_string())
             }
         }
-        (Some(p), None) => Some(p.to_string()),
+        (Some(p), None) => Some(crate::runtime::turn_handler::strip_trailing_task_complete(p)),
         (None, Some(c)) => Some(c.to_string()),
         (None, None) => latest_any.map(ToOwned::to_owned),
     }
@@ -274,18 +274,22 @@ fn strip_md_line_prefix(line: &str) -> &str {
     s.strip_prefix("**").unwrap_or(s)
 }
 
+/// UTF-8-safe ASCII case-insensitive prefix strip that never panics on multi-byte boundaries.
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = s.get(..keyword.len())?;
+    if head.eq_ignore_ascii_case(keyword) {
+        s.get(keyword.len()..)
+    } else {
+        None
+    }
+}
+
 /// Case-insensitive prefix match returning the slice after the matched keyword if followed by
 /// optional closing bold `**` and a colon (`:` or `：`), or whitespace/hyphen separator when
 /// `require_colon` is false.
 fn match_header_keyword<'a>(line: &'a str, keyword: &str, require_colon: bool) -> Option<&'a str> {
     let stripped = strip_md_line_prefix(line);
-    if stripped.len() < keyword.len() {
-        return None;
-    }
-    let (head, rest) = stripped.split_at(keyword.len());
-    if !head.eq_ignore_ascii_case(keyword) {
-        return None;
-    }
+    let rest = strip_ascii_prefix_ignore_case(stripped, keyword)?;
     let rest = rest.strip_prefix("**").unwrap_or(rest);
     if require_colon {
         let rest_trimmed = rest.trim_start();
@@ -307,9 +311,8 @@ fn match_header_keyword<'a>(line: &'a str, keyword: &str, require_colon: bool) -
 }
 
 fn is_trailing_contract_line(line: &str) -> bool {
-    let s = strip_md_line_prefix(line);
-    s.len() >= 14 && s[..14].eq_ignore_ascii_case("TASK COMPLETE:")
-        || (s.len() >= 15 && s[..15].eq_ignore_ascii_case("NEEDS DECISION:"))
+    match_header_keyword(line, "TASK COMPLETE", true).is_some()
+        || match_header_keyword(line, "NEEDS DECISION", true).is_some()
 }
 
 fn trim_trailing_contract_lines(block: &str) -> String {
@@ -353,10 +356,8 @@ fn extract_section_text(inline_first: &str, lines: &[&str], next_line_idx: usize
 /// Parse `Seat <n>:` line header, returning `(seat_num, inline_remainder)`.
 fn match_seat_header(line: &str) -> Option<(i64, &str)> {
     let stripped = strip_md_line_prefix(line);
-    if stripped.len() < 4 || !stripped[..4].eq_ignore_ascii_case("seat") {
-        return None;
-    }
-    let after_seat = stripped[4..].trim_start_matches([' ', '\t']);
+    let after_seat = strip_ascii_prefix_ignore_case(stripped, "seat")?
+        .trim_start_matches([' ', '\t']);
     let digit_end = after_seat
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(after_seat.len());
@@ -679,7 +680,10 @@ pub fn apply_debate_continue(
                 ));
             }
         }
-        msg_parts.push("This is a report-only debate round — do not edit, commit, or push files.".to_string());
+        msg_parts.push(
+            "This is a report-only debate round — do not edit, commit, or push files. Write your full position on the thread and finish by ending your reply with a standalone `TASK COMPLETE: <one-line summary>` line (or calling `task_complete` / `warmstart-agent task_complete` after your report)."
+                .to_string(),
+        );
         let msg = msg_parts.join("\n\n");
 
         append_task_message(
@@ -1038,5 +1042,42 @@ Unresolved: Test upgrade path.";
             pick_round_position(&complete_longer).as_deref(),
             Some("Complete critique inside task_complete summary.")
         );
+
+        let with_trailer = vec![(
+            None,
+            "Substantive Round 1 report.\n\n**TASK COMPLETE:** Architecture critique delivered. No files edited.".to_string(),
+        )];
+        assert_eq!(
+            pick_round_position(&with_trailer).as_deref(),
+            Some("Substantive Round 1 report.")
+        );
+    }
+
+    #[test]
+    fn parse_debate_round_terminal_is_utf8_safe_on_multibyte_boundaries() {
+        let samples = [
+            "Windows (sole Phase 1–4 backend):** **Apache-2.0 dynamic-FFI",
+            "| 1–4. Logical, CAS payload (+ compaction), Scratch/staging,",
+            "| **4–5** | Monotonic-token `core.fsmonitor`, Warmstart IPC",
+            "a–b",
+            "ab–cd",
+            "abc–def",
+            "abcd–efg",
+            "한글테스트–입니다–계속",
+            "0123456789012–3456789",
+            "01234567890123–456789",
+            "012345678901234567890–234567",
+            "🦀🦀🦀🦀🦀🦀🦀🦀",
+            "**DEBATE ROUND CONTINUE:**\n| 1–4. not a seat\n| **4–5** | also not a seat\nWindows (sole Phase 1–4 backend):** end",
+        ];
+        for sample in samples {
+            assert!(parse_debate_round_terminal(sample).is_none());
+            assert!(!is_trailing_contract_line(sample));
+            assert!(match_seat_header(sample).is_none());
+        }
+        assert!(is_trailing_contract_line("**TASK COMPLETE:** Done."));
+        assert!(is_trailing_contract_line("**NEEDS DECISION:** Which one?"));
+        assert!(is_trailing_contract_line("TASK COMPLETE: Done."));
+        assert!(is_trailing_contract_line("NEEDS DECISION: Which one?"));
     }
 }

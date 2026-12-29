@@ -249,7 +249,7 @@ A run into a session **that has already heard this task** is sent the new messag
 restated title, no re-appended contract, no re-sent orientation — that session read all of it on its
 first turn and has not stopped since. What it does get is one sentence re-anchoring it: *your
 instructions from the start of this task still apply*, plus how this run is to be reported finished
-(`task_complete`, or the `TASK COMPLETE:` line for an adapter with no MCP).
+(`task_complete`, or an explicit end-of-reply `TASK COMPLETE:` line).
 
 ⛔ **Re-teaching a session what it already knows is not free and not neutral.** It costs ~200 tokens a
 turn, and it reads to the agent as new instruction — an agent told its task afresh alongside a

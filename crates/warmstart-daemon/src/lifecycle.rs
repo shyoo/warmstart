@@ -751,8 +751,11 @@ async fn start_daemon_inner(
     let mut runner_rx = sessions.subscribe();
     let mut bridge_shutdown = shutdown_tx.subscribe();
     let bridge_state = rpc_state.clone();
+    let bridge_logs_dir = paths.logs();
     let event_bridge = tokio::spawn(async move {
-        let mut turns = crate::runtime::turn_handler::TurnTracker::default();
+        let turns = Arc::new(std::sync::Mutex::new(
+            crate::runtime::turn_handler::TurnTracker::default(),
+        ));
         loop {
             tokio::select! {
                 ev = runner_rx.recv() => {
@@ -776,28 +779,38 @@ async fn start_daemon_inner(
                             let outcome = if is_heavy {
                                 let state = bridge_state.clone();
                                 let ev_owned = event;
-                                let mut turns_in = std::mem::take(&mut turns);
+                                let turns_ref = Arc::clone(&turns);
                                 match tokio::task::spawn_blocking(move || {
-                                    let outcome = process_runner_event(
-                                        &state,
-                                        &mut turns_in,
-                                        &ev_owned,
-                                    );
-                                    (turns_in, outcome)
+                                    let mut guard = turns_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    process_runner_event(&state, &mut guard, &ev_owned)
                                 })
                                 .await
                                 {
-                                    Ok((turns_out, outcome)) => {
-                                        turns = turns_out;
-                                        outcome
-                                    }
+                                    Ok(outcome) => outcome,
                                     Err(err) => {
-                                        tracing::error!("event bridge worker panicked: {err}");
+                                        let detail = if err.is_panic() {
+                                            let payload = err.into_panic();
+                                            if let Some(s) = payload.downcast_ref::<&str>() {
+                                                format!("panic: {s}")
+                                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                                format!("panic: {s}")
+                                            } else {
+                                                "panic: <non-string payload>".to_string()
+                                            }
+                                        } else {
+                                            err.to_string()
+                                        };
+                                        let msg = format!("event bridge worker panicked ({detail})");
+                                        tracing::error!("{msg}");
+                                        let _ = append_daemon_log(&bridge_logs_dir, "ERROR", &msg);
                                         crate::runtime::turn_handler::TurnOutcome::Ignored
                                     }
                                 }
                             } else {
-                                process_runner_event(&bridge_state, &mut turns, &event)
+                                let mut guard = turns.lock().unwrap_or_else(|e| e.into_inner());
+                                process_runner_event(&bridge_state, &mut guard, &event)
                             };
 
                             if let crate::runtime::turn_handler::TurnOutcome::NeedsAutoLand { task_id } = outcome {
@@ -812,9 +825,11 @@ async fn start_daemon_inner(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
+                            let msg = format!(
                                 "runner event bridge lagged by {skipped} event(s); runtime watchdog will reconcile any missed exit"
                             );
+                            tracing::warn!("{msg}");
+                            let _ = append_daemon_log(&bridge_logs_dir, "WARN", &msg);
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,

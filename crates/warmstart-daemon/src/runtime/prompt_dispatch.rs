@@ -627,6 +627,12 @@ pub fn build_task_prompt_for_caps(
                 "This is a read-only report/arbitration turn — do not edit, commit, or push files."
                     .to_string(),
             );
+            if reports_only && !is_debate_arbitrating {
+                ws_lines.push(
+                    "Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
+                        .to_string(),
+                );
+            }
         } else {
             ws_lines.push(
                 "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
@@ -652,7 +658,7 @@ pub fn build_task_prompt_for_caps(
         }
         if reports_only {
             ws_lines.push(
-                "This is a report-only task whose deliverable is your answer on the thread. Do not edit, commit, or push files."
+                "This is a report-only task whose deliverable is your answer on the thread. Do not edit, commit, or push files. Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
                     .to_string(),
             );
         } else if is_debate_arbitrating {
@@ -675,7 +681,7 @@ pub fn build_task_prompt_for_caps(
             );
         } else {
             ws_lines.push(
-                "When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`). Use `ask_human` when you need a decision, or `await_human` if handing back to a person."
+                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person."
                     .to_string(),
             );
         }

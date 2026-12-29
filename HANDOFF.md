@@ -6,6 +6,31 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Debate seat stall panic & terminal completion fallback (t1746 ← t1737/t1738/t1739)** fixes both
+Round 2 failures in LoomFS debate `t1737`: (1) `t1738` (`antigravity-cli`) had finished its 23 KB
+rebuttal, then panicked in `debate.rs` byte-index slicing (`split_at` / `[..4]` / `[..14]` / `[..15]`)
+inside a 3-byte UTF-8 en-dash when `prose_for_reply` called `parse_debate_round_terminal` on a
+non-arbitrating seat task; `lifecycle.rs` caught the panic, discarded the whole `TurnTracker` via
+`std::mem::take`, and logged nothing to `orchestratord-YYYY-MM-DD.log`, leaving `agy` idle until the
+stall watchdog closed it and lost the reply. `debate.rs` now uses UTF-8-safe `.get(..n)` checks (as
+does `muse.rs`), `prose_for_reply` only parses debate terminal blocks for arbitrating organizers,
+`lifecycle.rs` keeps `TurnTracker` behind `Arc<Mutex<_>>` and writes panic/lag details to the daily
+daemon log, and `turn_handler.rs` accumulates delta fragments and reads `peephole.closing_reply`
+before `consume_run_activity_json`. (2) `t1739` (`openai-compatible`, `StreamPrompts::Once`,
+`mcp: true`) ended with `**TASK COMPLETE:** ...` and was parked as missing `task_complete` because
+terminal contract settlement only ran on `mcp: false` `Conversation` streams and required strict
+plain-text prefixes. `turn_handler.rs` now uses markdown-tolerant, fence-safe end-of-reply contract
+parsing (`TASK COMPLETE:` / `NEEDS DECISION:`) unified across both `Conversation` and `Once`
+streams and `mcp: true`/`false` adapters (broadcasting unblocked dependents and nudging the
+scheduler). `debate.rs` strips trailing `TASK COMPLETE:` trailers from peer positions and appends a
+completion reminder to Round 2+ briefs; `prompt_dispatch.rs` clarifies report-only completion; and
+`threadbubble.ts` deduplicates markdown-formatted contract echoes. On Windows (2026-12-28):
+`typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets`
+(0 new warnings), and `cargo test --workspace` (551 passed, 1 ignored across 80 targets, including
+`t1746_debate_continuity` 6/6, `t1744_debate_fixes` 4/4, `wave13_tauri_runtime_parity` 5/5,
+`wave8_turn_end` 6/6, `t1718_await_human_dependencies` 5/5, and `warmstart-daemon --lib` 75/75) all
+passed.
+
 **VCS migration skips broken pool slots (t1745)** fixes `project.migrateVcs` failing on repos like
 `awardtracker` where an unregistered non-empty `ws1` (ACL-denied `.pytest-tmp*`) had already caused
 t1743 to shift the pool to `[ws2, ws3]`. In `crates/warmstart-daemon/src/rpc/projects.rs`, both
