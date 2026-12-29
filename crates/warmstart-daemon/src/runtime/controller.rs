@@ -1098,17 +1098,21 @@ pub fn collect_smart_route_context(
                     known.insert(def.to_string());
                 }
             }
+            let mut worker_presets: Vec<warmstart_core::orchestrator::OrchestratorPreset> =
+                Vec::new();
             if custom_orchestrator {
                 if let Some(raw_presets) = w
                     .orchestrator_presets_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                 {
-                    for p in warmstart_core::orchestrator::read_orchestrator_presets(&raw_presets) {
+                    worker_presets =
+                        warmstart_core::orchestrator::read_orchestrator_presets(&raw_presets);
+                    for p in &worker_presets {
                         if offered_for_worker(&p.planner_model)
                             && offered_for_worker(&p.executor_model)
                         {
-                            known.insert(p.id);
+                            known.insert(p.id.clone());
                         }
                     }
                 }
@@ -1140,9 +1144,9 @@ pub fn collect_smart_route_context(
             let pacing = QuotaPacingMode::parse_json(w.quota_pacing_json.as_deref());
 
             for row in matching_rows.into_iter().take(2) {
-                let pool = cm
-                    .and_then(|c| c.model_spec(&row.model))
-                    .and_then(|spec| spec.pool);
+                let pool = cm.and_then(|c| {
+                    crate::pricing::resolve_model_pool(c, &row.model, &worker_presets, &[])
+                });
                 let mut line_status = "quota unknown".to_string();
                 let mut is_blocked = false;
 
@@ -2189,6 +2193,10 @@ pub fn apply_smart_route_outcome(
         basis: basis.to_string(),
         consult_id: consult_id.map(ToOwned::to_owned),
         decided_at: Some(now),
+        worker_label: None,
+        model: None,
+        effort: None,
+        dispatch_why: None,
     };
 
     let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(&task.constraints_json)

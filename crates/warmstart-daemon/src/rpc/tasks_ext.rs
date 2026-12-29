@@ -1807,6 +1807,7 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
         }
     }
 
+    let now = now_ms();
     let validated = validate_constraints_map(state, &map)?;
     let mut validated = validated;
     if validated.get("modelPolicy").and_then(Value::as_str) != Some("smart") {
@@ -1819,13 +1820,13 @@ pub(crate) fn rpc_task_set_model(state: &RpcState, params: Option<&Value>) -> Re
     {
         validated.remove("smartRoute");
         validated.remove("modelTags");
+        validated.insert("stickyResetAt".to_string(), json!(now));
     }
     task.constraints_json = serde_json::to_string(&Value::Object(validated)).map_err(err_str)?;
     let status = parse_status(&task.status).map_err(err_str)?;
     if is_resting_status(status) {
         task.hold_reason = None;
     }
-    let now = now_ms();
     let _ = state.db.write(|tx| {
         tx.execute(
             "update consults
@@ -1895,6 +1896,7 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
                 );
             }
         }
+        map.insert("stickyResetAt".to_string(), json!(now));
         let _ = state.db.write(|tx| {
             tx.execute(
                 "update consults
@@ -2017,6 +2019,7 @@ pub(crate) fn rpc_task_set_worker(state: &RpcState, params: Option<&Value>) -> R
 
     map.remove("workerIds");
     map.remove("smartRoute");
+    map.remove("stickyResetAt");
     let _ = state.db.write(|tx| {
         tx.execute(
             "update consults

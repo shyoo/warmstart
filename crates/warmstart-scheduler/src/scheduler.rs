@@ -876,6 +876,140 @@ fn pick_from_ranked(ranked: &[Ranked<'_>], model_pinned: bool) -> (usize, Routin
     (0, RoutingBasis::Score)
 }
 
+fn rationale_term_label(name: &str) -> &str {
+    match name {
+        "prepaid" => "prepaid expiry",
+        "quotaPace" => "more spare quota",
+        "quotaRisk" => "lower quota risk",
+        "cacheWarmth" => "warm prompt cache",
+        "contextHeld" => "held session",
+        "contextRot" => "fresher context",
+        "pace" => "faster turnaround",
+        "fitness" => "higher fitness",
+        "price" => "lower cost",
+        "cold" => "reuses session",
+        "unproven" => "proven account",
+        "projectSwitch" => "same project",
+        "capabilityFit" => "capability fit",
+        other => other,
+    }
+}
+
+fn truncate_rationale(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+/// Produce a concise 1-line rationale explaining why a dispatch choice won.
+pub fn format_dispatch_rationale(choice: &DispatchChoice) -> String {
+    let worker_name = choice
+        .worker_label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(choice.worker_id.as_deref())
+        .unwrap_or("worker");
+    let model_suffix = choice
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" / {m}"))
+        .unwrap_or_default();
+    let effort_suffix = choice
+        .effort
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|e| format!("·{e}"))
+        .unwrap_or_default();
+    let target = format!("{worker_name}{model_suffix}{effort_suffix}");
+
+    let winner_opt = choice
+        .scored
+        .iter()
+        .find(|c| c.chosen)
+        .or_else(|| choice.scored.first());
+    let runner_up_opt = winner_opt.and_then(|w| {
+        choice
+            .scored
+            .iter()
+            .find(|c| c.worker_id != w.worker_id || c.model != w.model)
+    });
+    let runner_up_name = |w: &RoutingCandidate, r: &RoutingCandidate| -> String {
+        if r.worker_id == w.worker_id {
+            r.model
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&r.label)
+                .to_string()
+        } else {
+            r.label.clone()
+        }
+    };
+
+    match choice.routed_by {
+        Some(RoutingBasis::Score) if choice.scored.len() >= 2 => {
+            if let (Some(winner), Some(runner_up)) = (winner_opt, runner_up_opt) {
+                let gap = winner.score - runner_up.score;
+                let mut diffs: Vec<(&str, f64)> = winner
+                    .terms
+                    .iter()
+                    .filter_map(|wt| {
+                        let rt = runner_up.terms.iter().find(|t| t.name == wt.name)?;
+                        let diff = wt.contribution - rt.contribution;
+                        (diff >= 0.05).then_some((wt.name.as_str(), diff))
+                    })
+                    .collect();
+                diffs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+                let reasons: Vec<String> = diffs
+                    .into_iter()
+                    .take(2)
+                    .map(|(name, diff)| format!("{} (+{diff:.2})", rationale_term_label(name)))
+                    .collect();
+                let ru = runner_up_name(winner, runner_up);
+                if reasons.is_empty() {
+                    format!("Picked {target} (+{gap:.2} over {ru}).")
+                } else {
+                    format!("Picked {target} (+{gap:.2} over {ru}): {}.", reasons.join(", "))
+                }
+            } else {
+                format!("Picked {target} (highest score).")
+            }
+        }
+        Some(RoutingBasis::Reuse) => {
+            if let (Some(winner), Some(runner_up)) = (winner_opt, runner_up_opt) {
+                let ru = runner_up_name(winner, runner_up);
+                format!("Picked {target} (score tie within 0.10 with {ru}; reused existing session).")
+            } else {
+                format!("Picked {target} (score tie within 0.10; reused existing session).")
+            }
+        }
+        Some(RoutingBasis::Sticky) => {
+            format!("Picked {target} (continued active conversation session).")
+        }
+        Some(RoutingBasis::Controller) => {
+            format!("Picked {target} (controller judgment).")
+        }
+        Some(RoutingBasis::Explore) => {
+            format!("Picked {target} (model exploration sample).")
+        }
+        _ if matches!(choice.routed_by, Some(RoutingBasis::Pinned)) || choice.scored.len() <= 1 => {
+            if let Some(first_refusal) = choice.refusals.first() {
+                format!(
+                    "Picked {target} (only eligible candidate; {}).",
+                    truncate_rationale(&first_refusal.why, 120)
+                )
+            } else {
+                format!("Picked {target} (only eligible candidate in tier).")
+            }
+        }
+        _ => format!("Picked {target} (highest score)."),
+    }
+}
+
 /// Zero-token tick dispatch planner: sorts ready tasks deterministically, skips landing tasks,
 /// and tracks concurrency consumption across dispatches within one tick.
 pub fn plan_tick(

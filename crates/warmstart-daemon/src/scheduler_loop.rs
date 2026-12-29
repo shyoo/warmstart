@@ -24,7 +24,10 @@ use warmstart_core::modelroutes::{
     routes_from_legacy, AutoModelTier, ModelRoute, WorkerRouteView,
 };
 use warmstart_core::modeltags::{clean_tags_json, upgrade_legacy_class};
-use warmstart_core::orchestrator::{is_orchestrator_model_id, read_orchestrator_presets};
+use warmstart_core::orchestrator::{
+    is_orchestrator_model_id, is_orchestrator_preset_id, read_orchestrator_presets,
+    OrchestratorPreset,
+};
 use warmstart_core::tasks::{pool_default_effort, resolve_model_choice, ModelChoiceWorker};
 use warmstart_cost::catalog::{PriceVerdict, RunUsage};
 use warmstart_cost::quota::{
@@ -319,6 +322,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
 
     let mut decomposed = 0usize;
     let mut task_candidates = Vec::new();
+    let mut active_epochs_by_task: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut notes = Vec::new();
     let mut dispatched = 0usize;
 
@@ -595,6 +599,23 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             .and_then(|o| serde_json::from_value::<Objective>(o).ok())
             .map(normalise_objective);
 
+        let active_epoch_id: Option<String> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from task_epochs
+                      where task_id = ? and status = 'active'
+                      order by epoch_num desc
+                      limit 1",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+            })
+            .ok()
+            .flatten();
+        active_epochs_by_task.insert(task.id.clone(), active_epoch_id.clone());
+
+        let sticky_reset_at = constraints.get("stickyResetAt").and_then(Value::as_i64);
         let sticky_worker_id = if task.kind == "conversation" {
             state
                 .db
@@ -605,10 +626,18 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                            join sessions s on s.id = r.session_id
                           where r.task_id = ?
                             and r.session_id is not null
+                            and (? is null or r.epoch_id = ?)
+                            and (? is null or r.started_at > ?)
                           order by r.started_at desc
                           limit 1",
                     )?;
-                    let mut rows = stmt.query((&task.id,))?;
+                    let mut rows = stmt.query((
+                        &task.id,
+                        active_epoch_id.as_deref(),
+                        active_epoch_id.as_deref(),
+                        sticky_reset_at,
+                        sticky_reset_at,
+                    ))?;
                     Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
                 })
                 .ok()
@@ -762,6 +791,18 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             .and_then(|raw| serde_json::from_str::<CreditStatus>(raw).ok());
 
         let info = state.adapters.get(&w.adapter_id).ok().map(|a| a.info());
+        let custom_orchestrator = info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.custom_orchestrator.value);
+        let worker_presets: Vec<OrchestratorPreset> = if custom_orchestrator {
+            w.orchestrator_presets_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|v| read_orchestrator_presets(&v))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let cm = info
             .as_ref()
             .and_then(|i| state.cost_models.get(&i.policy.cost_model_id));
@@ -769,8 +810,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             &w,
             cm,
             tiers.as_deref(),
-            info.as_ref()
-                .is_some_and(|i| i.capabilities.custom_orchestrator.value),
+            custom_orchestrator,
             account.adapter.selectable_effort,
             quota.as_ref().map(|q| &q.snapshot),
         );
@@ -909,6 +949,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         let cache_ttl_ms = cm.and_then(|c| c.cache_ttl_ms());
         for tc in &task_candidates {
             let tid = &tc.id;
+            let active_epoch_id = active_epochs_by_task.get(tid).and_then(Option::as_deref);
             let pin_model = tc.models_by_worker.get(&w.id).or(tc.pinned_model.as_ref());
             let pin_effort = tc
                 .efforts_by_worker
@@ -925,6 +966,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                                join sessions s on s.id = r.session_id
                               where r.task_id = ?
                                 and s.worker_id = ?
+                                and (? is null or r.epoch_id = ?)
                                 and s.closed_at is null
                                 and s.state not in ('closed', 'exited', 'failed')
                                 and not exists (
@@ -934,7 +976,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                               order by r.started_at desc
                               limit 1",
                         )?;
-                        let mut rows = stmt.query((tid, &w.id))?;
+                        let mut rows = stmt.query((tid, &w.id, active_epoch_id, active_epoch_id))?;
                         if let Some(r) = rows.next()? {
                             let model: Option<String> = r.get(4)?;
                             let effort: Option<String> = r.get(5)?;
@@ -944,10 +986,12 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                             {
                                 return Ok(None);
                             }
-                            let ctx_win = cm
-                                .and_then(|c| model.as_deref().and_then(|m| c.model_spec(m)))
-                                .and_then(|s| s.context_window)
-                                .unwrap_or(200_000);
+                            let ctx_win = resolve_session_context_window(
+                                cm,
+                                &worker_presets,
+                                model.as_deref(),
+                            )
+                            .unwrap_or(0);
                             Ok(Some(HeldSessionInfo {
                                 project_id: r.get(1)?,
                                 cache_expires_at: r.get(2)?,
@@ -973,23 +1017,33 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                     .read(|conn| {
                         let mut stmt = conn.prepare(
                             "select s.project_id, s.cache_expires_at,
-                                    coalesce(s.context_tokens, 0), s.model
+                                    coalesce(s.context_tokens, 0), s.model, s.effort
                                from runs r
                                join sessions s on s.id = r.session_id
                               where r.task_id = ?
                                 and s.worker_id = ?
+                                and (? is null or r.epoch_id = ?)
                                 and s.vendor_session_id is not null
                                 and s.vendor_session_id <> ''
                               order by r.started_at desc
                               limit 1",
                         )?;
-                        let mut rows = stmt.query((tid, &w.id))?;
+                        let mut rows = stmt.query((tid, &w.id, active_epoch_id, active_epoch_id))?;
                         if let Some(r) = rows.next()? {
                             let model: Option<String> = r.get(3)?;
-                            let ctx_win = cm
-                                .and_then(|c| model.as_deref().and_then(|m| c.model_spec(m)))
-                                .and_then(|s| s.context_window)
-                                .unwrap_or(200_000);
+                            let effort: Option<String> = r.get(4)?;
+                            if pin_model.is_some_and(|pin| model.as_deref() != Some(pin.as_str()))
+                                || pin_effort
+                                    .is_some_and(|eff| effort.as_deref() != Some(eff.as_str()))
+                            {
+                                return Ok(None);
+                            }
+                            let ctx_win = resolve_session_context_window(
+                                cm,
+                                &worker_presets,
+                                model.as_deref(),
+                            )
+                            .unwrap_or(0);
                             Ok(Some(HeldSessionInfo {
                                 project_id: r.get(0)?,
                                 cache_expires_at: r.get(1)?,
@@ -1266,6 +1320,93 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                             )?;
                             Ok(())
                         });
+                        if let Ok(Some(current)) = state.db.get_task(task_id) {
+                            let mut map =
+                                serde_json::from_str::<serde_json::Map<String, Value>>(
+                                    &current.constraints_json,
+                                )
+                                .unwrap_or_default();
+                            let mut constraints_dirty = false;
+                            let mut smart_rationale: Option<String> = None;
+
+                            if map.remove("stickyResetAt").is_some() {
+                                constraints_dirty = true;
+                            }
+                            if map.get("modelPolicy").and_then(Value::as_str) == Some("smart") {
+                                if let Some(sr) = map.get_mut("smartRoute").and_then(Value::as_object_mut) {
+                                    let status_ready = matches!(
+                                        sr.get("status").and_then(Value::as_str),
+                                        Some("decided" | "fallback")
+                                    );
+                                    let missing_why = sr
+                                        .get("dispatchWhy")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(|s| s.trim().is_empty());
+                                    if status_ready && missing_why {
+                                        let rationale =
+                                            warmstart_scheduler::scheduler::format_dispatch_rationale(
+                                                choice,
+                                            );
+                                        if let Some(ref lbl) = choice.worker_label {
+                                            sr.insert("workerLabel".to_string(), json!(lbl));
+                                        }
+                                        if let Some(ref m) = choice.model {
+                                            sr.insert("model".to_string(), json!(m));
+                                        }
+                                        if let Some(ref eff) = choice.effort {
+                                            sr.insert("effort".to_string(), json!(eff));
+                                        }
+                                        sr.insert("dispatchWhy".to_string(), json!(rationale));
+                                        constraints_dirty = true;
+                                        smart_rationale = Some(rationale);
+                                    }
+                                }
+                            }
+                            if constraints_dirty {
+                                if let Ok(next_json) = serde_json::to_string(&Value::Object(map)) {
+                                    let _ = state.db.write(|tx| {
+                                        tx.execute(
+                                            "update tasks set constraints_json = ?, updated_at = ? where id = ?",
+                                            (&next_json, now, task_id),
+                                        )?;
+                                        Ok(())
+                                    });
+                                }
+                            }
+                            if let Some(ref rationale) = smart_rationale {
+                                let _ = state.db.write(|tx| {
+                                    let latest: Option<(i64, String)> = {
+                                        let mut stmt = tx.prepare(
+                                            "select id, text from task_messages
+                                              where task_id = ? and event = 'smart_route.decided'
+                                              order by ts desc, id desc
+                                              limit 1",
+                                        )?;
+                                        let mut rows = stmt.query((task_id,))?;
+                                        match rows.next()? {
+                                            Some(r) => Some((r.get(0)?, r.get(1)?)),
+                                            None => None,
+                                        }
+                                    };
+                                    if let Some((msg_id, text)) = latest {
+                                        if !text.contains(rationale) {
+                                            let next_text = format!("{text}\n{rationale}");
+                                            tx.execute(
+                                                "update task_messages set text = ? where id = ?",
+                                                (&next_text, msg_id),
+                                            )?;
+                                        }
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            if constraints_dirty || smart_rationale.is_some() {
+                                if let Ok(Some(updated)) = state.db.get_task(task_id) {
+                                    let task_json = crate::rpc::tasks::task_to_json(state, &updated);
+                                    state.broadcast(&json!({ "type": "task.changed", "task": task_json }));
+                                }
+                            }
+                        }
                         dispatched += 1;
                         notes.push(format!(
                             "t{task_seq} dispatched to {} (run {})",
@@ -1318,6 +1459,41 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         note,
         plan,
     })
+}
+
+fn resolve_session_context_window(
+    cm: Option<&CostModel>,
+    presets: &[OrchestratorPreset],
+    model: Option<&str>,
+) -> Option<u64> {
+    let (Some(cm), Some(m)) = (cm, model) else {
+        return None;
+    };
+    if let Some(w) = cm
+        .model_spec(m)
+        .and_then(|s| s.context_window)
+        .or_else(|| {
+            cm.discovered_model_spec(m, Vec::new())
+                .and_then(|s| s.context_window)
+        })
+    {
+        return Some(w);
+    }
+    if is_orchestrator_preset_id(Some(m)) {
+        let preset = presets.iter().find(|p| p.id == m)?;
+        return [&preset.planner_model, &preset.executor_model]
+            .into_iter()
+            .filter_map(|role| {
+                cm.model_spec(role)
+                    .and_then(|s| s.context_window)
+                    .or_else(|| {
+                        cm.discovered_model_spec(role, Vec::new())
+                            .and_then(|s| s.context_window)
+                    })
+            })
+            .min();
+    }
+    None
 }
 
 /// Keep the catalog for explicit pins, separately from the pairs Auto may score.

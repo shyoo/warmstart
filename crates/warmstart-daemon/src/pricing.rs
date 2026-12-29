@@ -1114,7 +1114,7 @@ fn overage_part(
     }
 }
 
-fn resolve_model_pool(
+pub(crate) fn resolve_model_pool(
     cm: &CostModel,
     model_id: &str,
     worker_presets: &[OrchestratorPreset],

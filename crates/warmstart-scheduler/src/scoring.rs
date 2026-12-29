@@ -368,12 +368,15 @@ pub fn score_candidate(
         .is_some_and(|hp| Some(hp) != input.task_project_id.as_deref());
 
     let (rot, rot_basis) = match held.filter(|h| h.context_tokens > 0) {
+        Some(h) if h.context_window == 0 => (
+            0.0,
+            format!(
+                "{}k context used, but this model's context window is unknown — unknown scores 0, never a guess",
+                ((h.context_tokens as f64) / 1_000.0).round() as i64
+            ),
+        ),
         Some(h) => {
-            let window = if h.context_window > 0 {
-                h.context_window
-            } else {
-                200_000
-            };
+            let window = h.context_window;
             let used = h.context_tokens as f64 / window as f64;
             let r = ((used - 0.5) * 2.0).max(0.0);
             (
@@ -984,5 +987,24 @@ mod tests {
             .unwrap();
         assert!((qr_5h.value - window_risk(65.0, 92.0, 50.0)).abs() < 1e-9);
         assert!(!qr_5h.basis.contains("early-pacing floor"));
+    }
+
+    #[test]
+    fn unknown_context_window_scores_zero_for_context_rot() {
+        let w = weights(ObjectivePreset::Balanced.weights());
+        let mut input = base_input();
+        input.held = Some(HeldSessionInfo {
+            project_id: Some("p1".into()),
+            cache_expires_at: None,
+            cache_ttl_ms: None,
+            context_tokens: 148_000,
+            context_window: 0,
+            live: false,
+        });
+        let bd = score_candidate(&input, &w, NOW);
+        let rot = bd.terms.iter().find(|t| t.name == "contextRot").unwrap();
+        assert_eq!(rot.value, 0.0);
+        assert_eq!(rot.contribution, 0.0);
+        assert!(rot.basis.contains("unknown scores 0"), "{}", rot.basis);
     }
 }

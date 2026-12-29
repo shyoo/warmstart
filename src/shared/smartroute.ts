@@ -73,6 +73,10 @@ export interface SmartRouteDecision {
   basis: 'controller' | 'fallback'
   consultId?: string | null
   decidedAt?: number | null
+  workerLabel?: string | null
+  model?: string | null
+  effort?: string | null
+  dispatchWhy?: string | null
 }
 
 export function resolveSmartRoutePolicy(raw?: Partial<SmartRoutePolicy> | null): SmartRoutePolicy {

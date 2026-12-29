@@ -1042,7 +1042,14 @@ function TaskDetail({
               </div>
               {task.constraints.smartRoute && (
                 <div className="tbl-sub dim smart-route-rationale" title={task.constraints.smartRoute.why}>
-                  Smart Route ({task.constraints.smartRoute.basis}): {task.constraints.smartRoute.why}
+                  <div>
+                    Smart Route ({task.constraints.smartRoute.basis}): {task.constraints.smartRoute.why}
+                  </div>
+                  {task.constraints.smartRoute.dispatchWhy && (
+                    <div className="smart-route-dispatch-why">
+                      {task.constraints.smartRoute.dispatchWhy}
+                    </div>
+                  )}
                 </div>
               )}
               {assignment.note && <p role="alert" className="compose-assign-error">{assignment.note}</p>}

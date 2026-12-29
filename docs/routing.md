@@ -765,11 +765,14 @@ pin, the comparison, or the override, so the thread bubble's `Routing:` detail n
 - ⛔ **`sticky` is a conversation returning to the account it is already talking to**, and it wins
   outright rather than adding a term. Warmth is one weight among nine, which is right for unattended
   work and wrong for a thread a person is in: routing it elsewhere silently swaps the model, drops
-  every turn of context, and answers the operator's next sentence as a stranger. ⚠️ The two escapes
-  are the candidate list rather than a special case — a person who reassigns writes
-  `constraints.workerId` and the loop skips everyone else, and an account that has spent its window is
-  removed by the quota gate. In both, nothing is found and the ordinary scoring decides. A sticky
-  decision still records the whole ranked field, so the arithmetic it declined to use is auditable.
+  every turn of context, and answers the operator's next sentence as a stranger. ⚠️ The escapes
+  are the candidate list and session scope rather than a special case — a person who pins another
+  account writes `constraints.workerId` and the loop skips everyone else; reassigning back to Auto
+  or Smart Route writes `constraints.stickyResetAt` so the next dispatch scores fresh (and clears
+  it after dispatch); an epoch rollover starts a new `epoch_id` (scoping both stickiness and
+  warm/resumable session reuse to the active epoch); and an account that has spent its window is
+  removed by the quota gate. A sticky decision still records the whole ranked field, so the
+  arithmetic it declined to use is auditable.
 
 - ⛔ **`reuse` is the tie-break of §4.2a**, not a term: the scores came within ε and only some of the
   tied candidates already held this task's conversation. ⚠️ `RoutingDecision.warm` and each
@@ -1009,9 +1012,9 @@ the same amount and never the ranking.
 
 Smart Route is an opt-in (`settings.smartRouteEnabled`, default `false`) two-stage layer above the zero-token scheduler:
 
-1. **Stage 1 — Small Judgment Model (`smart_route` consult):** Before a task's first dispatch, when `constraints.modelPolicy === 'smart'` and no worker or model is pinned, the scheduler holds the task briefly and nudges `ControllerLoop` ([controller.rs](../crates/warmstart-daemon/src/runtime/controller.rs)). The tool-less Judgment & summary model receives the prompt, task kind/attachments, editable per-tier and general rules (`settings.smartRoutePolicy`), and a compact live per-tier bucket snapshot (ready/blocked counts, 5h/7d usage, `quotaPace` spare/hot status, reset countdowns, and fleet feature tags). It returns a closed-set JSON verdict: `{ tier, featureTags, delegationTiers, why, summary? }`.
+1. **Stage 1 — Small Judgment Model (`smart_route` consult):** Before a task's first dispatch, when `constraints.modelPolicy === 'smart'` and no worker or model is pinned, the scheduler holds the task briefly and nudges `ControllerLoop` ([controller.rs](../crates/warmstart-daemon/src/runtime/controller.rs)). The tool-less Judgment & summary model receives the prompt, task kind/attachments, editable per-tier and general rules (`settings.smartRoutePolicy`), and a compact live per-tier bucket snapshot (ready/blocked counts, 5h/7d usage, `quotaPace` spare/hot status, reset countdowns, and fleet feature tags). Quota pools are resolved via `resolve_model_pool` (handling catalog, discovered, and custom orchestrator preset models) so exhausted windows on one pool do not falsely mark another pool blocked. It returns a closed-set JSON verdict: `{ tier, featureTags, delegationTiers, why, summary? }`.
    - **Defaults:** `High` (complex design, 3D model / visual-spatial work, hard debugging), `Med` (long-term moderate design, multi-turn orchestration / conversations, planning), `Low` (routine dev work, bug fixes, tests, docs, and delegated subtasks).
    - **Quota behavior:** `rule-guided` (default: borderline tasks may step down toward spare tiers; strict capability matches hold for reset), `availability-first`, or `strict-capability`.
    - **Soft delegation guidance:** when Smart Route picks `Med`/`High` on a task whose mandate permits `spawn_tasks`, `build_task_prompt` appends a soft hint steering routine dev subtasks toward `[tier:low]` (never blocking explicit escalation).
    - **Separate limits & immediate fallback:** `smart_route` has its own hourly cap (`60/hr`, clamped `1..=500`) and timeout (`45s`, clamped `15..=180s`), keeping the `20/hr` cap free for other consults. When disabled, unavailable, capped, timed out, or invalid, `deterministic_smart_route` applies immediately using zero-token prompt complexity (`crates/warmstart-scheduler/src/complexity.rs`) and task kind (`conversation`/`plan` → `Med`, high → `High`, else `Low`/fallback tier).
-2. **Stage 2 — Zero-Token Scheduler:** The chosen tier and feature tags are stored on `task.constraints_json` (`modelTags` + `smartRoute` provenance), and `select_target` deterministically scores all matching `(worker, model, effort)` pairs. Follow-up turns never re-run Smart Route unless the operator picks **Re-route (Smart)** in Reassign/Ledger.
+2. **Stage 2 — Zero-Token Scheduler:** The chosen tier and feature tags are stored on `task.constraints_json` (`modelTags` + `smartRoute` provenance), and `select_target` deterministically scores all matching `(worker, model, effort)` pairs. On dispatch, `format_dispatch_rationale` records a 1-line `dispatchWhy` (plus `workerLabel`, `model`, and `effort`) on `constraints.smartRoute`, appends it to the `smart_route.decided` thread message, and renders it beneath the Smart Route tier rationale in the task ledger. Models with an unknown `context_window` score `0` for `contextRot` (never an invented fallback window). Follow-up turns never re-run Smart Route unless the operator picks **Re-route (Smart)** in Reassign/Ledger, which also sets `stickyResetAt` so the next dispatch scores fresh instead of sticking to the previous worker.

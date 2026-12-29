@@ -446,3 +446,678 @@ fn smart_route_context_excludes_models_not_in_worker_catalog() {
     assert_eq!(high.available_count, 0, "Claude worker must not count as ready for gemini-4-neon: {:?}", high.bucket_lines);
     assert!(high.bucket_lines.is_empty(), "expected no bucket lines, got {:?}", high.bucket_lines);
 }
+
+mod common;
+
+#[test]
+fn smart_route_context_resolves_discovered_and_orchestrator_pools() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../costmodels");
+    let cost_models = Arc::new(CostModelCatalog::load_from_dir(&dir).expect("load costmodels"));
+    let tmp = TempDir::new("pool-resolve");
+    let db = Arc::new(Db::open(tmp.0.join("warmstart.db")).expect("open db"));
+    let adapters = Arc::new(AdapterRegistry::builtin());
+    let tokens = Arc::new(AgentTokenStore::new());
+    let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
+    let timings = Arc::new(TimingMetrics::default());
+    let (events_tx, _) = broadcast::channel(16);
+    let (shutdown_tx, _) = watch::channel(false);
+    let state = RpcState::new(
+        db,
+        cost_models,
+        adapters,
+        sessions,
+        timings,
+        events_tx,
+        "0.3.18-t1793".to_string(),
+        0,
+        shutdown_tx,
+        tmp.0.clone(),
+    );
+
+    let now = now_ms();
+    let hour = 3_600_000i64;
+    let day = 24 * hour;
+    let agy_id = "w-agy-pool";
+    state
+        .db
+        .insert_worker(&NewWorker {
+            id: agy_id.into(),
+            adapter_id: "antigravity-cli".into(),
+            label: "Antigravity".into(),
+            isolation_root: tmp.0.join(agy_id).to_string_lossy().into_owned(),
+            created_at: now,
+        })
+        .unwrap();
+    let presets = json!([
+        {
+            "id": "orchestrator:carbon-high-orchestrator",
+            "label": "Carbon High Orchestrator",
+            "plannerModel": "gemini-4-neon",
+            "plannerEffort": "high",
+            "executorModel": "gemini-helium",
+            "executorEffort": "high"
+        }
+    ])
+    .to_string();
+    let ident = json!({
+        "loggedIn": true,
+        "setupComplete": true,
+        "availableModels": ["gemini-4-neon", "gemini-helium", "claude-opus-5-5"],
+        "discoveredModels": [
+            { "id": "gemini-4-neon", "effortLevels": ["high"] },
+            { "id": "gemini-helium", "effortLevels": ["high"] }
+        ]
+    })
+    .to_string();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update workers set role = 'both', identity_json = ?, orchestrator_presets_json = ?, quota_pacing_json = ? where id = ?",
+                (ident, presets, json!({ "mode": "front_loaded" }).to_string(), agy_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    state
+        .db
+        .put_quota_snapshot(&warmstart_protocol::QuotaSnapshot {
+            worker_id: agy_id.into(),
+            sampled_at: now,
+            source: warmstart_protocol::QuotaSource::Cli,
+            error: None,
+            vendor_silent: None,
+            windows: vec![
+                warmstart_protocol::QuotaWindow {
+                    id: "5h:gemini".into(),
+                    label: "Gemini 5h".into(),
+                    percent: 14.0,
+                    resets_at: Some(now + 3 * hour),
+                    group: Some("gemini".into()),
+                    duration_ms: Some(5 * hour),
+                },
+                warmstart_protocol::QuotaWindow {
+                    id: "weekly:gemini".into(),
+                    label: "Gemini 7d".into(),
+                    percent: 32.0,
+                    resets_at: Some(now + 4 * day + 15 * hour),
+                    group: Some("gemini".into()),
+                    duration_ms: Some(7 * day),
+                },
+                warmstart_protocol::QuotaWindow {
+                    id: "5h".into(),
+                    label: "Claude/GPT 5h".into(),
+                    percent: 100.0,
+                    resets_at: Some(now + 2 * day),
+                    group: Some("claude-and-gpt".into()),
+                    duration_ms: Some(5 * hour),
+                },
+                warmstart_protocol::QuotaWindow {
+                    id: "weekly:claude-and-gpt".into(),
+                    label: "Claude/GPT 7d".into(),
+                    percent: 100.0,
+                    resets_at: Some(now + 2 * day),
+                    group: Some("claude-and-gpt".into()),
+                    duration_ms: Some(7 * day),
+                },
+            ],
+        })
+        .unwrap();
+
+    let (status, _) = dispatch_rpc(
+        &state,
+        &RpcRequest {
+            id: RpcId::Number(1),
+            method: "settings.set".to_string(),
+            params: Some(json!({
+                "autoModelTiers": [
+                    {
+                        "tag": "High",
+                        "entries": [
+                            { "model": "claude-opus-5-5", "effort": "high" },
+                            { "model": "orchestrator:carbon-high-orchestrator", "effort": null }
+                        ]
+                    },
+                    {
+                        "tag": "Low",
+                        "entries": [
+                            { "model": "gemini-helium", "effort": "high" }
+                        ]
+                    }
+                ]
+            })),
+        },
+    );
+    assert_eq!(status, 200);
+
+    let policy = warmstart_core::smartroute::default_smart_route_policy();
+    let ctx = collect_smart_route_context(&state, &policy, now);
+
+    let high = ctx.tier_summaries.iter().find(|t| t.tag == "High").unwrap();
+    assert_eq!(high.available_count, 1, "High lines: {:?}", high.bucket_lines);
+    assert_eq!(high.blocked_count, 1, "High lines: {:?}", high.bucket_lines);
+    assert!(
+        high.bucket_lines.iter().any(|l| l.contains("claude-opus-5-5") && l.contains("BLOCKED 100%")),
+        "expected claude-opus-5-5 blocked: {:?}",
+        high.bucket_lines
+    );
+    assert!(
+        high.bucket_lines
+            .iter()
+            .any(|l| l.contains("orchestrator:carbon-high-orchestrator") && l.contains("Gemini 5h:14%") && !l.contains("BLOCKED")),
+        "expected orchestrator preset to use Gemini pool: {:?}",
+        high.bucket_lines
+    );
+
+    let low = ctx.tier_summaries.iter().find(|t| t.tag == "Low").unwrap();
+    assert_eq!(low.available_count, 1, "Low lines: {:?}", low.bucket_lines);
+    assert_eq!(low.blocked_count, 0, "Low lines: {:?}", low.bucket_lines);
+    assert!(
+        low.bucket_lines
+            .iter()
+            .any(|l| l.contains("gemini-helium") && l.contains("Gemini 5h:14%") && !l.contains("BLOCKED")),
+        "expected discovered model gemini-helium to use Gemini pool: {:?}",
+        low.bucket_lines
+    );
+}
+
+#[tokio::test]
+async fn smart_route_reassignment_breaks_stickiness_and_records_dispatch_rationale() {
+    let tmp = common::TempDir::new("t1793-sr-reassign");
+    let repo = common::TestGitRepo::init(tmp.path(), "repo");
+    let daemon = common::start_test_daemon(&tmp, "t1793-sr-reassign").await;
+    let now = common::now_ms();
+    let hour = 3_600_000i64;
+    let day = 24 * hour;
+
+    let mock = common::MockCli::create(
+        tmp.path(),
+        "t1793-sr-reassign",
+        &[common::MockCliScenario {
+            stdout_lines: vec![
+                json!({"type":"system","subtype":"init","session_id":"mock-agy-1","model":"orchestrator:carbon-high-orchestrator"}).to_string(),
+                json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}).to_string(),
+            ],
+            ..Default::default()
+        }],
+    );
+    *daemon.rpc_state.dispatch_override.lock().unwrap() = Some(mock.dispatch_options());
+
+    let proj = common::seed_project(&daemon, "t1793-proj", &repo.work);
+
+    let mut codex = common::seed_worker(&daemon, &tmp, "CodexFirst", "openai-compatible", "gpt-6.2-sol", true);
+    codex.identity_json = Some(
+        json!({
+            "loggedIn": true,
+            "setupComplete": true,
+            "subscriptionType": "plus",
+            "availableModels": ["gpt-6.2-sol"]
+        })
+        .to_string(),
+    );
+    codex.quota_pacing_json = Some(json!({ "mode": "aggressive" }).to_string());
+    daemon.db.update_worker(&codex).unwrap();
+    common::seed_quota(
+        &daemon,
+        &codex.id,
+        vec![
+            warmstart_protocol::QuotaWindow {
+                id: "5h".into(),
+                label: "GPT 5h".into(),
+                percent: 62.0,
+                resets_at: Some(now + 3 * hour),
+                group: None,
+                duration_ms: Some(5 * hour),
+            },
+            warmstart_protocol::QuotaWindow {
+                id: "7d".into(),
+                label: "GPT 7d".into(),
+                percent: 25.0,
+                resets_at: Some(now + 161 * hour),
+                group: None,
+                duration_ms: Some(7 * day),
+            },
+        ],
+        now,
+    );
+
+    let mut agy = common::seed_worker(
+        &daemon,
+        &tmp,
+        "Antigravity",
+        "antigravity-cli",
+        "gemini-helium",
+        true,
+    );
+    agy.identity_json = Some(
+        json!({
+            "loggedIn": true,
+            "setupComplete": true,
+            "subscriptionType": "Google AI Pro",
+            "availableModels": ["gemini-4-neon", "gemini-helium"],
+            "discoveredModels": [
+                { "id": "gemini-4-neon", "effortLevels": ["high"] },
+                { "id": "gemini-helium", "effortLevels": ["high"] }
+            ]
+        })
+        .to_string(),
+    );
+    agy.pricing_override_json = Some(json!({ "label": "agy-for-googlers", "monthlyUsd": 100 }).to_string());
+    agy.quota_pacing_json = Some(json!({ "mode": "front_loaded" }).to_string());
+    agy.orchestrator_presets_json = Some(
+        json!([
+            {
+                "id": "orchestrator:carbon-high-orchestrator",
+                "label": "Carbon High Orchestrator",
+                "plannerModel": "gemini-4-neon",
+                "plannerEffort": "high",
+                "executorModel": "gemini-helium",
+                "executorEffort": "high"
+            }
+        ])
+        .to_string(),
+    );
+    daemon.db.update_worker(&agy).unwrap();
+    common::seed_quota(
+        &daemon,
+        &agy.id,
+        vec![
+            warmstart_protocol::QuotaWindow {
+                id: "5h:gemini".into(),
+                label: "Gemini 5h".into(),
+                percent: 14.0,
+                resets_at: Some(now + 3 * hour),
+                group: Some("gemini".into()),
+                duration_ms: Some(5 * hour),
+            },
+            warmstart_protocol::QuotaWindow {
+                id: "weekly:gemini".into(),
+                label: "Gemini 7d".into(),
+                percent: 32.0,
+                resets_at: Some(now + 111 * hour),
+                group: Some("gemini".into()),
+                duration_ms: Some(7 * day),
+            },
+        ],
+        now,
+    );
+
+    common::rpc_ok(
+        &daemon,
+        "settings.set",
+        Some(json!({
+            "autoModelTiers": [
+                {
+                    "tag": "High",
+                    "entries": [
+                        { "model": "orchestrator:carbon-high-orchestrator", "effort": null },
+                        { "model": "gpt-6.2-sol", "effort": "high" }
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let created = common::rpc_ok(
+        &daemon,
+        "task.create",
+        Some(json!({
+            "projectId": proj.id,
+            "title": "Architecture conversation for t1793",
+            "kind": "conversation",
+            "notBefore": now + 600_000,
+            "constraints": { "modelPolicy": "smart" }
+        })),
+    )
+    .await;
+    let tid = created["id"].as_str().unwrap().to_string();
+
+    // Seed an active Epoch 1 with a prior completed run on CodexFirst (making CodexFirst sticky).
+    let ep1 = warmstart_daemon::runtime::epoch::ensure_active_epoch(&daemon.rpc_state, &tid, now - 60_000).unwrap();
+    let sess_id = format!("s-prev-{}", Uuid::new_v4().simple());
+    let run_id = format!("r-prev-{}", Uuid::new_v4().simple());
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into sessions (id, worker_id, adapter_id, transport, cwd, state, model, effort, started_at, closed_at, vendor_session_id, context_tokens)
+                 values (?, ?, 'openai-compatible', 'stream', ?, 'closed', 'gpt-6.2-sol', 'high', ?, ?, null, 26000)",
+                (&sess_id, &codex.id, repo.work.to_string_lossy().as_ref(), now - 60_000, now - 50_000),
+            )?;
+            tx.execute(
+                "insert into runs (id, task_id, project_id, worker_id, adapter_id, session_id, model, started_at, ended_at, outcome, epoch_id, kind)
+                 values (?, ?, ?, ?, 'openai-compatible', ?, 'gpt-6.2-sol', ?, ?, 'completed', ?, 'work')",
+                (&run_id, &tid, &proj.id, &codex.id, &sess_id, now - 60_000, now - 50_000, &ep1.id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Reassign to Smart Route explicitly -> must record stickyResetAt.
+    let reassigned = common::rpc_ok(
+        &daemon,
+        "task.setWorker",
+        Some(json!({ "id": tid, "workerId": null, "modelPolicy": "smart" })),
+    )
+    .await;
+    assert!(
+        reassigned["constraints"]["stickyResetAt"].as_i64().is_some(),
+        "expected stickyResetAt after reassigning to smart route: {}",
+        reassigned["constraints"]
+    );
+
+    // Apply a Smart Route decision choosing High (without waiting for an LLM controller),
+    // then admit the task to `ready` so the scheduler runs once against the exact seeded state.
+    let task_row = daemon.db.get_task(&tid).unwrap().unwrap();
+    let ans = validate_smart_route(
+        &json!({ "tier": "High", "delegationTiers": ["Low"], "why": "Complex architecture." }),
+        &["High".to_string(), "Low".to_string()],
+        &[],
+    )
+    .unwrap();
+    apply_smart_route_outcome(&daemon.rpc_state, &task_row, &ans, "controller", None, now);
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update tasks set status = 'ready', not_before = null where id = ?",
+                (&tid,),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let _ = run_tick_once(&daemon.rpc_state).unwrap();
+    common::wait_until(
+        std::time::Duration::from_secs(5),
+        "smart route dispatch decision and rationale",
+        || {
+            daemon
+                .db
+                .get_task(&tid)
+                .ok()
+                .flatten()
+                .and_then(|t| serde_json::from_str::<Value>(&t.constraints_json).ok())
+                .is_some_and(|c| c["smartRoute"]["dispatchWhy"].as_str().is_some())
+        },
+    )
+    .await;
+
+    let (chosen_label, basis): (String, String) = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select chosen_label, basis from routing_decisions where task_id = ? order by decided_at desc limit 1",
+                (&tid,),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(chosen_label, "Antigravity");
+    assert_eq!(basis, "score");
+
+    let after = daemon.db.get_task(&tid).unwrap().unwrap();
+    let constraints: Value = serde_json::from_str(&after.constraints_json).unwrap();
+    assert!(constraints.get("stickyResetAt").is_none(), "stickyResetAt should clear after dispatch");
+    let sr = &constraints["smartRoute"];
+    assert_eq!(sr["workerLabel"], json!("Antigravity"));
+    let dispatch_why = sr["dispatchWhy"].as_str().expect("dispatchWhy must be set");
+    assert!(
+        dispatch_why.starts_with("Picked Antigravity") && dispatch_why.contains("CodexFirst"),
+        "unexpected dispatchWhy: {dispatch_why}"
+    );
+
+    let msg_text: String = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select text from task_messages where task_id = ? and event = 'smart_route.decided' order by ts desc, id desc limit 1",
+                (&tid,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        msg_text.contains('\n') && msg_text.contains(dispatch_why),
+        "expected smart_route.decided message to include dispatchWhy on second line, got: {msg_text}"
+    );
+}
+
+#[tokio::test]
+async fn epoch_rollover_clears_stickiness_and_stale_resumable_rot() {
+    let tmp = common::TempDir::new("t1793-epoch-sticky");
+    let repo = common::TestGitRepo::init(tmp.path(), "repo");
+    let daemon = common::start_test_daemon(&tmp, "t1793-epoch-sticky").await;
+    let now = common::now_ms();
+    let hour = 3_600_000i64;
+    let day = 24 * hour;
+
+    let mock = common::MockCli::create(
+        tmp.path(),
+        "t1793-epoch-sticky",
+        &[common::MockCliScenario {
+            stdout_lines: vec![
+                json!({"type":"system","subtype":"init","session_id":"mock-agy-ep2","model":"orchestrator:carbon-high-orchestrator"}).to_string(),
+                json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}).to_string(),
+            ],
+            ..Default::default()
+        }],
+    );
+    *daemon.rpc_state.dispatch_override.lock().unwrap() = Some(mock.dispatch_options());
+
+    let proj = common::seed_project(&daemon, "t1793-ep-proj", &repo.work);
+
+    let mut codex = common::seed_worker(&daemon, &tmp, "CodexFirst", "openai-compatible", "gpt-6.2-sol", true);
+    codex.identity_json = Some(
+        json!({
+            "loggedIn": true,
+            "setupComplete": true,
+            "subscriptionType": "plus",
+            "availableModels": ["gpt-6.2-sol"]
+        })
+        .to_string(),
+    );
+    daemon.db.update_worker(&codex).unwrap();
+    common::seed_quota(
+        &daemon,
+        &codex.id,
+        vec![
+            warmstart_protocol::QuotaWindow {
+                id: "5h".into(),
+                label: "GPT 5h".into(),
+                percent: 62.0,
+                resets_at: Some(now + 3 * hour),
+                group: None,
+                duration_ms: Some(5 * hour),
+            },
+            warmstart_protocol::QuotaWindow {
+                id: "7d".into(),
+                label: "GPT 7d".into(),
+                percent: 25.0,
+                resets_at: Some(now + 161 * hour),
+                group: None,
+                duration_ms: Some(7 * day),
+            },
+        ],
+        now,
+    );
+
+    let mut agy = common::seed_worker(
+        &daemon,
+        &tmp,
+        "Antigravity",
+        "antigravity-cli",
+        "gemini-helium",
+        true,
+    );
+    agy.identity_json = Some(
+        json!({
+            "loggedIn": true,
+            "setupComplete": true,
+            "subscriptionType": "Google AI Pro",
+            "availableModels": ["gemini-4-neon", "gemini-helium"],
+            "discoveredModels": [
+                { "id": "gemini-4-neon", "effortLevels": ["high"] },
+                { "id": "gemini-helium", "effortLevels": ["high"] }
+            ]
+        })
+        .to_string(),
+    );
+    agy.pricing_override_json = Some(json!({ "label": "agy-for-googlers", "monthlyUsd": 100 }).to_string());
+    agy.quota_pacing_json = Some(json!({ "mode": "front_loaded" }).to_string());
+    agy.orchestrator_presets_json = Some(
+        json!([
+            {
+                "id": "orchestrator:carbon-high-orchestrator",
+                "label": "Carbon High Orchestrator",
+                "plannerModel": "gemini-4-neon",
+                "plannerEffort": "high",
+                "executorModel": "gemini-helium",
+                "executorEffort": "high"
+            }
+        ])
+        .to_string(),
+    );
+    daemon.db.update_worker(&agy).unwrap();
+    common::seed_quota(
+        &daemon,
+        &agy.id,
+        vec![
+            warmstart_protocol::QuotaWindow {
+                id: "5h:gemini".into(),
+                label: "Gemini 5h".into(),
+                percent: 14.0,
+                resets_at: Some(now + 3 * hour),
+                group: Some("gemini".into()),
+                duration_ms: Some(5 * hour),
+            },
+            warmstart_protocol::QuotaWindow {
+                id: "weekly:gemini".into(),
+                label: "Gemini 7d".into(),
+                percent: 32.0,
+                resets_at: Some(now + 111 * hour),
+                group: Some("gemini".into()),
+                duration_ms: Some(7 * day),
+            },
+        ],
+        now,
+    );
+
+    common::rpc_ok(
+        &daemon,
+        "settings.set",
+        Some(json!({
+            "autoModelTiers": [
+                {
+                    "tag": "High",
+                    "entries": [
+                        { "model": "orchestrator:carbon-high-orchestrator", "effort": null },
+                        { "model": "gpt-6.2-sol", "effort": "high" }
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let created = common::rpc_ok(
+        &daemon,
+        "task.create",
+        Some(json!({
+            "projectId": proj.id,
+            "title": "Epoch rollover conversation",
+            "kind": "conversation",
+            "constraints": { "modelPolicy": "auto", "modelTags": ["High"] }
+        })),
+    )
+    .await;
+    let tid = created["id"].as_str().unwrap().to_string();
+
+    // Seed Epoch 1 (closed) with resumable sessions on BOTH workers, then active Epoch 2 (0 runs).
+    let ep1_id = format!("ep-closed-{}", Uuid::new_v4().simple());
+    let ep2_id = format!("ep-active-{}", Uuid::new_v4().simple());
+    let s_agy = format!("s-agy-ep1-{}", Uuid::new_v4().simple());
+    let r_agy = format!("r-agy-ep1-{}", Uuid::new_v4().simple());
+    let s_codex = format!("s-codex-ep1-{}", Uuid::new_v4().simple());
+    let r_codex = format!("r-codex-ep1-{}", Uuid::new_v4().simple());
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into task_epochs (id, task_id, epoch_num, status, trigger, started_at, ended_at)
+                 values (?, ?, 1, 'closed', 'initial', ?, ?)",
+                (&ep1_id, &tid, now - 300_000, now - 10_000),
+            )?;
+            tx.execute(
+                "insert into task_epochs (id, task_id, epoch_num, status, trigger, started_at)
+                 values (?, ?, 2, 'active', 'manual', ?)",
+                (&ep2_id, &tid, now - 10_000),
+            )?;
+            tx.execute(
+                "insert into sessions (id, worker_id, adapter_id, transport, cwd, state, model, started_at, closed_at, vendor_session_id, context_tokens)
+                 values (?, ?, 'antigravity-cli', 'stream', ?, 'closed', 'orchestrator:carbon-high-orchestrator', ?, ?, 'vs-agy-ep1', 148000)",
+                (&s_agy, &agy.id, repo.work.to_string_lossy().as_ref(), now - 240_000, now - 200_000),
+            )?;
+            tx.execute(
+                "insert into runs (id, task_id, project_id, worker_id, adapter_id, session_id, model, started_at, ended_at, outcome, epoch_id, kind)
+                 values (?, ?, ?, ?, 'antigravity-cli', ?, 'orchestrator:carbon-high-orchestrator', ?, ?, 'ended', ?, 'work')",
+                (&r_agy, &tid, &proj.id, &agy.id, &s_agy, now - 240_000, now - 200_000, &ep1_id),
+            )?;
+            tx.execute(
+                "insert into sessions (id, worker_id, adapter_id, transport, cwd, state, model, effort, started_at, closed_at, vendor_session_id, context_tokens)
+                 values (?, ?, 'openai-compatible', 'stream', ?, 'closed', 'gpt-6.2-sol', 'high', ?, ?, 'vs-codex-ep1', 150000)",
+                (&s_codex, &codex.id, repo.work.to_string_lossy().as_ref(), now - 120_000, now - 60_000),
+            )?;
+            tx.execute(
+                "insert into runs (id, task_id, project_id, worker_id, adapter_id, session_id, model, started_at, ended_at, outcome, epoch_id, kind)
+                 values (?, ?, ?, ?, 'openai-compatible', ?, 'gpt-6.2-sol', ?, ?, 'completed', ?, 'work')",
+                (&r_codex, &tid, &proj.id, &codex.id, &s_codex, now - 120_000, now - 60_000, &ep1_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let _ = run_tick_once(&daemon.rpc_state).unwrap();
+    common::wait_until(
+        std::time::Duration::from_secs(5),
+        "epoch rollover routing decision",
+        || {
+            daemon
+                .db
+                .read(|conn| {
+                    let n: i64 = conn.query_row(
+                        "select count(*) from routing_decisions where task_id = ?",
+                        (&tid,),
+                        |r| r.get(0),
+                    )?;
+                    Ok(n > 0)
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    let (chosen_label, basis, warm, cands_json): (String, String, i64, String) = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select chosen_label, basis, warm, candidates_json from routing_decisions where task_id = ? order by decided_at desc limit 1",
+                (&tid,),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert_ne!(basis, "sticky");
+    assert_eq!(warm, 0);
+    assert_eq!(chosen_label, "Antigravity");
+
+    let cands: Vec<Value> = serde_json::from_str(&cands_json).unwrap();
+    for cand in &cands {
+        let terms = cand["terms"].as_array().unwrap();
+        let held = terms.iter().find(|t| t["name"] == "contextHeld").unwrap();
+        let rot = terms.iter().find(|t| t["name"] == "contextRot").unwrap();
+        assert_eq!(held["value"].as_f64().unwrap(), 0.0, "candidate leaked Epoch 1 session: {cand}");
+        assert_eq!(rot["value"].as_f64().unwrap(), 0.0, "candidate leaked Epoch 1 rot: {cand}");
+    }
+}

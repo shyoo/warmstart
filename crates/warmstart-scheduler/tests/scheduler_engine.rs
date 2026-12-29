@@ -624,3 +624,119 @@ fn front_loaded_worker_beats_steady_worker_early_in_week_and_keeps_hard_gates() 
     assert!(blocked.worker_id.is_none());
     assert!(blocked.reason.contains("97%"));
 }
+
+#[test]
+fn format_dispatch_rationale_covers_score_reuse_sticky_and_single_candidate() {
+    use warmstart_core::routing::{RoutingBasis, RoutingCandidate, RoutingTerm};
+    use warmstart_scheduler::scheduler::{
+        format_dispatch_rationale, DispatchChoice, WorkerRefusal, WorkerRefusalKind,
+    };
+
+    let term = |name: &str, contribution: f64| RoutingTerm {
+        name: name.into(),
+        weight: 1.0,
+        weight_formula: "1".into(),
+        value: contribution,
+        basis: String::new(),
+        sign: 1,
+        contribution,
+    };
+
+    let score_choice = DispatchChoice {
+        worker_id: Some("w-agy".into()),
+        worker_label: Some("Antigravity".into()),
+        model: Some("orchestrator:carbon-high-orchestrator".into()),
+        effort: None,
+        warm: false,
+        score: 2.5,
+        routed_by: Some(RoutingBasis::Score),
+        reason: String::new(),
+        refusals: vec![],
+        quota_unverified: false,
+        hold_until: None,
+        standing: false,
+        breakdown: None,
+        scored: vec![
+            RoutingCandidate {
+                worker_id: "w-agy".into(),
+                label: "Antigravity".into(),
+                adapter_id: "antigravity-cli".into(),
+                model: Some("orchestrator:carbon-high-orchestrator".into()),
+                warm: false,
+                quota_unverified: false,
+                score: 2.5,
+                chosen: true,
+                terms: vec![
+                    term("prepaid", 1.2),
+                    term("quotaPace", 0.21),
+                    term("quotaRisk", 0.0),
+                ],
+            },
+            RoutingCandidate {
+                worker_id: "w-codex".into(),
+                label: "CodexFirst".into(),
+                adapter_id: "openai-compatible".into(),
+                model: Some("gpt-6.2-sol".into()),
+                warm: false,
+                quota_unverified: false,
+                score: 1.03,
+                chosen: false,
+                terms: vec![
+                    term("prepaid", 0.2),
+                    term("quotaPace", -0.02),
+                    term("quotaRisk", -0.25),
+                ],
+            },
+        ],
+    };
+    let s = format_dispatch_rationale(&score_choice);
+    assert!(
+        s.starts_with("Picked Antigravity / orchestrator:carbon-high-orchestrator (+1.47 over CodexFirst):"),
+        "unexpected rationale: {s}"
+    );
+    assert!(s.contains("prepaid expiry (+1.00)"), "{s}");
+    assert!(s.contains("lower quota risk (+0.25)"), "{s}");
+
+    let mut reuse_choice = score_choice.clone();
+    reuse_choice.routed_by = Some(RoutingBasis::Reuse);
+    reuse_choice.effort = Some("high".into());
+    assert_eq!(
+        format_dispatch_rationale(&reuse_choice),
+        "Picked Antigravity / orchestrator:carbon-high-orchestrator·high (score tie within 0.10 with CodexFirst; reused existing session)."
+    );
+
+    let mut sticky_choice = score_choice.clone();
+    sticky_choice.routed_by = Some(RoutingBasis::Sticky);
+    sticky_choice.worker_label = Some("CodexFirst".into());
+    sticky_choice.model = Some("gpt-6.2-sol".into());
+    sticky_choice.effort = Some("high".into());
+    assert_eq!(
+        format_dispatch_rationale(&sticky_choice),
+        "Picked CodexFirst / gpt-6.2-sol·high (continued active conversation session)."
+    );
+
+    let single_choice = DispatchChoice {
+        worker_id: Some("w-codex".into()),
+        worker_label: Some("CodexFirst".into()),
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some("high".into()),
+        warm: false,
+        score: 0.5,
+        routed_by: Some(RoutingBasis::Pinned),
+        reason: String::new(),
+        refusals: vec![WorkerRefusal {
+            worker_id: "w-agy".into(),
+            kind: WorkerRefusalKind::Quota,
+            why: "Antigravity at 100% of its 5h window".into(),
+        }],
+        quota_unverified: false,
+        hold_until: None,
+        standing: false,
+        breakdown: None,
+        scored: vec![score_choice.scored[1].clone()],
+    };
+    assert_eq!(
+        format_dispatch_rationale(&single_choice),
+        "Picked CodexFirst / gpt-6.2-sol·high (only eligible candidate; Antigravity at 100% of its 5h window)."
+    );
+}

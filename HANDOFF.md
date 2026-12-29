@@ -7,6 +7,8 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Smart Route stickiness, pool resolution, unknown `context_window` & dispatch rationale (t1793 ← t1747)** fixes why reassigning `t1747` to Smart Route stayed on `CodexFirst` (`basis: "sticky"`) despite `Antigravity` scoring 11.19 points higher (`+3.999` vs `-7.191`), plus the Smart Route pool-lookup bug and stale cross-epoch rot: (1) `task.setWorker` (`workerId: null`) and explicit `task.setModel` (`smart`) set `constraints.stickyResetAt` (cleared on pin/dispatch); `scheduler_loop.rs` scopes `sticky_worker_id` and `warm`/`resumable_sessions_by_task` to the active epoch (and `started_at > stickyResetAt`), checks pin model/effort on resumable sessions, and resolves context windows via `resolve_session_context_window` without inventing `200k` (`scoring.rs` scores `context_window == 0` as `0.0` `contextRot`). (2) `collect_smart_route_context` reuses `pricing::resolve_model_pool` (pub(crate)) so discovered models and custom orchestrator presets resolve their own pool instead of inheriting an exhausted sibling pool. (3) Added `format_dispatch_rationale` (`scheduler.rs`) and optional `workerLabel`/`model`/`effort`/`dispatchWhy` on `SmartRouteDecision` (Rust + TS); post-dispatch persists `dispatchWhy`, appends it to `smart_route.decided`, broadcasts `task.changed`, and renders it in `TaskThread.tsx`. On Windows (2026-12-28): `warmstart-core` (39 unit + 5 golden, clippy `-D warnings`), `warmstart-scheduler` (22 unit + 16 integration, clippy `-D warnings`), `t1736_smart_route` (7/7), `t1728_epoch_rollout` (4/4), `t1729_quota_pacing` (3/3), `routing_e2e` (3/3), `typecheck`, `lint`, and `docs.test.ts` (6/6) passed; `warmstart-daemon` clippy reported 0 warnings in touched files.
+
 **Fix agent/CLI project settings & landing verify check persistence (t1791)** fixes the
 schema mismatch where `agent.projectUpdateSettings`, `agent.projectAdd`, and `project.setChecks`
 wrote plural `"checks"` instead of singular `"check"` (leaving landing verify checks empty on
@@ -95,40 +97,9 @@ the alarm disarms. On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,4
 `t1762_subtask_brief_wakeups` (5/5), `t1764_conversation_landing` (4/4), and `test:contract` (65/65)
 all passed.
 
-**Conversation landing, conflict reporting & error surfacing (t1764 ← t1761)** fixes why clicking
-**Land** on `t1761` appeared to do nothing with no action item: (1) `rpc_task_land_conversation`
-(`crates/warmstart-daemon/src/rpc/tasks.rs`) bypassed the landing pipeline and returned JSON-RPC
-`Err(...)` without setting `hold_reason` or appending `landing.failed`, ran `jj bookmark set`
-(failing when `main` had moved) and `jj new main` (detaching Git `HEAD`, causing `t1762`'s
-`detached HEAD` hold), and `agent.land` rejected canonical policies (`inherit`, `commit-and-merge`,
-`commit-and-verify`, `commit-and-push`). Both now share `land_conversation_task`
-(`crates/warmstart-daemon/src/runtime/auto_land.rs`): fresh on-disk checks/config, `mandate` and
-`origin_refusal` gates, untracked-tolerant worktree cleanliness (`docs/landing.md` §1), canonical
-`is_same_checkout` matching for Windows 8.3 paths, rebase with `collect_conflicted_files` +
-`format_conflict_reason` before `--abort`, `branch_unit` advancement preserving untracked files,
-`task_commits`/`landing.landed` recording, structured `{ ok: false, landed: false, reason }`
-refusals (with `hold_reason` + `landing.failed` on `task.landConversation` so **Resolve & retry**
-appears), and no post-merge `jj new`/`jj git import` on `root`. (2) `Decide.tsx` (`runSettleAction`)
-no longer swallows rejected RPC promises or `{ landed: false }` / `{ started: false }` responses,
-clears errors on task switch, and marks alerts `role="alert"`. (3) Aligned `isTrunkBlockedReason`
-(`src/shared/tasks.ts`, `rpc/tasks_ext.rs`) to match Rust trunk-blocked phrasings and switched
-`resolve_trunk_cause_inner`'s `jj` hint from `jj new` to `git switch`. On Windows (2026-12-28):
-`typecheck`, `lint`, `npm test` (1,459 passed, 1 skipped), `cargo clippy -p warmstart-daemon --all-targets`
-(0 new warnings), and `cargo test --workspace` (611 passed, 1 ignored across 91 targets, including
-`t1764_conversation_landing` 4/4) all passed.
+**Conversation landing, conflict reporting & error surfacing (t1764 ← t1761)** unified `task.landConversation` and `agent.land` on `land_conversation_task` (`auto_land.rs`): fresh config, `mandate`/`origin_refusal`, untracked-tolerant cleanliness, canonical `is_same_checkout`, rebase conflict reporting, structured `{ ok: false, landed: false, reason }` refusals (with `hold_reason` + `landing.failed`), no post-merge `jj new`/`jj git import`, `Decide.tsx` error surfacing (`role="alert"`), and aligned `isTrunkBlockedReason` (`cargo test --workspace` 611 passed, `t1764` 4/4, `npm test` 1,459 passed).
 
-**Stale `jj` pooled-slot recovery (t1781)** fixes `awardtracker` `t1779`'s `workspace held` stall
-(`could not prepare workspace slot ws4: jj log @ failed ... The working copy is stale`): when another
-workspace or `auto_land.rs::best_effort_sync_jj_bookmark` (`jj git import`) rewrites a commit that
-an idle `jj` slot's `@` pointed to, Jujutsu marks that slot's working copy stale. `JjBackend`
-([`crates/warmstart-vcs/src/jj.rs`](crates/warmstart-vcs/src/jj.rs)) now runs `jj workspace update-stale`
-and retries once for pooled-slot mutating operations (`rescue_dirty`, `switch_branch`,
-`catch_up_empty_branch`, `detach_workspace`), leaving read-only queries and trunk untouched; `jj`
-0.46 snapshots uncommitted edits onto the prior commit before updating `@`. On Windows (2026-12-28):
-`cargo test -p warmstart-vcs` (4 unit + 18 integration, including
-`jj_recovers_stale_pooled_slot_on_prepare_and_park`), `cargo clippy -p warmstart-vcs --all-targets
--- -D warnings`, `cargo test -p warmstart-daemon --test t1752_workspace_held_and_summary` (5/5), and
-`test/tooling/docs.test.ts` (6/6) all passed.
+**Stale `jj` pooled-slot recovery (t1781)** adds `jj workspace update-stale` + single retry for pooled-slot mutating ops (`rescue_dirty`, `switch_branch`, `catch_up_empty_branch`, `detach_workspace`) in [`jj.rs`](crates/warmstart-vcs/src/jj.rs), leaving read-only queries and trunk untouched (`warmstart-vcs` 4+18, clippy `-D warnings`, `t1752` 5/5).
 
 **Tauri/Rust seams & test coverage recovery (t1771)** fixes live regressions uncovered by reviewing
 post-`620d3ebb` Tauri/Rust code paths and restores zero-token contract, E2E, L3 UI, shell, edge,

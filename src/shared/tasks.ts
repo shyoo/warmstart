@@ -1824,6 +1824,8 @@ export interface TaskConstraints {
   modelPolicy?: 'auto' | 'inherit' | 'smart'
   /** Smart Route decision provenance when `modelPolicy` is `'smart'`. */
   smartRoute?: SmartRouteDecision
+  /** Timestamp set when reassigning to Auto/Smart Route to clear conversation stickiness. */
+  stickyResetAt?: number
   /**
    * Tags a pair must carry when the model is chosen automatically (`modeltags.ts`): every one, on
    * the same (model, effort) pair. Absent or empty is plain Auto Model. ⛔ Replaced `modelClass`
