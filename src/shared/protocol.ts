@@ -2419,6 +2419,8 @@ export interface RpcMap {
        * those, so a list that quietly omitted them would be describing a different task.
        */
       children?: Task[]
+      /** Active or last-configured subtask brief alarm for this task, when any (t1767). */
+      subtaskBriefAlarm?: SubtaskBriefAlarmState | null
       resolvedFinish?: ResolvedFinishPolicy
       resolvedSharing?: ResolvedSessionSharing
       inheritedFinish?: ResolvedFinishPolicy

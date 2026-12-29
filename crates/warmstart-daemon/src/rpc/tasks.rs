@@ -799,8 +799,12 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
         crate::runtime::epoch::resolve_inherited_epoch_policy(state, &task),
     )
     .unwrap_or(Value::Null);
+    let subtask_brief_alarm =
+        crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, &task.id)
+            .ok()
+            .flatten();
 
-    let mut out = serde_json::Map::with_capacity(36);
+    let mut out = serde_json::Map::with_capacity(37);
     out.insert(
         "task".to_string(),
         task_to_json_with(state, &task, &prices, &hydration_map),
@@ -812,6 +816,10 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     out.insert("epochs".to_string(), Value::Array(epochs));
     out.insert("resolvedEpochPolicy".to_string(), resolved_epoch_policy);
     out.insert("inheritedEpochPolicy".to_string(), inherited_epoch_policy);
+    out.insert(
+        "subtaskBriefAlarm".to_string(),
+        subtask_brief_alarm.map(|a| a.to_json()).unwrap_or(Value::Null),
+    );
     out.insert("commits".to_string(), Value::Array(commits));
     out.insert("activity".to_string(), json!(activity));
     out.insert("activityCount".to_string(), json!(activity_count));

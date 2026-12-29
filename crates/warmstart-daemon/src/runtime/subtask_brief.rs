@@ -793,14 +793,20 @@ pub fn check_subtask_brief_alarms(state: &RpcState, now: i64) -> usize {
                     fired += 1;
                 }
             } else if !children.is_empty() || alarm.next_brief_at <= now {
-                let _ = state.db.write(|tx| {
-                    tx.execute(
-                        "update delegation_brief_alarms set enabled = 0, updated_at = ?
-                          where task_id = ? and enabled = 1",
-                        (now, &alarm.task_id),
-                    )?;
-                    Ok(())
-                });
+                let changed = state
+                    .db
+                    .write(|tx| {
+                        Ok(tx.execute(
+                            "update delegation_brief_alarms set enabled = 0, updated_at = ?
+                              where task_id = ? and enabled = 1",
+                            (now, &alarm.task_id),
+                        )?)
+                    })
+                    .unwrap_or(0);
+                if changed > 0 {
+                    let out = crate::rpc::tasks::task_to_json(state, &parent);
+                    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+                }
             }
             continue;
         }

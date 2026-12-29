@@ -32,7 +32,7 @@ import {
   type TaskMessage,
   hasPendingSchedule
 } from '@shared/tasks'
-import type { AdapterInfo, ModelOptions, Session } from '@shared/protocol'
+import type { AdapterInfo, ModelOptions, Session, SubtaskBriefAlarmState } from '@shared/protocol'
 import type { ManualReview, QualityReview } from '@shared/review'
 import { autoModelCount } from '@shared/modelroutes'
 import { isOrchestratorModelId } from '@shared/orchestrator'
@@ -51,7 +51,7 @@ import { showsLiveOutput } from '../lib/live'
 import { supersededAskIds } from '../lib/compactionstatus'
 import { useScrolledPast } from '../lib/scrolledpast'
 import { isNearPageBottom, shouldJumpToThreadBottom } from '../lib/threadscroll'
-import { effectiveWorkspaceMode } from '../lib/finishlevel'
+import { effectiveWorkspaceMode, isTaskOrchestrating } from '../lib/finishlevel'
 import { outcomeHintStale } from '../lib/composeoutcome'
 import { codeSpans } from '../lib/codespans'
 import { bubbleSide, buildThreadItems, promptAnchors, runActivityAnchors, type ThreadItem } from '../lib/threadbubble'
@@ -158,6 +158,8 @@ export interface TaskDetailData {
   parent?: Task | null
   /** The pieces this task filed, for a planner. Ordered as filed, failures included. */
   children?: Task[]
+  /** Active or last-configured subtask brief alarm for this task, when any (t1767). */
+  subtaskBriefAlarm?: SubtaskBriefAlarmState | null
   /** The project's upstream remote when its fork is home (t903) — what offers Propose upstream. */
   upstreamRemote?: string | null
   /** The branch this task lands onto, which the Commit and Land labels name (t907). */
@@ -284,7 +286,12 @@ export function TaskThread({
   useDaemonEvents((event) => {
     // ⚠️ Narrowed to this task. The pane used to re-fetch on every `task.changed` the fleet emitted,
     // which on a busy fleet is a fetch a second for a task nothing is happening to.
-    if (event.type === 'task.changed' && event.task.id === taskId) void refresh()
+    if (
+      event.type === 'task.changed' &&
+      (event.task.id === taskId || event.task.parentTaskId === taskId)
+    ) {
+      void refresh()
+    }
     if (runTimingTaskId(event) === taskId) void refresh()
   })
 
@@ -392,6 +399,7 @@ function TaskDetail({
     dependents = [],
     parent = null,
     children = [],
+    subtaskBriefAlarm = null,
     reviews = [],
     manualReviews = [],
     commits = [],
@@ -530,8 +538,9 @@ function TaskDetail({
   // ⭐ One read of the workspace and one worker/model/effort pick, shared by the settle strip above
   // the composer and the composer's own buttons (t669).
   const resting = task.status === 'awaiting_human' || task.status === 'paused_user'
+  const orchestrating = isTaskOrchestrating(children, subtaskBriefAlarm)
   const hold = holdGlance(task, now)
-  const work = usePendingWork(task, resting)
+  const work = usePendingWork(task, resting, orchestrating)
   const liveSession = sessions.find(
     (s) => s.id === runs[0]?.sessionId && !sessionEnded(s.state)
   )
@@ -821,6 +830,7 @@ function TaskDetail({
               blocking={blocking}
               work={work}
               choice={choice}
+              orchestrating={orchestrating}
               inheritedFinish={detail.inheritedFinish}
               inheritedWorkspaceMode={detail.inheritedWorkspaceMode}
               landingTarget={detail.landingTarget ?? null}

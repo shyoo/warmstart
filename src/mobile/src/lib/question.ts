@@ -74,20 +74,25 @@ export type TaskDecision = 'override' | 'retry' | 'reland' | 'resume' | 'reassig
  * rule below is desktop `settleControls` bit for bit (conversation kind, something uncommitted or
  * an unreadable tree), so a `null` — not yet read — offers nothing, exactly as over there.
  */
-export function decisionsFor(task: Task, now = Date.now(), pending?: PendingWork | null): TaskDecision[] {
+export function decisionsFor(
+  task: Task,
+  now = Date.now(),
+  pending?: PendingWork | null,
+  orchestrating = false
+): TaskDecision[] {
   if (task.deletedAt) return []
   if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'cancelling') return []
   const out: TaskDecision[] = []
   if (isQuotaGated(task, now)) out.push('override')
   if (task.status !== 'landing_queued') {
     if (resolveRetryCauses(task).length > 0) out.push('retry')
-    if (canRelandTask(task)) out.push('reland')
+    if (!orchestrating && canRelandTask(task)) out.push('reland')
   }
   if (task.status === 'paused_quota' || task.status === 'paused_user') out.push('resume')
   if (task.status !== 'landing_queued') {
     out.push('reassign')
     if (task.status !== 'running') out.push('resolve')
-    if (settleControls(task.kind === 'conversation', pending ?? null).commit) out.push('commit')
+    if (settleControls(task.kind === 'conversation', pending ?? null, { orchestrating }).commit) out.push('commit')
   }
   return out
 }

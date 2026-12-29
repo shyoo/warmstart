@@ -441,3 +441,98 @@ describe('settle strip action items for conflict and Rust trunk-blocked reasons 
     expect(markup).toContain('Retry landing')
   })
 })
+
+describe('orchestration mode hides Land and Retry landing (t1767)', () => {
+  const workState = (land: boolean, commit = false): PendingWorkState => ({
+    pending: {
+      supported: true,
+      reason: '',
+      branch: 'warmstart/t1755-orchestrate',
+      unclaimed: false,
+      dirtyFiles: commit ? 1 : 0,
+      untrackedFiles: 0,
+      unlandedCommits: land ? 2 : 0,
+      hasDiff: commit
+    },
+    reread: async () => {},
+    controls: { commit, land, cannotLook: false, uncommitted: commit },
+    confirmFinish: false,
+    setConfirmFinish: () => {}
+  })
+
+  const orchTask = (over: Partial<Task> = {}): Task =>
+    ({
+      id: 't1755',
+      seq: 1755,
+      kind: 'conversation',
+      status: 'awaiting_human',
+      branch: 'warmstart/t1755-orchestrate',
+      finishPolicy: 'inherit',
+      workspaceMode: 'inherit',
+      holdReason: null,
+      landing: false,
+      ...over
+    }) as Task
+
+  it('renders nothing when orchestrating with clean unlanded commits', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={orchTask()}
+        blocking={0}
+        work={workState(true, false)}
+        choice={choice()}
+        orchestrating
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toBe('')
+  })
+
+  it('keeps Commit visible while hiding Land when orchestrating with uncommitted edits', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={orchTask()}
+        blocking={0}
+        work={workState(true, true)}
+        choice={choice()}
+        orchestrating
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('aria-label="Commit this conversation"')
+    expect(markup).not.toContain('aria-label="Land this conversation"')
+    expect(markup).not.toContain('Retry landing')
+  })
+
+  it('hides Retry landing while orchestrating even with a relandable hold reason', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={orchTask({
+          kind: 'work',
+          holdReason: 'landing failed: trunk was busy'
+        })}
+        blocking={0}
+        work={workState(false, false)}
+        choice={choice()}
+        orchestrating
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).not.toContain('Retry landing')
+    expect(markup).not.toContain('aria-label="Land this task"')
+  })
+
+  it('shows Land normally when not orchestrating', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={orchTask()}
+        blocking={0}
+        work={workState(true, false)}
+        choice={choice()}
+        orchestrating={false}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('aria-label="Land this conversation"')
+  })
+})

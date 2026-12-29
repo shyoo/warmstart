@@ -505,6 +505,14 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
     let p1 = split["childIds"][0].as_str().unwrap().to_string();
     let p2 = split["childIds"][1].as_str().unwrap().to_string();
 
+    // Before arming, task.get reports subtaskBriefAlarm as null.
+    let detail_before = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
+    assert!(
+        detail_before["subtaskBriefAlarm"].is_null(),
+        "expected subtaskBriefAlarm null initially, got: {}",
+        detail_before["subtaskBriefAlarm"]
+    );
+
     // Arm brief alarm with early_on_settle.
     let alarm_res = call_rpc(
         &daemon,
@@ -521,6 +529,10 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
     );
     assert_eq!(partial["alarm"]["intervalMinutes"], json!(30));
     assert_eq!(partial["alarm"]["earlyOnSettle"], json!(true));
+
+    let detail_armed = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
+    assert_eq!(detail_armed["subtaskBriefAlarm"]["enabled"], json!(true));
+    assert_eq!(detail_armed["subtaskBriefAlarm"]["intervalMinutes"], json!(30));
 
     // Parent rests at awaiting_human.
     close_run(&daemon, &parent_rid, &parent_sid, "ended");
@@ -543,6 +555,9 @@ async fn early_settle_brief_and_final_delegation_settled_do_not_double_wake() {
     assert_eq!(count_events(&daemon, &parent.id, "delegation.brief"), 1);
     assert_eq!(count_events(&daemon, &parent.id, "delegation.settled"), 1);
     assert!(!get_subtask_brief_alarm(&daemon.db, &parent.id).unwrap().unwrap().enabled);
+
+    let detail_settled = call_rpc(&daemon, "task.get", json!({ "id": parent.id }));
+    assert_eq!(detail_settled["subtaskBriefAlarm"]["enabled"], json!(false));
 
     daemon.shutdown().await;
 }

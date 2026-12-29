@@ -7,6 +7,22 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Hide Land during orchestration (t1767 ← t1755)** prevents accidental mid-orchestration landings
+that would retire/rotate a parent branch out from under in-flight subtasks: (1) `rpc_task_get`
+(`crates/warmstart-daemon/src/rpc/tasks.rs`) now exposes `subtaskBriefAlarm` (matching
+`SubtaskBriefAlarmState` in `src/shared/protocol.ts`), `rpc_agent_subtask_brief_alarm` (`rpc/ops_ext.rs`)
+and `check_subtask_brief_alarms` (`runtime/subtask_brief.rs`, silent `open == 0` disable) broadcast
+`task.changed` for the parent, and `TaskThread.tsx` refreshes on child `task.changed` events.
+(2) `isTaskOrchestrating` (`src/renderer/src/lib/finishlevel.ts`) returns true when any non-deleted
+child is non-terminal or actively landing, or when `subtaskBriefAlarm.enabled` is true (never gated
+on `spawn_tasks`, which stays on by default). While orchestrating, `settleControls`, desktop
+`Decide.tsx`, and mobile `decisionsFor` hide **Land** and **Retry landing** while keeping **Commit**,
+**Resolve & retry**, errors, and `waitingLine`; they return automatically once children settle and
+the alarm disarms. On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,469 passed, 1 skipped),
+`cargo clippy -p warmstart-daemon --all-targets` (0 warnings in touched files),
+`t1762_subtask_brief_wakeups` (5/5), `t1764_conversation_landing` (4/4), and `test:contract` (65/65)
+all passed.
+
 **Conversation landing, conflict reporting & error surfacing (t1764 ← t1761)** fixes why clicking
 **Land** on `t1761` appeared to do nothing with no action item: (1) `rpc_task_land_conversation`
 (`crates/warmstart-daemon/src/rpc/tasks.rs`) bypassed the landing pipeline and returned JSON-RPC
@@ -106,14 +122,6 @@ passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), a
 `cargo test --workspace` (571 passed, 1 ignored across 83 targets, including
 `t1762_subtask_brief_wakeups` 5/5) all passed.
 
-**Muse browser sign-in (t1753).** Firefox's Meta visits on 2026-12-28 coincided with Muse quota
-PTYs in the t1744/t1746 integration test profiles. The desktop Muse worker was disabled and its
-latest recorded session was from 2026-10-07. Screen probes now check local prerequisites before
-launch; Muse needs a nonempty `config/muse/auth.json`. The debate fixtures keep synthetic workers
-disabled when injecting runner events. On Windows (2026-12-28), the quota suite passed 8 tests
-(1 ignored), the debate suites passed 10, and the release smoke test passed all 8 checks. The new
-quota regression failed with the guard removed and passed after it was restored.
-
 **Aggregate/delegation landing & delegation RPC/prompt parity (t1761 ← t1757/t1760)** fixes why
 `awardtracker` `t1757` (and `t1756`/`t1758`/`t1759`) stopped at `origin_refusal` instead of merging
 into `t1747`'s branch, why `loomfs` `t1760` demanded the trunk checkout sit on `t1755`'s branch, and
@@ -140,15 +148,10 @@ missing `warmstart-agent` tools, and deliver `delegation.settled`/`delegation.to
 Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy
 --workspace --all-targets` (0 new warnings), and `cargo test --workspace` (565 passed, 1 ignored
 across 82 targets, including `t1761_delegation_and_aggregate_landing` 6/6) all passed.
-**Workspace-held self-deadlock & summary-vs-narration (t1752 ← t1747)** always releases claims,
-closes ended `Conversation` sessions, and nudges the scheduler on `result` settlement (plus
-`requeue_resting_for_message`, `task.resume`, `question.answer`, `task.setWorkspaceMode`), prunes
-invalid ghost slots and safely `park()`s free out-of-pool slots; `AgyDecoder` emits `Thinking`,
-`PeepholeBuffer` keeps pre-tool `replies`, closing-reply appends broadcast `task.changed`, and
-`agent.awaitHuman` persists `handoff_note`. On Windows (2026-12-28): `typecheck`, `lint`,
-`npm test` (1,440 passed, 1 skipped), `cargo test --workspace` (559 passed, 1 ignored).
-
-**Prior milestones (t1724–t1746):** `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
+**Prior milestones (t1724–t1753):** `t1753` gated Muse quota screen probes on nonempty
+`config/muse/auth.json` and kept debate-fixture synthetic workers disabled; `t1752` released claims,
+closed ended `Conversation` sessions, and pruned ghost slots on settlement while keeping pre-tool
+`replies` and `handoff_note`; `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
 markdown-tolerant `TASK COMPLETE:` fallback; `t1745` made `project.migrateVcs` preserve broken pool
 slots; `t1744` added shared `runtime/debate.rs`, `PromptToolCaps`, and `discuss` → `conversation`;
 `t1743` fixed `workspace held` stalls (`is_valid_workspace`, slot recovery); `t1741` added bounded

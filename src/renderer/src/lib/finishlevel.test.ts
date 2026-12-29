@@ -6,6 +6,7 @@ import {
   commitLevelsForMode,
   defaultLevel,
   effectiveWorkspaceMode,
+  isTaskOrchestrating,
   LAND_FALLBACK,
   LAND_LEVELS,
   landLevelsForMode,
@@ -258,6 +259,73 @@ describe('which settle-it controls the card draws', () => {
     expect(controls.commit).toBe(false)
     expect(controls.uncommitted).toBe(false)
     expect(controls.land).toBe(true)
+  })
+
+  it('hides Land while orchestrating without hiding Commit or unreadable warnings (t1767)', () => {
+    expect(
+      settleControls(true, read({ hasDiff: false, unlandedCommits: 2 }), { orchestrating: true })
+    ).toEqual({
+      commit: false,
+      land: false,
+      cannotLook: false,
+      uncommitted: false
+    })
+    expect(
+      settleControls(true, read({ hasDiff: true, unlandedCommits: 2 }), { orchestrating: true })
+    ).toEqual({
+      commit: true,
+      land: false,
+      cannotLook: false,
+      uncommitted: true
+    })
+    expect(
+      settleControls(true, read({ supported: false, unlandedCommits: 2 }), { orchestrating: true })
+    ).toEqual({
+      commit: true,
+      land: false,
+      cannotLook: true,
+      uncommitted: false
+    })
+    expect(
+      settleControls(true, read({ hasDiff: false, unlandedCommits: 2 }), { orchestrating: false }).land
+    ).toBe(true)
+  })
+})
+
+describe('isTaskOrchestrating (t1767)', () => {
+  it('returns false with no children and no armed alarm', () => {
+    expect(isTaskOrchestrating(undefined, null)).toBe(false)
+    expect(isTaskOrchestrating([], null)).toBe(false)
+    expect(isTaskOrchestrating([], { enabled: false })).toBe(false)
+  })
+
+  it('returns true when any non-deleted child is non-terminal or actively landing', () => {
+    expect(isTaskOrchestrating([{ status: 'ready', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'running', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'blocked', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'awaiting_human', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'paused_quota', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'landing_queued', deletedAt: null }], null)).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'completed', deletedAt: null, landing: true }], null)).toBe(true)
+  })
+
+  it('ignores soft-deleted open children and terminal settled children', () => {
+    expect(isTaskOrchestrating([{ status: 'running', deletedAt: 123 }], null)).toBe(false)
+    expect(
+      isTaskOrchestrating(
+        [
+          { status: 'completed', deletedAt: null, landing: false },
+          { status: 'failed', deletedAt: null },
+          { status: 'cancelled', deletedAt: null }
+        ],
+        { enabled: false }
+      )
+    ).toBe(false)
+  })
+
+  it('returns true when the subtask brief alarm is armed, even with no open children', () => {
+    expect(isTaskOrchestrating([], { enabled: true })).toBe(true)
+    expect(isTaskOrchestrating([{ status: 'completed', deletedAt: null }], { enabled: true })).toBe(true)
   })
 })
 

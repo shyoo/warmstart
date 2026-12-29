@@ -541,7 +541,11 @@ export interface PendingWorkState {
   setConfirmFinish: (armed: boolean) => void
 }
 
-export function usePendingWork(task: Task, enabled: boolean): PendingWorkState {
+export function usePendingWork(
+  task: Task,
+  enabled: boolean,
+  orchestrating = false
+): PendingWorkState {
   const [pending, setPending] = useState<PendingWork | null>(null)
   const [confirmFinish, setConfirmFinish] = useState(false)
   const reread = useCallback(async (): Promise<void> => {
@@ -564,8 +568,9 @@ export function usePendingWork(task: Task, enabled: boolean): PendingWorkState {
     void reread()
   }, [reread, task.updatedAt, task.landing])
   // ⛔ **Which controls are drawn is a decision, so it lives where a test can reach it** —
-  // `settleControls`, which carries why Land no longer waits for a pristine tree (t581).
-  const controls = settleControls(task.kind === 'conversation', pending)
+  // `settleControls`, which carries why Land no longer waits for a pristine tree (t581) and why
+  // orchestration mode suppresses Land (t1767).
+  const controls = settleControls(task.kind === 'conversation', pending, { orchestrating })
   return { pending, reread, controls, confirmFinish, setConfirmFinish }
 }
 
@@ -657,6 +662,7 @@ export function Decide({
   blocking,
   work,
   choice,
+  orchestrating = false,
   inheritedFinish,
   inheritedWorkspaceMode,
   landingTarget,
@@ -667,6 +673,8 @@ export function Decide({
   work: PendingWorkState
   /** The composer's worker / model / effort pick, which Resolve & retry hands the repair to. */
   choice: ReassignChoice
+  /** True while the task is actively orchestrating child subtasks or has an armed brief alarm (t1767). */
+  orchestrating?: boolean
   /**
    * What this task's *project* (else the fleet) says a finish does — the tier below the task itself.
    *
@@ -698,7 +706,7 @@ export function Decide({
   const conversation = task.kind === 'conversation'
   const { pending, controls, confirmFinish } = work
   const uncommittedNow = controls.uncommitted
-  const unlandedNow = controls.land
+  const unlandedNow = controls.land && !orchestrating
   // ⛔ "I could not look" is not "there is nothing there", and it must not render as one (t280).
   const cannotLook = controls.cannotLook
   // ⚠️ A trunk checkout left on another branch was read fine; it is not "could not read" (t788).
@@ -720,7 +728,7 @@ export function Decide({
   const landLevel = defaultLevel(task.finishPolicy, inheritedFinish?.policy, landOffered, landFallback)
   const landLevelWhere = levelOrigin(task.finishPolicy, inheritedFinish, landLevel)
 
-  const canReland = canRelandTask(task)
+  const canReland = !orchestrating && canRelandTask(task)
 
   /**
    * Every cause whose explanation the operator gets, under one button (t289). The copy lives

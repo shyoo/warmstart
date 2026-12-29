@@ -3,8 +3,10 @@ import {
   FINISH_ORDER,
   policyLands,
   policyOfferedInTrunk,
+  TERMINAL_STATUSES,
   type FinishPolicy,
   type FinishPolicyChoice,
+  type Task,
   type WorkspaceMode,
   type WorkspaceModeChoice
 } from '@shared/tasks'
@@ -174,22 +176,44 @@ export interface SettleControls {
   uncommitted: boolean
 }
 
+/**
+ * True when a task is actively orchestrating child subtasks — either it has a non-deleted child
+ * that has not settled or is still landing, or its subtask brief alarm is currently armed (t1767).
+ *
+ * ⛔ Never gate on `spawn_tasks` (the Delegate toggle): it defaults to on for new conversations
+ * and stays on after all waves finish, which would hide **Land** when work is ready to merge.
+ */
+export function isTaskOrchestrating(
+  children: ReadonlyArray<Pick<Task, 'status' | 'deletedAt' | 'landing'>> | undefined,
+  subtaskBriefAlarm?: { enabled: boolean } | null
+): boolean {
+  if (subtaskBriefAlarm?.enabled) return true
+  if (!children || children.length === 0) return false
+  return children.some(
+    (child) =>
+      child.deletedAt == null &&
+      (!TERMINAL_STATUSES.has(child.status) || Boolean(child.landing))
+  )
+}
+
 export function settleControls(
   conversation: boolean,
   pending: {
     supported: boolean
     hasDiff: boolean
     unlandedCommits: number
-  } | null
+  } | null,
+  options?: { orchestrating?: boolean }
 ): SettleControls {
   if (pending === null) return { commit: false, land: false, cannotLook: false, uncommitted: false }
+  const orchestrating = Boolean(options?.orchestrating)
   const cannotLook = conversation && !pending.supported
   const uncommitted = conversation && pending.supported && pending.hasDiff
   return {
     commit: uncommitted || cannotLook,
     // ⛔ No `!hasDiff`. See above: a tree holding something the agent is not going to commit must
     // not hide the commits it already made.
-    land: pending.supported && pending.unlandedCommits > 0,
+    land: !orchestrating && pending.supported && pending.unlandedCommits > 0,
     cannotLook,
     uncommitted
   }

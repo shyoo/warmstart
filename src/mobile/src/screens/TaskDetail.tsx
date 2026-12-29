@@ -4,6 +4,7 @@ type FleetList = RpcResult<'fleet.list'>
 import { formatLandingProgress, type FinishPolicy, type PendingWork, type Question, type Run, type Task, type TaskMessage, type WorkspaceMode } from '@shared/tasks'
 import type { Session } from '@shared/protocol'
 import { sessionEnded } from '@shared/protocol'
+import { isTaskOrchestrating } from '@renderer/lib/finishlevel.js'
 import { tokens } from '@renderer/lib/format.js'
 import { RemoteError, rpc } from '../api.js'
 import { Decide } from '../components/Decide.js'
@@ -30,6 +31,7 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
   const [runs, setRuns] = useState<Run[]>([])
   const [sessions, setSessions] = useState<Session[]>([])
   const [pending, setPending] = useState<PendingWork | null>(null)
+  const [orchestrating, setOrchestrating] = useState(false)
   const [inheritedFinish, setInheritedFinish] = useState<{ policy: FinishPolicy } | null>(null)
   const [inheritedMode, setInheritedMode] = useState<WorkspaceMode | undefined>(undefined)
   const [questions, setQuestions] = useState<Question[]>([])
@@ -56,6 +58,7 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
         setMessages(got.messages)
         setRuns(got.runs)
         setSessions(got.sessions)
+        setOrchestrating(isTaskOrchestrating(got.children, got.subtaskBriefAlarm))
         // ⚠️ A tree that cannot be read is not a tree with nothing in it: a failed read keeps
         // whatever the last successful one said rather than flipping Commit off and on.
         if (pendingWork) setPending(pendingWork)
@@ -187,6 +190,7 @@ export function TaskDetailScreen({ id, refreshKey }: { id: string; refreshKey: n
         modelOptions={models}
         now={now}
         pending={pending}
+        orchestrating={orchestrating}
         commitLevel={commitLevelFor(task, inheritedFinish, inheritedMode)}
         onChanged={refresh}
       />

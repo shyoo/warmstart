@@ -773,7 +773,10 @@ typed:
 **Commit ▼** and **Land ▼**, decided by git rather
 than by the task — `task.pendingWork` reads the workspace; `hasDiff` counts **uncommitted** files only,
 because an unlanded commit is already safe on the branch. The two are **independent**, and both can be
-drawn at once — see `settleControls`. Then *Resolve & retry* and *Retry landing* after a failed landing
+drawn at once — see `settleControls`. While a task is actively orchestrating subtasks
+(`isTaskOrchestrating`: open or actively landing children, or an armed `subtask_brief_alarm`, t1767),
+**Land** and **Retry landing** are hidden so partial mid-orchestration work is not landed out from
+under in-flight subtasks, and return automatically once they settle and the alarm disarms. Then *Resolve & retry* and *Retry landing* after a failed landing
 (Resolve & retry hands the repair to the worker the pills name; automatic one-shot Resolve & retry on
 failed landings is toggled in `Settings → Fleet settings → Auto resolve & retry failed landings` via
 `Settings.autoResolveRetry`, t1505; directory-access request handling is toggled in `Settings → Fleet settings → Directory access requests` via `Settings.directoryAccessMode` (`Confirm` default vs `Trust (auto-approve)`), t1606; all four settle buttons disable while

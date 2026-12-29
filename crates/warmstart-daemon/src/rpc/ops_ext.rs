@@ -1241,6 +1241,11 @@ fn rpc_agent_subtask_brief_alarm(
         now,
     )?;
 
+    if let Ok(Some(parent_task)) = state.db.get_task(&parent_task_id) {
+        let out = task_to_json(state, &parent_task);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    }
+
     let reply = if alarm.enabled {
         format!(
             "Subtask brief alarm set to every {} minute(s) (earlyOnSettle: {}).",

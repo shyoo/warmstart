@@ -129,4 +129,22 @@ describe('decisionsFor', () => {
     expect(decisionsFor(task({ kind: 'work' }), NOW, dirty)).not.toContain('commit')
     expect(decisionsFor(task({ kind: 'conversation', status: 'completed' }), NOW, dirty)).not.toContain('commit')
   })
+
+  it('suppresses Retry landing while orchestrating without hiding Commit or Resolve & retry (t1767)', () => {
+    const dirty = { supported: true, reason: '', branch: 'warmstart/t7-sweep', unclaimed: false, dirtyFiles: 1, untrackedFiles: 0, unlandedCommits: 1, hasDiff: true }
+    const held = task({
+      kind: 'conversation',
+      status: 'awaiting_human',
+      holdReason: "trunk checkout is on 'detached HEAD' instead of 'main'"
+    })
+    const notOrch = decisionsFor(held, NOW, dirty, false)
+    expect(notOrch).toContain('reland')
+    expect(notOrch).toContain('retry')
+    expect(notOrch).toContain('commit')
+
+    const orch = decisionsFor(held, NOW, dirty, true)
+    expect(orch).not.toContain('reland')
+    expect(orch).toContain('retry')
+    expect(orch).toContain('commit')
+  })
 })

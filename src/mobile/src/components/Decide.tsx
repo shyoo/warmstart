@@ -27,6 +27,7 @@ export function Decide({
   modelOptions,
   now,
   pending,
+  orchestrating = false,
   commitLevel,
   onChanged
 }: {
@@ -36,6 +37,8 @@ export function Decide({
   now: number
   /** The `task.pendingWork` read: Commit is offered exactly when the tree holds something. */
   pending: PendingWork | null
+  /** True while the task is actively orchestrating child subtasks or has an armed brief alarm (t1767). */
+  orchestrating?: boolean
   /** The level a Commit press sends, computed like the desktop menu's default. */
   commitLevel: FinishPolicy | null
   onChanged: () => void
@@ -51,7 +54,7 @@ export function Decide({
     setRoute({ workerId: pinnedWorker, model: pinnedModel, effort: pinnedEffort })
   }, [pinnedWorker, pinnedModel, pinnedEffort])
 
-  const decisions = decisionsFor(task, now, pending)
+  const decisions = decisionsFor(task, now, pending, orchestrating)
   if (decisions.length === 0) return null
 
   const { workerId, model, effort } = route
