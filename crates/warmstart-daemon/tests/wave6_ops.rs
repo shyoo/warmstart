@@ -425,7 +425,19 @@ async fn agent_project_add_and_update_settings() {
     .await;
     assert_eq!(updated["ok"], true);
     assert_eq!(updated["project"]["name"], "managed_site_v2");
-    assert_eq!(updated["project"]["config"]["checks"][0], "cargo test");
+    assert_eq!(updated["project"]["config"]["check"][0], "cargo test");
+    assert!(updated["project"]["config"].get("checks").is_none());
+    assert!(updated["reply"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(updated["updated"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v == "check")));
+    let cfg_disk: Value = serde_json::from_str(
+        &fs::read_to_string(new_root.join(".warmstart").join("project.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_disk["check"], json!(["cargo test"]));
+    assert!(cfg_disk.get("checks").is_none());
+    assert_eq!(cfg_disk["landing"]["target"], "main");
 
     // Archive and restore via agent.projectAdd.
     rpc_ok(

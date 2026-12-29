@@ -3515,6 +3515,8 @@ export interface RpcMap {
       project?: string
       name?: string
       checks?: string[]
+      check?: string[]
+      checkGroups?: string[][] | null
       postLanding?: string[]
       policy?: ProjectPolicyPatch
     }

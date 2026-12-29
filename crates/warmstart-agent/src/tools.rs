@@ -149,6 +149,8 @@ fn reply_ok_result(val: &Value) -> ToolResult {
     let reply = val
         .get("reply")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("reason").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
     ToolResult {
@@ -326,7 +328,15 @@ pub fn execute_tool(
             insert_if_defined(&mut params, args, "scaffolding_git", "scaffoldingGit");
             insert_if_defined(&mut params, args, "workspace_location", "workspaceLocation");
             insert_if_defined(&mut params, args, "workspace_root", "workspaceRoot");
-            insert_if_defined(&mut params, args, "checks", "checks");
+            match (val_field(args, "checks"), val_field(args, "check")) {
+                (Some(_), Some(_)) => {
+                    return Ok(ToolResult::err("Pass either 'checks' or 'check', not both."));
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    params.insert("checks".into(), v.clone());
+                }
+                (None, None) => {}
+            }
             insert_if_defined(&mut params, args, "post_landing", "postLanding");
             if !policy.is_empty() {
                 params.insert("policy".into(), Value::Object(policy));
@@ -349,6 +359,7 @@ pub fn execute_tool(
             insert_if_defined(&mut policy, args, "finish_instruction", "finishInstruction");
             insert_if_defined(&mut policy, args, "session_share", "sessionShare");
             insert_if_defined(&mut policy, args, "completion", "completion");
+            insert_if_defined(&mut policy, args, "epoch", "epoch");
             insert_if_defined(&mut policy, args, "workspace_mode", "workspaceMode");
             insert_if_defined(&mut policy, args, "pool_size", "poolSize");
             insert_if_defined(&mut policy, args, "workspace_root", "workspaceRoot");
@@ -365,7 +376,16 @@ pub fn execute_tool(
             params.insert("sessionId".into(), json!(""));
             insert_if_nonempty_str(&mut params, args, "project", "project");
             insert_if_defined(&mut params, args, "name", "name");
-            insert_if_defined(&mut params, args, "checks", "checks");
+            match (val_field(args, "checks"), val_field(args, "check")) {
+                (Some(_), Some(_)) => {
+                    return Ok(ToolResult::err("Pass either 'checks' or 'check', not both."));
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    params.insert("checks".into(), v.clone());
+                }
+                (None, None) => {}
+            }
+            insert_if_defined(&mut params, args, "check_groups", "checkGroups");
             insert_if_defined(&mut params, args, "post_landing", "postLanding");
             if !policy.is_empty() {
                 params.insert("policy".into(), Value::Object(policy));
@@ -951,7 +971,8 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             FieldSpec { key: "scaffolding_git", field_type: FieldType::Enum(&["commit", "ignore", "local"]), required: false, nullable: false, description: "How to handle starter config in git" },
             FieldSpec { key: "workspace_location", field_type: FieldType::Enum(&["managed", "custom"]), required: false, nullable: false, description: "Managed pool location or custom path" },
             FieldSpec { key: "workspace_root", field_type: FieldType::String, required: false, nullable: false, description: "Custom workspace pool path (same drive)" },
-            FieldSpec { key: "checks", field_type: FieldType::StringList, required: false, nullable: false, description: "Check commands to run before landing" },
+            FieldSpec { key: "checks", field_type: FieldType::StringList, required: false, nullable: false, description: "Landing verify check commands written to `.warmstart/project.json` under `check`" },
+            FieldSpec { key: "check", field_type: FieldType::StringList, required: false, nullable: false, description: "Alias for `checks` (landing verify commands under `check`)" },
             FieldSpec { key: "post_landing", field_type: FieldType::StringList, required: false, nullable: false, description: "Commands to run after landing" },
             FieldSpec { key: "finish", field_type: FieldType::Enum(FINISH_POLICY_CHOICES), required: false, nullable: false, description: "Finish policy" },
             FieldSpec { key: "landing_target", field_type: FieldType::String, required: false, nullable: false, description: "Target branch (default main)" },
@@ -964,7 +985,7 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "project_settings_update",
         title: "Update project settings",
-        description: "Update a project’s name, checks, post-landing commands, or `.warmstart/project.json` policy directly. Omit `project` to target this task’s project.",
+        description: "Update a project’s name, landing verify checks (saved to `.warmstart/project.json` under `check` / `checkGroups`), post-landing commands, or `.warmstart/project.json` policy directly. Omit `project` to target this task’s project.",
         fields: &[
             FieldSpec { key: "project", field_type: FieldType::String, required: false, nullable: false, description: "Target project by name, UUID, or root path. Omit for this task’s project." },
             FieldSpec { key: "name", field_type: FieldType::String, required: false, nullable: false, description: "Rename the project in Warmstart" },
@@ -976,6 +997,7 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             FieldSpec { key: "finish_instruction", field_type: FieldType::String, required: false, nullable: true, description: "Custom finish instruction" },
             FieldSpec { key: "session_share", field_type: FieldType::Enum(&["on", "off", "inherit"]), required: false, nullable: false, description: "Session sharing" },
             FieldSpec { key: "completion", field_type: FieldType::Enum(&["autonomous", "checkpointed", "inherit"]), required: false, nullable: false, description: "Completion mode" },
+            FieldSpec { key: "epoch", field_type: FieldType::Unknown, required: false, nullable: true, description: "Context rollout (Epochs) policy object (`session.epoch`) or null" },
             FieldSpec { key: "workspace_mode", field_type: FieldType::Enum(&["worktree", "trunk"]), required: false, nullable: false, description: "Default workspace mode" },
             FieldSpec { key: "pool_size", field_type: FieldType::Int, required: false, nullable: false, description: "Workspace pool size (0–32)" },
             FieldSpec { key: "workspace_root", field_type: FieldType::String, required: false, nullable: false, description: "Workspace pool root (relative to project root)" },
@@ -985,7 +1007,9 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             FieldSpec { key: "quota_auto_resume", field_type: FieldType::Boolean, required: false, nullable: false, description: "Auto-resume after quota reset" },
             FieldSpec { key: "prompt_orientation", field_type: FieldType::Enum(&["auto", "off"]), required: false, nullable: false, description: "Orientation docs guidance" },
             FieldSpec { key: "prompt_seed", field_type: FieldType::String, required: false, nullable: true, description: "Cold-start seed prompt" },
-            FieldSpec { key: "checks", field_type: FieldType::StringList, required: false, nullable: false, description: "Check commands run before landing" },
+            FieldSpec { key: "checks", field_type: FieldType::StringList, required: false, nullable: false, description: "Landing verify check commands written to `.warmstart/project.json` under `check`" },
+            FieldSpec { key: "check", field_type: FieldType::StringList, required: false, nullable: false, description: "Alias for `checks` (landing verify commands under `check`)" },
+            FieldSpec { key: "check_groups", field_type: FieldType::Unknown, required: false, nullable: true, description: "Optional staged landing verify checks (`checkGroups`) as array of string arrays, or null to clear" },
             FieldSpec { key: "post_landing", field_type: FieldType::StringList, required: false, nullable: false, description: "Commands run after landing" },
             FieldSpec { key: "dependency_store", field_type: FieldType::Unknown, required: false, nullable: true, description: "Shared dependency store config object or null" },
             FieldSpec { key: "cow", field_type: FieldType::Unknown, required: false, nullable: true, description: "Copy-on-write clone config object or null" },
@@ -1185,3 +1209,101 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
         }],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{parse_args, tool_named, validate_args, ParseResult};
+    use std::sync::Mutex;
+
+    struct FakeClient {
+        calls: Mutex<Vec<(String, Value)>>,
+        reply: Value,
+    }
+
+    impl FakeClient {
+        fn new(reply: Value) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                reply,
+            }
+        }
+    }
+
+    impl RpcClient for FakeClient {
+        fn call(&self, method: &str, params: Value) -> Result<Value, RpcTransportError> {
+            self.calls.lock().unwrap().push((method.to_string(), params));
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|i| (*i).to_string()).collect()
+    }
+
+    #[test]
+    fn project_settings_update_cli_and_json_handle_check_alias_groups_epoch_and_reason_fallback() {
+        let tool = tool_named(WORKER_TOOLS, "project_settings_update").unwrap();
+
+        // Repeatable --check flags map to `checks` and validate cleanly.
+        let parsed = parse_args(tool, &s(&["--check", "cargo clippy", "--check", "cargo test"]));
+        let args = match parsed {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &args), None);
+
+        let client = FakeClient::new(json!({ "ok": true, "reply": "saved" }));
+        let res = execute_tool(tool.name, &args, &client).unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.text, "saved");
+        {
+            let calls = client.calls.lock().unwrap();
+            assert_eq!(calls[0].0, "agent.projectUpdateSettings");
+            assert_eq!(calls[0].1["checks"], json!(["cargo clippy", "cargo test"]));
+        }
+
+        // JSON `--checks []` clears landing verify checks.
+        let empty = match parse_args(tool, &s(&["--checks", "[]"])) {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &empty), None);
+        assert_eq!(empty["checks"], json!([]));
+
+        // `--json` with singular `check`, `check_groups`, and `epoch`.
+        let via_json = match parse_args(
+            tool,
+            &s(&[
+                "--json",
+                r#"{"check":["cargo test"],"check_groups":[["cargo clippy"],["cargo test"]],"epoch":{"mode":"epoch"}}"#,
+            ]),
+        ) {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &via_json), None);
+
+        let fail_client = FakeClient::new(json!({ "ok": false, "reason": "bad target" }));
+        let fail_res = execute_tool(tool.name, &via_json, &fail_client).unwrap();
+        assert!(fail_res.is_error);
+        assert_eq!(fail_res.text, "bad target");
+        {
+            let calls = fail_client.calls.lock().unwrap();
+            assert_eq!(calls[0].1["checks"], json!(["cargo test"]));
+            assert_eq!(calls[0].1["checkGroups"], json!([["cargo clippy"], ["cargo test"]]));
+            assert_eq!(calls[0].1["policy"]["epoch"], json!({ "mode": "epoch" }));
+        }
+
+        // Passing both `checks` and `check` is refused before RPC.
+        let both_args: Map<String, Value> = serde_json::from_value(json!({
+            "checks": ["a"],
+            "check": ["b"]
+        }))
+        .unwrap();
+        let both_client = FakeClient::new(json!({ "ok": true }));
+        let both_res = execute_tool(tool.name, &both_args, &both_client).unwrap();
+        assert!(both_res.is_error);
+        assert!(both_client.calls.lock().unwrap().is_empty());
+    }
+}

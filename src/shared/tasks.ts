@@ -196,6 +196,8 @@ export interface ProjectPolicyPatch {
   /** See `ProjectConfig.workspaces.mode`. */
   workspaceMode?: WorkspaceMode
   prepare?: string[]
+  /** See `ProjectConfig.checkGroups`. Null removes the key. */
+  checkGroups?: string[][] | null
   /** See `ProjectConfig.quota`. `true` is written as no key, like the other derived defaults. */
   quotaAutoResume?: boolean
   /**

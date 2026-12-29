@@ -359,7 +359,8 @@ async fn projects_ext_inspect_create_reorder_relocate_config_checks() {
         Some(json!({ "id": alpha_id, "checks": ["npm test", "npm run lint"] })),
     )
     .await;
-    assert_eq!(sc["config"]["checks"], json!(["npm test", "npm run lint"]));
+    assert_eq!(sc["config"]["check"], json!(["npm test", "npm run lint"]));
+    assert!(sc["config"].get("checks").is_none());
 
     let sp = rpc_ok(
         &client,
@@ -381,6 +382,8 @@ async fn projects_ext_inspect_create_reorder_relocate_config_checks() {
     .await;
     let cfg_disk: Value =
         serde_json::from_str(&fs::read_to_string(wc["path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(cfg_disk["check"], json!(["npm test", "npm run lint"]));
+    assert!(cfg_disk.get("checks").is_none());
     assert_eq!(cfg_disk["postLanding"], json!(["echo landed"]));
 
     daemon.shutdown().await;

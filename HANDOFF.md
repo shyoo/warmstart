@@ -7,6 +7,24 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Fix agent/CLI project settings & landing verify check persistence (t1791)** fixes the
+schema mismatch where `agent.projectUpdateSettings`, `agent.projectAdd`, and `project.setChecks`
+wrote plural `"checks"` instead of singular `"check"` (leaving landing verify checks empty on
+disk), wrote bogus `config.policy` / flat top-level keys without persisting `.warmstart/project.json`,
+skipped `mandate.projectIds` and pool resizes, and omitted `reply`. Shared helpers in
+[`projects.rs`](crates/warmstart-daemon/src/rpc/projects.rs) (`load_effective_project_config`,
+`write_project_config_atomic`, `apply_project_policy_patch`, `sync_workspace_pool_size`) now back
+`project.setPolicy`, `project.setChecks`, `project.setPostLanding`, `project.create`,
+`agent.projectSettings`, `agent.projectAdd`, and `agent.projectUpdateSettings` — writing real
+`.warmstart/project.json` schema (`check`, `checkGroups`, `landing.*`, `session.*` incl. `epoch`,
+`workspaces.*` incl. `poolSize: 0..=32` & relative `workspaceRoot`, `quota.autoResume`,
+`prompt.*`), stripping stale plural `checks`, keeping name-only renames DB-only, and exposing
+`check` alias, `check_groups`, `epoch`, and `reason` fallback across `warmstart-mcp` and
+`warmstart-agent`. On Windows (2026-12-28): `warmstart-agent` (26 unit + 6 loopback),
+`warmstart-mcp` (21 unit + E2E), daemon suites (27/27 incl. `t1791_project_settings_update`),
+clippy (0 warnings in touched files), `typecheck`, `lint`, `docs.test.ts` (6/6), and
+`test:contract` (65/65) passed.
+
 **Worker watches and idle replies (t1785)** add purple `waiting_workers` when splitting or
 calling `wait_workers`, with progressive or batch settlement updates, optional periodic briefs,
 and one alert after 60 minutes of inactivity per child and quiet period (Migration 106).
@@ -139,22 +157,7 @@ errors), `test:perf` (6/6; 500t/5kq seed 27ms, p95=79ms, `/health` p95=4ms, rebu
 `tauri-smoke` (11/11) all passed. Workspace clippy reports 0 warnings in `t1771` files (16
 pre-existing warnings in untouched `warmstart-daemon` code under `rustc 1.99.1`).
 
-**Prior milestones (t1724–t1763):** `t1763` restored opening `task_messages` persistence on task creation (`task.create`/`task.plan`/`task.debate`/`agent.createTask`/controller `decompose`), normalized legacy `role = 'user'` → `'human'`, and added replay-safe Migration 105 backfill (`t1763_opening_prompt` 3/3); `t1762` ported `subtask_brief.rs` completion wakeups and
-unified `delegation::on_task_settled` across all settlement sites; `t1761` added trunk-free
-`LandingStrategy::MergeBranch` for aggregation/split landings plus `task_split`/`delegation_status`
-parity and `delegation.settled` wakeups; `t1753` gated Muse quota screen probes on nonempty
-`config/muse/auth.json` and kept debate-fixture synthetic workers disabled; `t1752` released claims,
-closed ended `Conversation` sessions, and pruned ghost slots on settlement while keeping pre-tool
-`replies` and `handoff_note`; `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
-markdown-tolerant `TASK COMPLETE:` fallback; `t1745` made `project.migrateVcs` preserve broken pool
-slots; `t1744` added shared `runtime/debate.rs`, `PromptToolCaps`, and `discuss` → `conversation`;
-`t1743` fixed `workspace held` stalls (`is_valid_workspace`, slot recovery); `t1741` added bounded
-`session.stream` / `session.streamlog`; `t1740` fixed unborn-HEAD `jj` workspaces and debate
-serialization; `t1736` added opt-in Smart Route; `t1735` unified model/effort pickers and tokens
-([UI](docs/ui.md#5-styling)); `t1734` restored `runtime/controller.rs`; `t1729–t1733` added quota
-pacing, conversation history, per-pool default efforts, and mixed-DPI window restore; `t1728` added
-Auto Rollout / Epochs (`500k`/`65%` cap); `t1724–t1727` covered Auto Model filtering, tabbed utility
-pages, and theme switching.
+**Prior milestones (t1724–t1763):** `t1763` opening `task_messages` + Migration 105 backfill; `t1762` `subtask_brief.rs` wakeups + `delegation::on_task_settled`; `t1761` `MergeBranch` + `task_split`/`delegation_status` parity; `t1753` Muse auth gate; `t1752` claim/slot settlement cleanup; `t1746` UTF-8 slicing + `TASK COMPLETE:` fallback; `t1745` `migrateVcs` slot preservation; `t1744` `runtime/debate.rs` + `PromptToolCaps`; `t1743` `workspace held` recovery; `t1741` `session.streamlog`; `t1740` unborn-HEAD `jj` workspaces; `t1736` Smart Route; `t1735` unified pickers/tokens ([UI](docs/ui.md#5-styling)); `t1734` `runtime/controller.rs`; `t1729–t1733` quota pacing, history, per-pool efforts, DPI restore; `t1728` Auto Rollout / Epochs (`500k`/`65%` cap); `t1724–t1727` Auto Model, utility tabs, themes.
 
 ## Remaining work — ordered by payoff
 

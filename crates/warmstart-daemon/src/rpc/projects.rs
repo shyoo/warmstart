@@ -229,6 +229,630 @@ fn rpc_project_delete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     Ok(json!({ "ok": true }))
 }
 
+const FINISH_POLICY_VALUES: &[&str] = &[
+    "await-human",
+    "commit-only",
+    "commit-and-verify",
+    "commit-and-merge",
+    "commit-and-push",
+    "pull-request",
+    "custom",
+    "report-only",
+    "inherit",
+];
+
+pub(crate) struct PolicyPatchOutcome {
+    pub updated_fields: Vec<String>,
+    pub pool_size: Option<usize>,
+}
+
+pub(crate) fn sanitize_string_list(val: &Value, field: &str) -> Result<Vec<String>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{field} must be an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("{field} must contain only strings"))?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn sanitize_check_groups(val: &Value) -> Result<Option<Vec<Vec<String>>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let outer = val
+        .as_array()
+        .ok_or_else(|| "checkGroups must be an array of string arrays or null".to_string())?;
+    let mut groups = Vec::new();
+    for (idx, stage) in outer.iter().enumerate() {
+        let arr = stage.as_array().ok_or_else(|| {
+            format!("checkGroups[{idx}] must be an array of strings")
+        })?;
+        let mut cmds = Vec::new();
+        for item in arr {
+            let s = item.as_str().ok_or_else(|| {
+                format!("checkGroups[{idx}] must contain only strings")
+            })?;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                cmds.push(trimmed.to_string());
+            }
+        }
+        if !cmds.is_empty() {
+            groups.push(cmds);
+        }
+    }
+    if groups.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(groups))
+    }
+}
+
+pub(crate) fn load_effective_project_config(project: &Project) -> (Value, Option<PathBuf>) {
+    if let Some(ref cp) = project.config_path {
+        let trimmed = cp.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if val.is_object() {
+                            return (val, Some(candidate));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (disk_val, disk_path) = load_project_config(Path::new(&project.root));
+    if disk_path.is_some() && disk_val.is_object() {
+        return (disk_val, disk_path);
+    }
+    let fallback = match serde_json::from_str::<Value>(&project.config_json) {
+        Ok(val) if val.is_object() => val,
+        _ => json!({}),
+    };
+    (fallback, None)
+}
+
+pub(crate) fn write_project_config_atomic(
+    project: &mut Project,
+    config: &Value,
+) -> Result<PathBuf, String> {
+    let cfg_path = project
+        .config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&project.root).join(".warmstart").join("project.json"));
+
+    let mut to_write = match config {
+        Value::Object(map) => Value::Object(map.clone()),
+        _ => json!({}),
+    };
+    if let Some(obj) = to_write.as_object_mut() {
+        obj.entry("schema_version".to_string())
+            .or_insert_with(|| json!(1));
+    }
+
+    if let Some(parent) = cfg_path.parent() {
+        std::fs::create_dir_all(parent).map_err(err_str)?;
+    }
+    let mut text = serde_json::to_string_pretty(&to_write).map_err(err_str)?;
+    text.push('\n');
+    let tmp = cfg_path.with_extension(format!(
+        "{}.tmp-{}",
+        cfg_path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("json"),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, text.as_bytes()).map_err(err_str)?;
+    if let Err(err) = std::fs::rename(&tmp, &cfg_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+
+    project.config_json = serde_json::to_string(&to_write).map_err(err_str)?;
+    project.config_path = Some(cfg_path.to_string_lossy().into_owned());
+    Ok(cfg_path)
+}
+
+fn ensure_obj<'a>(
+    root: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    let entry = root.entry(key.to_string()).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    entry.as_object_mut().expect("object guaranteed")
+}
+
+fn remove_if_empty_obj(root: &mut serde_json::Map<String, Value>, key: &str) {
+    if root
+        .get(key)
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        root.remove(key);
+    }
+}
+
+fn push_unique_field(fields: &mut Vec<String>, field: &str) {
+    if !fields.iter().any(|f| f == field) {
+        fields.push(field.to_string());
+    }
+}
+
+pub(crate) fn apply_project_policy_patch(
+    project_root: &Path,
+    config: &mut Value,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<PolicyPatchOutcome, String> {
+    if !config.is_object() {
+        *config = json!({});
+    }
+    let obj = config.as_object_mut().expect("object guaranteed");
+    apply_project_policy_patch_obj(project_root, obj, patch)
+}
+
+fn apply_project_policy_patch_obj(
+    project_root: &Path,
+    obj: &mut serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<PolicyPatchOutcome, String> {
+    let mut outcome = PolicyPatchOutcome {
+        updated_fields: Vec::new(),
+        pool_size: None,
+    };
+
+    for (k, v) in patch {
+        match k.as_str() {
+            "id" => continue,
+            "policy" => {
+                if let Some(nested) = v.as_object() {
+                    let sub = apply_project_policy_patch_obj(project_root, obj, nested)?;
+                    for f in sub.updated_fields {
+                        push_unique_field(&mut outcome.updated_fields, &f);
+                    }
+                    if sub.pool_size.is_some() {
+                        outcome.pool_size = sub.pool_size;
+                    }
+                }
+            }
+            "finish" | "finishPolicy" => {
+                let val = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| FINISH_POLICY_VALUES.contains(s))
+                    .ok_or_else(|| {
+                        format!(
+                            "{k} must be one of: {}",
+                            FINISH_POLICY_VALUES.join(", ")
+                        )
+                    })?;
+                let landing = ensure_obj(obj, "landing");
+                landing.insert("finish".to_string(), json!(val));
+                landing.remove("strategy");
+                obj.remove("finishPolicy");
+                push_unique_field(&mut outcome.updated_fields, "landing.finish");
+            }
+            "landingTarget" => {
+                let val = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "landingTarget must be a non-empty string".to_string())?;
+                ensure_obj(obj, "landing").insert("target".to_string(), json!(val));
+                obj.remove("landingTarget");
+                push_unique_field(&mut outcome.updated_fields, "landing.target");
+            }
+            "pushRemote" => {
+                if v.is_null() {
+                    if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                        landing.remove("pushRemote");
+                    }
+                    remove_if_empty_obj(obj, "landing");
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "pushRemote must be a string or null".to_string())?
+                        .trim();
+                    if s.is_empty() || s == "origin" {
+                        if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                            landing.remove("pushRemote");
+                        }
+                        remove_if_empty_obj(obj, "landing");
+                    } else {
+                        ensure_obj(obj, "landing").insert("pushRemote".to_string(), json!(s));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "landing.pushRemote");
+            }
+            "upstreamRemote" => {
+                if v.is_null() {
+                    if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                        landing.remove("upstreamRemote");
+                    }
+                    remove_if_empty_obj(obj, "landing");
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "upstreamRemote must be a string or null".to_string())?
+                        .trim();
+                    if s == "origin" {
+                        return Err("upstreamRemote cannot be 'origin'".to_string());
+                    }
+                    if s.is_empty() {
+                        if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                            landing.remove("upstreamRemote");
+                        }
+                        remove_if_empty_obj(obj, "landing");
+                    } else {
+                        ensure_obj(obj, "landing").insert("upstreamRemote".to_string(), json!(s));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "landing.upstreamRemote");
+            }
+            "forkOnly" => {
+                if v.is_null() {
+                    if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                        landing.remove("forkOnly");
+                    }
+                    remove_if_empty_obj(obj, "landing");
+                } else {
+                    let list = sanitize_string_list(v, "forkOnly")?;
+                    if list.is_empty() {
+                        if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                            landing.remove("forkOnly");
+                        }
+                        remove_if_empty_obj(obj, "landing");
+                    } else {
+                        ensure_obj(obj, "landing").insert("forkOnly".to_string(), json!(list));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "landing.forkOnly");
+            }
+            "finishInstruction" => {
+                if v.is_null() {
+                    if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                        landing.remove("finishInstruction");
+                    }
+                    remove_if_empty_obj(obj, "landing");
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "finishInstruction must be a string or null".to_string())?
+                        .trim();
+                    if s.is_empty() {
+                        if let Some(landing) = obj.get_mut("landing").and_then(Value::as_object_mut) {
+                            landing.remove("finishInstruction");
+                        }
+                        remove_if_empty_obj(obj, "landing");
+                    } else {
+                        ensure_obj(obj, "landing")
+                            .insert("finishInstruction".to_string(), json!(s));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "landing.finishInstruction");
+            }
+            "sessionShare" => {
+                let val = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "on" | "off" | "inherit"))
+                    .ok_or_else(|| "sessionShare must be 'on', 'off', or 'inherit'".to_string())?;
+                ensure_obj(obj, "session").insert("share".to_string(), json!(val));
+                push_unique_field(&mut outcome.updated_fields, "session.share");
+            }
+            "completion" => {
+                let val = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "autonomous" | "checkpointed" | "inherit"))
+                    .ok_or_else(|| {
+                        "completion must be 'autonomous', 'checkpointed', or 'inherit'".to_string()
+                    })?;
+                ensure_obj(obj, "session").insert("completion".to_string(), json!(val));
+                push_unique_field(&mut outcome.updated_fields, "session.completion");
+            }
+            "epoch" => {
+                let cleaned = crate::runtime::epoch::sanitize_project_epoch_policy(v)?;
+                if let Some(val) = cleaned {
+                    ensure_obj(obj, "session").insert("epoch".to_string(), val);
+                } else {
+                    if let Some(session) = obj.get_mut("session").and_then(Value::as_object_mut) {
+                        session.remove("epoch");
+                    }
+                    remove_if_empty_obj(obj, "session");
+                }
+                push_unique_field(&mut outcome.updated_fields, "session.epoch");
+            }
+            "workspaceMode" => {
+                let val = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "worktree" | "trunk"))
+                    .ok_or_else(|| "workspaceMode must be 'worktree' or 'trunk'".to_string())?;
+                if val == "worktree" {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("mode");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                } else {
+                    ensure_obj(obj, "workspaces").insert("mode".to_string(), json!(val));
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.mode");
+            }
+            "poolSize" => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| "poolSize must be an integer between 0 and 32".to_string())?;
+                if n > 32 {
+                    return Err("poolSize must be an integer between 0 and 32".to_string());
+                }
+                outcome.pool_size = Some(n as usize);
+                ensure_obj(obj, "workspaces").insert("poolSize".to_string(), json!(n));
+                obj.remove("poolSize");
+                push_unique_field(&mut outcome.updated_fields, "workspaces.poolSize");
+            }
+            "workspaceLocation" => {
+                let val = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "managed" | "custom"))
+                    .ok_or_else(|| "workspaceLocation must be 'managed' or 'custom'".to_string())?;
+                if val == "managed" {
+                    let ws = ensure_obj(obj, "workspaces");
+                    ws.insert("location".to_string(), json!("managed"));
+                    ws.remove("root");
+                } else {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("location");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.location");
+            }
+            "workspaceRoot" => {
+                if v.is_null() {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("root");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                    obj.remove("workspaceRoot");
+                } else {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| "workspaceRoot must be a string or null".to_string())?
+                        .trim();
+                    if raw.is_empty() {
+                        if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                            ws.remove("root");
+                        }
+                        remove_if_empty_obj(obj, "workspaces");
+                        obj.remove("workspaceRoot");
+                    } else {
+                        let canonical_root = warmstart_os::canonical_path(project_root);
+                        let p = Path::new(raw);
+                        let rel = if p.is_absolute() {
+                            let canonical_target = warmstart_os::canonical_path(p);
+                            if warmstart_os::within_path(&canonical_root, &canonical_target) {
+                                return Err(
+                                    "workspaceRoot cannot be inside the project directory"
+                                        .to_string(),
+                                );
+                            }
+                            super::projects_ext::relative_forward_path(
+                                &canonical_root,
+                                &canonical_target,
+                            )
+                            .ok_or_else(|| {
+                                "workspaceRoot must be on the same drive as the project root"
+                                    .to_string()
+                            })?
+                        } else {
+                            let canonical_target =
+                                warmstart_os::canonical_path(canonical_root.join(p));
+                            if warmstart_os::within_path(&canonical_root, &canonical_target) {
+                                return Err(
+                                    "workspaceRoot cannot be inside the project directory"
+                                        .to_string(),
+                                );
+                            }
+                            raw.replace('\\', "/")
+                        };
+                        let ws = ensure_obj(obj, "workspaces");
+                        ws.insert("root".to_string(), json!(rel));
+                        if ws.get("location").and_then(Value::as_str) == Some("managed") {
+                            ws.remove("location");
+                        }
+                        obj.remove("workspaceRoot");
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.root");
+            }
+            "pruneOnRelease" => {
+                if v.is_null() {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("pruneOnRelease");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                } else {
+                    let list = sanitize_string_list(v, "pruneOnRelease")?;
+                    if list.is_empty() {
+                        if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                            ws.remove("pruneOnRelease");
+                        }
+                        remove_if_empty_obj(obj, "workspaces");
+                    } else {
+                        ensure_obj(obj, "workspaces")
+                            .insert("pruneOnRelease".to_string(), json!(list));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.pruneOnRelease");
+            }
+            "dependencyStore" => {
+                let empty = v.is_null()
+                    || v.as_object().is_some_and(|o| {
+                        o.get("mode")
+                            .and_then(Value::as_str)
+                            .is_none_or(|m| m.trim().is_empty() || m == "off")
+                    });
+                if empty {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("dependencyStore");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                } else {
+                    ensure_obj(obj, "workspaces")
+                        .insert("dependencyStore".to_string(), v.clone());
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.dependencyStore");
+            }
+            "cow" => {
+                let has_enabled = v.get("enabled").and_then(Value::as_bool) == Some(true);
+                let has_seeds = v
+                    .get("seedPaths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if v.is_null() || (!has_enabled && !has_seeds) {
+                    if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                        ws.remove("cow");
+                    }
+                    remove_if_empty_obj(obj, "workspaces");
+                } else {
+                    ensure_obj(obj, "workspaces").insert("cow".to_string(), v.clone());
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.cow");
+            }
+            "prepare" => {
+                if v.is_null() {
+                    obj.remove("prepare");
+                } else {
+                    let list = sanitize_string_list(v, "prepare")?;
+                    if list.is_empty() {
+                        obj.remove("prepare");
+                    } else {
+                        obj.insert("prepare".to_string(), json!(list));
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "prepare");
+            }
+            "quotaAutoResume" => {
+                let enabled = v
+                    .as_bool()
+                    .ok_or_else(|| "quotaAutoResume must be a boolean".to_string())?;
+                if enabled {
+                    if let Some(quota) = obj.get_mut("quota").and_then(Value::as_object_mut) {
+                        quota.remove("autoResume");
+                    }
+                    remove_if_empty_obj(obj, "quota");
+                } else {
+                    ensure_obj(obj, "quota").insert("autoResume".to_string(), json!(false));
+                }
+                obj.remove("quotaAutoResume");
+                push_unique_field(&mut outcome.updated_fields, "quota.autoResume");
+            }
+            "promptOrientation" => {
+                let val = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "auto" | "off"))
+                    .ok_or_else(|| "promptOrientation must be 'auto' or 'off'".to_string())?;
+                if val == "auto" {
+                    if let Some(prompt) = obj.get_mut("prompt").and_then(Value::as_object_mut) {
+                        prompt.remove("orientation");
+                    }
+                    remove_if_empty_obj(obj, "prompt");
+                } else {
+                    ensure_obj(obj, "prompt").insert("orientation".to_string(), json!("off"));
+                }
+                obj.remove("promptOrientation");
+                push_unique_field(&mut outcome.updated_fields, "prompt.orientation");
+            }
+            "promptSeed" => {
+                if v.is_null() {
+                    if let Some(prompt) = obj.get_mut("prompt").and_then(Value::as_object_mut) {
+                        prompt.remove("seed");
+                    }
+                    remove_if_empty_obj(obj, "prompt");
+                } else {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "promptSeed must be a string or null".to_string())?
+                        .trim();
+                    if s.is_empty() {
+                        if let Some(prompt) = obj.get_mut("prompt").and_then(Value::as_object_mut) {
+                            prompt.remove("seed");
+                        }
+                        remove_if_empty_obj(obj, "prompt");
+                    } else {
+                        ensure_obj(obj, "prompt").insert("seed".to_string(), json!(s));
+                    }
+                }
+                obj.remove("promptSeed");
+                push_unique_field(&mut outcome.updated_fields, "prompt.seed");
+            }
+            "checkGroups" => {
+                if let Some(groups) = sanitize_check_groups(v)? {
+                    obj.insert("checkGroups".to_string(), json!(groups));
+                } else {
+                    obj.remove("checkGroups");
+                }
+                push_unique_field(&mut outcome.updated_fields, "checkGroups");
+            }
+            _ => {
+                obj.insert(k.clone(), v.clone());
+                push_unique_field(&mut outcome.updated_fields, k);
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+pub(crate) fn sync_workspace_pool_size(
+    state: &RpcState,
+    project: &Project,
+    size: usize,
+) -> Result<(), String> {
+    if size == 0 {
+        let resource_id = format!("workspace:{}", project.id);
+        let label = format!("{} workspaces", project.name);
+        let pool_dir = project_pool_dir(project);
+        let meta_json = serde_json::to_string(&json!({
+            "vcs": project.vcs,
+            "root": pool_dir.to_string_lossy(),
+        }))
+        .unwrap_or_else(|_| "{}".into());
+        state
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "insert into resources (id, project_id, kind, label, capacity, members_json, meta_json)
+                     values (?, ?, 'workspace', ?, 0, '[]', ?)
+                     on conflict(id) do update set
+                         capacity = 0,
+                         members_json = '[]',
+                         meta_json = excluded.meta_json,
+                         label = excluded.label",
+                    (&resource_id, &project.id, &label, &meta_json),
+                )?;
+                Ok(())
+            })
+            .map_err(err_str)?;
+        return Ok(());
+    }
+    ensure_workspace_pool(state, project, size)
+}
+
 fn rpc_project_set_policy(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let mut project = state
@@ -237,165 +861,19 @@ fn rpc_project_set_policy(state: &RpcState, params: Option<&Value>) -> Result<Va
         .map_err(err_str)?
         .ok_or_else(|| format!("project '{id}' not found"))?;
 
-    let mut config: Value =
-        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-    if !config.is_object() {
-        config = json!({});
-    }
-    let obj = config.as_object_mut().expect("object guaranteed");
-    let mut pool_size: Option<usize> = None;
+    let (mut config, _) = load_effective_project_config(&project);
+    let pool_size = if let Some(Value::Object(map)) = params {
+        let outcome = apply_project_policy_patch(Path::new(&project.root), &mut config, map)?;
+        outcome.pool_size
+    } else {
+        None
+    };
 
-    if let Some(Value::Object(map)) = params {
-        fn ensure_obj<'a>(
-            root: &'a mut serde_json::Map<String, Value>,
-            key: &str,
-        ) -> &'a mut serde_json::Map<String, Value> {
-            let entry = root.entry(key.to_string()).or_insert_with(|| json!({}));
-            if !entry.is_object() {
-                *entry = json!({});
-            }
-            entry.as_object_mut().expect("object guaranteed")
-        }
-        for (k, v) in map {
-            match k.as_str() {
-                "id" => continue,
-                "finish" => {
-                    ensure_obj(obj, "landing").insert("finish".to_string(), v.clone());
-                }
-                "landingTarget" => {
-                    ensure_obj(obj, "landing").insert("target".to_string(), v.clone());
-                }
-                "pushRemote" => {
-                    let landing = ensure_obj(obj, "landing");
-                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty() || s.trim() == "origin") {
-                        landing.remove("pushRemote");
-                    } else {
-                        landing.insert("pushRemote".to_string(), v.clone());
-                    }
-                }
-                "upstreamRemote" => {
-                    let landing = ensure_obj(obj, "landing");
-                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                        landing.remove("upstreamRemote");
-                    } else {
-                        landing.insert("upstreamRemote".to_string(), v.clone());
-                    }
-                }
-                "forkOnly" => {
-                    let landing = ensure_obj(obj, "landing");
-                    if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
-                        landing.remove("forkOnly");
-                    } else {
-                        landing.insert("forkOnly".to_string(), v.clone());
-                    }
-                }
-                "finishInstruction" => {
-                    let landing = ensure_obj(obj, "landing");
-                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                        landing.remove("finishInstruction");
-                    } else {
-                        landing.insert("finishInstruction".to_string(), v.clone());
-                    }
-                }
-                "sessionShare" => {
-                    ensure_obj(obj, "session").insert("share".to_string(), v.clone());
-                }
-                "completion" => {
-                    ensure_obj(obj, "session").insert("completion".to_string(), v.clone());
-                }
-                "epoch" => {
-                    let cleaned = crate::runtime::epoch::sanitize_project_epoch_policy(v)?;
-                    let session = ensure_obj(obj, "session");
-                    if let Some(val) = cleaned {
-                        session.insert("epoch".to_string(), val);
-                    } else {
-                        session.remove("epoch");
-                    }
-                }
-                "workspaceMode" => {
-                    let ws = ensure_obj(obj, "workspaces");
-                    if v.as_str() == Some("worktree") {
-                        ws.remove("mode");
-                    } else {
-                        ws.insert("mode".to_string(), v.clone());
-                    }
-                }
-                "workspaceLocation" => {
-                    let ws = ensure_obj(obj, "workspaces");
-                    if v.as_str() == Some("managed") {
-                        ws.insert("location".to_string(), json!("managed"));
-                        ws.remove("root");
-                    } else {
-                        ws.remove("location");
-                    }
-                }
-                "pruneOnRelease" => {
-                    let ws = ensure_obj(obj, "workspaces");
-                    if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
-                        ws.remove("pruneOnRelease");
-                    } else {
-                        ws.insert("pruneOnRelease".to_string(), v.clone());
-                    }
-                }
-                "dependencyStore" => {
-                    let ws = ensure_obj(obj, "workspaces");
-                    let empty = v.is_null()
-                        || v.as_object().is_some_and(|o| {
-                            o.get("mode")
-                                .and_then(Value::as_str)
-                                .is_none_or(|m| m.trim().is_empty() || m == "off")
-                        });
-                    if empty {
-                        ws.remove("dependencyStore");
-                    } else {
-                        ws.insert("dependencyStore".to_string(), v.clone());
-                    }
-                }
-                "cow" => {
-                    let ws = ensure_obj(obj, "workspaces");
-                    let has_enabled = v.get("enabled").and_then(Value::as_bool) == Some(true);
-                    let has_seeds = v
-                        .get("seedPaths")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty());
-                    if v.is_null() || (!has_enabled && !has_seeds) {
-                        ws.remove("cow");
-                    } else {
-                        ws.insert("cow".to_string(), v.clone());
-                    }
-                }
-                "poolSize" => {
-                    if let Some(n) = v.as_u64() {
-                        if n == 0 {
-                            return Err("poolSize must be at least 1".to_string());
-                        }
-                        pool_size = Some(n as usize);
-                        ensure_obj(obj, "workspaces").insert("poolSize".to_string(), v.clone());
-                    }
-                }
-                _ => {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
-
-    let serialized = serde_json::to_string_pretty(&config).map_err(err_str)?;
-    project.config_json = serde_json::to_string(&config).map_err(err_str)?;
-    let cfg_path = project
-        .config_path
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&project.root).join(".warmstart").join("project.json"));
-    if let Some(parent) = cfg_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&cfg_path, format!("{serialized}\n"));
-    project.config_path = Some(cfg_path.to_string_lossy().into_owned());
+    write_project_config_atomic(&mut project, &config)?;
     state.db.update_project(&project).map_err(err_str)?;
 
     if let Some(size) = pool_size {
-        ensure_workspace_pool(state, &project, size)?;
+        sync_workspace_pool_size(state, &project, size)?;
     }
 
     let out = project_to_json(&project);

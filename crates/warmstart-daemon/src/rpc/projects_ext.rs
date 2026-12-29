@@ -595,7 +595,7 @@ fn suggest_project_name(root: &Path, config: Option<&Value>) -> String {
         .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-fn relative_forward_path(base: &Path, target: &Path) -> Option<String> {
+pub(crate) fn relative_forward_path(base: &Path, target: &Path) -> Option<String> {
     let base_parts: Vec<Component<'_>> = base.components().collect();
     let target_parts: Vec<Component<'_>> = target.components().collect();
     if base_parts.is_empty() || target_parts.is_empty() {
@@ -1247,16 +1247,13 @@ fn rpc_project_create(state: &RpcState, params: Option<&Value>) -> Result<Value,
         ws_obj.insert("root".to_string(), Value::String(ws_rel.to_string()));
     }
     if let Some(Value::Object(policy_map)) = params.and_then(|p| p.get("policy")) {
-        let obj = config_val.as_object_mut().expect("object");
-        for (k, v) in policy_map {
-            obj.insert(k.clone(), v.clone());
-        }
+        super::projects::apply_project_policy_patch(&canonical, &mut config_val, policy_map)?;
     }
     if let Some(checks_val) = params.and_then(|p| p.get("checks")) {
-        if let Some(arr) = checks_val.as_array() {
-            let obj = config_val.as_object_mut().expect("object");
-            obj.insert("check".to_string(), Value::Array(arr.clone()));
-        }
+        let checks = super::projects::sanitize_string_list(checks_val, "checks")?;
+        let obj = config_val.as_object_mut().expect("object");
+        obj.insert("check".to_string(), json!(checks));
+        obj.remove("checks");
     }
 
     let name = opt_str(params, "name")
@@ -2549,47 +2546,42 @@ fn rpc_project_propose_checks(state: &RpcState, params: Option<&Value>) -> Resul
     Ok(json!({ "checks": checks }))
 }
 
-fn update_project_config_key(
-    state: &RpcState,
-    id: &str,
-    key: &str,
-    value: Value,
-) -> Result<Value, String> {
+fn rpc_project_set_checks(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let id = req_str(params, "id")?;
+    let checks = string_array_param(params, "checks")?
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
     let mut project = require_project(state, id)?;
-    let mut cfg = parse_config_json(&project);
-    cfg.as_object_mut()
-        .expect("object")
-        .insert(key.to_string(), value);
-    let path = project_config_file_path(&project);
-    write_json_atomic(&path, &cfg)?;
-    project.config_json = serde_json::to_string(&cfg).map_err(err_str)?;
-    project.config_path = Some(path.to_string_lossy().into_owned());
+    let (mut cfg, _) = super::projects::load_effective_project_config(&project);
+    let obj = cfg.as_object_mut().expect("object");
+    obj.insert("check".to_string(), json!(checks));
+    obj.remove("checks");
+    super::projects::write_project_config_atomic(&mut project, &cfg)?;
     state.db.update_project(&project).map_err(err_str)?;
     let out = project_to_json(&project);
     state.broadcast(&json!({ "type": "project.changed", "project": out }));
     Ok(out)
 }
 
-fn rpc_project_set_checks(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
-    let id = req_str(params, "id")?;
-    let checks = string_array_param(params, "checks")?;
-    update_project_config_key(
-        state,
-        id,
-        "checks",
-        Value::Array(checks.into_iter().map(Value::String).collect()),
-    )
-}
-
 fn rpc_project_set_post_landing(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
-    let commands = string_array_param(params, "commands")?;
-    update_project_config_key(
-        state,
-        id,
-        "postLanding",
-        Value::Array(commands.into_iter().map(Value::String).collect()),
-    )
+    let commands = string_array_param(params, "commands")?
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let mut project = require_project(state, id)?;
+    let (mut cfg, _) = super::projects::load_effective_project_config(&project);
+    cfg.as_object_mut()
+        .expect("object")
+        .insert("postLanding".to_string(), json!(commands));
+    super::projects::write_project_config_atomic(&mut project, &cfg)?;
+    state.db.update_project(&project).map_err(err_str)?;
+    let out = project_to_json(&project);
+    state.broadcast(&json!({ "type": "project.changed", "project": out }));
+    Ok(out)
 }
 
 fn rpc_project_prune_worktrees(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

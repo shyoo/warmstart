@@ -444,13 +444,61 @@ fn build_policy_patch(tool: &str, args: &Map<String, Value>) -> Result<Map<Strin
     if let Some(v) = args.get("cow") {
         policy.insert("cow".into(), v.clone());
     }
+    if let Some(v) = args.get("epoch") {
+        policy.insert("epoch".into(), v.clone());
+    }
+    if let Some(v) = args.get("check_groups") {
+        match v {
+            Value::Null => {
+                policy.insert("checkGroups".into(), Value::Null);
+            }
+            Value::Array(outer) => {
+                for stage in outer {
+                    let Some(arr) = stage.as_array() else {
+                        return Err(invalid_args(
+                            tool,
+                            "expected `check_groups` to be an array of string arrays or null".to_string(),
+                        ));
+                    };
+                    if !arr.iter().all(Value::is_string) {
+                        return Err(invalid_args(
+                            tool,
+                            "expected `check_groups` to be an array of string arrays or null".to_string(),
+                        ));
+                    }
+                }
+                policy.insert("checkGroups".into(), v.clone());
+            }
+            _ => {
+                return Err(invalid_args(
+                    tool,
+                    "expected `check_groups` to be an array of string arrays or null".to_string(),
+                ));
+            }
+        }
+    }
     Ok(policy)
+}
+
+fn opt_checks_param(tool: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>, ToolResult> {
+    let plural = opt_str_vec(tool, args, "checks")?;
+    let singular = opt_str_vec(tool, args, "check")?;
+    match (plural, singular) {
+        (Some(_), Some(_)) => Err(invalid_args(
+            tool,
+            "pass either `checks` or `check`, not both".to_string(),
+        )),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
 }
 
 fn reply_from_rpc(val: &Value) -> ToolResult {
     let reply = val
         .get("reply")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("reason").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -725,7 +773,7 @@ fn worker_tool_defs() -> Vec<ToolDef> {
         def(
             "project_settings_update",
             "Update project settings",
-            "Update a project\u{2019}s name, checks, post-landing commands, or `.warmstart/project.json` policy directly. Omit `project` to target this task\u{2019}s project.",
+            "Update a project\u{2019}s name, landing verify checks (saved to `.warmstart/project.json` under `check` / `checkGroups`), post-landing commands, or `.warmstart/project.json` policy directly. Omit `project` to target this task\u{2019}s project.",
             obj_schema(
                 json!({
                     "project": { "type": "string", "description": "Target project by name, UUID, or root path. Omit for this task\u{2019}s project." },
@@ -738,6 +786,7 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                     "finish_instruction": { "type": ["string", "null"], "description": "Custom finish instruction" },
                     "session_share": { "type": "string", "enum": SESSION_SHARE_CHOICES, "description": "Session sharing" },
                     "completion": { "type": "string", "enum": COMPLETION_CHOICES, "description": "Completion mode" },
+                    "epoch": { "description": "Context rollout (Epochs) policy object (`session.epoch`) or null" },
                     "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES, "description": "Default workspace mode" },
                     "pool_size": { "type": "integer", "description": "Workspace pool size (0\u{2013}32)" },
                     "workspace_root": { "type": "string", "description": "Workspace pool root (relative to project root)" },
@@ -747,7 +796,9 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                     "quota_auto_resume": { "type": "boolean", "description": "Auto-resume after quota reset" },
                     "prompt_orientation": { "type": "string", "enum": ORIENTATION_CHOICES, "description": "Orientation docs guidance" },
                     "prompt_seed": { "type": ["string", "null"], "description": "Cold-start seed prompt" },
-                    "checks": { "type": "array", "items": { "type": "string" }, "description": "Check commands run before landing" },
+                    "checks": { "type": "array", "items": { "type": "string" }, "description": "Landing verify check commands written to `.warmstart/project.json` under `check`" },
+                    "check": { "type": "array", "items": { "type": "string" }, "description": "Alias for `checks` (landing verify commands under `check`)" },
+                    "check_groups": { "type": ["array", "null"], "items": { "type": "array", "items": { "type": "string" } }, "description": "Optional staged landing verify checks (`checkGroups`) or null to clear" },
                     "post_landing": { "type": "array", "items": { "type": "string" }, "description": "Commands to run after landing" },
                     "dependency_store": { "description": "Shared dependency store config object or null" },
                     "cow": { "description": "Copy-on-write clone config object or null" }
@@ -1317,10 +1368,11 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
             }
         }
         "project_settings_update" => {
-            let policy = match build_policy_patch(name, args) {
+            let mut policy = match build_policy_patch(name, args) {
                 Ok(p) => p,
                 Err(e) => return e,
             };
+            let check_groups = policy.remove("checkGroups");
             let mut params = Map::new();
             params.insert("sessionId".into(), json!(ctx.session_id));
             match opt_str(name, args, "project") {
@@ -1331,12 +1383,15 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
                 Ok(v) => insert_if_some_str(&mut params, "name", v),
                 Err(e) => return e,
             }
-            match opt_str_vec(name, args, "checks") {
+            match opt_checks_param(name, args) {
                 Ok(Some(v)) => {
                     params.insert("checks".into(), json!(v));
                 }
                 Ok(None) => {}
                 Err(e) => return e,
+            }
+            if let Some(cg) = check_groups {
+                params.insert("checkGroups".into(), cg);
             }
             match opt_str_vec(name, args, "post_landing") {
                 Ok(Some(v)) => {
@@ -2142,12 +2197,14 @@ fn controller_tool_defs() -> Vec<ToolDef> {
         def(
             "project_settings_update",
             "Update project settings",
-            "Update a project\u{2019}s name, checks, post-landing commands, or policy by project id.",
+            "Update a project\u{2019}s name, landing verify checks (saved to `.warmstart/project.json` under `check` / `checkGroups`), post-landing commands, or policy by project id.",
             obj_schema(
                 json!({
                     "id": { "type": "string" },
                     "name": { "type": "string" },
-                    "checks": { "type": "array", "items": { "type": "string" } },
+                    "checks": { "type": "array", "items": { "type": "string" }, "description": "Landing verify check commands written to `.warmstart/project.json` under `check`" },
+                    "check": { "type": "array", "items": { "type": "string" }, "description": "Alias for `checks` (landing verify commands under `check`)" },
+                    "check_groups": { "type": ["array", "null"], "items": { "type": "array", "items": { "type": "string" } }, "description": "Optional staged landing verify checks (`checkGroups`) or null to clear" },
                     "post_landing": { "type": "array", "items": { "type": "string" } },
                     "finish": { "type": "string", "enum": FINISH_POLICY_CHOICES },
                     "landing_target": { "type": "string" },
@@ -2157,6 +2214,7 @@ fn controller_tool_defs() -> Vec<ToolDef> {
                     "finish_instruction": { "type": ["string", "null"] },
                     "session_share": { "type": "string", "enum": SESSION_SHARE_CHOICES },
                     "completion": { "type": "string", "enum": COMPLETION_CHOICES },
+                    "epoch": { "description": "Context rollout (Epochs) policy object (`session.epoch`) or null" },
                     "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
                     "pool_size": { "type": "integer" },
                     "workspace_root": { "type": "string" },
@@ -2476,7 +2534,7 @@ fn dispatch_controller(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Val
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let checks = match opt_str_vec(name, args, "checks") {
+            let checks = match opt_checks_param(name, args) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -2667,5 +2725,81 @@ mod tests {
             Some(true)
         );
         assert!(rpc.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_settings_update_supports_check_alias_check_groups_epoch_and_reason_fallback() {
+        let rpc = RecordingRpc::new(json!({ "ok": false, "reason": "mandate denied" }));
+        let worker_ctx = ToolContext {
+            tier: Tier::Worker,
+            session_id: "s-w1",
+            request_id: None,
+            rpc: rpc.clone(),
+            hold: &NoopHold,
+        };
+
+        // `check` alias forwards as `checks` along with `checkGroups` and `policy.epoch`.
+        let res = call_tool(
+            &worker_ctx,
+            "project_settings_update",
+            Some(&json!({
+                "project": "loomfs",
+                "check": ["cargo test"],
+                "check_groups": [["cargo clippy"], ["cargo test"]],
+                "epoch": { "mode": "epoch" }
+            })),
+        );
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(res.content[0].text, "mandate denied");
+        let calls = rpc.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "agent.projectUpdateSettings");
+        let sent = calls[0].1.as_ref().unwrap();
+        assert_eq!(sent["checks"], json!(["cargo test"]));
+        assert_eq!(sent["checkGroups"], json!([["cargo clippy"], ["cargo test"]]));
+        assert_eq!(sent["policy"]["epoch"], json!({ "mode": "epoch" }));
+
+        // Passing both `check` and `checks` is rejected locally without RPC.
+        let both = call_tool(
+            &worker_ctx,
+            "project_settings_update",
+            Some(&json!({ "check": ["a"], "checks": ["b"] })),
+        );
+        assert_eq!(both.is_error, Some(true));
+        assert_eq!(rpc.calls.lock().unwrap().len(), 1);
+
+        // Controller tier also accepts `check` alias and forwards `checkGroups` + `epoch`.
+        let ctrl_rpc = RecordingRpc::new(json!({ "id": "p1" }));
+        let ctrl_ctx = ToolContext {
+            tier: Tier::Controller,
+            session_id: "s-c1",
+            request_id: None,
+            rpc: ctrl_rpc.clone(),
+            hold: &NoopHold,
+        };
+        let ctrl_res = call_tool(
+            &ctrl_ctx,
+            "project_settings_update",
+            Some(&json!({
+                "id": "p1",
+                "check": ["npm test"],
+                "check_groups": [["npm run lint"], ["npm test"]],
+                "epoch": { "mode": "compact" }
+            })),
+        );
+        assert_ne!(ctrl_res.is_error, Some(true));
+        let c_calls = ctrl_rpc.calls.lock().unwrap().clone();
+        assert_eq!(c_calls.len(), 2);
+        assert_eq!(c_calls[0].0, "project.setChecks");
+        assert_eq!(c_calls[0].1.as_ref().unwrap()["checks"], json!(["npm test"]));
+        assert_eq!(c_calls[1].0, "project.setPolicy");
+        assert_eq!(
+            c_calls[1].1.as_ref().unwrap()["checkGroups"],
+            json!([["npm run lint"], ["npm test"]])
+        );
+        assert_eq!(
+            c_calls[1].1.as_ref().unwrap()["epoch"],
+            json!({ "mode": "compact" })
+        );
     }
 }

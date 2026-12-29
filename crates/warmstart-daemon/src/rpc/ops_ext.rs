@@ -22,7 +22,11 @@ use warmstart_workflow::questions::{
     create_question_with_timing, NewQuestionInput, QuestionRecord,
 };
 
-use super::projects::{detect_vcs, load_project_config, project_to_json};
+use super::projects::{
+    apply_project_policy_patch, detect_vcs, load_effective_project_config, load_project_config,
+    project_to_json, sanitize_check_groups, sanitize_string_list, sync_workspace_pool_size,
+    write_project_config_atomic,
+};
 use super::tasks::task_to_json;
 use super::{err_str, opt_bool, opt_i64, opt_str, opt_u64, req_str, RpcState};
 use crate::paths::DaemonPaths;
@@ -156,7 +160,7 @@ fn list_active_projects(state: &RpcState) -> Result<Vec<Project>, String> {
     Ok(out)
 }
 
-fn resolve_active_project(state: &RpcState, query: &str) -> Result<Result<Project, String>, String> {
+pub(crate) fn resolve_active_project(state: &RpcState, query: &str) -> Result<Result<Project, String>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Err("project cannot be empty".to_string()));
@@ -800,51 +804,62 @@ fn rpc_agent_add_directory(state: &RpcState, params: Option<&Value>) -> Result<V
 }
 
 fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    let fail = |msg: String| Ok(json!({ "ok": false, "reason": msg, "reply": msg }));
     let session_id = req_str(params, "sessionId")?;
     let Some((_run_id, _task_id, _worker_id)) = open_run_for_session(state, session_id)? else {
-        return Ok(json!({
-            "ok": false,
-            "reason": "This session is not working on a task",
-        }));
+        return fail("This session is not working on a task".to_string());
     };
 
     let raw_root = req_str(params, "root")?.trim();
     if raw_root.is_empty() || !Path::new(raw_root).is_absolute() {
-        return Ok(json!({
-            "ok": false,
-            "reason": format!("'{raw_root}' must be an absolute directory path"),
-        }));
+        return fail(format!("'{raw_root}' must be an absolute directory path"));
     }
 
     let create_directory = opt_bool(params, "createDirectory").unwrap_or(false);
     let init_git = opt_bool(params, "initGit").unwrap_or(false);
+    let init_vcs = opt_str(params, "initVcs").map(str::trim);
     let canonical = canonical_path(raw_root);
     let root_str = canonical.to_string_lossy().into_owned();
 
     match fs::metadata(&canonical) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("'{root_str}' exists and is not a directory"),
-            }));
+            return fail(format!("'{root_str}' exists and is not a directory"));
         }
         Err(_) => {
             if create_directory {
                 if let Err(err) = fs::create_dir_all(&canonical) {
-                    return Ok(json!({
-                        "ok": false,
-                        "reason": format!("could not create directory '{root_str}': {err}"),
-                    }));
+                    return fail(format!("could not create directory '{root_str}': {err}"));
                 }
             } else {
-                return Ok(json!({
-                    "ok": false,
-                    "reason": format!("Directory '{root_str}' does not exist (pass createDirectory: true to create it)"),
-                }));
+                return fail(format!(
+                    "Directory '{root_str}' does not exist (pass createDirectory: true to create it)"
+                ));
             }
         }
     }
+
+    // Validate checks/check and policy before mutating disk or database.
+    let checks_param = match (
+        params.and_then(|p| p.get("checks")),
+        params.and_then(|p| p.get("check")),
+    ) {
+        (Some(_), Some(_)) => {
+            return fail("pass either 'checks' or 'check', not both".to_string());
+        }
+        (Some(v), None) | (None, Some(v)) => match sanitize_string_list(v, "check") {
+            Ok(list) => Some(list),
+            Err(err) => return fail(err),
+        },
+        (None, None) => None,
+    };
+    let post_landing_param = match params.and_then(|p| p.get("postLanding")) {
+        Some(v) => match sanitize_string_list(v, "postLanding") {
+            Ok(list) => Some(list),
+            Err(err) => return fail(err),
+        },
+        None => None,
+    };
 
     let existing_rows = state
         .db
@@ -870,10 +885,7 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
     for (eid, eroot, archived_at) in existing_rows {
         if same_path(&eroot, &root_str) {
             if archived_at.is_none() {
-                return Ok(json!({
-                    "ok": false,
-                    "reason": format!("project already registered at '{eroot}' ({eid})"),
-                }));
+                return fail(format!("project already registered at '{eroot}' ({eid})"));
             }
             let mut proj = state
                 .db
@@ -886,23 +898,51 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
             }
             state.db.update_project(&proj).map_err(err_str)?;
             let out = project_to_json(&proj);
+            let reply = format!("Restored project '{}' at '{}'.", proj.name, proj.root);
             state.broadcast(&json!({ "type": "project.changed", "project": out }));
             return Ok(json!({
                 "ok": true,
                 "restored": true,
                 "project": out,
+                "reply": reply,
             }));
         }
     }
 
-    if init_git && !canonical.join(".git").exists() {
+    let desired_vcs = match init_vcs {
+        Some("git") => "git",
+        Some("jj") => "jj",
+        Some("none") | Some("") => "",
+        Some(other) => {
+            return fail(format!("initVcs must be 'none', 'git', or 'jj', got '{other}'"));
+        }
+        None if init_git => "git",
+        None => "",
+    };
+
+    if (desired_vcs == "git" || desired_vcs == "jj") && !canonical.join(".git").exists() {
         let out = run_git(&canonical, &["init"])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("git init failed: {}", stderr.trim()),
-            }));
+            return fail(format!("git init failed: {}", stderr.trim()));
+        }
+    }
+    if desired_vcs == "jj" && !canonical.join(".jj").exists() {
+        if which("jj").is_none() {
+            return fail("jj executable not found on PATH".to_string());
+        }
+        let _ = warmstart_vcs::prepare_windows_junction_excludes(&canonical);
+        let mut cmd = Command::new("jj");
+        cmd.args(["--no-pager", "git", "init", "--colocate", "."])
+            .current_dir(&canonical);
+        warmstart_os::hide_window(&mut cmd);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return fail(format!("jj git init failed: {}", stderr.trim()));
+            }
+            Err(e) => return fail(format!("jj git init failed: {e}")),
         }
     }
 
@@ -916,22 +956,46 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
 
-    if let Some(obj) = config_val.as_object_mut() {
-        if let Some(checks) = params.and_then(|p| p.get("checks")).and_then(Value::as_array) {
-            obj.insert("checks".to_string(), Value::Array(checks.clone()));
-        }
-        if let Some(policy) = params.and_then(|p| p.get("policy")).and_then(Value::as_object) {
-            let entry = obj.entry("policy".to_string()).or_insert_with(|| json!({}));
-            if let Some(existing_policy) = entry.as_object_mut() {
-                for (k, v) in policy {
-                    existing_policy.insert(k.clone(), v.clone());
+    let mut wrote_config = false;
+    let mut pool_size_opt: Option<usize> = None;
+
+    if let Some(checks) = checks_param {
+        let obj = config_val.as_object_mut().expect("object guaranteed");
+        obj.insert("check".to_string(), json!(checks));
+        obj.remove("checks");
+        wrote_config = true;
+    }
+    if let Some(post_landing) = post_landing_param {
+        config_val
+            .as_object_mut()
+            .expect("object guaranteed")
+            .insert("postLanding".to_string(), json!(post_landing));
+        wrote_config = true;
+    }
+    if let Some(policy) = params.and_then(|p| p.get("policy")).and_then(Value::as_object) {
+        if !policy.is_empty() {
+            match apply_project_policy_patch(&canonical, &mut config_val, policy) {
+                Ok(outcome) => {
+                    if outcome.pool_size.is_some() {
+                        pool_size_opt = outcome.pool_size;
+                    }
+                    wrote_config = true;
                 }
+                Err(err) => return fail(err),
             }
         }
-        if let Some(pool_size) = opt_u64(params, "poolSize") {
-            if pool_size > 0 {
-                obj.insert("poolSize".to_string(), json!(pool_size));
+    }
+    if let Some(ps) = params.and_then(|p| p.get("poolSize")) {
+        let mut ps_patch = serde_json::Map::new();
+        ps_patch.insert("poolSize".to_string(), ps.clone());
+        match apply_project_policy_patch(&canonical, &mut config_val, &ps_patch) {
+            Ok(outcome) => {
+                if outcome.pool_size.is_some() {
+                    pool_size_opt = outcome.pool_size;
+                }
+                wrote_config = true;
             }
+            Err(err) => return fail(err),
         }
     }
 
@@ -969,14 +1033,27 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
     if let Some(cp) = config_path {
         project.config_path = Some(cp.to_string_lossy().into_owned());
     }
+    if wrote_config {
+        if let Err(err) = write_project_config_atomic(&mut project, &config_val) {
+            return fail(format!("failed to write project.json: {err}"));
+        }
+    }
     state.db.update_project(&project).map_err(err_str)?;
 
+    if let Some(size) = pool_size_opt {
+        if let Err(err) = sync_workspace_pool_size(state, &project, size) {
+            return fail(err);
+        }
+    }
+
     let out = project_to_json(&project);
+    let reply = format!("Registered project '{}' at '{}'.", project.name, project.root);
     state.broadcast(&json!({ "type": "project.changed", "project": out }));
     Ok(json!({
         "ok": true,
         "restored": false,
         "project": out,
+        "reply": reply,
     }))
 }
 
@@ -984,130 +1061,238 @@ fn rpc_agent_project_update_settings(
     state: &RpcState,
     params: Option<&Value>,
 ) -> Result<Value, String> {
+    let fail = |msg: String| Ok(json!({ "ok": false, "reason": msg, "reply": msg }));
     let session_id = req_str(params, "sessionId")?;
     let Some((_run_id, task_id, _worker_id)) = open_run_for_session(state, session_id)? else {
-        return Ok(json!({
-            "ok": false,
-            "reason": "This session is not working on a task",
-        }));
+        return fail("This session is not working on a task".to_string());
     };
+    let own_task = state
+        .db
+        .get_task(&task_id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("task '{task_id}' not found"))?;
 
-    let mut project = if let Some(proj_ref) = opt_str(params, "project").filter(|s| !s.trim().is_empty()) {
-        match resolve_active_project(state, proj_ref)? {
-            Ok(p) => p,
-            Err(reason) => return Ok(json!({ "ok": false, "reason": reason })),
-        }
-    } else {
-        let task = state
-            .db
-            .get_task(&task_id)
-            .map_err(err_str)?
-            .ok_or_else(|| format!("task '{task_id}' not found"))?;
-        let Some(pid) = task.project_id else {
-            return Ok(json!({
-                "ok": false,
-                "reason": "This task has no project; pass 'project' explicitly",
-            }));
-        };
-        match state.db.get_project(&pid).map_err(err_str)? {
-            Some(p) if p.deleted_at.is_none() => p,
-            _ => {
-                return Ok(json!({
-                    "ok": false,
-                    "reason": format!("project '{pid}' not found"),
-                }));
+    let mut project =
+        if let Some(proj_ref) = opt_str(params, "project").filter(|s| !s.trim().is_empty()) {
+            match resolve_active_project(state, proj_ref)? {
+                Ok(p) => p,
+                Err(reason) => return fail(reason),
             }
-        }
-    };
+        } else {
+            let Some(pid) = own_task.project_id.as_deref() else {
+                return fail("This task has no project; pass 'project' explicitly".to_string());
+            };
+            match state.db.get_project(pid).map_err(err_str)? {
+                Some(p) if p.deleted_at.is_none() => p,
+                _ => return fail(format!("project '{pid}' not found")),
+            }
+        };
 
-    // Atomic validation before mutating any field.
+    if let Some(reason) =
+        super::agent::project_allowed_by_mandate(state, &own_task, Some(&project.id))
+    {
+        return fail(reason);
+    }
+
+    // Atomic validation before mutating any field or writing disk.
     let new_name = if let Some(raw) = opt_str(params, "name") {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok(json!({ "ok": false, "reason": "project name cannot be empty" }));
+            return fail("project name cannot be empty".to_string());
         }
         Some(trimmed.to_string())
     } else {
         None
     };
 
-    if let Some(pool_size) = opt_u64(params, "poolSize") {
-        if pool_size == 0 {
-            return Ok(json!({ "ok": false, "reason": "poolSize must be at least 1" }));
+    let checks_opt = match (
+        params.and_then(|p| p.get("checks")),
+        params.and_then(|p| p.get("check")),
+    ) {
+        (Some(_), Some(_)) => {
+            return fail("pass either 'checks' or 'check', not both".to_string());
+        }
+        (Some(v), None) | (None, Some(v)) => match sanitize_string_list(v, "check") {
+            Ok(list) => Some(list),
+            Err(err) => return fail(err),
+        },
+        (None, None) => None,
+    };
+
+    let check_groups_opt = match params
+        .and_then(|p| p.get("checkGroups").or_else(|| p.get("check_groups")))
+    {
+        Some(v) => match sanitize_check_groups(v) {
+            Ok(groups) => Some(groups),
+            Err(err) => return fail(err),
+        },
+        None => None,
+    };
+
+    let post_landing_opt = match params
+        .and_then(|p| p.get("postLanding").or_else(|| p.get("post_landing")))
+    {
+        Some(v) => match sanitize_string_list(v, "postLanding") {
+            Ok(list) => Some(list),
+            Err(err) => return fail(err),
+        },
+        None => None,
+    };
+
+    let mut policy_patch = serde_json::Map::new();
+    if let Some(Value::Object(policy_obj)) = params.and_then(|p| p.get("policy")) {
+        for (k, v) in policy_obj {
+            policy_patch.insert(k.clone(), v.clone());
+        }
+    }
+    const TOP_LEVEL_POLICY_KEYS: &[&str] = &[
+        "finish",
+        "finishPolicy",
+        "landingTarget",
+        "pushRemote",
+        "upstreamRemote",
+        "forkOnly",
+        "finishInstruction",
+        "sessionShare",
+        "completion",
+        "epoch",
+        "workspaceMode",
+        "poolSize",
+        "workspaceRoot",
+        "workspaceLocation",
+        "pruneOnRelease",
+        "prepare",
+        "quotaAutoResume",
+        "promptOrientation",
+        "promptSeed",
+        "dependencyStore",
+        "cow",
+    ];
+    if let Some(Value::Object(top)) = params {
+        for key in TOP_LEVEL_POLICY_KEYS {
+            if let Some(val) = top.get(*key) {
+                policy_patch.insert((*key).to_string(), val.clone());
+            }
         }
     }
 
-    let policy_obj = params.and_then(|p| p.get("policy")).and_then(Value::as_object);
-    let requested_target = opt_str(params, "landingTarget")
-        .or_else(|| {
-            policy_obj
-                .and_then(|m| m.get("landingTarget"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    if new_name.is_none()
+        && checks_opt.is_none()
+        && check_groups_opt.is_none()
+        && post_landing_opt.is_none()
+        && policy_patch.is_empty()
+    {
+        return fail("No settings provided to update.".to_string());
+    }
 
-    if let Some(target) = requested_target {
+    if let Some(target_val) = policy_patch.get("landingTarget") {
+        let Some(target) = target_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return fail("landingTarget must be a non-empty string".to_string());
+        };
         let repo_root = Path::new(&project.root);
-        if project.vcs == "git" && repo_root.join(".git").exists() && !git_ref_exists(repo_root, target)? {
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("landing target branch '{target}' does not exist in {}", project.name),
-            }));
+        if repo_root.join(".git").exists() {
+            let has_head = run_git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?
+                .status
+                .success();
+            if has_head && !git_ref_exists(repo_root, target)? {
+                return fail(format!(
+                    "landing target branch '{target}' does not exist in {}",
+                    project.name
+                ));
+            }
         }
     }
 
-    let mut config: Value =
-        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-    if !config.is_object() {
-        config = json!({});
+    let (mut config, _) = load_effective_project_config(&project);
+    let mut updated: Vec<String> = Vec::new();
+    let mut pool_size_opt: Option<usize> = None;
+    let mut config_changed = false;
+
+    if !policy_patch.is_empty() {
+        let outcome =
+            match apply_project_policy_patch(Path::new(&project.root), &mut config, &policy_patch) {
+                Ok(out) => out,
+                Err(err) => return fail(err),
+            };
+        for f in outcome.updated_fields {
+            if !updated.iter().any(|u| u == &f) {
+                updated.push(f);
+            }
+        }
+        pool_size_opt = outcome.pool_size;
+        config_changed = true;
     }
-    if let Some(obj) = config.as_object_mut() {
-        if let Some(checks) = params.and_then(|p| p.get("checks")) {
-            obj.insert("checks".to_string(), checks.clone());
+
+    if let Some(cmds) = checks_opt {
+        let obj = config.as_object_mut().expect("object guaranteed");
+        obj.insert("check".to_string(), json!(cmds));
+        obj.remove("checks");
+        if !updated.iter().any(|u| u == "check") {
+            updated.push("check".to_string());
         }
-        if let Some(post_landing) = params.and_then(|p| p.get("postLanding")) {
-            obj.insert("postLanding".to_string(), post_landing.clone());
+        config_changed = true;
+    }
+
+    if let Some(maybe_groups) = check_groups_opt {
+        let obj = config.as_object_mut().expect("object guaranteed");
+        if let Some(groups) = maybe_groups {
+            obj.insert("checkGroups".to_string(), json!(groups));
+        } else {
+            obj.remove("checkGroups");
         }
-        if let Some(pool_size) = opt_u64(params, "poolSize") {
-            obj.insert("poolSize".to_string(), json!(pool_size));
+        if !updated.iter().any(|u| u == "checkGroups") {
+            updated.push("checkGroups".to_string());
         }
-        if let Some(model) = opt_str(params, "defaultModel") {
-            obj.insert("defaultModel".to_string(), json!(model));
+        config_changed = true;
+    }
+
+    if let Some(cmds) = post_landing_opt {
+        config
+            .as_object_mut()
+            .expect("object guaranteed")
+            .insert("postLanding".to_string(), json!(cmds));
+        if !updated.iter().any(|u| u == "postLanding") {
+            updated.push("postLanding".to_string());
         }
-        if let Some(effort) = opt_str(params, "defaultEffort") {
-            obj.insert("defaultEffort".to_string(), json!(effort));
-        }
-        if let Some(fp) = opt_str(params, "finishPolicy") {
-            obj.insert("finishPolicy".to_string(), json!(fp));
-        }
-        if let Some(target) = requested_target {
-            obj.insert("landingTarget".to_string(), json!(target));
-        }
-        if let Some(policy) = policy_obj {
-            let entry = obj.entry("policy".to_string()).or_insert_with(|| json!({}));
-            if !entry.is_object() {
-                *entry = json!({});
-            }
-            if let Some(existing) = entry.as_object_mut() {
-                for (k, v) in policy {
-                    existing.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        config_changed = true;
     }
 
     if let Some(name) = new_name {
         project.name = name;
+        updated.push("name".to_string());
     }
-    project.config_json = serde_json::to_string(&config).map_err(err_str)?;
+
+    if config_changed {
+        if let Err(err) = write_project_config_atomic(&mut project, &config) {
+            return fail(format!("failed to write project.json: {err}"));
+        }
+    }
+
     state.db.update_project(&project).map_err(err_str)?;
 
+    if let Some(size) = pool_size_opt {
+        if let Err(err) = sync_workspace_pool_size(state, &project, size) {
+            return fail(err);
+        }
+    }
+
     let out = project_to_json(&project);
+    let reply = if config_changed {
+        let path_str = project.config_path.as_deref().unwrap_or(".warmstart/project.json");
+        format!(
+            "Updated project '{}' ({}) and saved to {path_str}.",
+            project.name,
+            updated.join(", ")
+        )
+    } else {
+        format!("Renamed project to '{}'.", project.name)
+    };
     state.broadcast(&json!({ "type": "project.changed", "project": out }));
     Ok(json!({
         "ok": true,
         "project": out,
+        "updated": updated,
+        "reply": reply,
     }))
 }
 

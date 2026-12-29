@@ -1437,7 +1437,7 @@ fn mandate_project_ids(task: &Task) -> Option<Vec<String>> {
     )
 }
 
-fn project_allowed_by_mandate(
+pub(crate) fn project_allowed_by_mandate(
     state: &RpcState,
     own: &Task,
     project_id: Option<&str>,
@@ -2791,23 +2791,45 @@ fn rpc_agent_task_modify(state: &RpcState, params: Option<&Value>) -> Result<Val
 fn rpc_agent_project_settings(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let session_id = req_str(params, "sessionId")?;
     let Some((_, task_id, _)) = open_run_for_session(state, session_id)? else {
-        return Ok(json!({ "ok": false, "reason": "no open run for session" }));
+        let msg = "no open run for session";
+        return Ok(json!({ "ok": false, "reason": msg, "reply": msg }));
     };
-    let project_id = state
-        .db
-        .get_task(&task_id)
-        .map_err(err_str)?
-        .and_then(|t| t.project_id);
-    let Some(pid) = project_id else {
-        return Ok(json!({ "ok": true, "project": Value::Null }));
+    let Some(own_task) = state.db.get_task(&task_id).map_err(err_str)? else {
+        let msg = format!("task '{task_id}' not found");
+        return Ok(json!({ "ok": false, "reason": msg, "reply": msg }));
     };
-    let project = state
-        .db
-        .get_project(&pid)
-        .map_err(err_str)?
-        .map(|p| project_to_json(&p))
-        .unwrap_or(Value::Null);
-    Ok(json!({ "ok": true, "project": project }))
+
+    let target_project = if let Some(proj_ref) =
+        opt_str(params, "project").filter(|s| !s.trim().is_empty())
+    {
+        match super::ops_ext::resolve_active_project(state, proj_ref)? {
+            Ok(p) => {
+                if let Some(reason) = project_allowed_by_mandate(state, &own_task, Some(&p.id)) {
+                    return Ok(json!({ "ok": false, "reason": reason, "reply": reason }));
+                }
+                Some(p)
+            }
+            Err(reason) => return Ok(json!({ "ok": false, "reason": reason, "reply": reason })),
+        }
+    } else {
+        match own_task.project_id.as_deref() {
+            Some(pid) => state.db.get_project(pid).map_err(err_str)?,
+            None => None,
+        }
+    };
+
+    let project_json = match target_project {
+        Some(mut p) => {
+            let (cfg, disk_path) = super::projects::load_effective_project_config(&p);
+            if let Some(path) = disk_path {
+                p.config_json = serde_json::to_string(&cfg).map_err(err_str)?;
+                p.config_path = Some(path.to_string_lossy().into_owned());
+            }
+            project_to_json(&p)
+        }
+        None => Value::Null,
+    };
+    Ok(json!({ "ok": true, "project": project_json }))
 }
 
 fn rpc_agent_delegation_status(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
