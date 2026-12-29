@@ -2915,7 +2915,10 @@ fn rpc_looseend_reclaim(state: &RpcState, params: Option<&Value>) -> Result<Valu
         "Loose end reclaimed for review:\n- Kind: {kind}\n- Workspace: {workspace_path}\n- Branch: {}\n- Summary: {summary}",
         branch.unwrap_or("(none)")
     );
-    let _ = append_task_message(&state.db, &task.id, "user", &body, None, None, None, now);
+    if let Ok(mid) = append_task_message(&state.db, &task.id, "human", &body, None, None, None, now)
+    {
+        super::tasks::anchor_thread_message(state, &task.id, mid);
+    }
 
     let out = task_to_json(state, &task);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
@@ -3006,16 +3009,18 @@ fn rpc_looseend_delegate_all(state: &RpcState, params: Option<&Value>) -> Result
                 item.summary
             ));
         }
-        let _ = append_task_message(
+        if let Ok(mid) = append_task_message(
             &state.db,
             &task.id,
-            "user",
+            "human",
             &lines.join("\n"),
             None,
             None,
             None,
             now,
-        );
+        ) {
+            super::tasks::anchor_thread_message(state, &task.id, mid);
+        }
         let j = task_to_json(state, &task);
         state.broadcast(&json!({ "type": "task.changed", "task": j }));
         filed.push(j);

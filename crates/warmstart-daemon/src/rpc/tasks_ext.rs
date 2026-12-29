@@ -3394,9 +3394,26 @@ fn rpc_task_debate(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     parent.debate_json = Some(debate_json);
     state.db.update_task(&parent).map_err(err_str)?;
 
-    if let Some(prompt) = opt_str(params, "prompt").filter(|s| !s.trim().is_empty()) {
-        append_task_message(&state.db, &parent.id, "human", prompt, None, None, None, now)
+    let attachment_ids: Vec<String> = params
+        .and_then(|p| p.get("attachmentIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_text = opt_str(params, "prompt")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&parent.title);
+    let opening_mid =
+        append_task_message(&state.db, &parent.id, "human", initial_text, None, None, None, now)
             .map_err(err_str)?;
+    super::tasks::anchor_thread_message(state, &parent.id, opening_mid);
+    if !attachment_ids.is_empty() {
+        super::tasks::bind_attachments_to_message(state, &parent.id, opening_mid, &attachment_ids)?;
     }
 
     let landing_target = match project_id.as_deref() {
@@ -3457,6 +3474,19 @@ fn rpc_task_debate(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         seat_task.non_gradable = true;
         seat_task.assignee_hint = Some(worker.id.clone());
         state.db.update_task(&seat_task).map_err(err_str)?;
+
+        let seat_mid = append_task_message(
+            &state.db,
+            &seat_task.id,
+            "human",
+            &seat_task.title,
+            None,
+            None,
+            None,
+            now,
+        )
+        .map_err(err_str)?;
+        super::tasks::anchor_thread_message(state, &seat_task.id, seat_mid);
 
         admit(&state.db, &seat_task.id, now).map_err(err_str)?;
         attach_dependency(

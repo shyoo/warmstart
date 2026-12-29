@@ -1390,15 +1390,15 @@ fn rpc_task_create(
                 .collect()
         })
         .unwrap_or_default();
-    let initial_prompt = opt_str(params, "prompt").filter(|s| !s.trim().is_empty());
-    if initial_prompt.is_some() || !attachment_ids.is_empty() {
-        let msg_text = initial_prompt.unwrap_or(&task.title);
-        let msg_id = append_task_message(&state.db, &task.id, "human", msg_text, None, None, None, now)
-            .map_err(err_str)?;
-        anchor_thread_message(state, &task.id, msg_id);
-        if !attachment_ids.is_empty() {
-            bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
-        }
+    let initial_text = opt_str(params, "prompt")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&task.title);
+    let msg_id = append_task_message(&state.db, &task.id, "human", initial_text, None, None, None, now)
+        .map_err(err_str)?;
+    anchor_thread_message(state, &task.id, msg_id);
+    if !attachment_ids.is_empty() {
+        bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;
     }
 
     if let Some(dep_arr) = params
@@ -1461,6 +1461,55 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
 
     if let Some(title) = opt_str(params, "title") {
         task.title = title.to_string();
+    }
+    if let Some(raw_prompt) = opt_str(params, "prompt") {
+        let trimmed = raw_prompt.trim();
+        let prompt_text = if trimmed.is_empty() {
+            task.title.as_str()
+        } else {
+            trimmed
+        };
+        let first_msg_id: Option<i64> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from task_messages
+                      where task_id = ?
+                      order by coalesce(sort_order, id) asc, id asc
+                      limit 1",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                match rows.next()? {
+                    Some(r) => Ok(Some(r.get::<_, i64>(0)?)),
+                    None => Ok(None),
+                }
+            })
+            .map_err(err_str)?;
+        if let Some(mid) = first_msg_id {
+            state
+                .db
+                .write(|tx| {
+                    tx.execute(
+                        "update task_messages set text = ? where id = ?",
+                        (prompt_text, mid),
+                    )?;
+                    Ok(())
+                })
+                .map_err(err_str)?;
+        } else if !prompt_text.is_empty() {
+            let mid = append_task_message(
+                &state.db,
+                &task.id,
+                "human",
+                prompt_text,
+                None,
+                None,
+                None,
+                now,
+            )
+            .map_err(err_str)?;
+            anchor_thread_message(state, &task.id, mid);
+        }
     }
     if let Some(priority) = opt_str(params, "priority") {
         task.priority = priority.to_string();
@@ -3063,7 +3112,7 @@ fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Resul
     }))
 }
 
-fn bind_attachments_to_message(
+pub(crate) fn bind_attachments_to_message(
     state: &RpcState,
     task_id: &str,
     message_id: i64,

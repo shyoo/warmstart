@@ -65,6 +65,39 @@ fn migrate_104_worker_default_efforts(tx: &Transaction<'_>) -> rusqlite::Result<
     Ok(())
 }
 
+fn migrate_105_backfill_opening_prompts(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "update task_messages set role = 'human' where role = 'user';
+
+        insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, detail, queued, sort_order)
+        select
+            t.id,
+            case when json_extract(t.created_by_json, '$.kind') = 'controller' then 'controller' else 'human' end,
+            trim(t.title),
+            null,
+            t.created_at,
+            case
+                when exists (select 1 from runs r where r.task_id = t.id)
+                  or t.status in ('completed', 'cancelled', 'failed')
+                then t.created_at
+                else null
+            end,
+            null,
+            null,
+            0,
+            0
+        from tasks t
+        where length(trim(t.title)) > 0
+          and not exists (
+              select 1 from task_messages m
+               where m.task_id = t.id
+                 and m.run_id is null
+                 and m.role in ('human', 'agent', 'controller')
+                 and (m.sort_order = 0 or m.ts <= t.created_at + 5000 or trim(m.text) = trim(t.title))
+          );",
+    )
+}
+
 // Append replay-safe migrations here, beginning with version 102. Each migration and its
 // version bump commit together. Never change the baseline or an already released migration.
 const MIGRATIONS: &[Migration] = &[
@@ -79,6 +112,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 104,
         apply: migrate_104_worker_default_efforts,
+    },
+    Migration {
+        version: 105,
+        apply: migrate_105_backfill_opening_prompts,
     },
 ];
 
@@ -198,15 +235,15 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 104);
+        assert_eq!(version, 105);
 
-        // Rewind to 101 and replay to prove Migrations 102-104 are idempotent.
+        // Rewind to 101 and replay to prove Migrations 102-105 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
         migrate_with(&mut connection, MIGRATIONS).unwrap();
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 104);
+        assert_eq!(version_after, 105);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -273,7 +310,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 104);
+        assert_eq!(version_after, 105);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m103_test_{}",
@@ -321,7 +358,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 104);
+        assert_eq!(version_after, 105);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m104_test_{}",
@@ -353,5 +390,184 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_105_backfill_opening_prompts_is_replay_safe() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Build schema up to 104 first so we can seed realistic pre-105 rows.
+        migrate_with(&mut conn, &MIGRATIONS[..3]).unwrap();
+        let v_before: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v_before, 104);
+
+        conn.execute(
+            "insert into workers (id, adapter_id, label, isolation_root, created_at)
+             values ('w1', 'claude-code', 'Claude', '/tmp/w1', 1000)",
+            [],
+        )
+        .unwrap();
+
+        // 1. t1754 shape: active conversation missing opening prompt, has an existing run,
+        //    later system:cancelled message, and later human follow-up.
+        conn.execute(
+            "insert into tasks (id, seq, title, status, kind, created_by_json, mandate_json, budget_json, created_at, updated_at)
+             values ('t-1754', 1754, 'Check 2026 state return forms', 'awaiting_human', 'conversation',
+                     '{\"kind\":\"human\"}', '{}', '{}', 10000, 50000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into runs (id, worker_id, task_id, kind, started_at, ended_at)
+             values ('r-1754', 'w1', 't-1754', 'work', 11000, 20000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, queued, sort_order)
+             values ('t-1754', 'system', 'Task paused', null, 40000, null, 'cancelled', 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, queued, sort_order)
+             values ('t-1754', 'human', 'Resume', null, 41000, 42000, null, 0, 2)",
+            [],
+        )
+        .unwrap();
+
+        // 2. Unrun ready task missing opening prompt -> backfilled with delivered_at NULL.
+        conn.execute(
+            "insert into tasks (id, seq, title, status, kind, created_by_json, mandate_json, budget_json, created_at, updated_at)
+             values ('t-ready', 1755, 'Unrun task prompt', 'ready', 'work',
+                     '{\"kind\":\"human\"}', '{}', '{}', 20000, 20000)",
+            [],
+        )
+        .unwrap();
+
+        // 3. Task whose opening message has role = 'user' -> normalized to 'human', no duplicate.
+        conn.execute(
+            "insert into tasks (id, seq, title, status, kind, created_by_json, mandate_json, budget_json, created_at, updated_at)
+             values ('t-user', 1756, 'Reclaim loose end', 'completed', 'work',
+                     '{\"kind\":\"human\"}', '{}', '{}', 30000, 35000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, queued, sort_order)
+             values ('t-user', 'user', 'Loose end reclaimed for review', null, 30000, null, null, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 4. Healthy task whose opening prompt exists even though title was renamed -> untouched.
+        conn.execute(
+            "insert into tasks (id, seq, title, status, kind, created_by_json, mandate_json, budget_json, created_at, updated_at)
+             values ('t-renamed', 1757, 'Short renamed title', 'ready', 'work',
+                     '{\"kind\":\"human\"}', '{}', '{}', 40000, 45000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, queued, sort_order)
+             values ('t-renamed', 'human', 'Original long opening prompt text', null, 40050, null, null, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Run Migration 105.
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let v_after: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v_after, 105);
+
+        // Verify t-1754 backfilled at sort_order = 0 with ts = delivered_at = created_at.
+        let t1754_msgs: Vec<(String, String, i64, Option<i64>, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "select role, text, ts, delivered_at, coalesce(sort_order, id)
+                       from task_messages
+                      where task_id = 't-1754'
+                      order by coalesce(sort_order, id) asc, id asc",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        assert_eq!(t1754_msgs.len(), 3);
+        assert_eq!(
+            t1754_msgs[0],
+            (
+                "human".to_string(),
+                "Check 2026 state return forms".to_string(),
+                10000,
+                Some(10000),
+                0
+            )
+        );
+        assert_eq!(t1754_msgs[1].1, "Task paused");
+        assert_eq!(t1754_msgs[2].1, "Resume");
+
+        // Verify unrun task backfilled with delivered_at = NULL.
+        let t_ready_row: (String, String, i64, Option<i64>, i64) = conn
+            .query_row(
+                "select role, text, ts, delivered_at, coalesce(sort_order, id)
+                   from task_messages
+                  where task_id = 't-ready'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            t_ready_row,
+            ("human".to_string(), "Unrun task prompt".to_string(), 20000, None, 0)
+        );
+
+        // Verify role='user' normalized to 'human' with no duplicate.
+        let t_user_msgs: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("select role, text from task_messages where task_id = 't-user' order by id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            t_user_msgs,
+            vec![("human".to_string(), "Loose end reclaimed for review".to_string())]
+        );
+
+        // Verify renamed healthy task untouched with no duplicate.
+        let t_renamed_msgs: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("select role, text from task_messages where task_id = 't-renamed' order by id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            t_renamed_msgs,
+            vec![("human".to_string(), "Original long opening prompt text".to_string())]
+        );
+
+        // Rewind to 104 and replay to prove Migration 105 is idempotent.
+        let count_before: i64 = conn
+            .query_row("select count(*) from task_messages", [], |r| r.get(0))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 104).unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let count_after: i64 = conn
+            .query_row("select count(*) from task_messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after, count_before);
     }
 }

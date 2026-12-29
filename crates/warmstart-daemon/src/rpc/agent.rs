@@ -809,10 +809,13 @@ fn rpc_agent_create_task(state: &RpcState, params: Option<&Value>) -> Result<Val
     )
     .map_err(err_str)?;
 
-    if let Some(prompt) = opt_str(params, "prompt").filter(|s| !s.trim().is_empty()) {
-        append_task_message(&state.db, &child.id, "human", prompt, None, None, None, now)
-            .map_err(err_str)?;
-    }
+    let initial_text = opt_str(params, "prompt")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&child.title);
+    let msg_id = append_task_message(&state.db, &child.id, "human", initial_text, None, None, None, now)
+        .map_err(err_str)?;
+    super::tasks::anchor_thread_message(state, &child.id, msg_id);
 
     admit_agent_task(state, &child, &parent, now)?;
 

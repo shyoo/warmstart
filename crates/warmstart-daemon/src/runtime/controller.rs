@@ -2357,6 +2357,16 @@ fn apply_consult(state: &RpcState, consult: &ConsultRecord, answer: &Value, now:
                     ..Default::default()
                 };
                 let made = create_task(&state.db, input, now).map_err(|e| e.to_string())?;
+                let _ = append_task_message(
+                    &state.db,
+                    &made.id,
+                    "controller",
+                    &made.title,
+                    None,
+                    None,
+                    None,
+                    now,
+                );
                 if child.est_tokens.is_some() || piece_sharing != "on" {
                     let _ = state.db.write(|tx| {
                         tx.execute(

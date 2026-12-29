@@ -1,10 +1,27 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Migration 104 upgrades version-103 databases cleanly with `workers.default_efforts_json` (after
-Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `runs.epoch_id`, and
-`tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
-[Data model](docs/data-model.md).
+Vite builds the desktop and phone frontends. Migration 105 normalizes legacy `task_messages.role = 'user'`
+to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Migration 104's
+`workers.default_efforts_json`, Migration 103's `workers.quota_pacing_json`, and Migration 102's
+`task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
+migration step documented in [Data model](docs/data-model.md).
+
+**Opening prompt persistence & Migration 105 backfill (t1763 ← t1754)** fixes the Warmstart-Tauri
+regression where tasks filed without a separate `prompt` field or attachments (e.g. `t1747`, `t1753`,
+`t1754`, `t1755`) omitted their opening `task_messages` row, leaving the Thread header blank and
+pushing Run #1's prompt chip into the live bubble: (1) `rpc_task_create` (`task.create`/`task.plan`),
+`rpc_task_debate` (parent with `attachmentIds` binding + seat tasks), `rpc_agent_create_task`, and
+controller `decompose` children now unconditionally record an opening message and advance the
+peephole anchor; `rpc_looseend_reclaim` / `rpc_looseend_delegate_all` now write `role = "human"`
+instead of `"user"`; `rpc_task_update` supports editing the opening prompt via `prompt` while keeping
+title-only renames untouched. (2) Replay-safe Migration 105 (`crates/warmstart-db/src/migrations.rs`)
+normalizes `role = 'user'` to `'human'` and backfills missing opening prompts at `sort_order = 0`
+(`ts = created_at`, `delivered_at = created_at` for tasks with runs or terminal status so active
+conversations never re-deliver the prompt on resume). On Windows (2026-12-28): `typecheck`, `lint`,
+`npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
+`cargo test --workspace` (575 passed, 1 ignored across 84 targets, including
+`migration_105_backfill_opening_prompts_is_replay_safe` and `t1763_opening_prompt` 3/3) all passed.
 
 **Subtask brief alarms & completion wakeups (t1762 ← t1755/t1760)** fixes why `loomfs` `t1755` was
 never woken after its aggregate child `t1760` completed and landed despite an armed
