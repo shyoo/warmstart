@@ -444,3 +444,49 @@ impl VcsBackend for GitBackend {
             .map_err(|_| VcsError::Message(format!("invalid Git commit count: {count}")))
     }
 }
+
+/// Check whether every non-merge commit in `target..branch` is already present on `target` by
+/// Git patch-id equivalence (`git cherry`).
+///
+/// Read-only. Returns:
+/// - `Ok(Some(true))` when there is at least one `-` (matched) commit, zero `+` (unique) commits,
+///   and no merge commits in `target..branch`.
+/// - `Ok(Some(false))` when any commit is unique (`+`) or `target..branch` contains a merge commit.
+/// - `Ok(None)` when `target..branch` contains no non-merge commits.
+pub fn branch_commits_equivalent_to(
+    cwd: &Path,
+    branch: &str,
+    target: &str,
+) -> Result<Option<bool>> {
+    let branch_sha = require_revision(cwd, &branch_ref(cwd, branch)?)?;
+    let target_sha = require_revision(cwd, &branch_ref(cwd, target)?)?;
+    if branch_sha == target_sha {
+        return Ok(None);
+    }
+    let range = format!("{target_sha}..{branch_sha}");
+    let merge_count_raw = text_line(git(cwd, &["rev-list", "--merges", "--count", &range])?)?;
+    let merge_count: usize = merge_count_raw
+        .parse()
+        .map_err(|_| VcsError::Message(format!("invalid Git merge count: {merge_count_raw}")))?;
+    if merge_count > 0 {
+        return Ok(Some(false));
+    }
+    let output = String::from_utf8_lossy(&git(cwd, &["cherry", &target_sha, &branch_sha])?)
+        .into_owned();
+    let mut matched = 0usize;
+    let mut unique = 0usize;
+    for line in output.lines() {
+        if line.starts_with("- ") {
+            matched += 1;
+        } else if line.starts_with("+ ") {
+            unique += 1;
+        }
+    }
+    if unique > 0 {
+        Ok(Some(false))
+    } else if matched > 0 {
+        Ok(Some(true))
+    } else {
+        Ok(None)
+    }
+}

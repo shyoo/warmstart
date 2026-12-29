@@ -1136,3 +1136,150 @@ async fn merge_branch_waiting_on_leased_parent_does_not_flap_or_starve_siblings(
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn patch_equivalent_merge_branch_child_does_not_queue_behind_live_parent_slot() {
+    let tmp = TempDir::new("patch-equiv");
+    let repo = tmp.0.join("repo");
+    init_git_repo(&repo);
+    let pool_dir = tmp.0.join("repo_workspaces");
+    let mut pool = WorktreePool::new(&GitBackend, &repo, &pool_dir).unwrap();
+    let slots = pool.ensure(1, "main").unwrap();
+    let slot1 = slots[0].clone();
+
+    let parent_branch = "warmstart/t1792-parent";
+    let child_branch = "warmstart/t1803-child";
+    run_git(&repo, &["branch", parent_branch, "main"]);
+    let child_sha = make_branch_commit(
+        &repo,
+        parent_branch,
+        child_branch,
+        "audit.txt",
+        "ty2026 audit\n",
+        "feat: ty2026 audit",
+    );
+
+    // Parent already cherry-picked the child's patch onto its branch (different SHA, same diff).
+    pool.prepare(1, parent_branch, "main").unwrap();
+    std::fs::write(slot1.join("parent-note.txt"), "parent work\n").unwrap();
+    run_git(&slot1, &["add", "parent-note.txt"]);
+    run_git(&slot1, &["commit", "-m", "chore: parent note"]);
+    run_git(&slot1, &["cherry-pick", &child_sha]);
+    assert_ne!(
+        run_git(&repo, &["rev-parse", parent_branch]),
+        child_sha,
+        "cherry-pick creates a distinct SHA"
+    );
+
+    let daemon = start_test_daemon(&tmp).await;
+    let project = seed_project(
+        &daemon,
+        &repo,
+        "taxreturn4all-test",
+        json!({
+            "schema_version": 1,
+            "landing": { "finish": "commit-and-merge", "target": "main" },
+            "workspaces": { "poolSize": 1, "workspaceRoot": pool_dir.to_string_lossy() }
+        }),
+    );
+    let now = now_ms();
+    let parent = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Parent conversation".to_string(),
+            project_id: Some(project.id.clone()),
+            kind: "conversation".to_string(),
+            branch: Some(parent_branch.to_string()),
+            finish_policy: "inherit".to_string(),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let child = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "TY2026 audit child".to_string(),
+            project_id: Some(project.id.clone()),
+            parent_task_id: Some(parent.id.clone()),
+            kind: "work".to_string(),
+            branch: Some(child_branch.to_string()),
+            landing_target: Some(parent_branch.to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(warmstart_protocol::TaskStatus::PausedUser),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    // Parent slot is actively leased (simulating live session holding parent branch).
+    let _lease_guard = daemon
+        .rpc_state
+        .runtime_tracker
+        .try_acquire_workspace_guard(slot1.clone(), "dispatch:t1792".to_string())
+        .unwrap();
+
+    // 1. task.pendingWork reports 0 unlanded commits for the patch-equivalent child branch.
+    let pending = call_rpc(&daemon, "task.pendingWork", json!({ "id": child.id }));
+    assert_eq!(pending["unlandedCommits"], json!(0), "pendingWork: {pending}");
+
+    // 2. Manual task.land does NOT queue behind the busy parent slot — it holds immediately
+    // with empty_commit_guard explaining the matching patch.
+    let land_res = call_rpc(&daemon, "task.land", json!({ "id": child.id }));
+    assert_eq!(land_res["landed"], json!(false), "land_res: {land_res}");
+    assert!(land_res.get("queued").is_none(), "must not queue: {land_res}");
+    let after_land = daemon.db.get_task(&child.id).unwrap().unwrap();
+    assert_eq!(after_land.status, "awaiting_human");
+    assert!(
+        after_land
+            .hold_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("already present on"),
+        "unexpected hold_reason: {:?}",
+        after_land.hold_reason
+    );
+
+    // 3. A child already stuck in `landing_queued` is still picked up by `spawn_queued_landings`
+    // while the parent slot remains leased, and moves cleanly to `awaiting_human`.
+    let mut stuck = after_land;
+    stuck.status = "landing_queued".to_string();
+    stuck.hold_reason = Some(format!(
+        "waiting for workspace '{}' holding '{parent_branch}' to become free",
+        slot1.display()
+    ));
+    stuck.updated_at = now + 1_000;
+    daemon.db.update_task(&stuck).unwrap();
+
+    let spawned = spawn_queued_landings(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &daemon.rpc_state.check_cache,
+        30_000,
+        now + 2_000,
+    );
+    assert_eq!(spawned, 1, "patch-equivalent queued child must bypass slot wait");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if daemon.db.get_task(&child.id).unwrap().unwrap().status == "awaiting_human"
+            && !daemon.rpc_state.runtime_tracker.is_task_landing(&child.id)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let settled = daemon.db.get_task(&child.id).unwrap().unwrap();
+    assert_eq!(settled.status, "awaiting_human");
+    assert!(
+        settled
+            .hold_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("already present on"),
+        "unexpected hold_reason: {:?}",
+        settled.hold_reason
+    );
+
+    daemon.shutdown().await;
+}

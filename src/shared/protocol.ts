@@ -2874,7 +2874,7 @@ export interface RpcMap {
    */
   'task.setFinishPolicy': {
     params: { id: string; finishPolicy: FinishPolicyChoice }
-    result: { task: Task; landed: boolean; reason?: string }
+    result: { task: Task; landed: boolean; queued?: boolean; reason?: string }
   }
   /**
    * Whether this task may borrow a conversation. ⚠️ Recorded only - it takes effect on the next run
@@ -2981,7 +2981,7 @@ export interface RpcMap {
     result: Task
   }
   /** Land a branch whose task already finished. The loose-ends list and the task pane both use it. */
-  'task.land': { params: { id: string }; result: { task: Task; landed: boolean; reason?: string } }
+  'task.land': { params: { id: string }; result: { task: Task; landed: boolean; queued?: boolean; reason?: string } }
   /**
    * What **Propose upstream…** would send — repository, base, the task's own commits and the files
    * they touch (t903). ⛔ Reads and fetches; sends nothing.

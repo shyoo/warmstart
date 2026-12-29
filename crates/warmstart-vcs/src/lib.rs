@@ -8,7 +8,7 @@ mod pool;
 
 use std::path::{Path, PathBuf};
 
-pub use git::{git, recent_branch_commits, GitBackend, StatusEntry};
+pub use git::{branch_commits_equivalent_to, git, recent_branch_commits, GitBackend, StatusEntry};
 pub use jj::{ensure_git_info_excludes, prepare_windows_junction_excludes, JjBackend};
 pub use origin::{
     guard_origin, origin_refusal, push_to_target, OriginAction, OriginApproval, PushOutcome,

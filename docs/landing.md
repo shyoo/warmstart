@@ -1260,7 +1260,13 @@ t903 their success went through the same sentence as a merge, and t902's thread 
   one queued task per project (lowest `seq`), `SessionExit` never releases a trunk lease owned by an
   active landing or already-ended run, and `drop(guard)` nudges the scheduler immediately. Work tasks
   requiring automatic landing transition via `complete_run_for_landing` to `landing_queued` (not
-  `completed`) so dependent tasks stay `blocked` until landing succeeds (`t1717`). Tasks resolving
+  `completed`) so dependent tasks stay `blocked` until landing succeeds (`t1717`). For `MergeBranch`
+  children, `merge_branch_empty_reason` checks `rev-list --count` and read-only
+  `branch_commits_equivalent_to` (`git cherry`, skipping merge commits) **before** workspace
+  contention so a branch whose commits are already on its parent branch (cherry-picked or rebased)
+  holds immediately with `empty_commit_guard` instead of waiting in `landing_queued` behind a live
+  parent slot (`t1809`); `task.pendingWork` returns `unlandedCommits: 0` for the same case, and the
+  composer offers **Stop** on `landing_queued` (`STOPPABLE`). Tasks resolving
   to `await-human` (and open conversations on `inherit`) close runs via
   `complete_run_for_await_human` into `awaiting_human` (not `completed`), so dependent tasks stay
   `blocked` until a person finishes or lands them (`t1718`). While a task is inside `landTask`,

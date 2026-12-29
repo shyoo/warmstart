@@ -13,8 +13,8 @@ use warmstart_db::{Project, Task};
 use warmstart_protocol::{Objective, ObjectivePreset, TaskStatus};
 use warmstart_scheduler::objective::normalise_objective;
 use warmstart_vcs::{
-    commits_only_on, git, origin_refusal, GitBackend, OriginAction, OriginApproval,
-    RepoTrust, VcsBackend,
+    branch_commits_equivalent_to, commits_only_on, git, origin_refusal, GitBackend, OriginAction,
+    OriginApproval, RepoTrust, VcsBackend,
 };
 use warmstart_workflow::lifecycle::{
     admit, append_task_message, attach_dependency, create_task, detach_dependency, restore_task,
@@ -1087,7 +1087,7 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
                 "uncommittedArtifacts": [],
             }));
         } else {
-            let unlanded = commits_only_on(&backend, root, br, &target, &[]).unwrap_or(0);
+            let unlanded = effective_unlanded_commits(&backend, root, br, &target, task.landing_target.is_some());
             return Ok(json!({
                 "supported": true,
                 "reason": "",
@@ -1119,7 +1119,7 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
         }
     }
     let unlanded_commits = match branch_opt.as_deref() {
-        Some(br) => commits_only_on(&backend, root, br, &target, &[]).unwrap_or(0),
+        Some(br) => effective_unlanded_commits(&backend, root, br, &target, task.landing_target.is_some()),
         None => 0,
     };
 
@@ -1134,6 +1134,26 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
         "hasDiff": dirty_files > 0 || untracked_files > 0,
         "uncommittedArtifacts": artifacts.into_iter().collect::<Vec<_>>(),
     }))
+}
+
+fn effective_unlanded_commits(
+    backend: &GitBackend,
+    root: &Path,
+    branch: &str,
+    target: &str,
+    has_explicit_target: bool,
+) -> usize {
+    let count = commits_only_on(backend, root, branch, target, &[]).unwrap_or(0);
+    if count > 0
+        && has_explicit_target
+        && matches!(
+            branch_commits_equivalent_to(root, branch, target),
+            Ok(Some(true))
+        )
+    {
+        return 0;
+    }
+    count
 }
 
 fn rpc_task_pending_work(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

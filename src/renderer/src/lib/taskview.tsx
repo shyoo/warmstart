@@ -258,7 +258,16 @@ export const CANCELLABLE = new Set([
  * the moment its prerequisites land, with no further say from anybody — so the only moment to take
  * it off that track is before the prerequisites finish, which is exactly while it reads `blocked`.
  */
-export const STOPPABLE = new Set(['ready', 'blocked', 'scheduled', 'assigned', 'running', 'awaiting_human', 'waiting_workers'])
+export const STOPPABLE = new Set([
+  'ready',
+  'blocked',
+  'scheduled',
+  'assigned',
+  'running',
+  'awaiting_human',
+  'waiting_workers',
+  'landing_queued'
+])
 
 /**
  * Statuses where the composer offers **Complete** beside **Send** (and the Tasks row menu offers

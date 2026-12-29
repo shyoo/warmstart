@@ -8,9 +8,9 @@ use std::{
 
 use warmstart_os::fspath::same_path;
 use warmstart_vcs::{
-    commits_only_on, git, guard_origin, landed_ref, origin_refusal, push_to_target,
-    recent_branch_commits, GitBackend, JjBackend, OriginAction, OriginApproval, PushOutcome,
-    RepoTrust, Rescue, VcsBackend, WorktreePool, RESCUE_TRAILER,
+    branch_commits_equivalent_to, commits_only_on, git, guard_origin, landed_ref, origin_refusal,
+    push_to_target, recent_branch_commits, GitBackend, JjBackend, OriginAction, OriginApproval,
+    PushOutcome, RepoTrust, Rescue, VcsBackend, WorktreePool, RESCUE_TRAILER,
 };
 
 static NEXT_REPO: AtomicUsize = AtomicUsize::new(0);
@@ -209,6 +209,50 @@ fn only_counts_commits_missing_from_local_remote_and_other_carriers() {
     );
     assert!(commits_only_on(&GitBackend, repo, "task", "missing", &[]).is_err());
     assert!(commits_only_on(&GitBackend, repo, "missing", "main", &[]).is_err());
+}
+
+#[test]
+fn detects_patch_equivalent_branch_commits_conservatively() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let base = git_text(repo, &["rev-parse", "HEAD"]);
+
+    // Child branch with one commit later cherry-picked onto parent branch.
+    git_text(repo, &["switch", "-c", "parent", &base]);
+    git_text(repo, &["switch", "-c", "child", &base]);
+    fs::write(repo.join("audit.txt"), "audit\n").unwrap();
+    let child_sha = commit(repo, "add audit");
+
+    // Equal tip returns None.
+    assert_eq!(
+        branch_commits_equivalent_to(repo, "child", "child").unwrap(),
+        None
+    );
+
+    // Before cherry-pick, child commit is unique.
+    assert_eq!(
+        branch_commits_equivalent_to(repo, "child", "parent").unwrap(),
+        Some(false)
+    );
+
+    // After cherry-pick onto parent (different SHA, identical patch), returns Some(true).
+    git_text(repo, &["switch", "parent"]);
+    fs::write(repo.join("other.txt"), "other\n").unwrap();
+    commit(repo, "unrelated parent work");
+    git_text(repo, &["cherry-pick", &child_sha]);
+    assert_eq!(
+        branch_commits_equivalent_to(repo, "child", "parent").unwrap(),
+        Some(true)
+    );
+
+    // Adding a second unique commit on child switches back to Some(false).
+    git_text(repo, &["switch", "child"]);
+    fs::write(repo.join("extra.txt"), "extra\n").unwrap();
+    commit(repo, "extra child work");
+    assert_eq!(
+        branch_commits_equivalent_to(repo, "child", "parent").unwrap(),
+        Some(false)
+    );
 }
 
 #[test]

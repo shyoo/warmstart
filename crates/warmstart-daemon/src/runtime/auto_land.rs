@@ -16,8 +16,8 @@ use warmstart_db::{Project, Task};
 use warmstart_os::{canonical_path, hide_window, path_key, same_path, spawn_env};
 use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{
-    commits_only_on, git, landed_ref, origin_refusal, push_to_target, GitBackend, JjBackend,
-    RepoTrust, VcsBackend, WorktreePool,
+    branch_commits_equivalent_to, commits_only_on, git, landed_ref, origin_refusal,
+    push_to_target, GitBackend, JjBackend, RepoTrust, VcsBackend, WorktreePool,
 };
 use warmstart_workflow::landing::LandingStrategy;
 use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
@@ -1547,6 +1547,43 @@ fn list_workspaces_for_strategy(
     }
 }
 
+/// Read-only check for `MergeBranch` landings: returns `Some(empty_guard_reason)` when
+/// `branch` has zero commits ahead of `target` or every non-merge commit in `target..branch` is
+/// already present on `target` by patch-id equivalence (`git cherry`).
+///
+/// Safe to run while `target` is held by a live session in a pooled slot so a branch whose work
+/// already landed (e.g. cherry-picked or rebased onto the parent branch) never queues forever
+/// waiting on a workspace it does not need.
+fn merge_branch_empty_reason(root: &Path, branch: &str, target: &str) -> Option<String> {
+    if branch == target {
+        return None;
+    }
+    let target_ref = format!("refs/heads/{target}^{{commit}}");
+    let branch_ref = format!("refs/heads/{branch}^{{commit}}");
+    if try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &target_ref]).is_none()
+        || try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_none()
+    {
+        return None;
+    }
+    let range = format!("{target}..{branch}");
+    let unique = try_git_trimmed(root, &["rev-list", "--count", &range])
+        .and_then(|s| s.parse::<usize>().ok())?;
+    if unique == 0 {
+        return Some(format!(
+            "empty_commit_guard: branch '{branch}' has no commits ahead of '{target}'"
+        ));
+    }
+    if matches!(
+        branch_commits_equivalent_to(root, branch, target),
+        Ok(Some(true))
+    ) {
+        return Some(format!(
+            "empty_commit_guard: all commits on '{branch}' are already present on '{target}' (matching patch)"
+        ));
+    }
+    None
+}
+
 /// Read-only pre-flight check matching the contention conditions in
 /// `park_pooled_holders_for_merge_branch` and `prepare_worktree_inner`.
 ///
@@ -2043,6 +2080,16 @@ fn land_completed_task_inner(
         });
     }
 
+    if strategy == LandingStrategy::MergeBranch {
+        let root = PathBuf::from(&project.root);
+        if let Some(reason) = merge_branch_empty_reason(&root, &branch, &target) {
+            if let Some(mut g) = slot_guard {
+                g.release_without_broadcast();
+            }
+            return hold_task(state, task_id, &reason, "empty_commit_guard", now, true);
+        }
+    }
+
     if slot_guard.is_none() {
         let root = PathBuf::from(&project.root);
         let workspaces = list_workspaces_for_strategy(&root, &project, strategy);
@@ -2258,6 +2305,17 @@ fn land_completed_task_guarded(
     if unique == 0 {
         let reason = format!(
             "empty_commit_guard: branch '{branch}' has no commits ahead of '{baseline}'"
+        );
+        return hold_task(state, task_id, &reason, "empty_commit_guard", elapsed_now(), false);
+    }
+    if strategy == LandingStrategy::MergeBranch
+        && matches!(
+            branch_commits_equivalent_to(&root, branch, target),
+            Ok(Some(true))
+        )
+    {
+        let reason = format!(
+            "empty_commit_guard: all commits on '{branch}' are already present on '{target}' (matching patch)"
         );
         return hold_task(state, task_id, &reason, "empty_commit_guard", elapsed_now(), false);
     }
@@ -2763,19 +2821,23 @@ fn eligible_queued_landing_ids(
                                 *entry = (true, list_all_workspaces(&root, &project));
                             }
                             let target = resolve_target(task.landing_target.as_deref(), &cfg);
-                            if let Some(reason) = workspace_contention_reason(
-                                state,
-                                tracker,
-                                &task_id,
-                                &project,
-                                &root,
-                                branch,
-                                &target,
-                                strategy,
-                                &entry.1,
-                            ) {
-                                let _ = queue_task(state, &task_id, &task.status, &reason, now);
-                                continue;
+                            let skip_contention = strategy == LandingStrategy::MergeBranch
+                                && merge_branch_empty_reason(&root, branch, &target).is_some();
+                            if !skip_contention {
+                                if let Some(reason) = workspace_contention_reason(
+                                    state,
+                                    tracker,
+                                    &task_id,
+                                    &project,
+                                    &root,
+                                    branch,
+                                    &target,
+                                    strategy,
+                                    &entry.1,
+                                ) {
+                                    let _ = queue_task(state, &task_id, &task.status, &reason, now);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -2886,20 +2948,24 @@ pub fn spawn_land_completed_task(
             {
                 let root = PathBuf::from(&project.root);
                 let target = resolve_target(task.landing_target.as_deref(), &cfg);
-                let workspaces = list_workspaces_for_strategy(&root, &project, strategy);
-                if let Some(reason) = workspace_contention_reason(
-                    state,
-                    tracker,
-                    &task_id,
-                    &project,
-                    &root,
-                    branch,
-                    &target,
-                    strategy,
-                    &workspaces,
-                ) {
-                    let _ = queue_task(state, &task_id, &task.status, &reason, now);
-                    return false;
+                let skip_contention = strategy == LandingStrategy::MergeBranch
+                    && merge_branch_empty_reason(&root, branch, &target).is_some();
+                if !skip_contention {
+                    let workspaces = list_workspaces_for_strategy(&root, &project, strategy);
+                    if let Some(reason) = workspace_contention_reason(
+                        state,
+                        tracker,
+                        &task_id,
+                        &project,
+                        &root,
+                        branch,
+                        &target,
+                        strategy,
+                        &workspaces,
+                    ) {
+                        let _ = queue_task(state, &task_id, &task.status, &reason, now);
+                        return false;
+                    }
                 }
             }
             (Some(project.id), strategy.requires_trunk_lease())

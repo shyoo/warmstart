@@ -142,9 +142,10 @@ describe('where the composer offers to stop the work', () => {
   })
 
   it('offers it on every status where something is being done to the task', () => {
-    // The list the button was asked for: running, dispatching, queued, ready, blocked — and since
-    // t669 a task waiting on you, where Stop sits beside Send instead of on a card above it.
-    for (const status of ['running', 'assigned', 'ready', 'blocked', 'scheduled', 'awaiting_human']) {
+    // The list the button was asked for: running, dispatching, queued, ready, blocked,
+    // landing_queued (t1809) — and since t669 a task waiting on you, where Stop sits beside Send
+    // instead of on a card above it.
+    for (const status of ['running', 'assigned', 'ready', 'blocked', 'scheduled', 'awaiting_human', 'landing_queued']) {
       expect(STOPPABLE.has(status), status).toBe(true)
     }
   })

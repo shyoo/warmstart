@@ -789,7 +789,7 @@ export function Decide({
   const handleReland = () =>
     act('reland', async () => {
       const result = await rpc('task.land', { id: task.id })
-      return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+      return result.landed || result.queued ? null : (result.reason ?? 'the branch could not be landed')
     }, 'the branch could not be landed')
 
   const handleCommit = (finishPolicy: FinishPolicy) =>
@@ -810,16 +810,16 @@ export function Decide({
       }
       if (finishPolicy !== task.finishPolicy) {
         const update = await rpc('task.setFinishPolicy', { id: task.id, finishPolicy })
-        if (update.landed) return null
+        if (update.landed || update.queued) return null
         if (update.reason) return update.reason
         if (finishPolicy !== 'commit-only') {
           const result = await rpc('task.land', { id: task.id })
-          return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+          return result.landed || result.queued ? null : (result.reason ?? 'the branch could not be landed')
         }
         return null
       }
       const result = await rpc('task.land', { id: task.id })
-      return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+      return result.landed || result.queued ? null : (result.reason ?? 'the branch could not be landed')
     }, 'the branch could not be landed')
 
   const { count: uncommittedCount, short: uncommittedShort } = uncommittedPhrase(pending)
