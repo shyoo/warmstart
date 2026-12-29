@@ -529,7 +529,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             now_ms(),
         );
     } else {
-        crate::runtime::delegation::maybe_report_settled_delegations(state, &updated.id, now);
+        crate::runtime::delegation::on_task_settled(state, &updated.id, now);
     }
     state.nudge_scheduler();
     Ok(json!({

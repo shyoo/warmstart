@@ -1525,7 +1525,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                     &reason,
                     now,
                 );
-                crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+                crate::runtime::delegation::on_task_settled(state, &task.id, now);
             }
             TaskStatus::Failed => {
                 settle_overtaken_consults(
@@ -1535,7 +1535,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                     &reason,
                     now,
                 );
-                crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+                crate::runtime::delegation::on_task_settled(state, &task.id, now);
             }
             TaskStatus::AwaitingHuman => {
                 settle_overtaken_consults(
@@ -1612,7 +1612,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
                 "the task is cancelled",
                 now,
             );
-            crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+            crate::runtime::delegation::on_task_settled(state, &task.id, now);
         }
         TaskStatus::PausedUser => settle_overtaken_consults(
             state,
@@ -1737,13 +1737,13 @@ fn attachment_ids_has_folder(state: &RpcState, attachment_ids: &[String]) -> boo
         .unwrap_or(false)
 }
 
-struct LiveRunSession {
-    run_id: String,
-    session_id: String,
-    adapter_id: String,
+pub(crate) struct LiveRunSession {
+    pub(crate) run_id: String,
+    pub(crate) session_id: String,
+    pub(crate) adapter_id: String,
 }
 
-fn latest_open_run_and_session(state: &RpcState, task_id: &str) -> Option<LiveRunSession> {
+pub(crate) fn latest_open_run_and_session(state: &RpcState, task_id: &str) -> Option<LiveRunSession> {
     let candidates: Vec<(String, String, Option<String>)> = state
         .db
         .read(|conn| {
@@ -2330,6 +2330,7 @@ fn rpc_task_resolve(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         "the task is completed",
         now,
     );
+    crate::runtime::delegation::on_task_settled(state, &task.id, now);
 
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));

@@ -4,12 +4,18 @@
 //! Mirrors `pendingDelegateRequest` and `reportDelegationIfSettled` in `src/daemon/delegation.ts`.
 
 use serde_json::json;
+use warmstart_adapters::capabilities::{PromptDuringTurn, StreamPrompts};
 use warmstart_protocol::TaskStatus;
-use warmstart_workflow::lifecycle::{admit, append_task_message, set_status, StatusExtra};
+use warmstart_workflow::lifecycle::{
+    admit, append_task_message, mark_messages_delivered, set_status, unmet_prerequisites,
+    StatusExtra,
+};
+use warmstart_workflow::questions::open_questions;
 use warmstart_workflow::split::{delegation_of_child, report_delegation_if_settled};
 
 use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
+use crate::runtime::subtask_brief::is_settled_status;
 
 /// Returns `true` when the parent task's latest human message was sent with `/delegate`
 /// (`event = 'command.delegate'`) and no delegation has been filed since that message.
@@ -103,6 +109,144 @@ fn has_open_run(state: &RpcState, task_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `task_id` has an undelivered `delegation.settled` or `delegation.brief`
+/// system message waiting to reach its agent.
+pub fn has_undelivered_delegation_wake(state: &RpcState, task_id: &str) -> bool {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select 1 from task_messages
+                  where task_id = ?
+                    and role = 'system'
+                    and event in ('delegation.settled', 'delegation.brief')
+                    and delivered_at is null
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            Ok(rows.next()?.is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// Unified task-settlement hook called whenever a task transitions into `completed`, `failed`,
+/// or `cancelled`. Fires both `delegation.settled` (for `task_split` waves) and
+/// `delegation.brief` (for armed `subtask_brief_alarm` parents).
+pub fn on_task_settled(state: &RpcState, task_id: &str, now: i64) {
+    maybe_report_settled_delegations(state, task_id, now);
+    let _ = crate::runtime::subtask_brief::on_subtask_settled_for_brief(state, task_id, now);
+}
+
+/// Deliver or wake a parent task for an already-appended `delegation.settled` or
+/// `delegation.brief` system message.
+pub(crate) fn wake_parent_for_delegation_message(
+    state: &RpcState,
+    parent_task_id: &str,
+    msg_id: i64,
+    live_text: &str,
+    now: i64,
+) {
+    let Ok(Some(parent)) = state.db.get_task(parent_task_id) else {
+        return;
+    };
+    if parent.deleted_at.is_some() {
+        return;
+    }
+
+    if parent.status == "paused_user" || is_settled_status(&parent.status) {
+        let out = task_to_json(state, &parent);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        return;
+    }
+
+    if matches!(parent.status.as_str(), "running" | "assigned") || has_open_run(state, &parent.id) {
+        if let Some(live) = crate::rpc::tasks::latest_open_run_and_session(state, &parent.id) {
+            if let Ok(ad) = state.adapters.get(&live.adapter_id) {
+                let caps = &ad.info().capabilities;
+                if caps.stream_prompts.value == StreamPrompts::Conversation
+                    && caps.prompt_during_turn.value != PromptDuringTurn::Queued
+                {
+                    let encoded = format!("{}\n", ad.encode_stream_prompt(live_text, &[]));
+                    if state
+                        .sessions
+                        .write_input(&live.session_id, encoded.as_bytes())
+                        .is_ok()
+                    {
+                        if let Ok(anchored) =
+                            mark_messages_delivered(&state.db, &[msg_id], now)
+                        {
+                            for (tid, mid) in anchored {
+                                crate::rpc::tasks::anchor_thread_message(state, &tid, mid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let out = task_to_json(state, &parent);
+        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+        return;
+    }
+
+    if matches!(parent.status.as_str(), "awaiting_human" | "blocked") {
+        if parent.status == "awaiting_human"
+            && !open_questions(&state.db, Some(&parent.id))
+                .unwrap_or_default()
+                .is_empty()
+        {
+            let out = task_to_json(state, &parent);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            return;
+        }
+        if parent.status == "blocked"
+            && !unmet_prerequisites(&state.db, &parent.id)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            let out = task_to_json(state, &parent);
+            state.broadcast(&json!({ "type": "task.changed", "task": out }));
+            return;
+        }
+        crate::runtime::turn_handler::close_ended_sessions_for_task(state, &parent.id, now);
+        if parent.not_before.is_some() {
+            let _ = state.db.write(|tx| {
+                tx.execute(
+                    "update tasks set not_before = null where id = ?",
+                    (&parent.id,),
+                )?;
+                Ok(())
+            });
+        }
+        if set_status(
+            &state.db,
+            &parent.id,
+            TaskStatus::Ready,
+            StatusExtra {
+                assignee: Some(None),
+                hold_reason: Some(None),
+                hold_until: Some(None),
+                ..Default::default()
+            },
+            now,
+        )
+        .is_ok()
+        {
+            let _ = admit(&state.db, &parent.id, now);
+            if let Ok(Some(fresh)) = state.db.get_task(&parent.id) {
+                let out = task_to_json(state, &fresh);
+                state.broadcast(&json!({ "type": "task.changed", "task": out }));
+                if fresh.status == "ready" {
+                    state.nudge_scheduler();
+                }
+            }
+            return;
+        }
+    }
+
+    let out = task_to_json(state, &parent);
+    state.broadcast(&json!({ "type": "task.changed", "task": out }));
+}
+
 /// If `child_task_id` belongs to a delegation whose children are now all settled, atomically mark
 /// that delegation reported, append a `delegation.settled` system message to the parent, and wake
 /// the parent if it is resting `blocked` or `awaiting_human` with no open run.
@@ -162,7 +306,7 @@ pub fn maybe_report_settled_delegations(state: &RpcState, child_task_id: &str, n
         lines.join("\n")
     );
 
-    let _ = append_task_message(
+    if let Ok(msg_id) = append_task_message(
         &state.db,
         &parent.id,
         "system",
@@ -171,33 +315,9 @@ pub fn maybe_report_settled_delegations(state: &RpcState, child_task_id: &str, n
         Some("delegation.settled"),
         Some(&detail),
         now,
-    );
-
-    let wakeable = matches!(parent.status.as_str(), "blocked" | "awaiting_human")
-        && !has_open_run(state, &parent.id);
-    if wakeable {
-        if set_status(
-            &state.db,
-            &parent.id,
-            TaskStatus::Ready,
-            StatusExtra {
-                assignee: Some(None),
-                hold_reason: Some(None),
-                ..Default::default()
-            },
-            now,
-        )
-        .is_ok()
-        {
-            let _ = admit(&state.db, &parent.id, now);
-            if let Ok(Some(fresh)) = state.db.get_task(&parent.id) {
-                let out = task_to_json(state, &fresh);
-                state.broadcast(&json!({ "type": "task.changed", "task": out }));
-            }
-            state.nudge_scheduler();
-        }
-    } else if let Ok(Some(fresh)) = state.db.get_task(&parent.id) {
-        let out = task_to_json(state, &fresh);
-        state.broadcast(&json!({ "type": "task.changed", "task": out }));
+    ) {
+        crate::rpc::tasks::anchor_thread_message(state, &parent.id, msg_id);
+        let live_text = format!("{headline}\n{detail}");
+        wake_parent_for_delegation_message(state, &parent.id, msg_id, &live_text, now);
     }
 }

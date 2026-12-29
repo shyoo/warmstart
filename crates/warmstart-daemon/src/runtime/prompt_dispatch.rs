@@ -343,7 +343,10 @@ fn agent_cli_clause(has_project: bool) -> String {
 }
 
 fn is_delegation_event(event: Option<&str>) -> bool {
-    matches!(event, Some("delegation.settled" | "delegation.toggled"))
+    matches!(
+        event,
+        Some("delegation.settled" | "delegation.toggled" | "delegation.brief")
+    )
 }
 
 fn format_message_for_prompt(msg: &MessageRow, caps: PromptToolCaps) -> String {
@@ -2313,7 +2316,10 @@ pub fn dispatch_planned_task(
         .read(|conn| {
             let mut stmt = conn.prepare(
                 "select id from task_messages
-                  where task_id = ? and role = 'human' and delivered_at is null
+                  where task_id = ?
+                    and delivered_at is null
+                    and (role = 'human'
+                         or (role = 'system' and event in ('delegation.settled', 'delegation.toggled', 'delegation.brief')))
                   order by coalesce(sort_order, id) asc, id asc",
             )?;
             let mut rows = stmt.query((&task.id,))?;

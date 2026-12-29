@@ -2580,6 +2580,7 @@ fn apply_consult(state: &RpcState, consult: &ConsultRecord, answer: &Value, now:
                         now,
                     );
                     broadcast_task_changed(state, &task.id);
+                    crate::runtime::delegation::on_task_settled(state, &task.id, now);
                     Ok("rejected (cancelled)".to_string())
                 }
                 GateVerdict::Human { why } => {

@@ -491,6 +491,33 @@ fn settle_conversation_stream_result(
             tracker.release_all_trunks_for_task(&task.id);
         }
         state.sessions.close_session(session_id);
+        if task.status == "awaiting_human"
+            && !other_open
+            && should_requeue_for_delegation_wake(state, &task.id)
+        {
+            if let Ok(updated) = set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::Ready,
+                StatusExtra {
+                    assignee: Some(None),
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            ) {
+                let _ = admit(&state.db, &task.id, now);
+                let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
+                broadcast_task_changed(state, &updated);
+                if updated.status == "ready" {
+                    state.nudge_scheduler();
+                }
+                return TurnOutcome::Requeued {
+                    task_id: updated.id,
+                };
+            }
+        }
         if posted_closing {
             if let Ok(Some(fresh)) = state.db.get_task(&task.id) {
                 broadcast_task_changed(state, &fresh);
@@ -584,7 +611,9 @@ fn settle_conversation_stream_result(
     acc.settled_run_id = Some(run.id.clone());
     acc.closing_reply = String::new();
 
-    if count_queued_followups(state, &task.id) > 0 {
+    if count_queued_followups(state, &task.id) > 0
+        || should_requeue_for_delegation_wake(state, &task.id)
+    {
         let kept_for_wrapup = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
             state,
             tracker,
@@ -1002,7 +1031,9 @@ fn try_settle_terminal_contracts(
                 }
             }
         }
-        if count_queued_followups(state, &task.id) > 0 {
+        if count_queued_followups(state, &task.id) > 0
+        || should_requeue_for_delegation_wake(state, &task.id)
+    {
             close_run_row_with_note(state, run_id, "completed", Some(&done.summary), now);
             stamp_closing_plan_and_quota(state, run_id, now);
             release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
@@ -1126,7 +1157,7 @@ fn try_settle_terminal_contracts(
             broadcast_task_changed(state, &updated);
         }
         if !needs_auto_land {
-            crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+            crate::runtime::delegation::on_task_settled(state, &task.id, now);
         }
         for dep_id in blocked_dependents {
             if let Ok(Some(dep)) = state.db.get_task(&dep_id) {
@@ -1989,6 +2020,33 @@ fn handle_session_exit(
                 broadcast_task_changed(state, &fresh);
             }
         }
+        if task.status == "awaiting_human"
+            && !has_other_open_run(state, &task.id, &run.id)
+            && should_requeue_for_delegation_wake(state, &task.id)
+        {
+            if let Ok(updated) = set_status(
+                &state.db,
+                &task.id,
+                TaskStatus::Ready,
+                StatusExtra {
+                    assignee: Some(None),
+                    hold_reason: Some(None),
+                    hold_until: Some(None),
+                    ..Default::default()
+                },
+                now,
+            ) {
+                let _ = admit(&state.db, &task.id, now);
+                let updated = state.db.get_task(&task.id).ok().flatten().unwrap_or(updated);
+                broadcast_task_changed(state, &updated);
+                if updated.status == "ready" {
+                    state.nudge_scheduler();
+                }
+                return TurnOutcome::Requeued {
+                    task_id: updated.id,
+                };
+            }
+        }
         if task.status == "awaiting_human" {
             return TurnOutcome::Parked {
                 task_id: task.id,
@@ -1998,9 +2056,10 @@ fn handle_session_exit(
         return TurnOutcome::Updated;
     }
 
-    // Requeue when the human left queued follow-up messages while the turn was running.
+    // Requeue when the human left queued follow-up messages (or a delegation/brief wake arrived)
+    // while the turn was running.
     let queued_count = count_queued_followups(state, &task.id);
-    if queued_count > 0 && !deliberate_close {
+    if !deliberate_close && (queued_count > 0 || should_requeue_for_delegation_wake(state, &task.id)) {
         let _ = crate::runtime::epoch::maybe_trigger_turn_end_rollout(
             state,
             tracker,
@@ -2396,6 +2455,13 @@ pub(crate) fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, c
             Ok(false)
         })
         .unwrap_or(false)
+}
+
+fn should_requeue_for_delegation_wake(state: &RpcState, task_id: &str) -> bool {
+    crate::runtime::delegation::has_undelivered_delegation_wake(state, task_id)
+        && open_questions(&state.db, Some(task_id))
+            .unwrap_or_default()
+            .is_empty()
 }
 
 fn count_queued_followups(state: &RpcState, task_id: &str) -> i64 {

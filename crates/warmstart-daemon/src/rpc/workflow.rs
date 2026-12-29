@@ -1630,6 +1630,7 @@ fn finish_question_answer(
                             ) {
                                 let task_out = task_to_json(state, &t_updated);
                                 state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
+                                crate::runtime::delegation::on_task_settled(state, task_id, now);
                             }
                             debate_handled = true;
                         }

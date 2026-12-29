@@ -21,6 +21,7 @@ pub mod epoch;
 pub mod helpers;
 pub mod prompt_dispatch;
 pub mod quota_poller;
+pub mod subtask_brief;
 pub mod transcript_tailer;
 pub mod turn_handler;
 pub mod watchdogs;

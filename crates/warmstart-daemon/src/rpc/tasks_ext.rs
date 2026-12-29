@@ -2585,7 +2585,7 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
     .map_err(err_str)?;
 
     landing_guard.release();
-    crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+    crate::runtime::delegation::on_task_settled(state, &task.id, now);
     let out = broadcast_task(state, &landed_task);
     state.nudge_scheduler();
     Ok(json!({ "task": out, "landed": true }))

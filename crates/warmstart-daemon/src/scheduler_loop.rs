@@ -269,6 +269,8 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         );
     }
 
+    let _ = crate::runtime::subtask_brief::check_subtask_brief_alarms(state, now);
+
     let ready_ids: Vec<String> = state
         .db
         .read(|conn| {

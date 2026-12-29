@@ -1127,6 +1127,7 @@ fn settle_leave_branch_queued_task(state: &RpcState, task: &Task, now: i64) {
         now,
     );
     broadcast_task(state, &task.id);
+    crate::runtime::delegation::on_task_settled(state, &task.id, now);
     broadcast_unblocked_dependents(state, &blocked_before);
     state.nudge_scheduler();
 }
@@ -1948,7 +1949,7 @@ fn land_completed_task_guarded(
             finish_now,
         )
         .map_err(|e| e.to_string())?;
-        crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
+        crate::runtime::delegation::on_task_settled(state, task_id, finish_now);
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
             branch: branch.to_string(),
@@ -2099,7 +2100,7 @@ fn land_completed_task_guarded(
             finish_now,
         )
         .map_err(|e| e.to_string())?;
-        crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
+        crate::runtime::delegation::on_task_settled(state, task_id, finish_now);
 
         return Ok(AutoLandResult::Landed {
             task_id: task_id.to_string(),
@@ -2240,7 +2241,7 @@ fn land_completed_task_guarded(
         finish_now,
     )
     .map_err(|e| e.to_string())?;
-    crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
+    crate::runtime::delegation::on_task_settled(state, task_id, finish_now);
 
     Ok(AutoLandResult::Landed {
         task_id: task_id.to_string(),

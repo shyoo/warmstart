@@ -31,9 +31,6 @@ use crate::performance::now_ms;
 
 const GRANT_ID: &str = "grant";
 const REFUSE_ID: &str = "refuse";
-const DEFAULT_ALARM_INTERVAL_MINUTES: i64 = 30;
-const MIN_ALARM_INTERVAL_MINUTES: i64 = 5;
-const MAX_ALARM_INTERVAL_MINUTES: i64 = 1_440;
 const DEFAULT_LOG_LIMIT: usize = 500;
 const MAX_LOG_LIMIT: usize = 2_000;
 const DEFAULT_ESCALATE_AFTER_MS: i64 = 5 * 60 * 1_000;
@@ -335,61 +332,10 @@ fn db_session_to_json(s: &Session) -> Value {
 }
 
 fn load_subtask_alarm(state: &RpcState, task_id: &str) -> Result<Option<Value>, String> {
-    let row = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select task_id, enabled, interval_minutes, early_on_settle,
-                        last_brief_at, next_brief_at, reported_settled_json,
-                        created_at, updated_at
-                   from delegation_brief_alarms
-                  where task_id = ?",
-            )?;
-            let mut rows = stmt.query((task_id,))?;
-            match rows.next()? {
-                Some(r) => Ok(Some((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                ))),
-                None => Ok(None),
-            }
-        })
-        .map_err(err_str)?;
-
-    Ok(row.map(
-        |(
-            tid,
-            enabled,
-            interval_minutes,
-            early_on_settle,
-            last_brief_at,
-            next_brief_at,
-            reported_json,
-            created_at,
-            updated_at,
-        )| {
-            let reported_ids: Value =
-                serde_json::from_str(&reported_json).unwrap_or_else(|_| json!([]));
-            json!({
-                "taskId": tid,
-                "enabled": enabled != 0,
-                "intervalMinutes": interval_minutes,
-                "earlyOnSettle": early_on_settle != 0,
-                "lastBriefAt": last_brief_at,
-                "nextBriefAt": next_brief_at,
-                "reportedSettledIds": reported_ids,
-                "createdAt": created_at,
-                "updatedAt": updated_at,
-            })
-        },
-    ))
+    Ok(
+        crate::runtime::subtask_brief::get_subtask_brief_alarm(&state.db, task_id)?
+            .map(|a| a.to_json()),
+    )
 }
 
 fn project_landing_target(project: &Project) -> String {
@@ -1297,68 +1243,23 @@ fn rpc_agent_subtask_brief_alarm(
         }));
     };
 
-    let enabled = opt_bool(params, "enabled").unwrap_or(true);
-    let raw_interval = opt_i64(params, "intervalMinutes").unwrap_or(DEFAULT_ALARM_INTERVAL_MINUTES);
-    let interval_minutes = raw_interval.clamp(MIN_ALARM_INTERVAL_MINUTES, MAX_ALARM_INTERVAL_MINUTES);
-    let early_on_settle = opt_bool(params, "earlyOnSettle").unwrap_or(true);
     let now = now_ms();
-    let next_brief_at = now + interval_minutes * 60_000;
+    let alarm = crate::runtime::subtask_brief::set_subtask_brief_alarm(
+        &state.db,
+        &parent_task_id,
+        crate::runtime::subtask_brief::SetSubtaskBriefAlarmOptions {
+            enabled: opt_bool(params, "enabled"),
+            interval_minutes: opt_i64(params, "intervalMinutes"),
+            early_on_settle: opt_bool(params, "earlyOnSettle"),
+        },
+        now,
+    )?;
 
-    let settled_ids: Vec<String> = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select id from tasks
-                  where parent_task_id = ?
-                    and deleted_at is null
-                    and status in ('completed', 'failed', 'cancelled')
-                  order by seq asc",
-            )?;
-            let mut out = Vec::new();
-            let mut iter = stmt.query_map((&parent_task_id,), |r| r.get::<_, String>(0))?;
-            for item in &mut iter {
-                out.push(item?);
-            }
-            Ok(out)
-        })
-        .map_err(err_str)?;
-    let settled_json = serde_json::to_string(&settled_ids).unwrap_or_else(|_| "[]".to_string());
-    let enabled_int = if enabled { 1i64 } else { 0i64 };
-    let early_int = if early_on_settle { 1i64 } else { 0i64 };
-
-    state
-        .db
-        .write(|tx| {
-            tx.execute(
-                "insert into delegation_brief_alarms
-                    (task_id, enabled, interval_minutes, early_on_settle, last_brief_at,
-                     next_brief_at, reported_settled_json, created_at, updated_at)
-                 values (?, ?, ?, ?, null, ?, ?, ?, ?)
-                 on conflict(task_id) do update set
-                     enabled = excluded.enabled,
-                     interval_minutes = excluded.interval_minutes,
-                     early_on_settle = excluded.early_on_settle,
-                     next_brief_at = excluded.next_brief_at,
-                     reported_settled_json = excluded.reported_settled_json,
-                     updated_at = excluded.updated_at",
-                (
-                    &parent_task_id,
-                    enabled_int,
-                    interval_minutes,
-                    early_int,
-                    next_brief_at,
-                    &settled_json,
-                    now,
-                    now,
-                ),
-            )?;
-            Ok(())
-        })
-        .map_err(err_str)?;
-
-    let alarm = load_subtask_alarm(state, &parent_task_id)?;
-    let reply = if enabled {
-        format!("Subtask brief alarm set to every {interval_minutes} minute(s) (earlyOnSettle: {early_on_settle}).")
+    let reply = if alarm.enabled {
+        format!(
+            "Subtask brief alarm set to every {} minute(s) (earlyOnSettle: {}).",
+            alarm.interval_minutes, alarm.early_on_settle
+        )
     } else {
         "Subtask brief alarm disabled.".to_string()
     };
@@ -1366,7 +1267,7 @@ fn rpc_agent_subtask_brief_alarm(
     Ok(json!({
         "ok": true,
         "reply": reply,
-        "alarm": alarm,
+        "alarm": alarm.to_json(),
     }))
 }
 

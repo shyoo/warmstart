@@ -6,6 +6,27 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Subtask brief alarms & completion wakeups (t1762 ← t1755/t1760)** fixes why `loomfs` `t1755` was
+never woken after its aggregate child `t1760` completed and landed despite an armed
+`subtask_brief_alarm` (`enabled: 1`, `interval_minutes: 15`, `early_on_settle: 1`):
+(1) Ported `subtaskbrief.ts` to [`crates/warmstart-daemon/src/runtime/subtask_brief.rs`](crates/warmstart-daemon/src/runtime/subtask_brief.rs)
+with `get_subtask_brief_alarm`, `set_subtask_brief_alarm` (preserving existing fields and reported
+settled IDs on partial updates), `build_subtask_brief`, `on_subtask_settled_for_brief` (CAS guards,
+auto-disable on final settle, `delegation_of_child` deferral so `delegation.settled` never double
+wakes, `paused_user` invariant), and `check_subtask_brief_alarms` (zero-token periodic sweep plus
+recovery for already-settled unreported children like live `t1755`), wired into `scheduler_loop.rs`
+and `rpc/ops_ext.rs`. (2) Unified `delegation::on_task_settled` and
+`wake_parent_for_delegation_message` across all settlement sites (adding missing hooks in
+`task.resolve`, debate verdict `complete`, `settle_leave_branch_queued_task`, and controller
+`GateVerdict::Reject`) with live steerable stdin delivery, open-question and unmet-prerequisite
+guards, `close_ended_sessions_for_task`, and `not_before` clearing. (3) Added `delegation.brief` to
+`is_delegation_event` and stamped `delivered_at` on `delegation.*` system rows in
+`prompt_dispatch.rs`; requeued parents in `turn_handler.rs` when a delegation/brief wake arrived
+mid-turn without live delivery. On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440
+passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
+`cargo test --workspace` (571 passed, 1 ignored across 83 targets, including
+`t1762_subtask_brief_wakeups` 5/5) all passed.
+
 **Muse browser sign-in (t1753).** Firefox's Meta visits on 2026-12-28 coincided with Muse quota
 PTYs in the t1744/t1746 integration test profiles. The desktop Muse worker was disabled and its
 latest recorded session was from 2026-10-07. Screen probes now check local prerequisites before
@@ -65,63 +86,18 @@ persists `handoff_note` and returns reply guidance. On Windows (2026-12-28): `ty
 `cargo test --workspace` (559 passed, 1 ignored across 81 targets, including
 `t1752_workspace_held_and_summary` 5/5) all passed.
 
-**Debate seat stall panic & terminal completion fallback (t1746 ← t1737/t1738/t1739)** fixes both
-Round 2 failures in LoomFS debate `t1737`: (1) `t1738` (`antigravity-cli`) had finished its 23 KB
-rebuttal, then panicked in `debate.rs` byte-index slicing (`split_at` / `[..4]` / `[..14]` / `[..15]`)
-inside a 3-byte UTF-8 en-dash when `prose_for_reply` called `parse_debate_round_terminal` on a
-non-arbitrating seat task; `lifecycle.rs` caught the panic, discarded the whole `TurnTracker` via
-`std::mem::take`, and logged nothing to `orchestratord-YYYY-MM-DD.log`, leaving `agy` idle until the
-stall watchdog closed it and lost the reply. `debate.rs` now uses UTF-8-safe `.get(..n)` checks (as
-does `muse.rs`), `prose_for_reply` only parses debate terminal blocks for arbitrating organizers,
-`lifecycle.rs` keeps `TurnTracker` behind `Arc<Mutex<_>>` and writes panic/lag details to the daily
-daemon log, and `turn_handler.rs` accumulates delta fragments and reads `peephole.closing_reply`
-before `consume_run_activity_json`. (2) `t1739` (`openai-compatible`, `StreamPrompts::Once`,
-`mcp: true`) ended with `**TASK COMPLETE:** ...` and was parked as missing `task_complete` because
-terminal contract settlement only ran on `mcp: false` `Conversation` streams and required strict
-plain-text prefixes. `turn_handler.rs` now uses markdown-tolerant, fence-safe end-of-reply contract
-parsing (`TASK COMPLETE:` / `NEEDS DECISION:`) unified across both `Conversation` and `Once`
-streams and `mcp: true`/`false` adapters (broadcasting unblocked dependents and nudging the
-scheduler). `debate.rs` strips trailing `TASK COMPLETE:` trailers from peer positions and appends a
-completion reminder to Round 2+ briefs; `prompt_dispatch.rs` clarifies report-only completion; and
-`threadbubble.ts` deduplicates markdown-formatted contract echoes. On Windows (2026-12-28):
-`typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets`
-(0 new warnings), and `cargo test --workspace` (551 passed, 1 ignored across 80 targets, including
-`t1746_debate_continuity` 6/6, `t1744_debate_fixes` 4/4, `wave13_tauri_runtime_parity` 5/5,
-`wave8_turn_end` 6/6, `t1718_await_human_dependencies` 5/5, and `warmstart-daemon --lib` 75/75) all
-passed.
-
-**VCS migration skips broken pool slots (t1745)** fixes `project.migrateVcs` failing on repos like
-`awardtracker` where an unregistered non-empty `ws1` (ACL-denied `.pytest-tmp*`) had already caused
-t1743 to shift the pool to `[ws2, ws3]`. In `crates/warmstart-daemon/src/rpc/projects.rs`, both
-`git -> jj` and `jj -> git` now acquire the per-project pool lock, sort `collect_pool_slots`
-numerically, check cleanliness via `is_valid_workspace` (plus any valid `.jj` slot when `.jj`
-exists), preserve unregistered non-empty slot directories with a warning while forgetting stale
-registrations, rebuild through `WorktreePool::ensure`, persist the actual returned slot list in
-`resources.members_json`, prune dangling worktrees on rollback, and record `rolled_back` in
-`vcs_migrations` on rebuild failure (`git -> jj` also rolls back `.jj`). `WorktreePool::ensure` now
-uses an explicit `match fs::read_dir` so unreadable directories are never treated as empty. On
-Windows (2026-12-28): `warmstart-vcs` (3+17), `t1699_vcs_migration` (5/5, adding bidirectional
-skipped-slot and pool-rebuild rollback tests), `wave4_integration` (3/3), `wave8_dispatch` (6/6),
-and `cargo test --workspace` (544 passed, 1 ignored across 79 targets) all passed.
-
-**Debate arbitration, `warmstart-agent` prompts & seat position extraction (t1744 ← t1737)** fixes six
-defects that prevented non-MCP debate organizers (like `t1737` on `antigravity-cli`) from
-arbitrating: adds shared `crates/warmstart-daemon/src/runtime/debate.rs` as the single source of
-truth for seat lookup, round-grouped substantive seat position extraction (fixing `t1738`'s short
-`task_complete` summary overwriting the 25 KB critique and `task.debateState` inflating 1 round to
-2), markdown-tolerant `stated_confidence`, `DEBATE ROUND CONTINUE:` / `DEBATE ROUND CONVERGED:`
-parsing, and unified `apply_debate_continue` / `apply_debate_converge` (requiring non-empty
-`dissent`, closing the organizer run as `blocked`, and releasing trunk leases without killing HTTP
-callers); adds capability-driven `PromptToolCaps` (`mcp`, `agent_cli`) to `build_task_prompt_for_caps`
-and `build_epoch_cold_start_prompt_for_caps`, including `warmstart-agent debate_round` + terminal
-fallback and preserving `## Debate Arbitration` / `## Debate Verdict` across warm resumes; wires
-terminal debate fallback in `turn_handler.rs` for both `StreamPrompts::Conversation` and `Once`
-while closing sessions cleanly on `run.ended_at.is_some()` for `blocked` / `awaiting_human` /
-`paused_user`; grants debate parents the standard root mandate (`spawn_tasks`, `maxChildren >= 5`);
-and transitions `discuss` verdicts cleanly to `conversation` (`ready` with follow-up text, else
-`paused_user`). On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped),
-and `cargo test --workspace` (542 passed, 1 ignored across 79 targets, including
-`t1744_debate_fixes` 4/4, `t1740_debate_routing` 4/4, and `wave6_ops` 6/6) all passed.
+**Debate seat stall panic & terminal completion fallback (t1746 ← t1737/t1738/t1739)** fixed `t1738`
+panicking on UTF-8 byte-index slicing in `debate.rs` (discarding `TurnTracker` silently in
+`lifecycle.rs`) and `t1739` stalling on markdown-formatted `**TASK COMPLETE:**` on `Once` streams.
+Now `debate.rs`/`muse.rs` use `.get(..n)`, `lifecycle.rs` keeps `TurnTracker` behind `Arc<Mutex<_>>`
+with daily logging, `turn_handler.rs` unifies markdown-tolerant fence-safe end-of-reply contracts,
+and `threadbubble.ts` deduplicates echoes. **VCS migration skips broken pool slots (t1745)** lets
+`project.migrateVcs` (`rpc/projects.rs`) lock the pool, preserve unregistered non-empty slots (e.g.
+ACL-denied `ws1`), rebuild via `WorktreePool::ensure`, persist returned slots, and roll back cleanly
+on failure. **Debate arbitration, `warmstart-agent` prompts & seat extraction (t1744 ← t1737)** added
+shared `runtime/debate.rs` (round-grouped position extraction, markdown-tolerant arbitration,
+`DEBATE ROUND CONTINUE/CONVERGED` parsing), capability-driven `PromptToolCaps`, root debate
+mandates, and clean `discuss` → `conversation` transitions.
 
 **Workspace-held deadlock & recovery (t1743)** fixes permanent `workspace held` stalls when a
 pool slot is unregistered or corrupted (`VcsBackend::is_valid_workspace` / `prune_stale_workspace`,
