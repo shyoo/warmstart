@@ -1296,6 +1296,16 @@ fn queue_task_inner(
     now: i64,
     broadcast: bool,
 ) -> Result<AutoLandResult, String> {
+    if previous_status == "landing_queued"
+        && state.db.get_task(task_id).ok().flatten().is_some_and(|t| {
+            t.status == "landing_queued" && t.hold_reason.as_deref() == Some(reason)
+        })
+    {
+        return Ok(AutoLandResult::Queued {
+            task_id: task_id.to_string(),
+            reason: reason.to_string(),
+        });
+    }
     set_status(
         &state.db,
         task_id,
@@ -1523,6 +1533,89 @@ fn list_all_workspaces(root: &Path, project: &Project) -> Vec<warmstart_vcs::Wor
         }
     }
     entries
+}
+
+fn list_workspaces_for_strategy(
+    root: &Path,
+    project: &Project,
+    strategy: LandingStrategy,
+) -> Vec<warmstart_vcs::WorkspaceEntry> {
+    if strategy == LandingStrategy::MergeBranch {
+        list_all_workspaces(root, project)
+    } else {
+        GitBackend.list_workspaces(root).unwrap_or_default()
+    }
+}
+
+/// Read-only pre-flight check matching the contention conditions in
+/// `park_pooled_holders_for_merge_branch` and `prepare_worktree_inner`.
+///
+/// Returns `Some(wait_reason)` when a live session or active workspace lease currently blocks
+/// this task from landing, so callers can keep it queued without flipping `landing: true`,
+/// running `jj git export`, rewriting `updated_at`, or starving sibling queued tasks.
+#[allow(clippy::too_many_arguments)]
+fn workspace_contention_reason(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
+    project: &Project,
+    root: &Path,
+    branch: &str,
+    target: &str,
+    strategy: LandingStrategy,
+    workspaces: &[warmstart_vcs::WorkspaceEntry],
+) -> Option<String> {
+    if strategy == LandingStrategy::LeaveBranch {
+        return None;
+    }
+    let live_sessions = state.sessions.list_live();
+    if strategy == LandingStrategy::MergeBranch {
+        let pool_dir = crate::rpc::projects::project_pool_dir(project);
+        for ws in workspaces {
+            if ws.branch.as_deref() != Some(target) {
+                continue;
+            }
+            if !is_pooled_slot_path(&ws.path, root, &pool_dir) {
+                continue;
+            }
+            let has_live_session = live_sessions.iter().any(|s| {
+                same_path(&s.cwd, &ws.path) && s.state != warmstart_runner::SessionState::Closing
+            });
+            if has_live_session || tracker.is_workspace_leased(&ws.path) {
+                return Some(format!(
+                    "waiting for workspace '{}' holding '{target}' to become free",
+                    ws.path.display()
+                ));
+            }
+        }
+    }
+    let own_holder = format!("land:{task_id}");
+    for ws in workspaces {
+        if ws.branch.as_deref() != Some(branch) {
+            continue;
+        }
+        if is_same_checkout(&ws.path, root) {
+            continue;
+        }
+        let other_live = live_sessions
+            .iter()
+            .any(|s| same_path(&s.cwd, &ws.path) && s.task_id.as_deref() != Some(task_id));
+        if other_live {
+            return Some(format!(
+                "waiting for workspace '{}' in use by another live session",
+                ws.path.display()
+            ));
+        }
+        if let Some(holder) = tracker.workspace_holder(&ws.path) {
+            if holder != own_holder {
+                return Some(format!(
+                    "waiting for workspace '{}' held by {holder}",
+                    ws.path.display()
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn is_pooled_slot_path(path: &Path, root: &Path, pool_dir: &Path) -> bool {
@@ -1950,6 +2043,24 @@ fn land_completed_task_inner(
         });
     }
 
+    if slot_guard.is_none() {
+        let root = PathBuf::from(&project.root);
+        let workspaces = list_workspaces_for_strategy(&root, &project, strategy);
+        if let Some(reason) = workspace_contention_reason(
+            state,
+            tracker,
+            task_id,
+            &project,
+            &root,
+            &branch,
+            &target,
+            strategy,
+            &workspaces,
+        ) {
+            return queue_task(state, task_id, &task.status, &reason, now);
+        }
+    }
+
     let requires_trunk = strategy.requires_trunk_lease();
     if let Err(holder) = tracker.try_begin_project_landing(&project.id, task_id, requires_trunk) {
         if let Some(mut g) = slot_guard {
@@ -2019,7 +2130,11 @@ fn land_completed_task_inner(
     }
     broadcast_task(state, task_id);
     broadcast_changed_dependents(state, &deps_before_land);
-    state.nudge_scheduler();
+    // Do not nudge the scheduler immediately when landing returned `Queued`; otherwise a
+    // still-contended task spins through `landing: true` -> `queued` -> `landing: false`.
+    if !matches!(result, Ok(AutoLandResult::Queued { .. })) {
+        state.nudge_scheduler();
+    }
     result
 }
 
@@ -2583,7 +2698,11 @@ fn land_completed_task_guarded(
     })
 }
 
-fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Vec<String> {
+fn eligible_queued_landing_ids(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    now: i64,
+) -> Vec<String> {
     let queued: Vec<(String, Option<String>)> = state
         .db
         .read(|conn| {
@@ -2603,6 +2722,8 @@ fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Ve
         .unwrap_or_default();
 
     let mut seen_projects = HashSet::new();
+    let mut workspace_cache: BTreeMap<String, (bool, Vec<warmstart_vcs::WorkspaceEntry>)> =
+        BTreeMap::new();
     let mut eligible = Vec::new();
     for (task_id, project_id) in queued {
         if let Some(ref pid) = project_id {
@@ -2612,24 +2733,53 @@ fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Ve
             {
                 continue;
             }
-            let needs_trunk = state
-                .db
-                .get_task(&task_id)
-                .ok()
-                .flatten()
-                .and_then(|task| {
-                    let project = load_project_for_task(state, task.project_id.as_deref()).ok()?;
+            if let Ok(Some(task)) = state.db.get_task(&task_id) {
+                if let Ok(project) = load_project_for_task(state, task.project_id.as_deref()) {
                     let cfg: Value =
                         serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-                    Some(resolve_strategy_for_task(state, &task, &cfg).requires_trunk_lease())
-                })
-                .unwrap_or(true);
-            if needs_trunk
-                && tracker
-                    .trunk_holder(pid)
-                    .is_some_and(|holder| holder != task_id)
-            {
-                continue;
+                    let strategy = resolve_strategy_for_task(state, &task, &cfg);
+                    if strategy.requires_trunk_lease()
+                        && tracker
+                            .trunk_holder(pid)
+                            .is_some_and(|holder| holder != task_id)
+                    {
+                        continue;
+                    }
+                    if strategy != LandingStrategy::LeaveBranch {
+                        if let Some(branch) = task
+                            .branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let root = PathBuf::from(&project.root);
+                            let need_all = strategy == LandingStrategy::MergeBranch;
+                            let entry = workspace_cache
+                                .entry(pid.clone())
+                                .or_insert_with(|| {
+                                    (need_all, list_workspaces_for_strategy(&root, &project, strategy))
+                                });
+                            if need_all && !entry.0 {
+                                *entry = (true, list_all_workspaces(&root, &project));
+                            }
+                            let target = resolve_target(task.landing_target.as_deref(), &cfg);
+                            if let Some(reason) = workspace_contention_reason(
+                                state,
+                                tracker,
+                                &task_id,
+                                &project,
+                                &root,
+                                branch,
+                                &target,
+                                strategy,
+                                &entry.1,
+                            ) {
+                                let _ = queue_task(state, &task_id, &task.status, &reason, now);
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if !seen_projects.insert(pid.clone()) {
                 continue;
@@ -2651,7 +2801,7 @@ pub fn retry_queued_landings(
     now: i64,
 ) -> usize {
     let mut landed_count = 0usize;
-    for task_id in eligible_queued_landing_ids(state, tracker) {
+    for task_id in eligible_queued_landing_ids(state, tracker, now) {
         if let Ok(AutoLandResult::Landed { .. }) =
             land_completed_task(state, tracker, cache, &task_id, check_timeout_ms, now)
         {
@@ -2728,6 +2878,30 @@ pub fn spawn_land_completed_task(
                 settle_leave_branch_queued_task(state, task, now);
                 return false;
             }
+            if let Some(branch) = task
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let root = PathBuf::from(&project.root);
+                let target = resolve_target(task.landing_target.as_deref(), &cfg);
+                let workspaces = list_workspaces_for_strategy(&root, &project, strategy);
+                if let Some(reason) = workspace_contention_reason(
+                    state,
+                    tracker,
+                    &task_id,
+                    &project,
+                    &root,
+                    branch,
+                    &target,
+                    strategy,
+                    &workspaces,
+                ) {
+                    let _ = queue_task(state, &task_id, &task.status, &reason, now);
+                    return false;
+                }
+            }
             (Some(project.id), strategy.requires_trunk_lease())
         } else {
             (task.project_id.clone(), false)
@@ -2792,7 +2966,7 @@ pub fn spawn_queued_landings(
     now: i64,
 ) -> usize {
     let mut spawned = 0usize;
-    for task_id in eligible_queued_landing_ids(state, tracker) {
+    for task_id in eligible_queued_landing_ids(state, tracker, now) {
         if spawn_land_completed_task(state, tracker, cache, task_id, check_timeout_ms, now) {
             spawned += 1;
         }

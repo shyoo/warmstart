@@ -7,6 +7,22 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Stop queued-landing ↔ landing flapping race (t1772)** fixes `landing_queued` tasks (e.g. a
+`MergeBranch` child waiting on a running parent's pooled slot) actively spinning between `"queued to
+land"` and `"landing"`: (1) `land_completed_task_inner` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
+no longer calls `state.nudge_scheduler()` when returning `AutoLandResult::Queued`, breaking the 0ms
+retry spin loop. (2) Added read-only `workspace_contention_reason` + `list_workspaces_for_strategy`
+matching `park_pooled_holders_for_merge_branch` and `prepare_worktree_inner`: `eligible_queued_landing_ids`
+skips workspace-contended tasks (with a per-project cache) before `seen_projects.insert(...)` so
+siblings are not starved, and `spawn_land_completed_task` / direct `land_completed_task_inner` check
+it before entering `LandingGuard` or broadcasting `landing: true`. (3) `queue_task_inner` is now
+idempotent when `status == "landing_queued"` and `hold_reason` is unchanged, avoiding `updated_at`
+churn and redundant `task.changed` broadcasts. Added regression test
+`merge_branch_waiting_on_leased_parent_does_not_flap_or_starve_siblings` in
+`crates/warmstart-daemon/tests/t1761_delegation_and_aggregate_landing.rs`. On Windows (2026-12-28):
+`t1717_fixes` (5/5), `t1761_delegation_and_aggregate_landing` (7/7), `t1770_landing_feedback` (3/3),
+`wave8_auto_land` (14/14), and clippy on touched files (0 warnings) passed.
+
 **Live landing progress & unified manual landing (t1770 ← t1754)** fixes clicking **Land** making the
 button vanish with no visible feedback (`t1754` ran on `88cb0f0e` before `t1764` added
 `landing.landed` messages, and the Rust daemon still lacked live `landingProgress`, inline settle

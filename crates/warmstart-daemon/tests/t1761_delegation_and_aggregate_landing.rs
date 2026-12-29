@@ -22,7 +22,9 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use warmstart_adapters::{StreamDecoder, StreamEvent};
 use warmstart_daemon::rpc::dispatch_rpc;
-use warmstart_daemon::runtime::auto_land::{land_completed_task, AutoLandResult};
+use warmstart_daemon::runtime::auto_land::{
+    land_completed_task, spawn_land_completed_task, spawn_queued_landings, AutoLandResult,
+};
 use warmstart_daemon::runtime::prompt_dispatch::{build_task_prompt_for_caps, PromptToolCaps};
 use warmstart_daemon::{start_daemon, DaemonConfig, RunningDaemon};
 use warmstart_db::{NewProject, NewRun, NewSession, NewWorker};
@@ -910,6 +912,226 @@ async fn delegation_policy_update_and_prompt_dispatch_emit_delegation_instructio
         })
         .unwrap();
     assert_eq!(toggled_count, 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn merge_branch_waiting_on_leased_parent_does_not_flap_or_starve_siblings() {
+    let tmp = TempDir::new("t1772-no-flap");
+    let repo = tmp.0.join("loomfs");
+    init_git_repo(&repo);
+
+    let parent_branch = "warmstart/t1755-parent";
+    run_git(&repo, &["branch", parent_branch, "main"]);
+
+    let daemon = start_test_daemon(&tmp).await;
+    let project = seed_project(
+        &daemon,
+        &repo,
+        "loomfs",
+        json!({
+            "landing": { "finish": "commit-and-merge", "target": "main" },
+            "check": [],
+            "workspaces": { "poolSize": 2 }
+        }),
+    );
+
+    let pool_dir = PathBuf::from(format!("{}_workspaces", project.root));
+    let backend = GitBackend;
+    let mut pool = WorktreePool::new(&backend, &repo, &pool_dir).unwrap();
+    let slots = pool.ensure(2, "main").unwrap();
+    pool.prepare(1, parent_branch, "main").unwrap();
+    let slot1 = &slots[0];
+
+    let now = now_ms();
+    let parent = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Parent orchestrator".to_string(),
+            project_id: Some(project.id.clone()),
+            kind: "conversation".to_string(),
+            branch: Some(parent_branch.to_string()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let child_branch = "warmstart/t1765-metadata";
+    let child_sha = make_branch_commit(
+        &repo,
+        parent_branch,
+        child_branch,
+        "meta.txt",
+        "wal\n",
+        "feat: metadata",
+    );
+    let child = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Phase 0A Metadata".to_string(),
+            project_id: Some(project.id.clone()),
+            parent_task_id: Some(parent.id.clone()),
+            kind: "work".to_string(),
+            branch: Some(child_branch.to_string()),
+            landing_target: Some(parent_branch.to_string()),
+            finish_policy: "inherit".to_string(),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let mut events_rx = daemon.rpc_state.events_tx.subscribe();
+    let lease_guard = daemon
+        .rpc_state
+        .runtime_tracker
+        .try_acquire_workspace_guard(slot1.clone(), "dispatch:t1755".to_string())
+        .unwrap();
+
+    // First attempt queues with landing=false and never emits landing=true.
+    let spawned = spawn_land_completed_task(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &daemon.rpc_state.check_cache,
+        child.id.clone(),
+        30_000,
+        now,
+    );
+    assert!(!spawned, "contended MergeBranch task must not spawn a landing worker");
+    let queued_row = daemon.db.get_task(&child.id).unwrap().unwrap();
+    assert_eq!(queued_row.status, "landing_queued");
+    assert!(!daemon.rpc_state.runtime_tracker.is_task_landing(&child.id));
+
+    let mut saw_true = false;
+    while let Ok(raw) = events_rx.try_recv() {
+        let ev: Value = serde_json::from_str(&raw).unwrap();
+        if ev["type"] == "task.changed" && ev["task"]["id"] == child.id && ev["task"]["landing"] == true {
+            saw_true = true;
+        }
+    }
+    assert!(!saw_true, "contended MergeBranch must never broadcast landing=true");
+
+    let initial_updated_at = queued_row.updated_at;
+
+    // Repeated ticks and direct land_completed_task calls while leased emit zero events,
+    // keep updated_at unchanged, and never flip landing=true.
+    for tick in 1..=3 {
+        let n = spawn_queued_landings(
+            &daemon.rpc_state,
+            &daemon.rpc_state.runtime_tracker,
+            &daemon.rpc_state.check_cache,
+            30_000,
+            now + tick * 1_000,
+        );
+        assert_eq!(n, 0);
+        let res = land_completed_task(
+            &daemon.rpc_state,
+            &daemon.rpc_state.runtime_tracker,
+            &daemon.rpc_state.check_cache,
+            &child.id,
+            30_000,
+            now + tick * 1_000 + 500,
+        )
+        .unwrap();
+        assert!(matches!(res, AutoLandResult::Queued { .. }));
+    }
+    let after_row = daemon.db.get_task(&child.id).unwrap().unwrap();
+    assert_eq!(after_row.updated_at, initial_updated_at);
+    let mut repeat_events = Vec::new();
+    while let Ok(raw) = events_rx.try_recv() {
+        let ev: Value = serde_json::from_str(&raw).unwrap();
+        if ev["type"] == "task.changed" && ev["task"]["id"] == child.id {
+            repeat_events.push(ev);
+        }
+    }
+    assert!(
+        repeat_events.is_empty(),
+        "expected no redundant task.changed events while contended, got {repeat_events:?}"
+    );
+
+    // A sibling queued MergeLocal task targeting `main` behind the contended child is not starved.
+    let sibling_branch = "warmstart/t1766-sibling";
+    make_branch_commit(
+        &repo,
+        "main",
+        sibling_branch,
+        "sibling.txt",
+        "ok\n",
+        "feat: sibling",
+    );
+    let sibling = create_task(
+        &daemon.db,
+        TaskCreateInput {
+            title: "Uncontended sibling".to_string(),
+            project_id: Some(project.id.clone()),
+            kind: "work".to_string(),
+            branch: Some(sibling_branch.to_string()),
+            landing_target: Some("main".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            status: Some(warmstart_protocol::TaskStatus::LandingQueued),
+            ..Default::default()
+        },
+        now + 5_000,
+    )
+    .unwrap();
+    let spawned_sibling = spawn_queued_landings(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &daemon.rpc_state.check_cache,
+        30_000,
+        now + 6_000,
+    );
+    assert_eq!(spawned_sibling, 1, "contended child must not starve sibling");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if daemon.db.get_task(&sibling.id).unwrap().unwrap().status == "completed"
+            && !daemon.rpc_state.runtime_tracker.is_task_landing(&sibling.id)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        daemon.db.get_task(&sibling.id).unwrap().unwrap().status,
+        "completed"
+    );
+
+    // Releasing the parent slot lease lets the next tick (or the background scheduler woken by
+    // sibling landing) spawn and land the child.
+    drop(lease_guard);
+    let spawned_child = spawn_queued_landings(
+        &daemon.rpc_state,
+        &daemon.rpc_state.runtime_tracker,
+        &daemon.rpc_state.check_cache,
+        30_000,
+        now + 7_000,
+    );
+    let child_now = daemon.db.get_task(&child.id).unwrap().unwrap();
+    assert!(
+        spawned_child == 1
+            || child_now.status == "completed"
+            || daemon.rpc_state.runtime_tracker.is_task_landing(&child.id),
+        "expected child to spawn or already be landing/completed after lease release; spawned={spawned_child} status={} landing={} project_holder={:?} trunk_holder={:?} hold_reason={:?}",
+        child_now.status,
+        daemon.rpc_state.runtime_tracker.is_task_landing(&child.id),
+        daemon.rpc_state.runtime_tracker.project_landing_holder(&project.id),
+        daemon.rpc_state.runtime_tracker.trunk_holder(&project.id),
+        child_now.hold_reason,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if daemon.db.get_task(&child.id).unwrap().unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        daemon.db.get_task(&child.id).unwrap().unwrap().status,
+        "completed"
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", parent_branch]), child_sha);
 
     daemon.shutdown().await;
 }
