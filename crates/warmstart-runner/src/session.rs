@@ -704,7 +704,8 @@ impl SessionRegistry {
                     if let Some(rid) = run_id {
                         self.peephole.note_reply_text(rid, text, framing);
                     }
-                    self.peephole.note_activity(tid, text, run_id, framing, now)
+                    self.peephole
+                        .note_assistant_activity(tid, text, run_id, framing, now)
                 }
                 _ => Vec::new(),
             };

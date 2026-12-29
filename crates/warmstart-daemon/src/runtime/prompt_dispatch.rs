@@ -681,7 +681,7 @@ pub fn build_task_prompt_for_caps(
             );
         } else {
             ws_lines.push(
-                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person."
+                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
                     .to_string(),
             );
         }
@@ -697,7 +697,7 @@ pub fn build_task_prompt_for_caps(
             );
         } else {
             ws_lines.push(
-                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person."
+                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
                     .to_string(),
             );
         }
@@ -954,12 +954,7 @@ fn claim_worktree_workspace_with_guard(
         })?
     };
 
-    let live_cwds: Vec<PathBuf> = state
-        .sessions
-        .list_live()
-        .into_iter()
-        .map(|s| s.cwd)
-        .collect();
+    let live_sessions = state.sessions.list_live();
     let ws_entries = backend.list_workspaces(&root).unwrap_or_default();
 
     let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
@@ -967,7 +962,7 @@ fn claim_worktree_workspace_with_guard(
         let Some(slot_idx) = WorktreePool::slot_index(slot_path) else {
             continue;
         };
-        let busy = live_cwds.iter().any(|cwd| same_path(cwd, slot_path))
+        let busy = live_sessions.iter().any(|s| same_path(&s.cwd, slot_path))
             || tracker.is_workspace_leased(slot_path);
         if busy {
             continue;
@@ -977,6 +972,105 @@ fn claim_worktree_workspace_with_guard(
             .find(|entry| same_path(&entry.path, slot_path))
             .and_then(|entry| entry.branch.clone());
         free_slots.push((slot_idx, slot_path.clone(), slot_branch));
+    }
+
+    // Check whether the task's branch is already checked out in a workspace that is not in
+    // `free_slots` (stale ghost worktree, lingering ended session, active session/lease, or a
+    // free out-of-pool slot left behind after `poolSize` shrank).
+    let branch_holder = ws_entries
+        .iter()
+        .find(|entry| entry.branch.as_deref() == Some(branch.as_str()))
+        .map(|entry| entry.path.clone());
+    if let Some(holder_path) = branch_holder {
+        let in_free = free_slots.iter().any(|(_, p, _)| same_path(p, &holder_path));
+        if !in_free {
+            if !backend.is_valid_workspace(&holder_path) {
+                let _ = backend.prune_stale_workspace(&root, &holder_path);
+            } else {
+                let matching: Vec<_> = live_sessions
+                    .iter()
+                    .filter(|s| same_path(&s.cwd, &holder_path))
+                    .collect();
+                if !matching.is_empty() {
+                    let all_ended_own = matching.iter().all(|s| {
+                        if s.task_id.as_deref() != Some(task.id.as_str()) {
+                            return false;
+                        }
+                        if tracker.has_pending_epoch_wrapup(&s.session_id) {
+                            return false;
+                        }
+                        !state
+                            .db
+                            .read(|conn| {
+                                let mut stmt = conn.prepare(
+                                    "select 1 from runs where session_id = ? and ended_at is null limit 1",
+                                )?;
+                                let mut rows = stmt.query((&s.session_id,))?;
+                                Ok(rows.next()?.is_some())
+                            })
+                            .unwrap_or(true)
+                    });
+                    if all_ended_own {
+                        crate::runtime::turn_handler::close_ended_sessions_for_task(
+                            state,
+                            &task.id,
+                            now_ms(),
+                        );
+                        return Err(WorkspaceHold {
+                            reason: format!(
+                                "waiting for previous session in {} to finish closing",
+                                holder_path.display()
+                            ),
+                        });
+                    }
+                    let all_closing = matching
+                        .iter()
+                        .all(|s| s.state == warmstart_runner::SessionState::Closing);
+                    return Err(WorkspaceHold {
+                        reason: if all_closing {
+                            format!(
+                                "workspace {} holding {branch} is finishing shutdown",
+                                holder_path.display()
+                            )
+                        } else {
+                            format!(
+                                "workspace {} holding {branch} is currently in use",
+                                holder_path.display()
+                            )
+                        },
+                    });
+                }
+                if tracker.is_workspace_leased(&holder_path) {
+                    return Err(WorkspaceHold {
+                        reason: format!(
+                            "workspace {} holding {branch} is currently leased",
+                            holder_path.display()
+                        ),
+                    });
+                }
+                if let Some(holder_idx) = WorktreePool::slot_index(&holder_path) {
+                    let in_pool_dir = holder_path
+                        .parent()
+                        .is_some_and(|p| same_path(p, &pool_dir));
+                    if in_pool_dir && !same_path(&holder_path, &root) {
+                        if let Ok(park_guard) = tracker.try_acquire_workspace_guard(
+                            holder_path.clone(),
+                            format!("park:{}", task.id),
+                        ) {
+                            if let Err(err) = pool.park(holder_idx, &base) {
+                                tracing::warn!(
+                                    holder = %holder_path.display(),
+                                    branch = %branch,
+                                    error = %err,
+                                    "failed to park free out-of-pool workspace holding branch"
+                                );
+                            }
+                            drop(park_guard);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Prefer a free slot already checked out on this task's branch (avoiding "branch is already

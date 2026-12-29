@@ -1540,7 +1540,9 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
 fn rpc_task_resume(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
-    let updated = resume_task(&state.db, &task.id, now_ms()).map_err(err_str)?;
+    let now = now_ms();
+    crate::runtime::turn_handler::close_ended_sessions_for_task(state, &task.id, now);
+    let updated = resume_task(&state.db, &task.id, now).map_err(err_str)?;
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
     state.nudge_scheduler();
@@ -2127,11 +2129,13 @@ fn requeue_resting_for_message(
         | TaskStatus::PausedQuota
         | TaskStatus::Failed
         | TaskStatus::AwaitingHuman => {
+            crate::runtime::turn_handler::close_ended_sessions_for_task(state, &task.id, now);
             let next = resume_task(&state.db, &task.id, now).map_err(err_str)?;
             state.nudge_scheduler();
             Ok(("requeued", next))
         }
         TaskStatus::Completed | TaskStatus::LandingQueued => {
+            crate::runtime::turn_handler::close_ended_sessions_for_task(state, &task.id, now);
             let deps_before = crate::runtime::auto_land::dependent_statuses_for(state, &task.id);
             let mut next = set_status(
                 &state.db,

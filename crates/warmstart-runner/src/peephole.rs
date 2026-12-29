@@ -100,6 +100,58 @@ impl Tail {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RunEntry {
+    entry: ActivityEntry,
+    is_assistant_text: bool,
+}
+
+#[derive(Debug, Default)]
+struct RunTail {
+    lines: VecDeque<RunEntry>,
+    open: Option<RunEntry>,
+    evicted: usize,
+}
+
+impl RunTail {
+    fn push_settled(&mut self, entry: ActivityEntry, is_assistant_text: bool, keep: usize) {
+        self.lines.push_back(RunEntry {
+            entry,
+            is_assistant_text,
+        });
+        while self.lines.len() > keep {
+            if self.lines.pop_front().is_some() {
+                self.evicted += 1;
+            }
+        }
+    }
+
+    fn snapshot_stripped(&self, strip_trailing_reply: bool) -> Vec<ActivityEntry> {
+        let mut out: Vec<(ActivityEntry, bool)> = self
+            .lines
+            .iter()
+            .map(|r| (r.entry.clone(), r.is_assistant_text))
+            .collect();
+        if let Some(open) = &self.open {
+            if !open.entry.text.trim().is_empty() {
+                out.push((shown(&open.entry), open.is_assistant_text));
+            }
+        }
+        if strip_trailing_reply {
+            strip_trailing_assistant_text(out)
+        } else {
+            out.into_iter().map(|(e, _)| e).collect()
+        }
+    }
+}
+
+fn strip_trailing_assistant_text(mut entries: Vec<(ActivityEntry, bool)>) -> Vec<ActivityEntry> {
+    while entries.last().is_some_and(|(_, is_assistant)| *is_assistant) {
+        entries.pop();
+    }
+    entries.into_iter().map(|(e, _)| e).collect()
+}
+
 #[derive(Debug, Default)]
 struct ReplyState {
     current: String,
@@ -112,7 +164,7 @@ struct Inner {
     run_keep: usize,
     tails: BTreeMap<String, Tail>,
     tail_order: VecDeque<String>,
-    run_tails: BTreeMap<String, Tail>,
+    run_tails: BTreeMap<String, RunTail>,
     run_tail_order: VecDeque<String>,
     message_anchors: BTreeMap<String, i64>,
     anchor_order: VecDeque<String>,
@@ -193,6 +245,31 @@ impl PeepholeBuffer {
         framing: OutputFraming,
         now_ms: i64,
     ) -> Vec<TaskActivityEvent> {
+        self.note_activity_inner(task_id, text, run_id, framing, now_ms, false)
+    }
+
+    /// Record assistant prose output for `task_id` (and optionally `run_id`), tagged so
+    /// trailing reply lines can be stripped from `runs.activity_json` once posted as a message.
+    pub fn note_assistant_activity(
+        &self,
+        task_id: &str,
+        text: &str,
+        run_id: Option<&str>,
+        framing: OutputFraming,
+        now_ms: i64,
+    ) -> Vec<TaskActivityEvent> {
+        self.note_activity_inner(task_id, text, run_id, framing, now_ms, true)
+    }
+
+    fn note_activity_inner(
+        &self,
+        task_id: &str,
+        text: &str,
+        run_id: Option<&str>,
+        framing: OutputFraming,
+        now_ms: i64,
+        is_assistant_text: bool,
+    ) -> Vec<TaskActivityEvent> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let task_keep = inner.task_keep;
@@ -244,6 +321,7 @@ impl PeepholeBuffer {
                             ts: now_ms,
                             after_message_id: None,
                         },
+                        is_assistant_text,
                         run_keep,
                     );
                 }
@@ -324,11 +402,11 @@ impl PeepholeBuffer {
                     MAX_TRACKED_RUNS,
                 );
                 if let Some(mut open) = run_tail.open.take() {
-                    let added = join_piece(&open.text, piece);
-                    open.text = cap_chars(&format!("{}{added}", open.text));
-                    open.ts = now_ms;
-                    let s = shown(&open);
-                    run_tail.push_settled(s, run_keep);
+                    let added = join_piece(&open.entry.text, piece);
+                    open.entry.text = cap_chars(&format!("{}{added}", open.entry.text));
+                    open.entry.ts = now_ms;
+                    let s = shown(&open.entry);
+                    run_tail.push_settled(s, open.is_assistant_text && is_assistant_text, run_keep);
                 } else {
                     run_tail.push_settled(
                         ActivityEntry {
@@ -336,6 +414,7 @@ impl PeepholeBuffer {
                             ts: now_ms,
                             after_message_id: None,
                         },
+                        is_assistant_text,
                         run_keep,
                     );
                 }
@@ -405,20 +484,24 @@ impl PeepholeBuffer {
                 MAX_TRACKED_RUNS,
             );
             if let Some(open) = run_tail.open.as_mut() {
-                if !open.text.ends_with('…') {
-                    let added = join_piece(&open.text, piece);
+                if !open.entry.text.ends_with('…') {
+                    let added = join_piece(&open.entry.text, piece);
                     if !added.is_empty() {
-                        open.text = cap_chars(&format!("{}{added}", open.text));
-                        open.ts = now_ms;
+                        open.entry.text = cap_chars(&format!("{}{added}", open.entry.text));
+                        open.entry.ts = now_ms;
                     }
                 }
+                open.is_assistant_text = open.is_assistant_text && is_assistant_text;
             } else {
                 let start = piece.trim_start();
                 if !start.trim().is_empty() {
-                    run_tail.open = Some(ActivityEntry {
-                        text: cap_chars(start),
-                        ts: now_ms,
-                        after_message_id: None,
+                    run_tail.open = Some(RunEntry {
+                        entry: ActivityEntry {
+                            text: cap_chars(start),
+                            ts: now_ms,
+                            after_message_id: None,
+                        },
+                        is_assistant_text,
                     });
                 }
             }
@@ -486,11 +569,19 @@ impl PeepholeBuffer {
     }
 
     pub fn run_activity_for(&self, run_id: &str) -> Vec<ActivityEntry> {
+        self.run_activity_snapshot_stripped(run_id, false)
+    }
+
+    pub fn run_activity_snapshot_stripped(
+        &self,
+        run_id: &str,
+        strip_trailing_reply: bool,
+    ) -> Vec<ActivityEntry> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .run_tails
             .get(run_id)
-            .map(Tail::snapshot)
+            .map(|t| t.snapshot_stripped(strip_trailing_reply))
             .unwrap_or_default()
     }
 
@@ -547,11 +638,20 @@ impl PeepholeBuffer {
     }
 
     pub fn consume_run_activity(&self, run_id: &str) -> Vec<ActivityEntry> {
+        self.consume_run_activity_stripped(run_id, false)
+    }
+
+    /// Drain `run_tails` for `run_id` while leaving `replies` intact until `forget_reply`.
+    /// When `strip_trailing_reply` is true, trailing `note_assistant_activity` lines are dropped.
+    pub fn consume_run_activity_stripped(
+        &self,
+        run_id: &str,
+        strip_trailing_reply: bool,
+    ) -> Vec<ActivityEntry> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        remove_ordered(&mut inner.replies, &mut inner.reply_order, run_id);
         remove_ordered(&mut inner.run_tails, &mut inner.run_tail_order, run_id)
-            .map(|t| t.snapshot())
+            .map(|t| t.snapshot_stripped(strip_trailing_reply))
             .unwrap_or_default()
     }
 
@@ -619,9 +719,9 @@ fn close_open_inner(
     if let Some(rid) = run_id {
         if let Some(run_tail) = inner.run_tails.get_mut(rid) {
             if let Some(open) = run_tail.open.take() {
-                let s = shown(&open);
+                let s = shown(&open.entry);
                 if !s.text.is_empty() {
-                    run_tail.push_settled(s, run_keep);
+                    run_tail.push_settled(s, open.is_assistant_text, run_keep);
                 }
             }
         }
@@ -865,5 +965,41 @@ mod tests {
         assert_eq!(task_lines[0].text, "step 0");
         assert_eq!(task_lines[119].text, "step 119");
         assert_eq!(buf.run_activity_for("r-many").len(), 120);
+    }
+
+    #[test]
+    fn consume_run_activity_preserves_closing_reply_until_forget() {
+        let buf = PeepholeBuffer::default();
+        buf.note_activity("t1", "[run: cargo test]", Some("r1"), OutputFraming::Message, 1);
+        buf.note_reply_text("r1", "Pre-tool report.", OutputFraming::Message);
+        buf.note_reply_boundary("r1");
+
+        let consumed = buf.consume_run_activity("r1");
+        assert_eq!(consumed.len(), 1);
+        assert_eq!(consumed[0].text, "[run: cargo test]");
+        assert_eq!(buf.closing_reply("r1"), "Pre-tool report.");
+
+        buf.forget_reply("r1");
+        assert!(buf.closing_reply("r1").is_empty());
+    }
+
+    #[test]
+    fn strip_trailing_assistant_text_keeps_tools_and_pre_tool_narration() {
+        let buf = PeepholeBuffer::default();
+        buf.note_assistant_activity("t1", "Early narration", Some("r1"), OutputFraming::Message, 1);
+        buf.note_activity("t1", "[run: warmstart-agent await_human]", Some("r1"), OutputFraming::Message, 2);
+        buf.note_assistant_activity("t1", "# Final Report\nDetails here", Some("r1"), OutputFraming::Message, 3);
+
+        let unstripped = buf.run_activity_snapshot_stripped("r1", false);
+        assert_eq!(unstripped.len(), 4);
+
+        let stripped = buf.consume_run_activity_stripped("r1", true);
+        let texts: Vec<&str> = stripped.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["Early narration", "[run: warmstart-agent await_human]"]);
+
+        // Pure assistant prose run with no tools strips cleanly to empty.
+        buf.note_assistant_activity("t2", "Hello ", Some("r2"), OutputFraming::Delta, 10);
+        buf.note_assistant_activity("t2", "world", Some("r2"), OutputFraming::Delta, 11);
+        assert!(buf.consume_run_activity_stripped("r2", true).is_empty());
     }
 }

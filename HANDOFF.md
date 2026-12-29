@@ -6,6 +6,30 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Workspace-held self-deadlock & summary-vs-narration rendering (t1752 ← t1747)** fixes both
+defects observed on `awardtracker` `t1747`: (1) `settle_conversation_stream_result` gated claim
+release and `close_session` on 6 resting statuses, leaving an ended run's `Conversation` session
+holding `ws2` indefinitely when the operator replied quickly (`ready`) or `agent.complete` entered
+`landing_queued`, causing `workspace held: ... ws3: <branch> is already held by ws2`. Ended-run
+`result` settlement now always releases claims, closes the session, and nudges the scheduler (only
+releasing trunk leases when no other open run or active landing exists). `requeue_resting_for_message`,
+`task.resume`, `question.answer`, and `task.setWorkspaceMode` call `close_ended_sessions_for_task`;
+`handle_session_exit` nudges the scheduler when freeing claims; and `claim_worktree_workspace_with_guard`
+checks branch holders before trying other slots (pruning invalid ghost entries, closing ended own
+sessions with a clear wait reason, naming active holders accurately, and safely `park()`ing free
+out-of-pool slots via `WorktreePool::park`). (2) Closing markdown replies arriving after `await_human`
+or `task_complete` appended to `task_messages` without broadcasting `task.changed`, `consume_run_activity`
+wiped pre-tool `peephole.replies`, `runs.activity_json` duplicated trailing closing-reply lines,
+`rpc_agent_await_human` ignored `--state`, and `AgyDecoder` emitted `thought_delta`/`thought` as
+`AssistantText`. `AgyDecoder` now emits `StreamEvent::Thinking`, `PeepholeBuffer` tags
+`note_assistant_activity` lines and keeps `replies` until `forget_reply`, `turn_handler.rs` promotes
+substantive pre-tool reports (not brief transition narration), strips trailing reply lines from
+`runs.activity_json`, and broadcasts `task.changed` on closing-reply appends, and `agent.awaitHuman`
+persists `handoff_note` and returns reply guidance. On Windows (2026-12-28): `typecheck`, `lint`,
+`npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
+`cargo test --workspace` (559 passed, 1 ignored across 81 targets, including
+`t1752_workspace_held_and_summary` 5/5) all passed.
+
 **Debate seat stall panic & terminal completion fallback (t1746 ← t1737/t1738/t1739)** fixes both
 Round 2 failures in LoomFS debate `t1737`: (1) `t1738` (`antigravity-cli`) had finished its 23 KB
 rebuttal, then panicked in `debate.rs` byte-index slicing (`split_at` / `[..4]` / `[..14]` / `[..15]`)
@@ -105,42 +129,15 @@ per-project `WorktreePool::ensure` calls and scheduler ticks in `RuntimeTracker`
 dispatches or `project.setPolicy` cannot race inside `jj workspace add` / `git worktree add`.
 
 **Smart Route (t1736)** adds an opt-in (`smartRouteEnabled`, default `false`) two-stage routing
-layer with zero schema migration: before a task's first dispatch with `modelPolicy: 'smart'`, the
-tool-less Judgment & summary model receives editable per-tier and general rules
-(`smartRoutePolicy`), task kind/attachments, and a catalog-filtered live per-tier bucket/pace
-snapshot, then returns a closed-set `{ tier, featureTags, delegationTiers, why, summary? }`
-verdict while the zero-token scheduler still selects the exact `(worker, model, effort)`.
-Includes immediate `controller_notify` wakeup, separate `60/hr` cap and `45s` timeout, zero-token
-`complexity.rs` fallback, soft `[tier:low]` delegation prompt hints on `Med`/`High` tasks,
-**Smart Route** rules UI in Settings → Auto model, `WorkerModelPicker` / Reassign (with
-**Re-route (Smart)** dirty tracking) / mobile New integration, and `smart_route` rows in the
-Controller ledger. On Windows (2026-12-28): `typecheck`, `lint`, `npm run build`, Vitest
-(1,433 passed, 1 skipped), `cargo test --workspace` (516 passed across 76 binaries, including
-`t1736_smart_route`), `npm run build:rust`, and `rust-rpc-coverage` (6/6, 191 RPCs) all passed;
-`npm run test:daemon` stopped at a pre-existing t1734 `send_chat` assertion (`chat.history` expects
-a `human` row when no controller is available, untouched by t1736).
-
-**Assignment and visual refresh (t1735)** brings worker, model and effort into one panel on
-desktop and phone, including the thread ledger, next reply, quota handoff and debate seats.
-Plan executors keep a multi-worker allowlist and per-account overrides in one panel. The sidebar
-theme switcher uses icons with accessible names. Shared tokens now give tabs, task tables,
-navigation, cards and forms clearer hierarchy and focus states. The design references are in
-[UI](docs/ui.md#5-styling). On Windows (2026-12-28), lint and both frontend builds passed, Vitest
-passed 1,430 checks (1 skipped), and the Tauri package passed all 8 headless smoke checks.
-Chromium 159 with fixture RPCs exercised filing at 1360×900, executor overrides, debate seats,
-the thread ledger, theme switching, and touch filing and reassignment at 390×844.
-
-**Controller judgment loop & shared Judgment/summary picker (t1734)** restored the controller
-runtime deleted with the TS daemon (`620d3ebb`): `crates/warmstart-daemon/src/runtime/controller.rs`
-now runs the 30-second background `ControllerLoop` (one consult in flight, 20/hr cap, soonest
-deadline first, TTL fallbacks, tool-less `agent_url: None` stream sessions using
-`read_only_permission_mode`), closed-set JSON validators (`decompose`, `triage`, `gate`, `route`,
-`title`), `summariseTitles` sweep, `request_pull_request_summary`, real `controller.drain` (via
-`dispatch_rpc_async`), and warm `chat.send` streaming `chat.message` events (`{ message }`).
-`controller.report` now publishes each eligible worker's resolved `judgmentModel`/`Effort` and
-`summarisingModel`/`Effort`, `ModelTable.tsx` restores a single shared **Judgment & summary**
-`ModelEffortPicker` writing both fields together (no DB migration), and `Controller.tsx` shows the
-resolved model in **Who can be asked**.
+layer with zero schema migration: before first dispatch with `modelPolicy: 'smart'`, the tool-less
+Judgment & summary model picks `{ tier, featureTags, delegationTiers, why, summary? }` while the
+zero-token scheduler chooses `(worker, model, effort)`, with `controller_notify` wakeup, `60/hr` cap,
+`45s` timeout, `complexity.rs` fallback, `[tier:low]` delegation hints, and Smart Route UI/ledger.
+**Assignment & visual refresh (t1735)** unifies worker/model/effort pickers across desktop and
+phone with updated theme switcher and design tokens ([UI](docs/ui.md#5-styling)). **Controller loop
+(t1734)** restored `crates/warmstart-daemon/src/runtime/controller.rs` (30s `ControllerLoop`, 20/hr
+cap, closed-set JSON validators, `controller.drain`, warm `chat.send`, and shared Judgment &
+summary `ModelEffortPicker` in `ModelTable.tsx`).
 
 **Fleet settings epoch layout (t1733)** moved epoch brief/auto-compact/instructions rows out of
 `.setting-row-extra` into flat full-width `.setting-list` siblings, guarded by

@@ -2206,11 +2206,13 @@ pub(crate) fn rpc_task_set_workspace_mode(state: &RpcState, params: Option<&Valu
             .hold_reason
             .as_deref()
             .is_some_and(|r| r.starts_with("workspace held:"));
+    let now = now_ms();
     if cleared_hold {
+        crate::runtime::turn_handler::close_ended_sessions_for_task(state, &task.id, now);
         task.hold_reason = None;
         task.hold_until = None;
     }
-    task.updated_at = now_ms();
+    task.updated_at = now;
     state.db.update_task(&task).map_err(err_str)?;
     if cleared_hold {
         state.nudge_scheduler();

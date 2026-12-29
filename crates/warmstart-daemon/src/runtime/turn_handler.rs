@@ -437,6 +437,7 @@ fn settle_conversation_stream_result(
         .to_string();
 
     if run.ended_at.is_some() {
+        let mut posted_closing = false;
         if !acc.is_error {
             if let Some(prose) = prose_for_reply(is_arbitrating, &effective_reply) {
                 if !run_has_equivalent_agent_message(state, &run.id, &prose) {
@@ -451,28 +452,52 @@ fn settle_conversation_stream_result(
                         now,
                     ) {
                         crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                        posted_closing = true;
                     }
                 }
             }
         }
+        let act_json = consume_run_activity_json_stripped(state, &run.id, posted_closing);
+        if let Some(ref aj) = act_json {
+            let _ = state.db.write(|tx| {
+                if posted_closing {
+                    tx.execute(
+                        "update runs set activity_json = ? where id = ?",
+                        (aj, &run.id),
+                    )?;
+                } else {
+                    tx.execute(
+                        "update runs set activity_json = coalesce(?, activity_json) where id = ?",
+                        (aj, &run.id),
+                    )?;
+                }
+                Ok(())
+            });
+        }
+        state.sessions.peephole.forget_reply(&run.id);
         acc.settled_run_id = Some(run.id.clone());
         acc.closing_reply = String::new();
-        if matches!(
-            task.status.as_str(),
-            "completed" | "cancelled" | "failed" | "blocked" | "awaiting_human" | "paused_user"
-        ) {
-            stamp_closing_plan_and_quota(state, &run.id, now);
-            release_session_claims(
-                state,
-                session_id,
-                Some(&task.id),
-                task.project_id.as_deref(),
-                now,
-            );
-            if !tracker.is_task_landing(&task.id) {
-                tracker.release_all_trunks_for_task(&task.id);
+        stamp_closing_plan_and_quota(state, &run.id, now);
+        let other_open = has_other_open_run(state, &task.id, &run.id);
+        let release_trunk = !other_open && !tracker.is_task_landing(&task.id);
+        let freed_claim = release_session_claims(
+            state,
+            session_id,
+            release_trunk.then_some(task.id.as_str()),
+            task.project_id.as_deref(),
+            now,
+        );
+        if release_trunk {
+            tracker.release_all_trunks_for_task(&task.id);
+        }
+        state.sessions.close_session(session_id);
+        if posted_closing {
+            if let Ok(Some(fresh)) = state.db.get_task(&task.id) {
+                broadcast_task_changed(state, &fresh);
             }
-            state.sessions.close_session(session_id);
+        }
+        if freed_claim || task.status == "ready" {
+            state.nudge_scheduler();
         }
         return TurnOutcome::Updated;
     }
@@ -529,6 +554,7 @@ fn settle_conversation_stream_result(
         return out;
     }
 
+    let mut posted_closing = false;
     if let Some(prose) = prose_for_reply(is_arbitrating, &effective_reply) {
         if !run_has_equivalent_agent_message(state, &run.id, &prose) {
             if let Ok(mid) = append_task_message(
@@ -542,14 +568,19 @@ fn settle_conversation_stream_result(
                 now,
             ) {
                 crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+                posted_closing = true;
             }
         }
     }
 
-    close_run_row(state, &run.id, "ended", now);
+    close_run_row_with_note_stripped(state, &run.id, "ended", None, posted_closing, now);
+    state.sessions.peephole.forget_reply(&run.id);
     stamp_closing_plan_and_quota(state, &run.id, now);
-    release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+    let freed_claim = release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
     tracker.release_all_trunks_for_task(&task.id);
+    if freed_claim {
+        state.nudge_scheduler();
+    }
     acc.settled_run_id = Some(run.id.clone());
     acc.closing_reply = String::new();
 
@@ -628,7 +659,18 @@ fn settle_conversation_stream_result(
 }
 
 pub(crate) fn consume_run_activity_json(state: &RpcState, run_id: &str) -> Option<String> {
-    let entries = state.sessions.peephole.consume_run_activity(run_id);
+    consume_run_activity_json_stripped(state, run_id, false)
+}
+
+pub(crate) fn consume_run_activity_json_stripped(
+    state: &RpcState,
+    run_id: &str,
+    strip_trailing_reply: bool,
+) -> Option<String> {
+    let entries = state
+        .sessions
+        .peephole
+        .consume_run_activity_stripped(run_id, strip_trailing_reply);
     if entries.is_empty() {
         return None;
     }
@@ -639,6 +681,137 @@ pub(crate) fn consume_run_activity_json(state: &RpcState, run_id: &str) -> Optio
     serde_json::to_string(&arr).ok()
 }
 
+pub(crate) fn snapshot_run_activity_json(
+    state: &RpcState,
+    run_id: &str,
+    strip_trailing_reply: bool,
+) -> Option<String> {
+    let entries = state
+        .sessions
+        .peephole
+        .run_activity_snapshot_stripped(run_id, strip_trailing_reply);
+    if entries.is_empty() {
+        return None;
+    }
+    let arr: Vec<Value> = entries
+        .into_iter()
+        .map(|e| json!({ "text": e.text, "ts": e.ts }))
+        .collect();
+    serde_json::to_string(&arr).ok()
+}
+
+pub(crate) fn is_substantive_pre_tool_report(text: &str, short_label: &str) -> bool {
+    let trimmed = text.trim();
+    let label = short_label.trim();
+    if trimmed.is_empty() || trimmed == label || (!label.is_empty() && label.starts_with(trimmed)) {
+        return false;
+    }
+    if trimmed.chars().count() >= 280 {
+        return true;
+    }
+    if trimmed.lines().count() >= 3 {
+        let has_markdown_structure = trimmed.lines().any(|line| {
+            let l = line.trim_start();
+            if l.starts_with("# ")
+                || l.starts_with("## ")
+                || l.starts_with("### ")
+                || l.starts_with("#### ")
+                || l.starts_with("- ")
+                || l.starts_with("* ")
+                || l.starts_with("```")
+                || l.starts_with('|')
+            {
+                return true;
+            }
+            let digits = l.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && l.as_bytes().get(digits) == Some(&b'.') && l.as_bytes().get(digits + 1) == Some(&b' ')
+        });
+        if has_markdown_structure {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn maybe_promote_pre_tool_report(
+    state: &RpcState,
+    task_id: &str,
+    run_id: &str,
+    short_label: &str,
+    now: i64,
+) -> bool {
+    let raw = state.sessions.peephole.closing_reply(run_id);
+    let Some(prose) = prose_for_reply(false, &raw) else {
+        return false;
+    };
+    if !is_substantive_pre_tool_report(&prose, short_label) {
+        return false;
+    }
+    if run_has_equivalent_agent_message(state, run_id, &prose) {
+        return false;
+    }
+    if let Ok(mid) = append_task_message(
+        &state.db,
+        task_id,
+        "agent",
+        &prose,
+        Some(run_id),
+        None,
+        None,
+        now,
+    ) {
+        crate::rpc::tasks::anchor_thread_message(state, task_id, mid);
+        return true;
+    }
+    false
+}
+
+fn has_other_open_run(state: &RpcState, task_id: &str, exclude_run_id: &str) -> bool {
+    state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select 1 from runs where task_id = ? and id != ? and ended_at is null limit 1",
+            )?;
+            let mut rows = stmt.query((task_id, exclude_run_id))?;
+            Ok(rows.next()?.is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// Close any live sessions belonging to `task_id` whose runs have already ended, releasing
+/// their workspace/resource claims so a follow-up dispatch never deadlocks against a lingering
+/// conversation session.
+pub(crate) fn close_ended_sessions_for_task(state: &RpcState, task_id: &str, now: i64) -> usize {
+    let mut closed = 0usize;
+    for sess in state.sessions.list_live() {
+        if sess.task_id.as_deref() != Some(task_id) {
+            continue;
+        }
+        if state.runtime_tracker.has_pending_epoch_wrapup(&sess.session_id) {
+            continue;
+        }
+        let has_open_run = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select 1 from runs where session_id = ? and ended_at is null limit 1",
+                )?;
+                let mut rows = stmt.query((&sess.session_id,))?;
+                Ok(rows.next()?.is_some())
+            })
+            .unwrap_or(false);
+        if has_open_run {
+            continue;
+        }
+        release_session_claims(state, &sess.session_id, None, None, now);
+        if state.sessions.close_session(&sess.session_id) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
 pub(crate) fn close_run_row_with_note(
     state: &RpcState,
     run_id: &str,
@@ -646,7 +819,18 @@ pub(crate) fn close_run_row_with_note(
     note: Option<&str>,
     now: i64,
 ) {
-    let activity_json = consume_run_activity_json(state, run_id);
+    close_run_row_with_note_stripped(state, run_id, outcome, note, false, now);
+}
+
+pub(crate) fn close_run_row_with_note_stripped(
+    state: &RpcState,
+    run_id: &str,
+    outcome: &str,
+    note: Option<&str>,
+    strip_trailing_reply: bool,
+    now: i64,
+) {
+    let activity_json = consume_run_activity_json_stripped(state, run_id, strip_trailing_reply);
     let _ = state.db.write(|tx| {
         tx.execute(
             "update runs
@@ -1448,10 +1632,13 @@ fn handle_session_exit(
     });
 
     // Release any open resource claims held directly by this session even if no run row exists.
-    release_session_claims(state, session_id, None, None, now);
+    let freed_claim_early = release_session_claims(state, session_id, None, None, now);
 
     // Handle exit of a dedicated or in-flight Epoch Brief wrap-up session.
     if let Some(pending) = tracker.take_epoch_wrapup(session_id) {
+        if freed_claim_early {
+            state.nudge_scheduler();
+        }
         return crate::runtime::epoch::complete_epoch_wrapup(
             state,
             tracker,
@@ -1464,20 +1651,38 @@ fn handle_session_exit(
     }
 
     let Some(run) = latest_run_for_session(state, session_id) else {
+        if freed_claim_early {
+            state.nudge_scheduler();
+        }
         return TurnOutcome::Ignored;
     };
     let run_already_ended = run.ended_at.is_some();
     let Some(task_id) = run.task_id.clone() else {
+        if freed_claim_early {
+            state.nudge_scheduler();
+        }
         return TurnOutcome::Ignored;
     };
     let Ok(Some(task)) = state.db.get_task(&task_id) else {
+        if freed_claim_early {
+            state.nudge_scheduler();
+        }
         return TurnOutcome::Ignored;
     };
 
-    release_session_claims(state, session_id, Some(&task.id), task.project_id.as_deref(), now);
+    let release_trunk = !run_already_ended
+        && !tracker.is_task_landing(&task.id)
+        && !has_other_open_run(state, &task.id, &run.id);
+    let freed_claim_task = release_session_claims(
+        state,
+        session_id,
+        release_trunk.then_some(task.id.as_str()),
+        task.project_id.as_deref(),
+        now,
+    );
     // Avoid releasing a trunk lease acquired by an active landing or a freshly dispatched retry
     // when a delayed SessionExit arrives for an already-ended run (t1717).
-    if !run_already_ended && !tracker.is_task_landing(&task.id) {
+    if release_trunk {
         tracker.release_all_trunks_for_task(&task.id);
     }
 
@@ -1497,9 +1702,8 @@ fn handle_session_exit(
     } else {
         diagnostics.as_deref()
     };
-    // Read reassembled peephole closing reply BEFORE `consume_run_activity_json` clears it.
+    // Read reassembled peephole closing reply BEFORE `consume_run_activity_json_stripped` clears it.
     let peephole_reply = state.sessions.peephole.closing_reply(&run.id);
-    let activity_json = consume_run_activity_json(state, &run.id);
 
     let effective_model = acc
         .model
@@ -1532,32 +1736,71 @@ fn handle_session_exit(
         peephole_reply.clone()
     };
 
+    let is_arbitrating = crate::runtime::debate::is_debate_arbitrating(state, &task);
+    let candidate_closing_prose = if !acc.is_error
+        && !was_restarting_for_reply
+        && acc.settled_run_id.as_deref() != Some(run.id.as_str())
+    {
+        prose_for_reply(is_arbitrating, &effective_exit_reply)
+            .filter(|prose| !run_has_equivalent_agent_message(state, &run.id, prose))
+    } else {
+        None
+    };
+    let will_post_closing = candidate_closing_prose.is_some();
+    let activity_json = consume_run_activity_json_stripped(state, &run.id, will_post_closing);
+
     // Persist metering, cost, and activity first without closing `ended_at`/`outcome` so a
     // terminal contract handler below can still record the exact `completed`/`blocked` outcome.
     let _ = state.db.write(|tx| {
-        tx.execute(
-            "update runs
-                set input_tokens = max(input_tokens, ?),
-                    output_tokens = max(output_tokens, ?),
-                    cache_read_tokens = max(cache_read_tokens, ?),
-                    cache_write_tokens = max(cache_write_tokens, ?),
-                    model = coalesce(?, model),
-                    cost_model_id = coalesce(?, cost_model_id),
-                    list_usd = coalesce(?, list_usd),
-                    activity_json = coalesce(?, activity_json)
-              where id = ?",
-            (
-                acc.input_tokens,
-                acc.output_tokens,
-                acc.cache_read_tokens,
-                acc.cache_write_tokens,
-                effective_model,
-                cost_model_id.as_deref(),
-                list_usd,
-                activity_json.as_deref(),
-                &run.id,
-            ),
-        )?;
+        if will_post_closing && activity_json.is_some() {
+            tx.execute(
+                "update runs
+                    set input_tokens = max(input_tokens, ?),
+                        output_tokens = max(output_tokens, ?),
+                        cache_read_tokens = max(cache_read_tokens, ?),
+                        cache_write_tokens = max(cache_write_tokens, ?),
+                        model = coalesce(?, model),
+                        cost_model_id = coalesce(?, cost_model_id),
+                        list_usd = coalesce(?, list_usd),
+                        activity_json = ?
+                  where id = ?",
+                (
+                    acc.input_tokens,
+                    acc.output_tokens,
+                    acc.cache_read_tokens,
+                    acc.cache_write_tokens,
+                    effective_model,
+                    cost_model_id.as_deref(),
+                    list_usd,
+                    activity_json.as_deref(),
+                    &run.id,
+                ),
+            )?;
+        } else {
+            tx.execute(
+                "update runs
+                    set input_tokens = max(input_tokens, ?),
+                        output_tokens = max(output_tokens, ?),
+                        cache_read_tokens = max(cache_read_tokens, ?),
+                        cache_write_tokens = max(cache_write_tokens, ?),
+                        model = coalesce(?, model),
+                        cost_model_id = coalesce(?, cost_model_id),
+                        list_usd = coalesce(?, list_usd),
+                        activity_json = coalesce(?, activity_json)
+                  where id = ?",
+                (
+                    acc.input_tokens,
+                    acc.output_tokens,
+                    acc.cache_read_tokens,
+                    acc.cache_write_tokens,
+                    effective_model,
+                    cost_model_id.as_deref(),
+                    list_usd,
+                    activity_json.as_deref(),
+                    &run.id,
+                ),
+            )?;
+        }
         Ok(())
     });
 
@@ -1581,6 +1824,9 @@ fn handle_session_exit(
             now,
         ) {
             state.sessions.peephole.forget_reply(&run.id);
+            if freed_claim_early || freed_claim_task {
+                state.nudge_scheduler();
+            }
             return outcome;
         }
     }
@@ -1600,22 +1846,25 @@ fn handle_session_exit(
     stamp_closing_plan_and_quota(state, &run.id, now);
 
     // Post closing assistant reply once for this run when non-empty and not already settled.
-    let is_arbitrating = crate::runtime::debate::is_debate_arbitrating(state, &task);
-    if !acc.is_error
-        && !was_restarting_for_reply
-        && acc.settled_run_id.as_deref() != Some(run.id.as_str())
-    {
-        if let Some(prose) = prose_for_reply(is_arbitrating, &effective_exit_reply) {
-            if !run_has_equivalent_agent_message(state, &run.id, &prose) {
-                if let Ok(mid) = append_task_message(&state.db, &task.id, "agent", &prose, Some(&run.id), None, None, now) {
-                    crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
-                }
-            }
+    let mut posted_closing = false;
+    if let Some(prose) = candidate_closing_prose {
+        if let Ok(mid) = append_task_message(&state.db, &task.id, "agent", &prose, Some(&run.id), None, None, now) {
+            crate::rpc::tasks::anchor_thread_message(state, &task.id, mid);
+            posted_closing = true;
         }
     }
     state.sessions.peephole.forget_reply(&run.id);
 
+    if freed_claim_early || freed_claim_task || task.status == "ready" {
+        state.nudge_scheduler();
+    }
+
     if task_already_completed {
+        if posted_closing {
+            if let Ok(Some(fresh)) = state.db.get_task(&task.id) {
+                broadcast_task_changed(state, &fresh);
+            }
+        }
         let should_land = task.kind == "work"
             && task.landed_head_sha.is_none()
             && !tracker.is_task_landing(&task.id)
@@ -1634,6 +1883,11 @@ fn handle_session_exit(
     }
 
     if matches!(task.status.as_str(), "cancelled" | "failed") {
+        if posted_closing {
+            if let Ok(Some(fresh)) = state.db.get_task(&task.id) {
+                broadcast_task_changed(state, &fresh);
+            }
+        }
         return TurnOutcome::Updated;
     }
 
@@ -1727,6 +1981,11 @@ fn handle_session_exit(
     // If a helper call (`deferQuestion` / `agent.awaitHuman`) already ended this run, do not
     // clobber the task status or hold_reason (the operator may even have answered and requeued it).
     if run_already_ended {
+        if posted_closing {
+            if let Ok(Some(fresh)) = state.db.get_task(&task.id) {
+                broadcast_task_changed(state, &fresh);
+            }
+        }
         if task.status == "awaiting_human" {
             return TurnOutcome::Parked {
                 task_id: task.id,
@@ -2065,7 +2324,7 @@ fn release_session_claims(
     task_id: Option<&str>,
     project_id: Option<&str>,
     now: i64,
-) {
+) -> bool {
     let affected = state
         .db
         .write(|tx| {
@@ -2098,12 +2357,14 @@ fn release_session_claims(
             Ok(resources)
         })
         .unwrap_or_default();
+    let freed = !affected.is_empty();
     for rid in affected {
         crate::rpc::system::broadcast_resource_changed(state, &rid);
     }
+    freed
 }
 
-fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, candidate: &str) -> bool {
+pub(crate) fn run_has_equivalent_agent_message(state: &RpcState, run_id: &str, candidate: &str) -> bool {
     let cand = candidate.trim();
     if cand.is_empty() {
         return false;

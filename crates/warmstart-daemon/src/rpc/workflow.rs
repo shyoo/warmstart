@@ -1720,6 +1720,7 @@ fn finish_question_answer(
                                 )?;
                                 Ok(())
                             });
+                            crate::runtime::turn_handler::close_ended_sessions_for_task(state, task_id, now);
                             if granted_dir {
                                 for sess in state.sessions.list_live() {
                                     if sess.task_id.as_deref() == Some(task_id.as_str()) {

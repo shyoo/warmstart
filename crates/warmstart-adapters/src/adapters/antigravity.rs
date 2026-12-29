@@ -771,6 +771,8 @@ pub fn detect_agy_usage_unavailable(screen: &str) -> Option<String> {
 struct AgyDecoder {
     /// Did this turn end with a completed `agent_response`/`finish` step? (t1349 ← t1338)
     last_step_completed_response: bool,
+    /// Currently streaming a thought/thinking block so consecutive deltas don't repeat `start: true`.
+    in_thinking: bool,
 }
 
 fn read_usage(u: &Map<String, Value>) -> StreamUsage {
@@ -826,6 +828,7 @@ impl StreamDecoder for AgyDecoder {
         match event {
             "init" => {
                 self.last_step_completed_response = false;
+                self.in_thinking = false;
                 vec![StreamEvent::Init {
                     session_id: str_of(r, "conversation_id").map(Into::into),
                     model: None,
@@ -844,12 +847,25 @@ impl StreamDecoder for AgyDecoder {
                     self.last_step_completed_response = false;
                 }
                 let mut events = Vec::new();
-                let text = ["text_delta", "text", "thought_delta", "thought"]
+                let assistant_text = ["text_delta", "text"]
                     .iter()
                     .find_map(|k| str_of(step, k).filter(|t| !t.is_empty()));
-                if let Some(t) = text {
+                let thought_text = ["thought_delta", "thought"]
+                    .iter()
+                    .find_map(|k| str_of(step, k).filter(|t| !t.is_empty()));
+                if matches!(step_type, "thought" | "thinking")
+                    || (assistant_text.is_none() && thought_text.is_some())
+                {
+                    events.push(StreamEvent::Thinking {
+                        tokens: 0,
+                        start: !self.in_thinking,
+                    });
+                    self.in_thinking = true;
+                } else if let Some(t) = assistant_text {
+                    self.in_thinking = false;
                     events.push(StreamEvent::text(t));
                 } else if step_type == "tool" && state == "ACTIVE" {
+                    self.in_thinking = false;
                     if let Some(summary) = format_tool_activity(step) {
                         events.push(StreamEvent::ToolUse { name: str_of(step, "tool_name").unwrap_or("").into(), summary, detail: None });
                     }
@@ -877,6 +893,7 @@ impl StreamDecoder for AgyDecoder {
                 // completed response this turn is a success whatever the stale status says.
                 let completed_this_turn = self.last_step_completed_response && nonblank(result, "response").is_some();
                 self.last_step_completed_response = false;
+                self.in_thinking = false;
                 let status = if raw_status == "ERROR" && completed_this_turn { "SUCCESS" } else { raw_status };
                 let success = status == "SUCCESS";
                 let text = if !success && nonblank(result, "error").is_some() {

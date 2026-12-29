@@ -851,6 +851,28 @@ fn agy_result_status_and_poisoned_error_handling() {
     assert_eq!(last_result(&unknown), (None, true, Some("UNKNOWN".into())));
 }
 
+#[test]
+fn agy_decodes_thought_steps_as_thinking_not_assistant_text() {
+    let events = decode(
+        "antigravity-cli",
+        &[
+            json!({"event":"init","conversation_id":"c-t"}),
+            json!({"event":"step_update","step_update":{"step_type":"thought","state":"ACTIVE","thought_delta":"Planning..."}}),
+            json!({"event":"step_update","step_update":{"step_type":"thought","state":"ACTIVE","thought_delta":" more"}}),
+            json!({"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","thought":"internal"}}),
+            json!({"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Final answer"}}),
+            json!({"event":"step_update","step_update":{"step_type":"thought","state":"ACTIVE","thought_delta":"Recheck"}}),
+            json!({"event":"result","result":{"status":"SUCCESS","response":"Final answer"}}),
+        ],
+    );
+    assert_eq!(events[1], StreamEvent::Thinking { tokens: 0, start: true });
+    assert_eq!(events[2], StreamEvent::Thinking { tokens: 0, start: false });
+    assert_eq!(events[3], StreamEvent::Thinking { tokens: 0, start: false });
+    assert_eq!(events[4], StreamEvent::text("Final answer"));
+    assert_eq!(events[5], StreamEvent::Thinking { tokens: 0, start: true });
+    assert_eq!(last_result(&events), (Some("Final answer".into()), false, Some("SUCCESS".into())));
+}
+
 // ============================================================================ muse-code
 
 #[test]

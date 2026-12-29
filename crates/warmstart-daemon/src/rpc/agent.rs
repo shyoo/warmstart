@@ -393,6 +393,13 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             Ok(count)
         })
         .unwrap_or(0);
+    let promoted = crate::runtime::turn_handler::maybe_promote_pre_tool_report(
+        state,
+        &task_id,
+        &run_id,
+        summary,
+        now,
+    );
     if queued_followups > 0 {
         if let Ok(mid) = append_task_message(
             &state.db,
@@ -406,11 +413,12 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         ) {
             super::tasks::anchor_thread_message(state, &task_id, mid);
         }
-        crate::runtime::turn_handler::close_run_row_with_note(
+        crate::runtime::turn_handler::close_run_row_with_note_stripped(
             state,
             &run_id,
             "completed",
             Some(summary),
+            promoted,
             now,
         );
         let mut updated = set_status(
@@ -453,7 +461,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             now,
         )
         .map_err(err_str)?;
-        if let Some(aj) = crate::runtime::turn_handler::consume_run_activity_json(state, &run_id) {
+        if let Some(aj) = crate::runtime::turn_handler::snapshot_run_activity_json(state, &run_id, promoted) {
             let _ = state.db.write(|tx| {
                 tx.execute(
                     "update runs set activity_json = coalesce(?, activity_json) where id = ?",
@@ -491,7 +499,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
     } else {
         complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now).map_err(err_str)?
     };
-    if let Some(aj) = crate::runtime::turn_handler::consume_run_activity_json(state, &run_id) {
+    if let Some(aj) = crate::runtime::turn_handler::snapshot_run_activity_json(state, &run_id, promoted) {
         let _ = state.db.write(|tx| {
             tx.execute(
                 "update runs set activity_json = coalesce(?, activity_json) where id = ?",
@@ -534,6 +542,9 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Waiting for operator input");
+    let handoff_state = opt_str(params, "state")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let Some((run_id, task_id, _worker_id)) = open_run_for_session(state, session_id)? else {
         return Ok(json!({
@@ -543,18 +554,32 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
     };
 
     let now = now_ms();
+    let promoted = crate::runtime::turn_handler::maybe_promote_pre_tool_report(
+        state,
+        &task_id,
+        &run_id,
+        reason,
+        now,
+    );
+    let act_json = crate::runtime::turn_handler::snapshot_run_activity_json(state, &run_id, promoted);
     state
         .db
         .write(|tx| {
             tx.execute(
-                "update runs set ended_at = coalesce(ended_at, ?), outcome = 'blocked', note = ? where id = ?",
-                (now, reason, &run_id),
+                "update runs set ended_at = coalesce(ended_at, ?), outcome = 'blocked', note = ?, activity_json = coalesce(?, activity_json) where id = ?",
+                (now, reason, act_json.as_deref(), &run_id),
             )?;
+            if let Some(handoff) = handoff_state {
+                tx.execute(
+                    "update tasks set handoff_note = ?, updated_at = ? where id = ?",
+                    (handoff, now, &task_id),
+                )?;
+            }
             Ok(())
         })
         .map_err(err_str)?;
 
-    append_task_message(
+    if let Ok(mid) = append_task_message(
         &state.db,
         &task_id,
         "agent",
@@ -563,8 +588,9 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         Some("await_human"),
         None,
         now,
-    )
-    .map_err(err_str)?;
+    ) {
+        super::tasks::anchor_thread_message(state, &task_id, mid);
+    }
 
     let updated = set_status(
         &state.db,
@@ -591,6 +617,7 @@ fn rpc_agent_await_human(state: &RpcState, params: Option<&Value>) -> Result<Val
         "ok": true,
         "taskId": updated.id,
         "status": updated.status,
+        "reply": "Handed back to the operator. If you have not yet presented your full findings or questions in your message, write them in your closing reply now and stop; otherwise stop here and do no more work.",
     }))
 }
 

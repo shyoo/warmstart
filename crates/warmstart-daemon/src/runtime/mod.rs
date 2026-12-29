@@ -388,6 +388,15 @@ impl RuntimeTracker {
         })
     }
 
+    /// Return `true` when `session_id` has a pending graceful Epoch Brief wrap-up.
+    pub fn has_pending_epoch_wrapup(&self, session_id: &str) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pending_epoch_wrapups.contains_key(session_id)
+    }
+
     /// Record a pending graceful Epoch Brief wrap-up on `session_id`.
     /// Returns `false` if a wrap-up is already pending for this task or session.
     pub fn begin_epoch_wrapup(&self, session_id: String, wrapup: PendingEpochWrapup) -> bool {
