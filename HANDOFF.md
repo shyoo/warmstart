@@ -1,11 +1,29 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Migration 105 normalizes legacy `task_messages.role = 'user'`
-to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Migration 104's
-`workers.default_efforts_json`, Migration 103's `workers.quota_pacing_json`, and Migration 102's
-`task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
-migration step documented in [Data model](docs/data-model.md).
+Vite builds the desktop and phone frontends. Migration 107 adds the partial covering index
+`runs_completed_tokens` (after Migration 106's worker watch columns, Migration 105's opening prompt
+backfill, Migration 104's `workers.default_efforts_json`, Migration 103's
+`workers.quota_pacing_json`, and Migration 102's `task_epochs`, `runs.epoch_id`, and
+`tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
+[Data model](docs/data-model.md).
+
+**Fix CPU/IO thrashing, restore file logging & prune data artifacts (t1806)** fixes the Warmstart
+performance issues diagnosed from live traces: (1) removed `--disable-gpu --disable-software-rasterizer
+--in-process-gpu --num-raster-threads=1` from [`tauri.conf.json`](src-tauri/tauri.conf.json) (which
+forced single-threaded WebView2 software rasterization burning ~50–78% of 1 core and 6–7 MB/s pipe
+traffic nonstop). (2) Raised SQLite `cache_size` from `-1024` (1 MB) to `-16384` (16 MB) in
+[`lib.rs`](crates/warmstart-db/src/lib.rs), added Migration 107's partial covering index
+`runs_completed_tokens`, and cached `hist_median_tokens` on `RpcState` in
+[`scheduler_loop.rs`](crates/warmstart-daemon/src/scheduler_loop.rs) (5 min max / 30 s min refresh)
+to stop 60–73 MB `runs` full-table scans on every tick/nudge. (3) Added
+`Db::set_run_activity_json` and `Db::set_run_note_if_null` (called from `turn_handler.rs` and
+`rpc/agent.rs`) so non-pricing `runs` updates bump `write_epoch` without triggering spurious
+`pricing_epoch` rebuilds. (4) Added `prune_data_dir_artifacts` (keep 7 daily backups + remove
+orphaned `-wal`/`-shm`, 14 daily logs, 2 finalized installers) and `DailyFileLogLayer` in
+[`lifecycle.rs`](crates/warmstart-daemon/src/lifecycle.rs) (wired in
+[`main.rs`](crates/warmstart-daemon/src/main.rs)), plus `prune_old_installers` in
+[`updates.rs`](src-tauri/src/updates.rs).
 
 **Defer epoch rollover until next user message or dispatch (t1795)** removes the two eager parking-time
 `maybe_trigger_turn_end_rollout(..., requeue_after_rollout: false, ...)` calls in

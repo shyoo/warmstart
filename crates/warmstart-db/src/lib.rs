@@ -60,6 +60,15 @@ pub struct Db {
     write_epoch: AtomicU64,
     pricing_epoch: AtomicU64,
     pricing_dirty: Arc<AtomicBool>,
+    suppress_pricing_runs: Arc<AtomicBool>,
+}
+
+struct SuppressPricingRunsGuard<'a>(&'a AtomicBool);
+
+impl Drop for SuppressPricingRunsGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn is_pricing_table(table: &str) -> bool {
@@ -84,9 +93,16 @@ impl Db {
         }
 
         let pricing_dirty = Arc::new(AtomicBool::new(false));
+        let suppress_pricing_runs = Arc::new(AtomicBool::new(false));
         let hook_dirty = Arc::clone(&pricing_dirty);
+        let hook_suppress_runs = Arc::clone(&suppress_pricing_runs);
         writer.update_hook(Some(
             move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+                if table.eq_ignore_ascii_case("runs")
+                    && hook_suppress_runs.load(Ordering::Acquire)
+                {
+                    return;
+                }
                 if is_pricing_table(table) {
                     hook_dirty.store(true, Ordering::Release);
                 }
@@ -103,6 +119,7 @@ impl Db {
             write_epoch: AtomicU64::new(1),
             pricing_epoch: AtomicU64::new(1),
             pricing_dirty,
+            suppress_pricing_runs,
         })
     }
 
@@ -158,6 +175,46 @@ impl Db {
                 Err(err)
             }
         }
+    }
+
+    /// Update only `runs.activity_json` without bumping `pricing_epoch`.
+    ///
+    /// Activity narration has no effect on run pricing, so excluding it from `pricing_epoch`
+    /// prevents active streaming runs from forcing full-history pricing rebuilds.
+    pub fn set_run_activity_json(
+        &self,
+        run_id: &str,
+        activity_json: &str,
+        coalesce: bool,
+    ) -> Result<usize, DbError> {
+        let writer = self.writer.lock().map_err(|_| DbError::WriterPoisoned)?;
+        self.suppress_pricing_runs.store(true, Ordering::Release);
+        let _guard = SuppressPricingRunsGuard(&self.suppress_pricing_runs);
+        let sql = if coalesce {
+            "update runs set activity_json = coalesce(?, activity_json) where id = ?"
+        } else {
+            "update runs set activity_json = ? where id = ?"
+        };
+        let rows = writer.execute(sql, (activity_json, run_id))?;
+        if rows > 0 {
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(rows)
+    }
+
+    /// Fill `runs.note` only when currently NULL, without bumping `pricing_epoch`.
+    pub fn set_run_note_if_null(&self, run_id: &str, note: &str) -> Result<usize, DbError> {
+        let writer = self.writer.lock().map_err(|_| DbError::WriterPoisoned)?;
+        self.suppress_pricing_runs.store(true, Ordering::Release);
+        let _guard = SuppressPricingRunsGuard(&self.suppress_pricing_runs);
+        let rows = writer.execute(
+            "update runs set note = coalesce(note, ?) where id = ?",
+            (note, run_id),
+        )?;
+        if rows > 0 {
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(rows)
     }
 
     /// Ask SQLite to release cached page memory on the writer and every idle reader connection.
@@ -241,7 +298,7 @@ fn path_suffix<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
 fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.execute_batch(
-        "pragma foreign_keys = on; pragma synchronous = normal; pragma cache_size = -1024;",
+        "pragma foreign_keys = on; pragma synchronous = normal; pragma cache_size = -16384;",
     )
 }
 
@@ -359,6 +416,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(db.pricing_epoch(), initial_pricing + 2);
+
+        // Non-pricing runs column updates bump write_epoch, not pricing_epoch.
+        db.write(|tx| {
+            tx.execute(
+                "insert into runs (id, worker_id, started_at, kind) values ('r-np', 'w1', 100, 'work')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.pricing_epoch(), initial_pricing + 3);
+        let we_before = db.write_epoch();
+        assert_eq!(
+            db.set_run_activity_json("r-np", r#"{"lines":[]}"#, true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.write_epoch(), we_before + 1);
+        assert_eq!(db.pricing_epoch(), initial_pricing + 3);
+        assert_eq!(db.set_run_note_if_null("r-np", "exit note").unwrap(), 1);
+        assert_eq!(db.write_epoch(), we_before + 2);
+        assert_eq!(db.pricing_epoch(), initial_pricing + 3);
+
+        // Regular runs updates still bump pricing_epoch.
+        db.write(|tx| {
+            tx.execute("update runs set input_tokens = 10 where id = 'r-np'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.pricing_epoch(), initial_pricing + 4);
 
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

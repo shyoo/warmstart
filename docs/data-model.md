@@ -24,10 +24,12 @@ The Rust store owns writes and provides pooled read connections.
 `crates/warmstart-db/src/migrations.rs` owns forward migrations. Append the next numbered
 migration and keep released migrations and the baseline intact. A migration and its version bump
 commit in the same write transaction, and replay checks should use a fixture at the affected version.
-Current schema version is **106** (Migration 102 adds `task_epochs`, `runs.epoch_id`, and
+Current schema version is **107** (Migration 102 adds `task_epochs`, `runs.epoch_id`, and
 `tasks.epoch_policy_json`; Migration 103 adds `workers.quota_pacing_json`; Migration 104 adds
 `workers.default_efforts_json`; Migration 105 normalizes legacy `task_messages.role = 'user'` to
-`'human'` and backfills missing opening prompts at `sort_order = 0`; Migration 106 adds durable worker watch and stall tracking).
+`'human'` and backfills missing opening prompts at `sort_order = 0`; Migration 106 adds durable worker
+watch and stall tracking; Migration 107 adds the partial covering index `runs_completed_tokens` on
+`runs(input_tokens, output_tokens) where outcome = 'completed' and (input_tokens + output_tokens) > 0`).
 
 The existing Rust baseline accepts databases at version 101. For a database below 101, open it in
 Warmstart v0.3.18 first so its migrations can finish, then switch to the current build. The Rust

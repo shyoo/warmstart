@@ -507,20 +507,7 @@ fn settle_conversation_stream_result(
         }
         let act_json = consume_run_activity_json_stripped(state, &run.id, posted_closing);
         if let Some(ref aj) = act_json {
-            let _ = state.db.write(|tx| {
-                if posted_closing {
-                    tx.execute(
-                        "update runs set activity_json = ? where id = ?",
-                        (aj, &run.id),
-                    )?;
-                } else {
-                    tx.execute(
-                        "update runs set activity_json = coalesce(?, activity_json) where id = ?",
-                        (aj, &run.id),
-                    )?;
-                }
-                Ok(())
-            });
+            let _ = state.db.set_run_activity_json(&run.id, aj, !posted_closing);
         }
         state.sessions.peephole.forget_reply(&run.id);
         acc.settled_run_id = Some(run.id.clone());
@@ -1112,13 +1099,7 @@ fn try_settle_terminal_contracts(
             );
             let act_json = consume_run_activity_json(state, run_id);
             if let Some(ref aj) = act_json {
-                let _ = state.db.write(|tx| {
-                    tx.execute(
-                        "update runs set activity_json = coalesce(?, activity_json) where id = ?",
-                        (aj, run_id),
-                    )?;
-                    Ok(())
-                });
+                let _ = state.db.set_run_activity_json(run_id, aj, true);
             }
             crate::rpc::workflow::void_open_questions_for_task(
                 state,
@@ -1175,13 +1156,7 @@ fn try_settle_terminal_contracts(
         };
         let act_json = consume_run_activity_json(state, run_id);
         if let Some(ref aj) = act_json {
-            let _ = state.db.write(|tx| {
-                tx.execute(
-                    "update runs set activity_json = coalesce(?, activity_json) where id = ?",
-                    (aj, run_id),
-                )?;
-                Ok(())
-            });
+            let _ = state.db.set_run_activity_json(run_id, aj, true);
         }
         crate::rpc::workflow::void_open_questions_for_task(state, &task.id, "task completed", now);
         stamp_closing_plan_and_quota(state, run_id, now);
@@ -2166,13 +2141,7 @@ fn handle_session_exit(
     };
     if diagnostics.is_none() && session_failed {
         // Nothing emitted on stderr; keep the run note aligned with the failure reason.
-        let _ = state.db.write(|tx| {
-            tx.execute(
-                "update runs set note = coalesce(note, ?) where id = ?",
-                (&reason, &run.id),
-            )?;
-            Ok(())
-        });
+        let _ = state.db.set_run_note_if_null(&run.id, &reason);
     }
     if let Ok(mid) = append_task_message(
         &state.db,

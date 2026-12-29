@@ -75,6 +75,14 @@ fn migrate_106_worker_watches(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn migrate_107_runs_completed_tokens_index(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "create index if not exists runs_completed_tokens
+            on runs(input_tokens, output_tokens)
+            where outcome = 'completed' and (input_tokens + output_tokens) > 0;",
+    )
+}
+
 fn migrate_105_backfill_opening_prompts(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "update task_messages set role = 'human' where role = 'user';
@@ -130,6 +138,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 106,
         apply: migrate_106_worker_watches,
+    },
+    Migration {
+        version: 107,
+        apply: migrate_107_runs_completed_tokens_index,
     },
 ];
 
@@ -249,15 +261,15 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 106);
+        assert_eq!(version, 107);
 
-        // Rewind to 101 and replay to prove Migrations 102-105 are idempotent.
+        // Rewind to 101 and replay to prove Migrations 102-107 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
         migrate_with(&mut connection, MIGRATIONS).unwrap();
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 106);
+        assert_eq!(version_after, 107);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -324,7 +336,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 106);
+        assert_eq!(version_after, 107);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m103_test_{}",
@@ -372,7 +384,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 106);
+        assert_eq!(version_after, 107);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m104_test_{}",
@@ -490,12 +502,12 @@ mod tests {
         )
         .unwrap();
 
-        // Run Migration 105.
+        // Run Migration 105+.
         migrate_with(&mut conn, MIGRATIONS).unwrap();
         let v_after: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v_after, 106);
+        assert_eq!(v_after, 107);
 
         // Verify t-1754 backfilled at sort_order = 0 with ts = delivered_at = created_at.
         let t1754_msgs: Vec<(String, String, i64, Option<i64>, i64)> = {
@@ -583,5 +595,31 @@ mod tests {
             .query_row("select count(*) from task_messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count_after, count_before);
+    }
+
+    #[test]
+    fn migration_107_runs_completed_tokens_index_covers_median_query() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let plan: String = conn
+            .query_row(
+                "explain query plan
+                 select input_tokens + output_tokens from runs
+                  where outcome = 'completed' and (input_tokens + output_tokens) > 0",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("runs_completed_tokens") && plan.contains("COVERING"),
+            "expected covering index plan, got: {plan}"
+        );
+        // Rewind to 106 and replay to prove Migration 107 is idempotent.
+        conn.pragma_update(None, "user_version", 106).unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let v: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 107);
     }
 }

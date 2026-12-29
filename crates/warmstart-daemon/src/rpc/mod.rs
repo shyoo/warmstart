@@ -112,6 +112,8 @@ pub struct RpcState {
     pub quota_poller: crate::runtime::quota_poller::QuotaPoller,
     pub transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer,
     pub pricing_cache: crate::pricing::PricingCache,
+    /// Cached `(pricing_epoch, cached_at_ms, median_tokens)` for `scheduler_loop`.
+    pub hist_median_cache: Arc<Mutex<Option<(u64, i64, i64)>>>,
 }
 
 impl RpcState {
@@ -150,6 +152,7 @@ impl RpcState {
             quota_poller: crate::runtime::quota_poller::QuotaPoller::default(),
             transcript_tailer: crate::runtime::transcript_tailer::TranscriptTailer::default(),
             pricing_cache: crate::pricing::PricingCache::default(),
+            hist_median_cache: Arc::new(Mutex::new(None)),
         }
     }
 

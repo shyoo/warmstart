@@ -100,6 +100,208 @@ pub fn append_daemon_log(
     Ok(log_path)
 }
 
+pub const KEEP_DAILY_BACKUPS: usize = 7;
+pub const KEEP_DAILY_LOGS: usize = 14;
+pub const KEEP_UPDATE_INSTALLERS: usize = 2;
+
+/// Summary of files pruned from `<dataDir>` on daemon startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub backups_removed: usize,
+    pub backup_sidecars_removed: usize,
+    pub logs_removed: usize,
+    pub updates_removed: usize,
+}
+
+impl PruneReport {
+    pub fn total_removed(&self) -> usize {
+        self.backups_removed
+            + self.backup_sidecars_removed
+            + self.logs_removed
+            + self.updates_removed
+    }
+}
+
+fn is_dated_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn is_finalized_installer(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") || !lower.starts_with("warmstart-") {
+        return false;
+    }
+    [".exe", ".msi", ".dmg", ".appimage", ".deb", ".zip", ".tar.gz"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Prune old daily backups (and orphaned `-wal`/`-shm` sidecars), daily logs past the fortnight
+/// window, and stale downloaded installer binaries. Never touches `.part` files or `warmstart.db`.
+pub fn prune_data_dir_artifacts(paths: &DaemonPaths) -> PruneReport {
+    let mut report = PruneReport::default();
+
+    // 1. Backups: keep newest `KEEP_DAILY_BACKUPS` dated `.db` files + remove orphaned sidecars.
+    let backups_dir = paths.backups();
+    if let Ok(entries) = std::fs::read_dir(&backups_dir) {
+        let mut dbs: Vec<(String, PathBuf)> = Vec::new();
+        let mut sidecars: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_dated_name(&name, "warmstart-", ".db") {
+                dbs.push((name, path));
+            } else if is_dated_name(&name, "warmstart-", ".db-wal")
+                || is_dated_name(&name, "warmstart-", ".db-shm")
+            {
+                sidecars.push((name, path));
+            }
+        }
+        dbs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in dbs.into_iter().skip(KEEP_DAILY_BACKUPS) {
+            if std::fs::remove_file(path).is_ok() {
+                report.backups_removed += 1;
+            }
+        }
+        for (name, path) in sidecars {
+            let base = name
+                .strip_suffix("-wal")
+                .or_else(|| name.strip_suffix("-shm"))
+                .unwrap_or(&name);
+            if !backups_dir.join(base).exists() && std::fs::remove_file(path).is_ok() {
+                report.backup_sidecars_removed += 1;
+            }
+        }
+    }
+
+    // 2. Logs: keep newest `KEEP_DAILY_LOGS` dated `orchestratord-YYYY-MM-DD.log` files.
+    let logs_dir = paths.logs();
+    if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+        let mut logs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_dated_name(&name, "orchestratord-", ".log") {
+                logs.push((name, path));
+            }
+        }
+        logs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in logs.into_iter().skip(KEEP_DAILY_LOGS) {
+            if std::fs::remove_file(path).is_ok() {
+                report.logs_removed += 1;
+            }
+        }
+    }
+
+    // 3. Updates: keep newest `KEEP_UPDATE_INSTALLERS` finalized installers; skip `.part`.
+    let updates_dir = paths.root.join("updates");
+    if let Ok(entries) = std::fs::read_dir(&updates_dir) {
+        let mut installers: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_finalized_installer(&name) {
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                installers.push((modified, path));
+            }
+        }
+        installers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, path) in installers.into_iter().skip(KEEP_UPDATE_INSTALLERS) {
+            if std::fs::remove_file(path).is_ok() {
+                report.updates_removed += 1;
+            }
+        }
+    }
+
+    report
+}
+
+#[derive(Default)]
+struct LogMessageVisitor {
+    message: String,
+    extras: Vec<String>,
+}
+
+impl tracing::field::Visit for LogMessageVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        } else {
+            self.extras.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.extras.push(format!("{}={value:?}", field.name()));
+        }
+    }
+}
+
+/// Minimal `tracing_subscriber::Layer` that mirrors emitted events into the daily
+/// `<logs_dir>/orchestratord-YYYY-MM-DD.log` file using the standard format.
+pub struct DailyFileLogLayer {
+    logs_dir: PathBuf,
+    write_lock: std::sync::Mutex<()>,
+}
+
+impl DailyFileLogLayer {
+    pub fn new(logs_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            logs_dir: logs_dir.into(),
+            write_lock: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DailyFileLogLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = LogMessageVisitor::default();
+        event.record(&mut visitor);
+        let msg = if visitor.extras.is_empty() {
+            visitor.message
+        } else if visitor.message.is_empty() {
+            visitor.extras.join(" ")
+        } else {
+            format!("{} {}", visitor.message, visitor.extras.join(" "))
+        };
+        if msg.is_empty() {
+            return;
+        }
+        let level = event.metadata().level().as_str();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = append_daemon_log(&self.logs_dir, level, &msg);
+    }
+}
+
 /// Configuration for launching a Rust `orchestratord` instance.
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -593,6 +795,21 @@ async fn start_daemon_inner(
             return Err(DaemonError::AlreadyRunning(reason));
         }
     };
+
+    let pruned = prune_data_dir_artifacts(&paths);
+    if pruned.total_removed() > 0 {
+        let msg = format!(
+            "pruned old data artifacts: {} backup(s), {} orphaned sidecar(s), {} log(s), {} installer(s)",
+            pruned.backups_removed,
+            pruned.backup_sidecars_removed,
+            pruned.logs_removed,
+            pruned.updates_removed
+        );
+        tracing::info!("{msg}");
+        if write_file_log {
+            let _ = append_daemon_log(&paths.logs(), "INFO", &msg);
+        }
+    }
 
     let started_at = now_ms();
     let db = Arc::new(Db::open(paths.db())?);
@@ -1265,5 +1482,58 @@ mod tests {
                 "2026-12-26T01:02:03.045Z".to_string()
             )
         );
+    }
+
+    #[test]
+    fn prune_data_dir_artifacts_enforces_retention_and_preserves_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart_prune_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let paths = DaemonPaths::new(&dir);
+        std::fs::create_dir_all(paths.backups()).unwrap();
+        std::fs::create_dir_all(paths.logs()).unwrap();
+        let updates = dir.join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+
+        // 10 daily backups + 1 orphaned sidecar pair + 1 matching sidecar.
+        for day in 1..=10 {
+            std::fs::write(paths.backups().join(format!("warmstart-2026-12-{day:02}.db")), b"b").unwrap();
+        }
+        std::fs::write(paths.backups().join("warmstart-2026-09-18.db-wal"), b"w").unwrap();
+        std::fs::write(paths.backups().join("warmstart-2026-09-18.db-shm"), b"s").unwrap();
+        std::fs::write(paths.backups().join("warmstart-2026-12-10.db-wal"), b"w").unwrap();
+        std::fs::write(paths.backups().join("custom-keep.db"), b"k").unwrap();
+
+        // 17 daily logs.
+        for day in 1..=17 {
+            std::fs::write(paths.logs().join(format!("orchestratord-2026-12-{day:02}.log")), b"l").unwrap();
+        }
+
+        // 4 finalized installers + 1 in-progress .part file.
+        for (i, ver) in ["0.1.0", "0.3.6", "0.3.13", "0.3.15"].iter().enumerate() {
+            std::fs::write(updates.join(format!("warmstart-{ver}-win-x64.exe")), b"x").unwrap();
+            // Sleep slightly or rely on deterministic tie-breaker by name descending.
+            let _ = i;
+        }
+        std::fs::write(updates.join("warmstart-0.3.19-win-x64.exe.part"), b"p").unwrap();
+
+        let report = prune_data_dir_artifacts(&paths);
+        assert_eq!(report.backups_removed, 3);
+        assert_eq!(report.backup_sidecars_removed, 2);
+        assert_eq!(report.logs_removed, 3);
+        assert_eq!(report.updates_removed, 2);
+
+        assert!(paths.backups().join("custom-keep.db").exists());
+        assert!(paths.backups().join("warmstart-2026-12-10.db").exists());
+        assert!(paths.backups().join("warmstart-2026-12-10.db-wal").exists());
+        assert!(!paths.backups().join("warmstart-2026-12-01.db").exists());
+        assert!(!paths.backups().join("warmstart-2026-09-18.db-wal").exists());
+        assert!(!paths.backups().join("warmstart-2026-09-18.db-shm").exists());
+        assert!(paths.logs().join("orchestratord-2026-12-17.log").exists());
+        assert!(!paths.logs().join("orchestratord-2026-12-01.log").exists());
+        assert!(updates.join("warmstart-0.3.19-win-x64.exe.part").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -63,6 +63,46 @@ use crate::rpc::RpcState;
 /// Default interval between background zero-token scheduler ticks.
 pub const DEFAULT_SCHEDULER_INTERVAL_MS: u64 = 10_000;
 
+const MEDIAN_TOKENS_MAX_AGE_MS: i64 = 5 * 60 * 1_000;
+const MEDIAN_TOKENS_MIN_REFRESH_MS: i64 = 30 * 1_000;
+
+fn cached_hist_median_tokens(state: &RpcState, now: i64) -> i64 {
+    let epoch = state.db.pricing_epoch();
+    if let Ok(guard) = state.hist_median_cache.lock() {
+        if let Some((cached_epoch, cached_at, val)) = *guard {
+            let age = now.saturating_sub(cached_at);
+            if age < MEDIAN_TOKENS_MAX_AGE_MS
+                && (cached_epoch == epoch || age < MEDIAN_TOKENS_MIN_REFRESH_MS)
+            {
+                return val;
+            }
+        }
+    }
+    let median = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select input_tokens + output_tokens from runs
+                  where outcome = 'completed' and (input_tokens + output_tokens) > 0",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut vals = Vec::new();
+            while let Some(r) = rows.next()? {
+                vals.push(r.get::<_, i64>(0)?);
+            }
+            if vals.is_empty() {
+                return Ok(40_000_i64);
+            }
+            vals.sort_unstable();
+            Ok(vals[vals.len() / 2])
+        })
+        .unwrap_or(40_000);
+    if let Ok(mut guard) = state.hist_median_cache.lock() {
+        *guard = Some((epoch, now, median));
+    }
+    median
+}
+
 /// Default timeout per check command when executing post-turn auto-land verification.
 /// Matches `DEFAULT_CHECK_TIMEOUT_MS` (30 minutes) in `src/daemon/landing.ts`.
 pub const DEFAULT_CHECK_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
@@ -742,25 +782,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
     let pace_factors = crate::rpc::analytics_ext::compute_pace_factors(state, now);
     let benchmarks = crate::rpc::analytics_ext::load_benchmarks(state);
     let quality_keys = crate::rpc::analytics_ext::load_quality_key_aggs(state).unwrap_or_default();
-    let hist_median_tokens: i64 = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select input_tokens + output_tokens from runs
-                  where outcome = 'completed' and (input_tokens + output_tokens) > 0",
-            )?;
-            let mut rows = stmt.query(())?;
-            let mut vals = Vec::new();
-            while let Some(r) = rows.next()? {
-                vals.push(r.get::<_, i64>(0)?);
-            }
-            if vals.is_empty() {
-                return Ok(40_000_i64);
-            }
-            vals.sort_unstable();
-            Ok(vals[vals.len() / 2])
-        })
-        .unwrap_or(40_000);
+    let hist_median_tokens: i64 = cached_hist_median_tokens(state, now);
     let est_input_tokens = ((hist_median_tokens as f64) * 0.75).round().max(1.0) as u64;
     let est_output_tokens = (hist_median_tokens.max(1) as u64).saturating_sub(est_input_tokens);
     let rate_limit_cutoff = now.saturating_sub(24 * 60 * 60 * 1_000);

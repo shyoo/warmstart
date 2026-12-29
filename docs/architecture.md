@@ -192,7 +192,9 @@ for `warmstart` ([daemon paths](../crates/warmstart-daemon/src/paths.rs)). The h
   warmstart.db        SQLite, WAL
   orchestratord.json               { port, token } — 0600, the endpoint file
   orchestratord.lock               single-instance lock
-  logs/                            one file per day, pruned after a fortnight
+  logs/                            one file per day, pruned after 14 days (tracing events mirrored via DailyFileLogLayer)
+  backups/                         daily DB backups, newest 7 kept; orphaned sidecars removed on startup
+  updates/                         downloaded installers, newest 2 finalized kept (.part preserved)
   workers/<worker>/                per-account isolation roots; the vendor CLI owns the contents
   costmodels/                      user-supplied pricing, takes precedence over bundled
   adapters/*.json                  declarative adapters

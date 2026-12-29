@@ -629,6 +629,8 @@ impl UpdateManager {
             return Err(format!("failed moving verified update into place: {e}"));
         }
 
+        prune_old_installers(&updates_dir, &destination, KEEP_INSTALLERS);
+
         *self
             .downloaded_path
             .lock()
@@ -642,6 +644,55 @@ impl UpdateManager {
             Some("Downloaded and verified. Open it when you are ready to install.".to_string()),
         ))
     }
+}
+
+pub const KEEP_INSTALLERS: usize = 2;
+
+fn is_finalized_installer(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") || !lower.starts_with("warmstart-") {
+        return false;
+    }
+    [".exe", ".msi", ".dmg", ".appimage", ".deb", ".zip", ".tar.gz"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Remove older finalized installers in `updates_dir`, keeping `keep_path` plus the newest
+/// remaining files up to `keep`. Never touches `.part` files.
+pub fn prune_old_installers(updates_dir: &Path, keep_path: &Path, keep: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return 0;
+    };
+    let keep_name = keep_path.file_name().map(|n| n.to_os_string());
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if keep_name.as_deref() == Some(name.as_os_str()) {
+            continue;
+        }
+        if !is_finalized_installer(&name.to_string_lossy()) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        others.push((modified, path));
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let keep_others = keep.saturating_sub(usize::from(keep_name.is_some()));
+    let mut removed = 0usize;
+    for (_, path) in others.into_iter().skip(keep_others) {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -827,6 +878,31 @@ mod tests {
             .exists());
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_old_installers_keeps_latest_and_preserves_partials() {
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-tauri-upd-prune-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1 = dir.join("warmstart-0.3.11-win-x64.exe");
+        let v2 = dir.join("warmstart-0.3.13-win-x64.exe");
+        let v3 = dir.join("warmstart-0.3.15-win-x64.exe");
+        let keep = dir.join("warmstart-0.3.19-win-x64.exe");
+        let part = dir.join("warmstart-0.3.20-win-x64.exe.part");
+        for p in [&v1, &v2, &v3, &keep, &part] {
+            std::fs::write(p, b"bin").unwrap();
+        }
+        let removed = prune_old_installers(&dir, &keep, KEEP_INSTALLERS);
+        assert_eq!(removed, 2);
+        assert!(keep.exists());
+        assert!(part.exists());
+        assert!(!v1.exists());
+        assert!(!v2.exists());
+        assert!(v3.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -472,13 +472,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         )
         .map_err(err_str)?;
         if let Some(aj) = crate::runtime::turn_handler::snapshot_run_activity_json(state, &run_id, promoted) {
-            let _ = state.db.write(|tx| {
-                tx.execute(
-                    "update runs set activity_json = coalesce(?, activity_json) where id = ?",
-                    (aj, &run_id),
-                )?;
-                Ok(())
-            });
+            let _ = state.db.set_run_activity_json(&run_id, &aj, true);
         }
         super::workflow::void_open_questions_for_task(
             state,
@@ -510,13 +504,7 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
         complete_by_signal(&state.db, &task_id, Some(&run_id), summary, now).map_err(err_str)?
     };
     if let Some(aj) = crate::runtime::turn_handler::snapshot_run_activity_json(state, &run_id, promoted) {
-        let _ = state.db.write(|tx| {
-            tx.execute(
-                "update runs set activity_json = coalesce(?, activity_json) where id = ?",
-                (aj, &run_id),
-            )?;
-            Ok(())
-        });
+        let _ = state.db.set_run_activity_json(&run_id, &aj, true);
     }
     super::workflow::void_open_questions_for_task(state, &task_id, "task completed", now);
     settle_overtaken_consults(
