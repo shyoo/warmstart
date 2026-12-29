@@ -6,6 +6,15 @@ Migration 103's `workers.quota_pacing_json` and Migration 102's `task_epochs`, `
 `tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
 [Data model](docs/data-model.md).
 
+**Muse browser sign-in (t1753).** Firefox's Meta visits on 2026-12-28 coincided with Muse quota
+PTYs in the t1744/t1746 integration test profiles. The desktop Muse worker was disabled and its
+latest recorded session was from 2026-10-07. Screen probes now check local prerequisites before
+launch; Muse needs a nonempty `config/muse/auth.json`. The debate fixtures keep synthetic workers
+disabled when injecting runner events. On Windows (2026-12-28), the quota suite passed 8 tests
+(1 ignored), the debate suites passed 10, and the release smoke test passed all 8 checks. The new
+quota regression failed with the guard removed and passed after it was restored. The daemon L2
+suite still fails its controller chat-history assertion on both installed `c054036d` and this build.
+
 **Workspace-held self-deadlock & summary-vs-narration rendering (t1752 ← t1747)** fixes both
 defects observed on `awardtracker` `t1747`: (1) `settle_conversation_stream_result` gated claim
 release and `close_session` on 6 resting statuses, leaving an ended run's `Conversation` session

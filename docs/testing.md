@@ -44,6 +44,9 @@ desktop app as well.
   A test for selection logic should supply a fixture instead of depending on installed agent CLIs.
 - **Prove a new guard can fail.** Mutate the implementation temporarily and watch the check go
   red. A check that depends on case folding must use a fixture with letters that change case.
+- **Disable workers whose runner events are injected.** An isolated database still runs the
+  scheduler. In t1753 an enabled synthetic Muse worker launched the installed CLI during a quota
+  sweep and opened Meta sign-in in the operator's browser.
 - **Keep git-shelling fixtures isolated.** Unset `GIT_DIR` and
   `GIT_WORK_TREE` where applicable before spawning fixture repositories. An inherited Git
   environment once redirected a fixture's commit to the task checkout.

@@ -105,7 +105,8 @@ fn seed_worker(
             created_at: now,
         })
         .expect("insert worker");
-    w.enabled = true;
+    // This fixture injects runner events. Keep the scheduler from launching host CLIs.
+    w.enabled = false;
     w.max_concurrent = 2;
     w.default_model = Some(default_model.to_string());
     w.default_effort = Some("high".to_string());

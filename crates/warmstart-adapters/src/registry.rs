@@ -51,6 +51,11 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Refuse a screen probe before spawning when local evidence says it would need sign-in.
+    fn usage_probe_refusal(&self, _isolation_root: &Path) -> Option<&'static str> {
+        None
+    }
+
     /// Pre-answer a folder-trust prompt for the daemon's own scratch directory only.
     fn trust_directory(&self, _isolation_root: &Path, _dir: &Path) {}
 

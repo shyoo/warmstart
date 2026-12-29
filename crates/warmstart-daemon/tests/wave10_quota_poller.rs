@@ -877,6 +877,51 @@ setTimeout(() => process.exit(0), 15000);
 }
 
 #[test]
+fn muse_screen_probe_requires_local_credentials_before_resolving_cli() {
+    let tmp = TempDir::new("muse-sign-in");
+    let registry = AdapterRegistry::builtin();
+    let adapter = registry.get("muse-code").unwrap();
+    let refresh = adapter.info().usage_refresh.as_ref().unwrap();
+    let isolation = tmp.0.join("worker");
+    let scratch = tmp.0.join("scratch");
+    let mut ctx = PlanContext::host();
+    ctx.resolve = Arc::new(|_| panic!("a probe without credentials must never resolve the CLI"));
+
+    let snapshot = probe_screen_quota(
+        adapter,
+        refresh,
+        &isolation,
+        &scratch,
+        "muse",
+        "Muse",
+        &ctx,
+        true,
+        1_000,
+    );
+    assert_eq!(snapshot.source, QuotaSource::Unknown);
+    assert!(snapshot.error.unwrap().contains("needs sign-in"));
+    assert!(!isolation.exists());
+    assert!(!scratch.exists());
+
+    let config = isolation.join("config").join("muse");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("auth.json"), "fixture credential").unwrap();
+    ctx.resolve = Arc::new(|_| None);
+    let snapshot = probe_screen_quota(
+        adapter,
+        refresh,
+        &isolation,
+        &scratch,
+        "muse",
+        "Muse",
+        &ctx,
+        true,
+        2_000,
+    );
+    assert!(snapshot.error.unwrap().contains("failed to plan usage probe"));
+}
+
+#[test]
 #[ignore = "spawns real agy CLI /usage TUI (zero tokens); run manually with --ignored --nocapture"]
 fn live_agy_screen_probe() {
     let registry = AdapterRegistry::builtin();

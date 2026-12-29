@@ -162,6 +162,9 @@ delay, refreshing where something is about to act on the number — a run in fli
 its reset, a live rate-limit warning (`requestUrgentProbe`) — **and on the operator's own idle
 interval** for every account nothing is running on (t577). `ensureFreshQuota()` at the dispatch gate
 and at run end shares the same ledger, so two terminals never open on one account.
+Screen probes run an adapter's local preflight before launching its CLI. Muse Code requires a
+nonempty `config/muse/auth.json` in the worker's isolation root because opening its TUI without
+credentials starts browser sign-in. When the file is missing the probe returns a sign-in message.
 Details and the staleness ladder: [`cost-model.md`](cost-model.md) §5.
 
 ⛔ **`idleProbeIntervalMinutes` is a bound on a reading's age, and the poller enforces it.** For weeks

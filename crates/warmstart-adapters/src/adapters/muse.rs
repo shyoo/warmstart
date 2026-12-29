@@ -270,6 +270,13 @@ impl Adapter for MuseCode {
         detect_muse_usage_unavailable(screen)
     }
 
+    fn usage_probe_refusal(&self, isolation_root: &Path) -> Option<&'static str> {
+        // Starting the TUI without an account opens Meta's device sign-in in the browser.
+        let credential = config_home(isolation_root).join("muse").join("auth.json");
+        (!credential.metadata().is_ok_and(|file| file.is_file() && file.len() > 0))
+            .then_some("Muse Code needs sign-in before it can report quota.")
+    }
+
     fn trust_directory(&self, isolation_root: &Path, dir: &Path) {
         let file = config_home(isolation_root).join("muse").join("trust.json");
         let mut existing = Map::new();

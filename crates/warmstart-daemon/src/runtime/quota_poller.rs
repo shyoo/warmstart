@@ -859,6 +859,9 @@ pub fn probe_screen_quota(
     trust_scratch: bool,
     now: i64,
 ) -> QuotaSnapshot {
+    if let Some(reason) = adapter.usage_probe_refusal(isolation_root) {
+        return unknown_snapshot(worker_id, now, reason);
+    }
     let started = Instant::now();
     let _ = std::fs::create_dir_all(scratch_dir);
     let _ = std::fs::create_dir_all(isolation_root);

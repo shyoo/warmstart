@@ -111,7 +111,8 @@ fn seed_worker(
             created_at: now,
         })
         .expect("insert worker");
-    w.enabled = true;
+    // This fixture injects runner events. Keep the scheduler from launching host CLIs.
+    w.enabled = false;
     w.max_concurrent = 2;
     w.default_model = Some(default_model.to_string());
     w.default_effort = Some("high".to_string());
@@ -571,6 +572,16 @@ async fn seat_position_extraction_picks_full_critique_across_all_shapes() {
     assert!(s2_brief.contains("WAL durability detail."));
 
     // Round 2 shorter reply on Seat 1 must remain Round 2 (not replaced by Round 1 longer reply).
+    let brief_at: i64 = daemon
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "select max(ts) from task_messages where task_id = ? and event = 'debate_brief'",
+                (&s1,),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     append_task_message(
         &daemon.db,
         &s1,
@@ -579,7 +590,7 @@ async fn seat_position_extraction_picks_full_critique_across_all_shapes() {
         None,
         None,
         None,
-        now + 50,
+        brief_at + 1,
     )
     .unwrap();
     let board2 = rpc_ok(&daemon, "task.debateState", Some(json!({ "id": parent_id }))).await;
