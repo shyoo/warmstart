@@ -381,3 +381,50 @@ describe('artifact paths and links', () => {
     expect(inlineSpans('[doc](file:///C:/secret.md)')[0]?.kind).toBe('link')
   })
 })
+
+describe('non-backtracking link scanner', () => {
+  it('handles truncated t1852 MSG 23509 link without stalling', () => {
+    const msg =
+      'Created the `main` bookmark at `7562a391` (verified present in both `jj bookmark list` and `git show-ref` as `refs/heads/main`) and re-submitted `task_complete` to land [design.md](file:///C:/Dev/keylease_workspaces/ws1/docs/de'
+    const t0 = performance.now()
+    const spans = inlineSpans(msg)
+    expect(performance.now() - t0).toBeLessThan(50)
+    expect(spans.some((s) => s.kind === 'artifact' && s.path === 'design.md')).toBe(true)
+    expect(spans.map((s) => s.text).join('')).toContain('(file:///C:/Dev/keylease_workspaces/ws1/docs/de')
+  })
+
+  it('parses adversarial unclosed links and brackets in linear time', () => {
+    const cases = [
+      '[x](' + 'a'.repeat(5000),
+      '[x](' + '(a)'.repeat(2000),
+      '[' + '`a`'.repeat(2000),
+      '['.repeat(10000),
+      '[x]('.repeat(2000)
+    ]
+    for (const input of cases) {
+      const t0 = performance.now()
+      inlineSpans(input)
+      expect(performance.now() - t0).toBeLessThan(50)
+    }
+  })
+
+  it('merges adjacent text around non-link brackets', () => {
+    expect(hasMarkdown('array[0] and [plain]')).toBe(false)
+    expect(inlineSpans('array[0] and [plain]')).toEqual([
+      { kind: 'text', text: 'array[0] and [plain]' }
+    ])
+    expect(inlineSpans('See [foo] and [bar](https://example.com)')).toEqual([
+      { kind: 'text', text: 'See [foo] and ' },
+      { kind: 'link', text: 'bar', href: 'https://example.com' }
+    ])
+  })
+
+  it('supports angle-bracketed and space+paren destinations', () => {
+    expect(inlineSpans('[doc](<file:///C:/Program Files (x86)/a (1).ts>)')).toEqual([
+      { kind: 'link', text: 'doc', href: 'file:///C:/Program Files (x86)/a (1).ts' }
+    ])
+    expect(inlineSpans('[doc](file:///C:/Program Files (x86)/app.ts)')).toEqual([
+      { kind: 'link', text: 'doc', href: 'file:///C:/Program Files (x86)/app.ts' }
+    ])
+  })
+})

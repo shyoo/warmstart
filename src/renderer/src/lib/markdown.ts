@@ -85,18 +85,69 @@ export function normalizeArtifactPath(raw: string): string {
  * an operator typed would otherwise swallow every line up to the next one.
  */
 const INLINE =
-  /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(~~[^\n]+?~~)|(\*[^\s*][^\n]*?\*|(?<![A-Za-z0-9_])_[^\s_](?:[^\n]*?[^\s_])?_(?![A-Za-z0-9_]))|(\[(?:`[^`\n]+`|[^\]\n])*\]\((?:<[^>\n]+>|(?:[^\s()]+|\([^\s()]+\))+|[^)\n]+)\))|(https?:\/\/[^\s<>"'`]+)|\b([a-zA-Z0-9_.-]+(?:[/\\][a-zA-Z0-9_.-]+)*\.md)\b/i
+  /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(~~[^\n]+?~~)|(\*[^\s*][^\n]*?\*|(?<![A-Za-z0-9_])_[^\s_](?:[^\n]*?[^\s_])?_(?![A-Za-z0-9_]))|(\[)|(https?:\/\/[^\s<>"'`]+)|\b([a-zA-Z0-9_.-]+(?:[/\\][a-zA-Z0-9_.-]+)*\.md)\b/gi
 
-function splitLinkToken(token: string): [string, string] {
-  let inCode = false
-  for (let i = 1; i < token.length - 1; i += 1) {
-    if (token[i] === '`') inCode = !inCode
-    else if (!inCode && token[i] === ']' && token[i + 1] === '(') {
-      return [token.slice(1, i), token.slice(i + 2, -1)]
+function pushText(out: Inline[], text: string): void {
+  if (!text) return
+  const prev = out[out.length - 1]
+  if (prev && prev.kind === 'text') prev.text += text
+  else out.push({ kind: 'text', text })
+}
+
+/**
+ * Scan a markdown link `[label](destination)` starting at `[` in linear time without backtracking.
+ * Returns `null` when no valid same-line link starts at `start`.
+ */
+function scanMarkdownLink(
+  text: string,
+  start: number,
+  lineEnd: number
+): { end: number; label: string; rawHref: string } | null {
+  let i = start + 1
+  while (i < lineEnd) {
+    const ch = text[i]
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', i + 1)
+      if (closeTick !== -1 && closeTick < lineEnd) {
+        i = closeTick + 1
+        continue
+      }
+    } else if (ch === ']') {
+      break
+    }
+    i += 1
+  }
+  if (i >= lineEnd || text[i] !== ']' || text[i + 1] !== '(') return null
+  const label = text.slice(start + 1, i)
+  const destStart = i + 2
+  if (destStart >= lineEnd) return null
+
+  if (text[destStart] === '<') {
+    const gt = text.indexOf('>', destStart + 1)
+    if (gt > destStart + 1 && gt < lineEnd && text[gt + 1] === ')') {
+      return { end: gt + 2, label, rawHref: text.slice(destStart, gt + 1) }
     }
   }
-  const split = token.indexOf('](')
-  return [token.slice(1, split), token.slice(split + 2, -1)]
+
+  let depth = 0
+  let firstClose = -1
+  for (let k = destStart; k < lineEnd; k += 1) {
+    const ch = text[k]
+    if (ch === '(') {
+      depth += 1
+    } else if (ch === ')') {
+      if (depth === 0) {
+        if (k === destStart) return null
+        return { end: k + 1, label, rawHref: text.slice(destStart, k) }
+      }
+      if (firstClose === -1) firstClose = k
+      depth -= 1
+    }
+  }
+  if (firstClose > destStart) {
+    return { end: firstClose + 1, label, rawHref: text.slice(destStart, firstClose) }
+  }
+  return null
 }
 
 function pushFormatted(
@@ -133,44 +184,45 @@ function trimUrl(url: string): string {
  */
 export function inlineSpans(text: string, withinLink = false): Inline[] {
   const out: Inline[] = []
-  let rest = text
-  while (rest.length > 0) {
-    const match = INLINE.exec(rest)
-    if (!match || match.index === undefined) break
-    if (match.index > 0) out.push({ kind: 'text', text: rest.slice(0, match.index) })
-    let token = match[0]
-    if (match[6]) {
-      // ⚠️ Only `http`/`https` can reach this alternative, so the scheme whitelist below holds for it
-      // by construction; the trim can shorten the token, and what it cut is left for the next pass.
-      token = trimUrl(token)
-      out.push(
-        withinLink ? { kind: 'text', text: token } : { kind: 'link', text: token, href: token }
-      )
-      rest = rest.slice(match.index + token.length)
-      continue
-    }
-    if (match[7]) {
-      if (!withinLink && isMarkdownFilePath(token)) {
-        out.push({ kind: 'artifact', text: token, path: normalizeArtifactPath(token) })
-      } else {
-        out.push({ kind: 'text', text: token })
+  let pos = 0
+  let noLinkBefore = -1
+  while (pos < text.length) {
+    // Reset immediately before exec because inlineSpans recurses for nested formatting and link labels.
+    INLINE.lastIndex = pos
+    const match = INLINE.exec(text)
+    if (!match) break
+    const idx = match.index
+    if (idx > pos) pushText(out, text.slice(pos, idx))
+
+    if (match[5]) {
+      if (idx < noLinkBefore) {
+        pushText(out, '[')
+        pos = idx + 1
+        continue
       }
-      rest = rest.slice(match.index + token.length)
-      continue
-    }
-    if (token.startsWith('`')) {
-      const inner = token.slice(1, -1)
-      if (!withinLink && isMarkdownFilePath(inner)) {
-        out.push({ kind: 'artifact', text: inner, path: normalizeArtifactPath(inner) })
-      } else {
-        out.push({ kind: 'code', text: inner })
+      const nl = text.indexOf('\n', idx)
+      const lineEnd = nl === -1 ? text.length : nl
+      const openIdx = text.indexOf('](', idx + 1)
+      if (openIdx === -1 || openIdx >= lineEnd) {
+        noLinkBefore = lineEnd
+        pushText(out, '[')
+        pos = idx + 1
+        continue
       }
-    } else if (token.startsWith('**')) {
-      pushFormatted(out, 'strong', token.slice(2, -2), withinLink)
-    } else if (token.startsWith('~~')) {
-      pushFormatted(out, 'strike', token.slice(2, -2), withinLink)
-    } else if (token.startsWith('[')) {
-      const [label, rawHref] = splitLinkToken(token)
+      const closeIdx = text.indexOf(')', openIdx + 2)
+      if (closeIdx === -1 || closeIdx >= lineEnd) {
+        noLinkBefore = lineEnd
+        pushText(out, '[')
+        pos = idx + 1
+        continue
+      }
+      const link = scanMarkdownLink(text, idx, lineEnd)
+      if (!link) {
+        pushText(out, '[')
+        pos = idx + 1
+        continue
+      }
+      const { label, rawHref } = link
       let href = rawHref.trim()
       if (href.startsWith('<') && href.endsWith('>')) {
         href = href.slice(1, -1).trim()
@@ -185,12 +237,12 @@ export function inlineSpans(text: string, withinLink = false): Inline[] {
       // ⛔ Whitelisted at the parse, not at the render: a scheme this does not know never becomes an
       // `href`, so no component downstream has to remember to check one.
       if (!withinLink && SAFE_SCHEME.test(href)) {
-        const text = label || href
+        const linkText = label || href
         const children = label ? inlineSpans(label, true) : undefined
         const hasFormattedChildren = children && children.some((c) => c.kind !== 'text')
         out.push({
           kind: 'link',
-          text,
+          text: linkText,
           href,
           ...(hasFormattedChildren ? { children } : {})
         })
@@ -199,14 +251,51 @@ export function inlineSpans(text: string, withinLink = false): Inline[] {
           label.startsWith('`') && label.endsWith('`') && label.length >= 2 ? label.slice(1, -1) : label
         out.push({ kind: 'artifact', text: cleanLabel || href, path: normalizeArtifactPath(href) })
       } else {
-        out.push({ kind: 'text', text: token })
+        pushText(out, text.slice(idx, link.end))
       }
+      pos = link.end
+      continue
+    }
+
+    if (match[6]) {
+      // ⚠️ Only `http`/`https` can reach this alternative, so the scheme whitelist below holds for it
+      // by construction; the trim can shorten the token, and what it cut is left for the next pass.
+      const token = trimUrl(match[0])
+      if (withinLink) pushText(out, token)
+      else out.push({ kind: 'link', text: token, href: token })
+      pos = idx + token.length
+      continue
+    }
+
+    if (match[7]) {
+      const token = match[0]
+      if (!withinLink && isMarkdownFilePath(token)) {
+        out.push({ kind: 'artifact', text: token, path: normalizeArtifactPath(token) })
+      } else {
+        pushText(out, token)
+      }
+      pos = idx + token.length
+      continue
+    }
+
+    const token = match[0]
+    if (match[1]) {
+      const inner = token.slice(1, -1)
+      if (!withinLink && isMarkdownFilePath(inner)) {
+        out.push({ kind: 'artifact', text: inner, path: normalizeArtifactPath(inner) })
+      } else {
+        out.push({ kind: 'code', text: inner })
+      }
+    } else if (match[2]) {
+      pushFormatted(out, 'strong', token.slice(2, -2), withinLink)
+    } else if (match[3]) {
+      pushFormatted(out, 'strike', token.slice(2, -2), withinLink)
     } else {
       pushFormatted(out, 'em', token.slice(1, -1), withinLink)
     }
-    rest = rest.slice(match.index + token.length)
+    pos = idx + token.length
   }
-  if (rest.length > 0) out.push({ kind: 'text', text: rest })
+  if (pos < text.length) pushText(out, text.slice(pos))
   return out
 }
 
