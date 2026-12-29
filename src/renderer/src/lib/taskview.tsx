@@ -261,6 +261,15 @@ export const CANCELLABLE = new Set([
 export const STOPPABLE = new Set(['ready', 'blocked', 'scheduled', 'assigned', 'running', 'awaiting_human', 'waiting_workers'])
 
 /**
+ * Statuses where the composer offers **Complete** beside **Send** (and the Tasks row menu offers
+ * **Mark done** alongside `awaiting_human`).
+ *
+ * `paused_user` (stopped by you) and `idle` (turn ended with no running work) rest without a Stop
+ * button beside Send, so **Complete** belongs directly there.
+ */
+export const COMPLETABLE = new Set(['paused_user', 'idle'])
+
+/**
  * Whether a task is held by quota or warning of quota preemption, needing operator attention / override.
  * Active overrides are excluded because the quota gate is already lifted.
  */

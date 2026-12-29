@@ -135,3 +135,15 @@ describe('Thread epoch.rolled_over divider (t1728)', () => {
     expect(html).toContain('t1755 [running] Finish GA validation')
   })
 })
+
+describe('TaskThread composer Complete action (t1796)', () => {
+  it('uses COMPLETABLE for the Complete button while keeping Resume scoped to paused_user or failed', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('./TaskThread.tsx', import.meta.url)),
+      'utf8'
+    )
+    expect(source).toContain('const completable = COMPLETABLE.has(task.status)')
+    expect(source).toContain('{completable && (')
+    expect(source).toContain('const resuming = (stoppedByYou || isFailed) && !hasBody && !reassigning')
+  })
+})

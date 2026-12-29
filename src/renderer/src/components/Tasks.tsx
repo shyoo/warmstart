@@ -38,6 +38,7 @@ import {
   activeTimeTitle,
   workerCellLabel,
   CANCELLABLE,
+  COMPLETABLE,
   dependencyTooltip,
   holdLine,
   isWorking,
@@ -949,7 +950,7 @@ export function Tasks({
 
               const hasPriorActions =
                 CANCELLABLE.has(task.status) ||
-                task.status === 'paused_user' ||
+                COMPLETABLE.has(task.status) ||
                 task.status === 'cancelled' ||
                 task.status === 'paused_quota' ||
                 task.status === 'awaiting_human' ||
@@ -1183,13 +1184,11 @@ export function Tasks({
                                 Probe {heldWorker.label}
                               </button>
                             )}
-                            {/* ⛔ `paused_user` included. Stopping a task and judging it
-                                finished are two different decisions, and an operator who stopped
-                                one and then changed their mind had only Resume or Delete — so a
-                                task whose work was already good enough sat parked, and nothing
-                                waiting on it was ever released. `resolveTask` completes from any
-                                status, so the only thing missing was somewhere to press. */}
-                            {(task.status === 'awaiting_human' || task.status === 'paused_user') && (
+                            {/* ⛔ `paused_user` and `idle` included (`COMPLETABLE`). Stopping a task
+                                and judging it finished are two different decisions, and an idle
+                                task whose turn has ended needs a direct way to mark it done and
+                                release dependents. `resolveTask` completes from any status. */}
+                            {(task.status === 'awaiting_human' || COMPLETABLE.has(task.status)) && (
                               <button
                                 type="button"
                                 role="menuitem"

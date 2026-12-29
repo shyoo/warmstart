@@ -53,6 +53,7 @@ import {
   statusHintFor,
   statusLabel,
   turnEnded,
+  COMPLETABLE,
   STOPPABLE,
   CANCELLABLE,
   taskLabel,
@@ -149,11 +150,12 @@ describe('where the composer offers to stop the work', () => {
   })
 
   it('withholds it where nothing is happening to stop', () => {
-    // ⛔ `paused_quota` and `paused_user` are already stopped (the latter offers Complete there
-    // instead). `cancelling` is stopping. The rest are over.
+    // ⛔ `paused_quota`, `paused_user`, and `idle` are already stopped (`paused_user` and `idle`
+    // offer Complete there instead). `cancelling` is stopping. The rest are over.
     const at_rest = [
       'paused_quota',
       'paused_user',
+      'idle',
       'cancelling',
       'cancelled',
       'completed',
@@ -161,6 +163,35 @@ describe('where the composer offers to stop the work', () => {
     ]
     for (const status of at_rest) {
       expect(STOPPABLE.has(status), status).toBe(false)
+    }
+  })
+})
+
+describe('where the composer offers to complete the work', () => {
+  it('offers Complete on paused_user and idle tasks without overlapping Stop', () => {
+    expect([...COMPLETABLE].sort()).toEqual(['idle', 'paused_user'])
+    for (const status of COMPLETABLE) {
+      expect(STOPPABLE.has(status), status).toBe(false)
+    }
+  })
+
+  it('withholds composer Complete on active, awaiting, and settled statuses', () => {
+    for (const status of [
+      'ready',
+      'blocked',
+      'scheduled',
+      'assigned',
+      'running',
+      'awaiting_human',
+      'waiting_workers',
+      'paused_quota',
+      'landing_queued',
+      'cancelling',
+      'cancelled',
+      'completed',
+      'failed'
+    ]) {
+      expect(COMPLETABLE.has(status), status).toBe(false)
     }
   })
 })

@@ -78,6 +78,7 @@ import {
   routerChoosesModel,
   autoModelLabel,
   statusLabel,
+  COMPLETABLE,
   STOPPABLE,
   taskLabel,
   Working,
@@ -2620,10 +2621,11 @@ function Compose({
   }, [task.id, text, commandId, paste.images])
   const running = task.status === 'running' || task.status === 'assigned'
   const stoppable = STOPPABLE.has(task.status)
-  // ⭐ Stopped by you: the one state where Complete sits beside Send (t669). Stop and Complete are
-  // the two ways to rest a task, and offering both on every turn was half of what made the old
-  // *your call* card read as a form in the middle of a chat.
+  // ⭐ Stopped by you or idle after a turn: show Complete beside Send (t669, t1796). Stop and
+  // Complete are the two ways to rest a task, and offering both on every turn was half of what made
+  // the old *your call* card read as a form in the middle of a chat.
   const stoppedByYou = task.status === 'paused_user'
+  const completable = COMPLETABLE.has(task.status)
   const isFailed = task.status === 'failed'
   // ⚠️ Only between runs: the pin decides the *next* dispatch, not the run in front of you.
   const reassigning = choice.changed && !running && !choice.invalidModelMessage
@@ -2852,7 +2854,7 @@ function Compose({
             side (`.compose-row` wraps), Stop and Send drop under the box *together* rather than
             Send alone leaving Stop stranded beside the box. */}
         <span className="compose-actions">
-          {stoppedByYou && (
+          {completable && (
             <button
               className="btn btn--ok"
               disabled={completing}

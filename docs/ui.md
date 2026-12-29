@@ -693,10 +693,11 @@ typed:
 
 - **Stop beside Send** at `awaiting_human` as well as mid-run (`STOPPABLE`). Stop parks the task as
   `paused_user`; nothing is destroyed.
-- **Complete beside Send** once the task is `paused_user` (Stop first, then Complete). It is
+- **Complete beside Send** once the task is `paused_user` or `idle` (`COMPLETABLE`; also offered as
+  **Mark done** in the Tasks row menu alongside `awaiting_human`). It is
   `task.resolve`, which releases dependents where Stop does not; the tooltip (`completeTitle`) says
   so. Over uncommitted files it arms once (*Complete anyway*) before it will release the workspace.
-  With nothing typed, the primary button on a stopped task reads **Resume** and on a failed task reads **Retry** (`task.resume`, which clears hold reason and assignee to re-enter `ready`); the
+  With nothing typed, the primary button on a stopped task reads **Resume** and on a failed task reads **Retry** (`task.resume`, which clears hold reason and assignee to re-enter `ready`), while an `idle` task keeps **Send**; the
   *Paused by operator* banner that held Resume and Mark done is gone.
 - **Worker · model · effort pills under the box** (`thread/Reassign.tsx`, `useReassignChoice`). A
   pick that differs from the task's pin draws the row in the accent, shows *undo*, and turns Send into
