@@ -972,23 +972,27 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
             .insert("postLanding".to_string(), json!(post_landing));
         wrote_config = true;
     }
-    if let Some(policy) = params.and_then(|p| p.get("policy")).and_then(Value::as_object) {
-        if !policy.is_empty() {
-            match apply_project_policy_patch(&canonical, &mut config_val, policy) {
-                Ok(outcome) => {
-                    if outcome.pool_size.is_some() {
-                        pool_size_opt = outcome.pool_size;
-                    }
-                    wrote_config = true;
-                }
-                Err(err) => return fail(err),
-            }
+    let mut policy_patch = serde_json::Map::new();
+    if let Some(Value::Object(policy_obj)) = params.and_then(|p| p.get("policy")) {
+        for (k, v) in policy_obj {
+            policy_patch.insert(k.clone(), v.clone());
         }
     }
-    if let Some(ps) = params.and_then(|p| p.get("poolSize")) {
-        let mut ps_patch = serde_json::Map::new();
-        ps_patch.insert("poolSize".to_string(), ps.clone());
-        match apply_project_policy_patch(&canonical, &mut config_val, &ps_patch) {
+    if let Some(Value::Object(top)) = params {
+        for key in ["workspaceLocation", "workspaceRoot", "poolSize"] {
+            if let Some(val) = top.get(key) {
+                policy_patch.insert(key.to_string(), val.clone());
+            }
+        }
+        // Top-level workspaceLocation: "managed" overrides a nested policy.workspaceRoot.
+        if top.get("workspaceLocation").and_then(Value::as_str) == Some("managed")
+            && !top.contains_key("workspaceRoot")
+        {
+            policy_patch.remove("workspaceRoot");
+        }
+    }
+    if !policy_patch.is_empty() {
+        match apply_project_policy_patch(&canonical, &mut config_val, &policy_patch) {
             Ok(outcome) => {
                 if outcome.pool_size.is_some() {
                     pool_size_opt = outcome.pool_size;

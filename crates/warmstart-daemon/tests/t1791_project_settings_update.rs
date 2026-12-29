@@ -521,3 +521,164 @@ async fn set_checks_clears_stale_plural_and_mandate_validation_is_atomic() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_project_add_persists_custom_workspace_root_and_honors_pool_setup() {
+    let tmp = TempDir::new("add-ws-root");
+    let daemon = start_test_daemon(&tmp).await;
+    let seed_repo = tmp.0.join("seed_repo");
+    init_git_repo(&seed_repo);
+    let seed_project = insert_project(
+        &daemon,
+        "seed",
+        &seed_repo,
+        &json!({ "schema_version": 1, "check": [] }),
+    );
+    let (_tid, session_id) = seed_session_task(
+        &daemon,
+        &tmp.0.join("iso"),
+        &seed_project.id,
+        "conversation",
+        "{}",
+        None,
+        None,
+    );
+
+    // 1. Top-level workspaceLocation + workspaceRoot with nested policy.poolSize.
+    let repo_top = tmp.0.join("repo_top");
+    let custom_top = tmp.0.join("custom_top_ws");
+    let default_top = PathBuf::from(format!("{}_workspaces", repo_top.to_string_lossy()));
+    init_git_repo(&repo_top);
+
+    let added_top = call_rpc(
+        &daemon,
+        "agent.projectAdd",
+        json!({
+            "sessionId": session_id,
+            "root": repo_top.to_string_lossy(),
+            "name": "custom-top",
+            "workspaceLocation": "custom",
+            "workspaceRoot": custom_top.to_string_lossy(),
+            "policy": { "poolSize": 2 },
+        }),
+    );
+    assert_eq!(added_top["ok"], true, "{added_top}");
+    let top_id = added_top["project"]["id"].as_str().unwrap().to_string();
+
+    let disk_top = read_config(&repo_top);
+    assert_eq!(disk_top["workspaces"]["root"], "../custom_top_ws", "{disk_top}");
+    assert_eq!(disk_top["workspaces"]["poolSize"], 2, "{disk_top}");
+    assert!(
+        disk_top["workspaces"].get("location").is_none(),
+        "custom workspace must not keep location=managed: {disk_top}"
+    );
+    assert!(
+        custom_top.join("ws1").is_dir() && custom_top.join("ws2").is_dir(),
+        "expected materialized worktrees in {}",
+        custom_top.display()
+    );
+    assert!(
+        !default_top.exists(),
+        "default pool dir {} must not be created",
+        default_top.display()
+    );
+
+    let resources = call_rpc(&daemon, "resource.list", json!({}));
+    let ws_top = resources
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"]["id"] == format!("workspace:{top_id}"))
+        .expect("workspace resource for custom-top");
+    assert_eq!(ws_top["resource"]["capacity"], 2, "{ws_top}");
+    let meta_root = ws_top["resource"]["meta"]["root"]
+        .as_str()
+        .expect("resource.meta.root");
+    assert!(
+        warmstart_os::same_path(meta_root, &custom_top),
+        "expected meta.root={} to match {}",
+        meta_root,
+        custom_top.display()
+    );
+
+    // 2. Nested policy.workspaceLocation + policy.workspaceRoot also work.
+    let repo_nested = tmp.0.join("repo_nested");
+    let custom_nested = tmp.0.join("custom_nested_ws");
+    init_git_repo(&repo_nested);
+
+    let added_nested = call_rpc(
+        &daemon,
+        "agent.projectAdd",
+        json!({
+            "sessionId": session_id,
+            "root": repo_nested.to_string_lossy(),
+            "name": "custom-nested",
+            "policy": {
+                "workspaceLocation": "custom",
+                "workspaceRoot": custom_nested.to_string_lossy(),
+                "poolSize": 1,
+            },
+        }),
+    );
+    assert_eq!(added_nested["ok"], true, "{added_nested}");
+    let disk_nested = read_config(&repo_nested);
+    assert_eq!(
+        disk_nested["workspaces"]["root"], "../custom_nested_ws",
+        "{disk_nested}"
+    );
+    assert!(
+        custom_nested.join("ws1").is_dir(),
+        "expected materialized worktree in {}",
+        custom_nested.display()
+    );
+
+    // 3. Top-level workspaceLocation: "managed" overrides nested policy.workspaceRoot.
+    let repo_managed = tmp.0.join("repo_managed");
+    let ignored_ws = tmp.0.join("ignored_ws");
+    init_git_repo(&repo_managed);
+
+    let added_managed = call_rpc(
+        &daemon,
+        "agent.projectAdd",
+        json!({
+            "sessionId": session_id,
+            "root": repo_managed.to_string_lossy(),
+            "name": "managed-override",
+            "workspaceLocation": "managed",
+            "policy": {
+                "workspaceRoot": ignored_ws.to_string_lossy(),
+                "poolSize": 0,
+            },
+        }),
+    );
+    assert_eq!(added_managed["ok"], true, "{added_managed}");
+    let disk_managed = read_config(&repo_managed);
+    assert_eq!(
+        disk_managed["workspaces"]["location"], "managed",
+        "{disk_managed}"
+    );
+    assert!(
+        disk_managed["workspaces"].get("root").is_none(),
+        "top-level managed must drop nested workspaceRoot: {disk_managed}"
+    );
+
+    // 4. Invalid top-level workspaceRoot (inside project dir) fails before registering project.
+    let repo_bad = tmp.0.join("repo_bad");
+    init_git_repo(&repo_bad);
+    let inside = repo_bad.join("inside_ws");
+    let bad = call_rpc(
+        &daemon,
+        "agent.projectAdd",
+        json!({
+            "sessionId": session_id,
+            "root": repo_bad.to_string_lossy(),
+            "name": "bad-root",
+            "workspaceLocation": "custom",
+            "workspaceRoot": inside.to_string_lossy(),
+        }),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(!repo_bad.join(".warmstart").join("project.json").exists());
+
+    daemon.shutdown().await;
+}
