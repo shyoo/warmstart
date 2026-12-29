@@ -4196,7 +4196,7 @@ export function isTrunkLeaseReason(reason: string | null | undefined): boolean {
  * task's own branch.
  */
 export function isTrunkBlockedReason(reason: string | null | undefined): boolean {
-  return /the trunk is not ready to receive this|the trunk has \d+ uncommitted file|the trunk has uncommitted|the trunk has unresolved stored conflicts|is working in the trunk|checked out rather than|the trunk is on (?:a detached HEAD|.+ rather than)|the trunk could not be read/i.test(
+  return /the trunk is not ready to receive this|trunk checkout is on |trunk checkout has uncommitted|(?:\bthe )?trunk has \d+ uncommitted file|(?:\bthe )?trunk has uncommitted|the trunk has unresolved stored conflicts|is working in the trunk|checked out rather than|the trunk is on (?:a detached HEAD|.+ rather than)|the trunk could not be read/i.test(
     reason ?? ''
   )
 }

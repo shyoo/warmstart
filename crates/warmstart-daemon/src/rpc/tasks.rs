@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use warmstart_db::{Task, Worker};
 use warmstart_protocol::TaskStatus;
-use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend};
+use warmstart_vcs::git;
 use warmstart_workflow::approvals::open_approvals;
 use warmstart_workflow::lifecycle::{
     add_dependency, admit, append_task_message, append_task_message_queued, cancel_task,
@@ -2593,24 +2593,6 @@ fn ensure_jj_exported(state: &RpcState, task: &Task, root_path: &Path) {
     }
 }
 
-fn next_branch_name(task: &Task, current_branch: &str, next_unit: i64) -> String {
-    let prefix_plain = format!("warmstart/t{}-", task.seq);
-    let prefix_unit = format!("warmstart/t{}.", task.seq);
-    let slug = if let Some(rest) = current_branch.strip_prefix(&prefix_unit) {
-        rest.split_once('-').map(|(_, s)| s).unwrap_or(rest)
-    } else if let Some(rest) = current_branch.strip_prefix(&prefix_plain) {
-        rest
-    } else {
-        current_branch
-    };
-    let clean_slug = if slug.trim().is_empty() {
-        "task"
-    } else {
-        slug
-    };
-    format!("warmstart/t{}.{next_unit}-{clean_slug}", task.seq)
-}
-
 struct DiffSpec {
     spec: String,
     is_root: bool,
@@ -3057,178 +3039,25 @@ fn rpc_task_file_content(state: &RpcState, params: Option<&Value>) -> Result<Val
 fn rpc_task_land_conversation(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let id = req_str(params, "id")?;
     let task = resolve_task_id(state, id)?;
-    let project = task
-        .project_id
-        .as_deref()
-        .and_then(|pid| state.db.get_project(pid).ok().flatten());
-    let proj_target = project.as_ref().and_then(|p| {
-        let cfg: Value = serde_json::from_str(&p.config_json).unwrap_or_else(|_| json!({}));
-        cfg.get("landing")
-            .and_then(|l| l.get("target"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-    });
-    let target = opt_str(params, "target")
-        .or(task.landing_target.as_deref())
-        .or(proj_target.as_deref())
-        .unwrap_or("main")
-        .to_string();
-
-    let Some(branch) = task.branch.as_deref() else {
-        return Ok(json!({
-            "ok": false,
-            "taskId": task.id,
-            "target": target,
-            "commitsOnlyOn": 0,
-            "landed": false,
-            "reason": "task has no branch to land",
-        }));
+    let opts = crate::runtime::auto_land::ConversationLandOptions {
+        finish_policy: opt_str(params, "finishPolicy").map(ToOwned::to_owned),
+        target: opt_str(params, "target").map(ToOwned::to_owned),
+        summary: None,
+        run_id: None,
+        set_aside: Vec::new(),
+        record_failure_on_task: true,
+        allow_non_landing_policies: false,
+        check_delegated_children: false,
+        check_timeout_ms: crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
     };
-
-    let root = task_project_root(state, &task)?;
-    let root_path = Path::new(&root);
-    ensure_jj_exported(state, &task, root_path);
-    let backend = GitBackend;
-    let ref_name = landed_ref(&backend, root_path, &target).map_err(err_str)?;
-    let unique = commits_only_on(&backend, root_path, branch, &target, &[]).map_err(err_str)?;
-
-    if unique == 0 {
-        return Ok(json!({
-            "ok": false,
-            "taskId": task.id,
-            "branch": branch,
-            "target": ref_name,
-            "commitsOnlyOn": 0,
-            "landed": false,
-            "reason": format!("branch '{branch}' has no commits beyond '{ref_name}'"),
-        }));
-    }
-
-    let base_sha = super::tasks_ext::try_git_text(
-        root_path,
-        &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+    crate::runtime::auto_land::land_conversation_task(
+        state,
+        &state.runtime_tracker,
+        &state.check_cache,
+        &task.id,
+        opts,
+        now_ms(),
     )
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-    let branch_shas: Vec<String> = match base_sha.as_deref() {
-        Some(base) => super::tasks_ext::try_git_text(
-            root_path,
-            &["rev-list", "--reverse", &format!("{base}..{branch}")],
-        )
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| super::tasks_ext::is_sha40(l))
-                .map(|l| l.to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    let vcs = project.as_ref().map(|p| p.vcs.as_str()).unwrap_or("git");
-    if vcs == "jj" {
-        let root_str = root_path.to_string_lossy().into_owned();
-        super::projects::run_jj(
-            root_path,
-            &["-R", &root_str, "bookmark", "set", &target, "-r", branch],
-        )?;
-        let _ = super::projects::run_jj(root_path, &["-R", &root_str, "bookmark", "delete", branch]);
-        super::projects::run_jj(root_path, &["-R", &root_str, "new", &target])?;
-        let _ = super::projects::run_jj(root_path, &["-R", &root_str, "git", "export"]);
-    } else {
-        if git(root_path, &["merge", "--ff-only", branch]).is_err() {
-            git(root_path, &["merge", "--no-edit", branch]).map_err(err_str)?;
-        }
-        let _ = git(root_path, &["branch", "-d", branch]);
-    }
-
-    let head_sha = super::tasks_ext::try_git_text(
-        root_path,
-        &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
-    )
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-
-    let commit_meta: Vec<(String, Option<String>, Option<i64>)> = branch_shas
-        .into_iter()
-        .map(|sha| {
-            let subject = super::tasks_ext::try_git_text(
-                root_path,
-                &["log", "-1", "--format=%s", &sha],
-            )
-            .map(|s| s.trim().to_string());
-            let authored_at = super::tasks_ext::try_git_text(
-                root_path,
-                &["log", "-1", "--format=%at", &sha],
-            )
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(|sec| sec * 1000);
-            (sha, subject, authored_at)
-        })
-        .collect();
-
-    let next_unit = task.branch_unit.unwrap_or(1) + 1;
-    let next_branch = next_branch_name(&task, branch, next_unit);
-    let now = now_ms();
-    state
-        .db
-        .write(|tx| {
-            for (idx, (sha, subject, authored_at)) in commit_meta.iter().enumerate() {
-                tx.execute(
-                    "insert or ignore into task_commits
-                       (task_id, sha, subject, authored_at, target, recorded_at, source, position)
-                     select ?, ?, ?, ?, ?, ?, 'landing', ?
-                      where not exists (select 1 from disowned_commits d where d.task_id = ? and d.sha = ?)",
-                    (
-                        &task.id,
-                        sha,
-                        subject,
-                        authored_at,
-                        &target,
-                        now,
-                        idx as i64,
-                        &task.id,
-                        sha,
-                    ),
-                )?;
-            }
-            tx.execute(
-                "update tasks
-                    set branch_unit = ?,
-                        branch = ?,
-                        landed_base_sha = coalesce(?, landed_base_sha),
-                        landed_head_sha = coalesce(?, landed_head_sha),
-                        updated_at = ?
-                  where id = ?",
-                (
-                    next_unit,
-                    &next_branch,
-                    &base_sha,
-                    &head_sha,
-                    now,
-                    &task.id,
-                ),
-            )?;
-            Ok(())
-        })
-        .map_err(err_str)?;
-
-    if let Ok(Some(updated)) = state.db.get_task(&task.id) {
-        let out = task_to_json(state, &updated);
-        state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    }
-
-    Ok(json!({
-        "ok": true,
-        "taskId": task.id,
-        "branch": next_branch,
-        "branchUnit": next_unit,
-        "target": ref_name,
-        "commitsOnlyOn": unique,
-        "landed": true,
-        "reason": format!("landed {unique} commit(s) onto '{ref_name}'"),
-    }))
 }
 
 pub(crate) fn bind_attachments_to_message(

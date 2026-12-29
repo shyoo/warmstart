@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { Task } from '@shared/tasks'
 import type { FleetEntry } from '../../lib/daemon'
-import { Decide, QuotaDecide, type PendingWorkState } from './Decide'
+import { Decide, QuotaDecide, runSettleAction, type PendingWorkState } from './Decide'
 import type { ReassignChoice } from './Reassign'
 
 const fleet = [
@@ -309,5 +309,135 @@ describe('workspace held recovery actions', () => {
     expect(markup).not.toContain('Run in trunk')
     expect(markup).toContain('>Stop</button>')
     expect(markup).not.toContain('To move it to another agent')
+  })
+})
+
+describe('runSettleAction surfaces errors and structured refusals (t1764)', () => {
+  it('captures rejected RPC errors without rejecting and still refreshes state', async () => {
+    const busyStates: boolean[] = []
+    const errors: Array<string | null> = []
+    let refreshed = 0
+    let rereadCount = 0
+
+    await runSettleAction({
+      run: async () => {
+        throw new Error('Refusing to move bookmark backwards or sideways: main')
+      },
+      fallbackError: 'the branch could not be landed',
+      setBusy: (b) => busyStates.push(b),
+      setError: (e) => errors.push(e),
+      onRefresh: async () => {
+        refreshed += 1
+      },
+      reread: async () => {
+        rereadCount += 1
+      }
+    })
+
+    expect(busyStates).toEqual([true, false])
+    expect(errors).toEqual([null, 'Refusing to move bookmark backwards or sideways: main'])
+    expect(refreshed).toBe(1)
+    expect(rereadCount).toBe(1)
+  })
+
+  it('surfaces structured refusal strings and preserves error when refresh throws', async () => {
+    const errors: Array<string | null> = []
+    await runSettleAction({
+      run: async () => "rebase conflict landing 'feat' onto 'main' (conflicted files: HANDOFF.md)",
+      fallbackError: 'fallback',
+      setBusy: () => {},
+      setError: (e) => errors.push(e),
+      onRefresh: async () => {
+        throw new Error('refresh failed')
+      },
+      reread: async () => {
+        throw new Error('reread failed')
+      }
+    })
+    expect(errors).toEqual([
+      null,
+      "rebase conflict landing 'feat' onto 'main' (conflicted files: HANDOFF.md)"
+    ])
+  })
+
+  it('clears prior errors on success', async () => {
+    const errors: Array<string | null> = []
+    await runSettleAction({
+      run: async () => null,
+      fallbackError: 'fallback',
+      setBusy: () => {},
+      setError: (e) => errors.push(e),
+      onRefresh: async () => {},
+      reread: async () => {}
+    })
+    expect(errors).toEqual([null])
+  })
+})
+
+describe('settle strip action items for conflict and Rust trunk-blocked reasons (t1764)', () => {
+  const workState = (land: boolean): PendingWorkState => ({
+    pending: {
+      supported: true,
+      reason: '',
+      branch: 'warmstart/t1761-land',
+      unclaimed: false,
+      dirtyFiles: 0,
+      untrackedFiles: 0,
+      unlandedCommits: land ? 1 : 0,
+      hasDiff: false
+    },
+    reread: async () => {},
+    controls: { commit: false, land, cannotLook: false, uncommitted: false },
+    confirmFinish: false,
+    setConfirmFinish: () => {}
+  })
+
+  it('shows Resolve & retry beside Land when a conversation has a rebase conflict', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={{
+          id: 't1761',
+          seq: 1761,
+          kind: 'conversation',
+          status: 'awaiting_human',
+          branch: 'warmstart/t1761-land',
+          finishPolicy: 'inherit',
+          workspaceMode: 'inherit',
+          holdReason:
+            "rebase conflict landing 'warmstart/t1761-land' onto 'main' (conflicted files: HANDOFF.md) — use Resolve & retry to rebase and resolve conflicts",
+          landing: false
+        } as Task}
+        blocking={0}
+        work={workState(true)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('aria-label="Land this conversation"')
+    expect(markup).toContain('Resolve &amp; retry')
+  })
+
+  it('shows Resolve & retry and Retry landing for Rust detached HEAD trunk holds', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={{
+          id: 't1762',
+          seq: 1762,
+          kind: 'work',
+          status: 'awaiting_human',
+          branch: 'warmstart/t1762-fix',
+          finishPolicy: 'inherit',
+          workspaceMode: 'inherit',
+          holdReason: "trunk checkout is on 'detached HEAD' instead of 'main'",
+          landing: false
+        } as Task}
+        blocking={0}
+        work={workState(false)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('Resolve &amp; retry')
+    expect(markup).toContain('Retry landing')
   })
 })

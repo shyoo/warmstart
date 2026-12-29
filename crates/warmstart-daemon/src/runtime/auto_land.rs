@@ -1238,6 +1238,88 @@ fn is_sha40(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Collect conflicted file paths from an in-progress git rebase or merge (before aborting).
+pub(crate) fn collect_conflicted_files(dir: &Path) -> Vec<String> {
+    let Ok(raw) = git(dir, &["diff", "--name-only", "--diff-filter=U"]) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = String::from_utf8_lossy(&raw)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Format an actionable conflict refusal naming any conflicted files captured before abort.
+pub(crate) fn format_conflict_reason(
+    kind: &str,
+    branch: &str,
+    target: &str,
+    files: &[String],
+    err: &impl std::fmt::Display,
+) -> String {
+    if !files.is_empty() {
+        format!(
+            "{kind} conflict landing '{branch}' onto '{target}' (conflicted files: {}) — use Resolve & retry to rebase and resolve conflicts",
+            files.join(", ")
+        )
+    } else {
+        format!("{kind} conflict landing '{branch}' onto '{target}': {err}")
+    }
+}
+
+/// Read project configuration from disk at landing time, falling back to the DB cache if absent.
+fn load_fresh_project_config(project: &Project) -> Value {
+    let (cfg, path) = crate::rpc::projects::load_project_config(Path::new(&project.root));
+    if path.is_some() {
+        cfg
+    } else {
+        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}))
+    }
+}
+
+/// Return true when `mandate_json` permits landing (or omits `allowed` for legacy rows).
+fn mandate_allows_land(mandate_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(mandate_json) else {
+        return true;
+    };
+    let Some(allowed) = val.get("allowed").and_then(Value::as_array) else {
+        return true;
+    };
+    allowed
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|s| s == "land" || s == "*")
+}
+
+/// Compute the next numbered branch name after a conversation landing retires `current_branch`.
+pub(crate) fn next_branch_name(task: &Task, current_branch: &str, next_unit: i64) -> String {
+    let prefix_plain = format!("warmstart/t{}-", task.seq);
+    let prefix_unit = format!("warmstart/t{}.", task.seq);
+    let slug = if let Some(rest) = current_branch.strip_prefix(&prefix_unit) {
+        rest.split_once('-').map(|(_, s)| s).unwrap_or(rest)
+    } else if let Some(rest) = current_branch.strip_prefix(&prefix_plain) {
+        rest
+    } else {
+        current_branch
+    };
+    let clean_slug = if slug.trim().is_empty() {
+        "task"
+    } else {
+        slug
+    };
+    format!("warmstart/t{}.{next_unit}-{clean_slug}", task.seq)
+}
+
+fn is_rescue_tip(root: &Path, branch: &str) -> bool {
+    try_git_trimmed(root, &["log", "-1", "--format=%B", branch])
+        .is_some_and(|msg| msg.contains("Multi-Agent-Controller-Rescue"))
+}
+
 enum PrepareWorktreeError {
     Contended(String),
     Failed(String),
@@ -1287,6 +1369,21 @@ impl WorktreeLocation {
         match self {
             Self::PoolWorktree(mut guard) => {
                 let _ = git(guard.path(), &["switch", "--detach", "HEAD"]);
+                guard.release();
+            }
+            Self::Root => {}
+            Self::Temp(mut guard) => {
+                guard.cleanup();
+            }
+        }
+    }
+
+    fn advance_conversation_branch(self, next_branch: &str, target: &str) {
+        match self {
+            Self::PoolWorktree(mut guard) => {
+                if git(guard.path(), &["switch", "-c", next_branch, target]).is_err() {
+                    let _ = git(guard.path(), &["switch", "--detach", "HEAD"]);
+                }
                 guard.release();
             }
             Self::Root => {}
@@ -1426,23 +1523,70 @@ fn prepare_worktree(
     target: &str,
     requires_trunk: bool,
 ) -> Result<WorktreeLocation, PrepareWorktreeError> {
+    prepare_worktree_inner(
+        state,
+        tracker,
+        task_id,
+        root,
+        branch,
+        target,
+        requires_trunk,
+        false,
+    )
+}
+
+fn is_same_checkout(a: &Path, b: &Path) -> bool {
+    if same_path(a, b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => same_path(canonical_path(ca), canonical_path(cb)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_worktree_inner(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
+    root: &Path,
+    branch: &str,
+    target: &str,
+    requires_trunk: bool,
+    allow_untracked_in_worktree: bool,
+) -> Result<WorktreeLocation, PrepareWorktreeError> {
     let backend = GitBackend;
     let workspaces = backend.list_workspaces(root).unwrap_or_default();
+    let check_worktree_clean = |path: &Path| -> Result<(), PrepareWorktreeError> {
+        let args: &[&str] = if allow_untracked_in_worktree {
+            &["status", "--porcelain", "--untracked-files=no"]
+        } else {
+            &["status", "--porcelain"]
+        };
+        let status = git(path, args).map_err(|e| {
+            PrepareWorktreeError::Failed(format!(
+                "could not inspect workspace for '{branch}': {e}"
+            ))
+        })?;
+        if !status.is_empty() {
+            let msg = if allow_untracked_in_worktree {
+                format!(
+                    "the workspace holding '{branch}' has uncommitted tracked changes; commit or revert them before landing"
+                )
+            } else {
+                format!("the workspace holding '{branch}' has uncommitted changes")
+            };
+            return Err(PrepareWorktreeError::Failed(msg));
+        }
+        Ok(())
+    };
 
     for ws in &workspaces {
         if ws.branch.as_deref() == Some(branch) {
-            let is_root = same_path(&ws.path, root);
+            let is_root = is_same_checkout(&ws.path, root);
             if is_root {
-                let status = git(&ws.path, &["status", "--porcelain"]).map_err(|e| {
-                    PrepareWorktreeError::Failed(format!(
-                        "could not inspect workspace for '{branch}': {e}"
-                    ))
-                })?;
-                if !status.is_empty() {
-                    return Err(PrepareWorktreeError::Failed(format!(
-                        "the workspace holding '{branch}' has uncommitted changes"
-                    )));
-                }
+                check_worktree_clean(&ws.path)?;
                 return Ok(WorktreeLocation::Root);
             }
 
@@ -1465,16 +1609,7 @@ fn prepare_worktree(
                     ))
                 })?;
 
-            let status = git(ws_guard.path(), &["status", "--porcelain"]).map_err(|e| {
-                PrepareWorktreeError::Failed(format!(
-                    "could not inspect workspace for '{branch}': {e}"
-                ))
-            })?;
-            if !status.is_empty() {
-                return Err(PrepareWorktreeError::Failed(format!(
-                    "the workspace holding '{branch}' has uncommitted changes"
-                )));
-            }
+            check_worktree_clean(ws_guard.path())?;
             if requires_trunk {
                 let root_branch = backend.current_branch(root).ok().flatten();
                 if root_branch.as_deref() != Some(target) {
@@ -1881,10 +2016,9 @@ fn land_completed_task_guarded(
             .is_ok();
         if !already_based {
             if let Err(err) = git(&work_dir, &["rebase", target]) {
+                let conflicted = collect_conflicted_files(&work_dir);
                 let _ = git(&work_dir, &["rebase", "--abort"]);
-                let reason = format!(
-                    "rebase conflict landing '{branch}' onto '{target}': {err}"
-                );
+                let reason = format_conflict_reason("rebase", branch, target, &conflicted, &err);
                 return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false);
             }
         }
@@ -2145,8 +2279,9 @@ fn land_completed_task_guarded(
 
     if git(&root, &["merge", "--ff-only", branch]).is_err() {
         if let Err(err) = git(&root, &["merge", "--no-edit", branch]) {
+            let conflicted = collect_conflicted_files(&root);
             let _ = git(&root, &["merge", "--abort"]);
-            let reason = format!("merge conflict landing '{branch}' onto '{target}': {err}");
+            let reason = format_conflict_reason("merge", branch, target, &conflicted, &err);
             return hold_task(state, task_id, &reason, "landing.failed", elapsed_now(), false);
         }
     }
@@ -2468,6 +2603,922 @@ pub fn spawn_queued_landings(
         }
     }
     spawned
+}
+
+/// Options controlling [`land_conversation_task`] for both `task.landConversation` and `agent.land`.
+#[derive(Debug, Clone)]
+pub struct ConversationLandOptions {
+    pub finish_policy: Option<String>,
+    pub target: Option<String>,
+    pub summary: Option<String>,
+    pub run_id: Option<String>,
+    pub set_aside: Vec<String>,
+    pub record_failure_on_task: bool,
+    pub allow_non_landing_policies: bool,
+    pub check_delegated_children: bool,
+    pub check_timeout_ms: u64,
+}
+
+fn normalize_conversation_finish_policy(
+    state: &RpcState,
+    requested: Option<&str>,
+    project_cfg: &Value,
+) -> String {
+    let raw = requested.map(str::trim).filter(|s| !s.is_empty());
+    let chosen = match raw {
+        None | Some("inherit") => resolve_finish_policy_raw(state, "inherit", project_cfg),
+        Some(other) => other.to_string(),
+    };
+    match chosen.as_str() {
+        "local-merge" | "merge-local" => "commit-and-merge".to_string(),
+        "merge-and-push" | "auto-land" => "commit-and-push".to_string(),
+        "verify-only" => "commit-and-verify".to_string(),
+        "leave-branch" => "await-human".to_string(),
+        _ => chosen,
+    }
+}
+
+fn record_conversation_failure(
+    state: &RpcState,
+    task_id: &str,
+    branch: &str,
+    target: &str,
+    reason: &str,
+    event: &str,
+    now: i64,
+) {
+    let _ = state.db.write(|tx| {
+        tx.execute(
+            "update tasks set hold_reason = ?, updated_at = ? where id = ?",
+            (reason, now, task_id),
+        )?;
+        Ok(())
+    });
+    let _ = append_task_message(
+        &state.db,
+        task_id,
+        "system",
+        &format!("Could not land `{branch}` onto `{target}`: {reason}"),
+        None,
+        Some(event),
+        Some(reason),
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fail_conversation_land(
+    state: &RpcState,
+    task_id: &str,
+    branch: Option<&str>,
+    target: &str,
+    reason: String,
+    event: &str,
+    record_on_task: bool,
+    broadcast_now: bool,
+    now: i64,
+) -> Value {
+    if record_on_task {
+        record_conversation_failure(
+            state,
+            task_id,
+            branch.unwrap_or("(no branch)"),
+            target,
+            &reason,
+            event,
+            now,
+        );
+        if broadcast_now {
+            broadcast_task(state, task_id);
+        }
+    }
+    let mut out = json!({
+        "ok": false,
+        "taskId": task_id,
+        "target": target,
+        "landed": false,
+        "reason": reason,
+    });
+    if let Some(br) = branch {
+        out["branch"] = Value::String(br.to_string());
+    }
+    out
+}
+
+/// Unified conversation landing pipeline shared by `task.landConversation` and `agent.land`.
+///
+/// Always returns structured `{ ok: false, landed: false, reason }` for git, rebase, check,
+/// mandate, origin-trust, and policy refusals rather than JSON-RPC `Err`. Never runs `jj new`
+/// or `jj git import` on `root` after `git merge` on colocated `jj` repositories, preserving an
+/// attached Git `HEAD` and clean index.
+pub fn land_conversation_task(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task_id: &str,
+    opts: ConversationLandOptions,
+    now: i64,
+) -> Result<Value, String> {
+    let task = state
+        .db
+        .get_task(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task '{task_id}' not found"))?;
+    let Some(project_id) = task.project_id.as_deref() else {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "landed": false,
+            "reason": "task has no project attached",
+        }));
+    };
+    let Some(project) = state.db.get_project(project_id).map_err(|e| e.to_string())? else {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "landed": false,
+            "reason": format!("project '{project_id}' not found"),
+        }));
+    };
+    let project_cfg = load_fresh_project_config(&project);
+    let project_target = resolve_project_target(&project_cfg);
+    let target = opts
+        .target
+        .as_deref()
+        .or(task.landing_target.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| project_target.clone());
+
+    let Some(branch) = task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "target": target,
+            "commitsOnlyOn": 0,
+            "commitsAhead": 0,
+            "landed": false,
+            "reason": "task has no branch to land",
+        }));
+    };
+
+    if project.vcs == "none" {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "branch": branch,
+            "target": target,
+            "landed": false,
+            "reason": "project root is not a git repository",
+        }));
+    }
+    let root = PathBuf::from(&project.root);
+    if !root.join(".git").exists() {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "branch": branch,
+            "target": target,
+            "landed": false,
+            "reason": "project root is not a git repository",
+        }));
+    }
+
+    let effective_policy =
+        normalize_conversation_finish_policy(state, opts.finish_policy.as_deref(), &project_cfg);
+    let base_strategy = match effective_policy.as_str() {
+        "commit-only" | "branch-only" | "report-only" | "await-human" => {
+            LandingStrategy::LeaveBranch
+        }
+        "commit-and-verify" => LandingStrategy::CommitAndVerify,
+        "commit-and-merge" => LandingStrategy::MergeLocal,
+        "commit-and-push" => LandingStrategy::CommitAndPush,
+        "pull-request" => LandingStrategy::PullRequest,
+        other => {
+            return Ok(json!({
+                "ok": false,
+                "taskId": task.id,
+                "branch": branch,
+                "target": target,
+                "landed": false,
+                "reason": format!("unsupported finishPolicy '{other}'"),
+            }));
+        }
+    };
+    let strategy = if target != project_target
+        && matches!(
+            base_strategy,
+            LandingStrategy::MergeLocal | LandingStrategy::CommitAndPush
+        ) {
+        LandingStrategy::MergeBranch
+    } else {
+        base_strategy
+    };
+
+    if !opts.allow_non_landing_policies && strategy == LandingStrategy::LeaveBranch {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "branch": branch,
+            "target": target,
+            "landed": false,
+            "reason": format!("finishPolicy '{effective_policy}' does not land commits"),
+        }));
+    }
+
+    if !matches!(
+        strategy,
+        LandingStrategy::LeaveBranch | LandingStrategy::CommitAndVerify
+    ) && !mandate_allows_land(&task.mandate_json)
+    {
+        return Ok(fail_conversation_land(
+            state,
+            &task.id,
+            Some(&branch),
+            &target,
+            "this task's mandate does not allow landing".to_string(),
+            "landing.failed",
+            opts.record_failure_on_task,
+            true,
+            now,
+        ));
+    }
+
+    // Export jj bookmarks into git refs before inspecting git state without touching working copy
+    // or HEAD.
+    if project.vcs == "jj" && warmstart_os::which("jj").is_some() {
+        let root_str = root.to_string_lossy().into_owned();
+        let _ = crate::rpc::projects::run_jj(
+            &root,
+            &["--ignore-working-copy", "-R", &root_str, "git", "export"],
+        );
+    }
+
+    let backend = GitBackend;
+    if !backend
+        .branch_exists(&root, &branch)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(fail_conversation_land(
+            state,
+            &task.id,
+            Some(&branch),
+            &target,
+            format!("branch '{branch}' does not exist in '{}'", project.name),
+            "landing.failed",
+            opts.record_failure_on_task,
+            true,
+            now,
+        ));
+    }
+
+    let target_commit_ref = format!("{target}^{{commit}}");
+    if try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &target_commit_ref]).is_none() {
+        return Ok(fail_conversation_land(
+            state,
+            &task.id,
+            Some(&branch),
+            &target,
+            format!(
+                "landing target '{target}' does not exist in '{}'",
+                project.name
+            ),
+            "landing.failed",
+            opts.record_failure_on_task,
+            true,
+            now,
+        ));
+    }
+
+    if opts.check_delegated_children {
+        let set_aside: HashSet<String> = opts
+            .set_aside
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let children: Vec<(i64, String)> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select seq, branch from tasks
+                      where parent_task_id = ? and deleted_at is null and status = 'completed' and branch is not null",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+                }
+                Ok(out)
+            })
+            .map_err(|e| e.to_string())?;
+        for (child_seq, child_branch) in children {
+            let key_t = format!("t{child_seq}");
+            let key_num = child_seq.to_string();
+            if set_aside.contains(&key_t) || set_aside.contains(&key_num) {
+                continue;
+            }
+            if git(&root, &["merge-base", "--is-ancestor", &child_branch, &branch]).is_err() {
+                return Ok(fail_conversation_land(
+                    state,
+                    &task.id,
+                    Some(&branch),
+                    &target,
+                    format!(
+                        "completed delegated piece t{child_seq} ({child_branch}) is not merged into {branch}; merge it or pass setAside"
+                    ),
+                    "landing.failed",
+                    opts.record_failure_on_task,
+                    true,
+                    now,
+                ));
+            }
+        }
+    }
+
+    if strategy != LandingStrategy::LeaveBranch && is_rescue_tip(&root, &branch) {
+        return Ok(fail_conversation_land(
+            state,
+            &task.id,
+            Some(&branch),
+            &target,
+            format!(
+                "cannot land a rescue wip commit on '{branch}'; review and commit your changes first"
+            ),
+            "landing.failed",
+            opts.record_failure_on_task,
+            true,
+            now,
+        ));
+    }
+
+    let baseline = if matches!(
+        strategy,
+        LandingStrategy::MergeBranch | LandingStrategy::LeaveBranch
+    ) {
+        target.clone()
+    } else {
+        landed_ref(&backend, &root, &target).map_err(|e| e.to_string())?
+    };
+    let unique = if matches!(
+        strategy,
+        LandingStrategy::MergeBranch | LandingStrategy::LeaveBranch
+    ) {
+        let range = format!("{target}..{branch}");
+        try_git_trimmed(&root, &["rev-list", "--count", &range])
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        commits_only_on(&backend, &root, &branch, &target, &[]).map_err(|e| e.to_string())?
+    };
+    if unique == 0 {
+        return Ok(json!({
+            "ok": false,
+            "taskId": task.id,
+            "branch": branch,
+            "target": baseline,
+            "commitsOnlyOn": 0,
+            "commitsAhead": 0,
+            "landed": false,
+            "reason": format!("branch '{branch}' has no commits ahead of '{baseline}' to land"),
+        }));
+    }
+
+    if opts.allow_non_landing_policies && strategy == LandingStrategy::LeaveBranch {
+        let base_sha = try_git_trimmed(&root, &["merge-base", &target, &branch])
+            .unwrap_or_default();
+        let head_sha = try_git_trimmed(&root, &["rev-parse", &branch]).unwrap_or_default();
+        let mut updated = task.clone();
+        updated.landed_base_sha = Some(base_sha.clone());
+        updated.landed_head_sha = Some(head_sha.clone());
+        updated.updated_at = now;
+        state.db.update_task(&updated).map_err(|e| e.to_string())?;
+        if let Some(summary) = opts
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            append_task_message(
+                &state.db,
+                &task.id,
+                "agent",
+                summary,
+                opts.run_id.as_deref(),
+                Some("landed"),
+                None,
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        broadcast_task(state, &task.id);
+        return Ok(json!({
+            "ok": true,
+            "taskId": task.id,
+            "branch": branch,
+            "target": target,
+            "baseSha": base_sha,
+            "headSha": head_sha,
+            "commitsAhead": unique,
+            "commitsOnlyOn": unique,
+            "landed": false,
+            "finishPolicy": effective_policy,
+        }));
+    }
+
+    if let Some(action) = strategy.origin_action() {
+        let trust = configured_trust(&project_cfg);
+        if let Some(refusal) =
+            origin_refusal(&root, action, |_| trust, None).map_err(|e| e.to_string())?
+        {
+            return Ok(fail_conversation_land(
+                state,
+                &task.id,
+                Some(&branch),
+                &target,
+                refusal,
+                "origin_refusal",
+                opts.record_failure_on_task,
+                true,
+                now,
+            ));
+        }
+    }
+
+    let requires_trunk = strategy.requires_trunk_lease();
+    if let Err(holder) = tracker.try_begin_project_landing(&project.id, &task.id, requires_trunk) {
+        let reason = format_landing_queue_reason(state, &holder);
+        return Ok(fail_conversation_land(
+            state,
+            &task.id,
+            Some(&branch),
+            &target,
+            reason,
+            "landing.failed",
+            opts.record_failure_on_task,
+            true,
+            now,
+        ));
+    }
+
+    let started = Instant::now();
+    let guard = LandingGuard::enter(tracker, &project.id, &task.id, requires_trunk);
+    broadcast_task(state, &task.id);
+
+    let (result, should_broadcast) = land_conversation_task_guarded(
+        state,
+        tracker,
+        cache,
+        &task,
+        &project,
+        &project_cfg,
+        &root,
+        &branch,
+        &target,
+        &project_target,
+        &baseline,
+        &effective_policy,
+        strategy,
+        requires_trunk,
+        unique,
+        &opts,
+        now,
+        started,
+    );
+
+    // Drop the guard BEFORE broadcasting so listeners always observe `landing: false`.
+    drop(guard);
+    if should_broadcast {
+        broadcast_task(state, &task.id);
+    }
+    state.nudge_scheduler();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn land_conversation_task_guarded(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task: &Task,
+    project: &Project,
+    project_cfg: &Value,
+    root: &Path,
+    branch: &str,
+    target: &str,
+    project_target: &str,
+    baseline: &str,
+    effective_policy: &str,
+    strategy: LandingStrategy,
+    requires_trunk: bool,
+    unique: usize,
+    opts: &ConversationLandOptions,
+    now: i64,
+    started: Instant,
+) -> (Result<Value, String>, bool) {
+    let elapsed_now = || now.saturating_add(started.elapsed().as_millis() as i64);
+    let fail = |reason: String, event: &str| {
+        let val = fail_conversation_land(
+            state,
+            &task.id,
+            Some(branch),
+            target,
+            reason,
+            event,
+            opts.record_failure_on_task,
+            false,
+            elapsed_now(),
+        );
+        (Ok(val), true)
+    };
+
+    if strategy == LandingStrategy::MergeBranch {
+        if branch == target {
+            return fail(
+                format!("cannot merge branch '{branch}' into itself"),
+                "landing.failed",
+            );
+        }
+        match park_pooled_holders_for_merge_branch(
+            state,
+            tracker,
+            &task.id,
+            project,
+            root,
+            target,
+            project_target,
+        ) {
+            Ok(Some(wait_reason)) => return fail(wait_reason, "landing.failed"),
+            Ok(None) => {}
+            Err(err) => return fail(err, "landing.failed"),
+        }
+    }
+
+    let worktree = match prepare_worktree_inner(
+        state,
+        tracker,
+        &task.id,
+        root,
+        branch,
+        target,
+        requires_trunk,
+        true,
+    ) {
+        Ok(wt) => wt,
+        Err(PrepareWorktreeError::Contended(reason))
+        | Err(PrepareWorktreeError::Failed(reason)) => {
+            return fail(reason, "landing.failed");
+        }
+    };
+    let work_dir = worktree.path(root).to_path_buf();
+
+    if matches!(
+        strategy,
+        LandingStrategy::MergeLocal
+            | LandingStrategy::MergeBranch
+            | LandingStrategy::CommitAndPush
+            | LandingStrategy::PullRequest
+    ) {
+        let already_based = git(&work_dir, &["merge-base", "--is-ancestor", target, branch]).is_ok();
+        if !already_based {
+            if let Err(err) = git(&work_dir, &["rebase", target]) {
+                let conflicted = collect_conflicted_files(&work_dir);
+                let _ = git(&work_dir, &["rebase", "--abort"]);
+                let reason = format_conflict_reason("rebase", branch, target, &conflicted, &err);
+                return fail(reason, "landing.failed");
+            }
+        }
+    }
+
+    let stages = read_project_check_stages(project_cfg);
+    let env_pairs = read_sorted_env_pairs(project_cfg);
+    let verified = !normalize_stages(&stages).is_empty();
+    let check_res = run_check_stages_with_env(
+        &project.id,
+        &work_dir,
+        &stages,
+        &env_pairs,
+        opts.check_timeout_ms,
+        cache,
+        now,
+    );
+    let finish_now = elapsed_now();
+    if let Some(reason) = check_res.failed {
+        return fail(reason, "landing.failed");
+    }
+
+    if strategy == LandingStrategy::CommitAndVerify {
+        let _ = state.db.write(|tx| {
+            tx.execute(
+                "update tasks set hold_reason = null, updated_at = ? where id = ?",
+                (finish_now, &task.id),
+            )?;
+            Ok(())
+        });
+        let headline = if verified {
+            format!("Verified on `{branch}`; nothing landed")
+        } else {
+            format!("Committed on `{branch}`; nothing verified and nothing landed")
+        };
+        let mut detail = if verified {
+            format!("{} project check(s) passed on `{branch}`.", check_res.passed)
+        } else {
+            "Nothing was verified — this project declares no check commands.".to_string()
+        };
+        if let Some(ref w) = check_res.slow_warning {
+            detail.push_str(&format!(" ⚠️ {w}"));
+        }
+        if let Some(summary) = opts
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail = format!("{summary}\n\n{detail}");
+        }
+        if let Err(err) = append_task_message(
+            &state.db,
+            &task.id,
+            "system",
+            &headline,
+            opts.run_id.as_deref(),
+            Some("landing.kept"),
+            Some(&detail),
+            finish_now,
+        ) {
+            return (Err(err.to_string()), true);
+        }
+        return (
+            Ok(json!({
+                "ok": true,
+                "taskId": task.id,
+                "branch": branch,
+                "target": target,
+                "commitsOnlyOn": unique,
+                "commitsAhead": unique,
+                "landed": false,
+                "verified": verified,
+                "finishPolicy": effective_policy,
+                "reason": headline,
+            })),
+            true,
+        );
+    }
+
+    if strategy == LandingStrategy::PullRequest {
+        return fail(
+            format!(
+                "pull-request landing for '{branch}' onto '{target}' requires operator confirmation or gh CLI"
+            ),
+            "landing.failed",
+        );
+    }
+
+    let next_unit = task.branch_unit.unwrap_or(1) + 1;
+    let next_branch = next_branch_name(task, branch, next_unit);
+    let mut pushed = false;
+    let (base_sha, head_sha, branch_commits, branch_deleted) =
+        if strategy == LandingStrategy::MergeBranch {
+            let pool_dir = crate::rpc::projects::project_pool_dir(project);
+            for ws in list_all_workspaces(root, project) {
+                if ws.branch.as_deref() == Some(target) {
+                    let reason = if is_pooled_slot_path(&ws.path, root, &pool_dir) {
+                        format!(
+                            "waiting for workspace '{}' holding '{target}' to become free",
+                            ws.path.display()
+                        )
+                    } else {
+                        format!(
+                            "target branch '{target}' is currently checked out in '{}'; switch it away or merge manually",
+                            ws.path.display()
+                        )
+                    };
+                    return fail(reason, "landing.failed");
+                }
+            }
+
+            let target_full_ref = format!("refs/heads/{target}");
+            let target_commit_ref = format!("{target_full_ref}^{{commit}}");
+            let Some(old_sha) =
+                try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &target_commit_ref])
+            else {
+                return (
+                    Err(format!("target branch '{target}' does not resolve")),
+                    true,
+                );
+            };
+            let Some(new_sha) =
+                try_git_trimmed(&work_dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            else {
+                return (Err(format!("branch '{branch}' does not resolve")), true);
+            };
+            let commits = collect_branch_commits(&work_dir, &old_sha, "HEAD");
+            if old_sha == new_sha || commits.is_empty() {
+                return fail(
+                    format!("branch '{branch}' has no commits ahead of '{target}' to land"),
+                    "landing.failed",
+                );
+            }
+            if git(root, &["merge-base", "--is-ancestor", &old_sha, &new_sha]).is_err() {
+                return fail(
+                    format!(
+                        "target branch '{target}' moved while landing '{branch}'; retry landing to rebase"
+                    ),
+                    "landing.failed",
+                );
+            }
+            if let Err(err) = git(root, &["update-ref", &target_full_ref, &new_sha, &old_sha]) {
+                return fail(
+                    format!("target branch '{target}' moved during update-ref ({err}); retry landing"),
+                    "landing.failed",
+                );
+            }
+            best_effort_sync_jj_bookmark(root, project);
+            worktree.advance_conversation_branch(&next_branch, target);
+            let deleted = git(root, &["branch", "-d", branch]).is_ok();
+            (old_sha, new_sha, commits, deleted)
+        } else {
+            let base_ref = format!("{target}^{{commit}}");
+            let branch_ref = format!("refs/heads/{branch}^{{commit}}");
+            let Some(base_sha) =
+                try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &base_ref])
+            else {
+                return (
+                    Err(format!("target branch '{target}' does not resolve")),
+                    true,
+                );
+            };
+            let Some(branch_tip) =
+                try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &branch_ref])
+            else {
+                return (Err(format!("branch '{branch}' does not resolve")), true);
+            };
+            let commits = collect_branch_commits(root, &base_sha, branch);
+            if base_sha == branch_tip || commits.is_empty() {
+                return fail(
+                    format!("branch '{branch}' has no commits ahead of '{target}' to land"),
+                    "landing.failed",
+                );
+            }
+
+            if matches!(worktree, WorktreeLocation::Root) {
+                if let Err(err) = git(root, &["switch", target]) {
+                    return fail(
+                        format!("could not switch trunk checkout to '{target}': {err}"),
+                        "landing.failed",
+                    );
+                }
+            }
+
+            if git(root, &["merge", "--ff-only", branch]).is_err() {
+                if let Err(err) = git(root, &["merge", "--no-edit", branch]) {
+                    let conflicted = collect_conflicted_files(root);
+                    let _ = git(root, &["merge", "--abort"]);
+                    let reason = format_conflict_reason("merge", branch, target, &conflicted, &err);
+                    return fail(reason, "landing.failed");
+                }
+            }
+
+            let Some(head_sha) =
+                try_git_trimmed(root, &["rev-parse", "--verify", "--quiet", &base_ref])
+            else {
+                return (
+                    Err(format!("target branch '{target}' missing after merge")),
+                    true,
+                );
+            };
+
+            if strategy == LandingStrategy::CommitAndPush {
+                let trust = configured_trust(project_cfg);
+                if let Err(err) = push_to_target(root, target, target, |_| trust, None) {
+                    return fail(
+                        format!(
+                            "merged locally onto '{target}' as {}, but push failed: {err}",
+                            &head_sha[..head_sha.len().min(8)]
+                        ),
+                        "landing.failed",
+                    );
+                }
+                pushed = true;
+            }
+
+            // Do NOT run `jj new <target>` or `jj git import` on `root` after `git merge` in a
+            // colocated jj repository: `jj new` detaches Git HEAD (breaking subsequent landings),
+            // and `jj git import` resets Git's index.
+            worktree.advance_conversation_branch(&next_branch, target);
+            let deleted = git(root, &["branch", "-d", branch]).is_ok();
+            (base_sha, head_sha, commits, deleted)
+        };
+
+    let finish_now = elapsed_now();
+    if let Err(err) = record_landed_commits_and_range(
+        state,
+        &task.id,
+        target,
+        &base_sha,
+        &head_sha,
+        &branch_commits,
+        finish_now,
+    ) {
+        return (Err(err), true);
+    }
+    if let Err(err) = state.db.write(|tx| {
+        tx.execute(
+            "update tasks
+                set branch_unit = ?,
+                    branch = ?,
+                    hold_reason = null,
+                    updated_at = ?
+              where id = ?",
+            (next_unit, &next_branch, finish_now, &task.id),
+        )?;
+        Ok(())
+    }) {
+        return (Err(err.to_string()), true);
+    }
+
+    let short = &head_sha[..head_sha.len().min(8)];
+    let headline = if pushed {
+        format!("Landed as `{short}` onto `{target}` and pushed to `origin/{target}`")
+    } else {
+        format!("Landed as `{short}` onto `{target}` — local only, not pushed")
+    };
+    let mut parts = Vec::new();
+    if let Some(summary) = opts
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(summary.to_string());
+    }
+    if verified {
+        parts.push(format!(
+            "Verified first: {} project check(s) passed{}.",
+            check_res.passed,
+            if check_res.cache_hit {
+                " (cache hit)"
+            } else {
+                ""
+            }
+        ));
+    } else {
+        parts.push(
+            "Nothing was verified — this project declares no check commands. Add them in Project settings."
+                .to_string(),
+        );
+    }
+    if branch_deleted {
+        parts.push(format!(
+            "`{branch}` held nothing `{target}` does not now have, so it was deleted."
+        ));
+    } else {
+        parts.push(format!("`{branch}` was kept."));
+    }
+    parts.push(format!("Next branch: `{next_branch}`."));
+    if let Some(ref w) = check_res.slow_warning {
+        parts.push(format!("⚠️ {w}"));
+    }
+    let detail = parts.join(" ");
+
+    if let Err(err) = append_task_message(
+        &state.db,
+        &task.id,
+        "system",
+        &headline,
+        opts.run_id.as_deref(),
+        Some("landing.landed"),
+        Some(&detail),
+        finish_now,
+    ) {
+        return (Err(err.to_string()), true);
+    }
+
+    (
+        Ok(json!({
+            "ok": true,
+            "taskId": task.id,
+            "branch": next_branch,
+            "previousBranch": branch,
+            "branchUnit": next_unit,
+            "target": baseline,
+            "baseSha": base_sha,
+            "headSha": head_sha,
+            "commitsOnlyOn": unique,
+            "commitsAhead": unique,
+            "landed": true,
+            "finishPolicy": effective_policy,
+            "reason": format!("landed {unique} commit(s) onto '{baseline}'"),
+        })),
+        true,
+    )
 }
 
 #[cfg(test)]

@@ -747,6 +747,7 @@ pub(crate) fn is_trunk_blocked_reason(reason: &str) -> bool {
     lower.contains("trunk is not ready")
         || lower.contains("trunk checkout")
         || lower.contains("trunk has uncommitted")
+        || (lower.contains("trunk has ") && lower.contains("uncommitted"))
         || lower.contains("trunk is on")
         || lower.contains("held by another trunk task")
 }
@@ -2513,9 +2514,16 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
             .unwrap_or_default();
 
     if let Err(err) = git(root, &["merge", "--no-edit", branch]) {
+        let conflicted = crate::runtime::auto_land::collect_conflicted_files(root);
         let _ = git(root, &["merge", "--abort"]);
         return fail_guarded(
-            format!("merge conflict landing '{branch}' onto '{target}': {err}"),
+            crate::runtime::auto_land::format_conflict_reason(
+                "merge",
+                branch,
+                &target,
+                &conflicted,
+                &err,
+            ),
             task,
             &mut landing_guard,
         );
@@ -3101,17 +3109,10 @@ fn resolve_trunk_cause_inner(
                     project.root, project.root
                 )
             };
-            let switch_cmd = if project.vcs == "jj" {
-                format!(
-                    "`jj -R \"{}\" new {target}` (never force or `jj abandon` existing target commits)",
-                    project.root
-                )
-            } else {
-                format!(
-                    "`git -C \"{}\" switch {target}` (never `--force`)",
-                    project.root
-                )
-            };
+            let switch_cmd = format!(
+                "`git -C \"{}\" switch {target}` (never `--force`)",
+                project.root
+            );
             format!(
                 "The landing could not proceed because the trunk checkout (`{}`) is not ready to receive `{target}`:\n\n{detail}\n\nInspect `{}` first ({vcs_inspect}) and resolve safe blockers:\n- Stale generated/build/cache artifacts: remove them.\n- Wrong branch or detached HEAD with no real uncommitted edits: switch back to `{target}` with {switch_cmd}.\n- Real or ambiguous uncommitted work by a person: NEVER discard (`reset --hard`, `checkout --`, `jj abandon`), overwrite, or commit someone else's edits without permission; stop and ask via `ask_human` / `await_human`.\n\nVerify `{}` is clean and on `{target}` before reporting complete again.",
                 project.root, project.root, project.root

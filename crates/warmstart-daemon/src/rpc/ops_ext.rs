@@ -337,19 +337,6 @@ fn load_subtask_alarm(state: &RpcState, task_id: &str) -> Result<Option<Value>, 
     )
 }
 
-fn project_landing_target(project: &Project) -> String {
-    let config: Value = serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-    config
-        .get("policy")
-        .and_then(|p| p.get("landingTarget"))
-        .and_then(Value::as_str)
-        .or_else(|| config.get("landingTarget").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("main")
-        .to_string()
-}
-
 fn system_time_to_ms(t: std::time::SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1360,7 +1347,7 @@ fn rpc_agent_land(state: &RpcState, params: Option<&Value>) -> Result<Value, Str
         }));
     };
 
-    let mut task = state
+    let task = state
         .db
         .get_task(&task_id)
         .map_err(err_str)?
@@ -1373,44 +1360,7 @@ fn rpc_agent_land(state: &RpcState, params: Option<&Value>) -> Result<Value, Str
         }));
     }
 
-    let Some(project_id) = task.project_id.as_deref() else {
-        return Ok(json!({ "ok": false, "reason": "task has no project attached" }));
-    };
-    let Some(project) = state.db.get_project(project_id).map_err(err_str)? else {
-        return Ok(json!({ "ok": false, "reason": format!("project '{project_id}' not found") }));
-    };
-    let Some(branch) = task.branch.clone().filter(|b| !b.trim().is_empty()) else {
-        return Ok(json!({ "ok": false, "reason": "conversation has no task branch to land" }));
-    };
-
-    let repo_root = Path::new(&project.root);
-    if !repo_root.join(".git").exists() {
-        return Ok(json!({ "ok": false, "reason": "project root is not a git repository" }));
-    }
-
-    let branch_ref = format!("refs/heads/{branch}");
-    if !run_git(repo_root, &["rev-parse", "--verify", "--quiet", &branch_ref])?.status.success() {
-        return Ok(json!({
-            "ok": false,
-            "reason": format!("branch '{branch}' does not exist in {}", project.name),
-        }));
-    }
-
-    let target = task
-        .landing_target
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| project_landing_target(&project));
-
-    if !git_ref_exists(repo_root, &target)? {
-        return Ok(json!({
-            "ok": false,
-            "reason": format!("landing target '{target}' does not exist in {}", project.name),
-        }));
-    }
-
-    // Refuse landing if any completed delegated child branch is neither merged nor set aside.
-    let set_aside: HashSet<String> = params
+    let set_aside: Vec<String> = params
         .and_then(|p| p.get("setAside"))
         .and_then(Value::as_array)
         .map(|arr| {
@@ -1424,141 +1374,31 @@ fn rpc_agent_land(state: &RpcState, params: Option<&Value>) -> Result<Value, Str
         })
         .unwrap_or_default();
 
-    let children = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select seq, branch from tasks
-                  where parent_task_id = ? and deleted_at is null and status = 'completed' and branch is not null",
-            )?;
-            let mut out = Vec::new();
-            let mut iter = stmt.query_map((&task.id,), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for item in &mut iter {
-                out.push(item?);
-            }
-            Ok(out)
-        })
-        .map_err(err_str)?;
-
-    for (child_seq, child_branch) in children {
-        let key_t = format!("t{child_seq}");
-        let key_num = child_seq.to_string();
-        if set_aside.contains(&key_t) || set_aside.contains(&key_num) {
-            continue;
-        }
-        let is_ancestor = run_git(
-            repo_root,
-            &["merge-base", "--is-ancestor", &child_branch, &branch],
-        )?
-        .status
-        .success();
-        if !is_ancestor {
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("completed delegated piece t{child_seq} ({child_branch}) is not merged into {branch}; merge it or pass setAside"),
-            }));
-        }
-    }
-
-    let range = format!("{target}..{branch}");
-    let count_out = run_git(repo_root, &["rev-list", "--count", &range])?;
-    if !count_out.status.success() {
-        let stderr = String::from_utf8_lossy(&count_out.stderr);
-        return Ok(json!({
-            "ok": false,
-            "reason": format!("could not compare {branch} against {target}: {}", stderr.trim()),
-        }));
-    }
-    let commits_ahead: i64 = String::from_utf8_lossy(&count_out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    if commits_ahead <= 0 {
-        return Ok(json!({
-            "ok": false,
-            "reason": format!("branch '{branch}' has no commits ahead of '{target}' to land"),
-        }));
-    }
-
-    let base_sha = String::from_utf8_lossy(&run_git(repo_root, &["merge-base", &target, &branch])?.stdout)
-        .trim()
-        .to_string();
-    let head_sha = String::from_utf8_lossy(&run_git(repo_root, &["rev-parse", &branch])?.stdout)
-        .trim()
-        .to_string();
-
     let finish_policy = opt_str(params, "finishPolicy")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(task.finish_policy.as_str())
-        .to_string();
+        .map(ToOwned::to_owned)
+        .or_else(|| Some(task.finish_policy.clone()));
 
-    match finish_policy.as_str() {
-        "local-merge" => {
-            let status_out = run_git(repo_root, &["status", "--porcelain"])?;
-            if !status_out.stdout.is_empty() {
-                return Ok(json!({
-                    "ok": false,
-                    "reason": "project working tree is dirty; commit or stash changes before local-merge",
-                }));
-            }
-            let checkout = run_git(repo_root, &["checkout", &target])?;
-            if !checkout.status.success() {
-                let stderr = String::from_utf8_lossy(&checkout.stderr);
-                return Ok(json!({
-                    "ok": false,
-                    "reason": format!("git checkout {target} failed: {}", stderr.trim()),
-                }));
-            }
-            let merge = run_git(repo_root, &["merge", "--no-edit", &branch])?;
-            if !merge.status.success() {
-                let _ = run_git(repo_root, &["merge", "--abort"]);
-                let stderr = String::from_utf8_lossy(&merge.stderr);
-                return Ok(json!({
-                    "ok": false,
-                    "reason": format!("merge conflict merging {branch} into {target}: {}", stderr.trim()),
-                }));
-            }
-        }
-        "branch-only" | "report-only" => {}
-        "pull-request" | "merge-and-push" => {
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("finishPolicy '{finish_policy}' requires explicit operator remote push approval"),
-            }));
-        }
-        other => {
-            return Ok(json!({
-                "ok": false,
-                "reason": format!("unsupported finishPolicy '{other}'"),
-            }));
-        }
-    }
-
-    let now = now_ms();
-    task.landed_base_sha = Some(base_sha.clone());
-    task.landed_head_sha = Some(head_sha.clone());
-    task.updated_at = now;
-    state.db.update_task(&task).map_err(err_str)?;
-
-    if let Some(summary) = opt_str(params, "summary").map(str::trim).filter(|s| !s.is_empty()) {
-        append_task_message(&state.db, &task.id, "agent", summary, Some(&run_id), Some("landed"), None, now)
-            .map_err(err_str)?;
-    }
-
-    let out = task_to_json(state, &task);
-    state.broadcast(&json!({ "type": "task.changed", "task": out }));
-    Ok(json!({
-        "ok": true,
-        "branch": branch,
-        "target": target,
-        "baseSha": base_sha,
-        "headSha": head_sha,
-        "commitsAhead": commits_ahead,
-        "finishPolicy": finish_policy,
-    }))
+    let opts = crate::runtime::auto_land::ConversationLandOptions {
+        finish_policy,
+        target: opt_str(params, "target").map(ToOwned::to_owned),
+        summary: opt_str(params, "summary").map(ToOwned::to_owned),
+        run_id: Some(run_id),
+        set_aside,
+        record_failure_on_task: false,
+        allow_non_landing_policies: true,
+        check_delegated_children: true,
+        check_timeout_ms: crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+    };
+    crate::runtime::auto_land::land_conversation_task(
+        state,
+        &state.runtime_tracker,
+        &state.check_cache,
+        &task.id,
+        opts,
+        now_ms(),
+    )
 }
 
 // =========================================================================== B. session.* (4)

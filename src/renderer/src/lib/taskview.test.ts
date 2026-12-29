@@ -1458,12 +1458,21 @@ describe('landing recovery actions and canRelandTask', () => {
         'uncommitted changes. The branch is intact — merge it when the trunk is free.',
       'the trunk has unresolved stored conflicts on `main` or in its working copy — resolve them in /repo before merging',
       'the trunk is on a detached change rather than `main` — run `jj new main` in the trunk checkout to let the merge run',
-      'the trunk could not be read: fatal: not a git repository'
+      'the trunk could not be read: fatal: not a git repository',
+      "trunk checkout is on 'detached HEAD' instead of 'main'",
+      "trunk checkout has uncommitted changes; clean 'main' before landing",
+      'trunk has 2 uncommitted file(s); clean the trunk before landing'
     ]
     for (const reason of checkoutBlocked) {
       expect(isTrunkBlockedReason(reason), reason).toBe(true)
       expect(resolveRetryCauses({ holdReason: reason }), reason).toEqual(['trunkBlocked'])
     }
+    expect(
+      resolveRetryCauses({
+        holdReason:
+          "rebase conflict landing 'warmstart/t1761' onto 'main' (conflicted files: HANDOFF.md) — use Resolve & retry to rebase and resolve conflicts"
+      })
+    ).toEqual(['conflicted'])
 
     const leaseBlocked = [
       'the trunk is not ready to receive this: t614 is working in the trunk. It will land by itself once the trunk is free.',

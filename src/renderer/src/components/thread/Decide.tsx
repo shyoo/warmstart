@@ -610,6 +610,48 @@ export function completeTitle(task: Task, blocking: number, work: PendingWorkSta
  * Commit and Land (drawn on what the workspace actually holds — `pendingWork` runs git), the
  * landing repairs, and the one-line notes that qualify them.
  */
+/**
+ * Runs a settle-strip action (Land, Commit, Retry landing, Resolve & retry) without ever
+ * swallowing RPC rejections. Any returned refusal string or thrown error is surfaced via
+ * `setError`, and `onRefresh` / `reread` run best-effort afterwards.
+ */
+export async function runSettleAction({
+  run,
+  fallbackError,
+  setBusy,
+  setError,
+  onRefresh,
+  reread
+}: {
+  run: () => Promise<string | null | void>
+  fallbackError: string
+  setBusy: (busy: boolean) => void
+  setError: (error: string | null) => void
+  onRefresh: () => Promise<void>
+  reread: () => Promise<void>
+}): Promise<void> {
+  setBusy(true)
+  setError(null)
+  try {
+    const refusal = await run()
+    if (refusal) setError(refusal)
+  } catch (err) {
+    setError(errorMessage(err) || fallbackError)
+  } finally {
+    setBusy(false)
+    try {
+      await onRefresh()
+    } catch {
+      // Preserve the action error if refreshing fails.
+    }
+    try {
+      await reread()
+    } catch {
+      // Preserve the action error if re-reading pending work fails.
+    }
+  }
+}
+
 export function Decide({
   task,
   blocking,
@@ -645,6 +687,9 @@ export function Decide({
 }): React.JSX.Element | null {
   const [busy, setBusy] = useState(false)
   const [commitError, setCommitError] = useState<string | null>(null)
+  useEffect(() => {
+    setCommitError(null)
+  }, [task.id])
   const landing = Boolean(task.landing)
   // ⛔ Disable on `task.landing` as well as local `busy`: navigating away and back, or a landing
   // started from another client/background path, remounts `Decide` with `busy = false` while the
@@ -703,20 +748,21 @@ export function Decide({
   }
   const resolveCauses = resolveRetryCauses(task).map((key) => resolveCauseCopy[key])
 
-  const act = async (fn: () => Promise<void>): Promise<void> => {
-    setBusy(true)
-    try {
-      await fn()
-    } finally {
-      setBusy(false)
-    }
-  }
+  const act = (fn: () => Promise<string | null | void>, fallbackError: string): Promise<void> =>
+    runSettleAction({
+      run: fn,
+      fallbackError,
+      setBusy,
+      setError: setCommitError,
+      onRefresh,
+      reread: work.reread
+    })
 
   const handleResolveRetry = () =>
     act(async () => {
       const selected = choice.model
       const isAuto = selected.startsWith('__auto__')
-      await rpc('task.resolveRetry', {
+      const result = await rpc('task.resolveRetry', {
         id: task.id,
         workerId: choice.workerId || null,
         model: isAuto ? null : selected || null,
@@ -724,22 +770,20 @@ export function Decide({
         modelTags: isAuto ? choice.tags : [],
         effort: choice.filedEffort
       })
-      await onRefresh()
-    })
+      return result.started ? null : (result.reason ?? 'the retry could not be started')
+    }, 'the retry could not be started')
 
   const handleReland = () =>
     act(async () => {
-      await rpc('task.land', { id: task.id })
-      await onRefresh()
-    })
+      const result = await rpc('task.land', { id: task.id })
+      return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+    }, 'the branch could not be landed')
 
   const handleCommit = (finishPolicy: FinishPolicy) =>
     act(async () => {
       const result = await rpc('task.commitConversation', { id: task.id, finishPolicy })
-      setCommitError(result.ok ? null : (result.reason ?? 'the commit could not be started'))
-      await onRefresh()
-      await work.reread()
-    })
+      return result.ok ? null : (result.reason ?? 'the commit could not be started')
+    }, 'the commit could not be started')
 
   // ⚠️ The same shape as `handleCommit` and a different call, because it is a different action: this
   // one spends no turn. Its failure lands in the same place, so one line carries either.
@@ -747,24 +791,21 @@ export function Decide({
     act(async () => {
       if (conversation) {
         const result = await rpc('task.landConversation', { id: task.id, finishPolicy })
-        setCommitError(result.ok ? null : (result.reason ?? 'the branch could not be landed'))
-      } else if (finishPolicy !== task.finishPolicy) {
-        const update = await rpc('task.setFinishPolicy', { id: task.id, finishPolicy })
-        if (update.landed) {
-          setCommitError(null)
-        } else if (update.reason) {
-          setCommitError(update.reason)
-        } else if (finishPolicy !== 'commit-only') {
-          const result = await rpc('task.land', { id: task.id })
-          setCommitError(result.landed ? null : (result.reason ?? 'the branch could not be landed'))
-        }
-      } else {
-        const result = await rpc('task.land', { id: task.id })
-        setCommitError(result.landed ? null : (result.reason ?? 'the branch could not be landed'))
+        return result.ok ? null : (result.reason ?? 'the branch could not be landed')
       }
-      await onRefresh()
-      await work.reread()
-    })
+      if (finishPolicy !== task.finishPolicy) {
+        const update = await rpc('task.setFinishPolicy', { id: task.id, finishPolicy })
+        if (update.landed) return null
+        if (update.reason) return update.reason
+        if (finishPolicy !== 'commit-only') {
+          const result = await rpc('task.land', { id: task.id })
+          return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+        }
+        return null
+      }
+      const result = await rpc('task.land', { id: task.id })
+      return result.landed ? null : (result.reason ?? 'the branch could not be landed')
+    }, 'the branch could not be landed')
 
   const { count: uncommittedCount, short: uncommittedShort } = uncommittedPhrase(pending)
   const branchName = pending?.branch ?? task.branch
@@ -891,7 +932,7 @@ export function Decide({
         </div>
       )}
       {unreadNotes && <div className="decide-note decide-warn">⚠️ {unreadNotes.line}</div>}
-      {commitError && <div className="decide-note decide-warn">⚠️ {commitError}</div>}
+      {commitError && <div className="decide-note decide-warn" role="alert">⚠️ {commitError}</div>}
       {waitingLine && <div className="decide-note">{waitingLine}</div>}
       {resolveCauses.length > 0 && (
         <div className="decide-note">

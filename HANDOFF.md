@@ -7,6 +7,28 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Conversation landing, conflict reporting & error surfacing (t1764 ← t1761)** fixes why clicking
+**Land** on `t1761` appeared to do nothing with no action item: (1) `rpc_task_land_conversation`
+(`crates/warmstart-daemon/src/rpc/tasks.rs`) bypassed the landing pipeline and returned JSON-RPC
+`Err(...)` without setting `hold_reason` or appending `landing.failed`, ran `jj bookmark set`
+(failing when `main` had moved) and `jj new main` (detaching Git `HEAD`, causing `t1762`'s
+`detached HEAD` hold), and `agent.land` rejected canonical policies (`inherit`, `commit-and-merge`,
+`commit-and-verify`, `commit-and-push`). Both now share `land_conversation_task`
+(`crates/warmstart-daemon/src/runtime/auto_land.rs`): fresh on-disk checks/config, `mandate` and
+`origin_refusal` gates, untracked-tolerant worktree cleanliness (`docs/landing.md` §1), canonical
+`is_same_checkout` matching for Windows 8.3 paths, rebase with `collect_conflicted_files` +
+`format_conflict_reason` before `--abort`, `branch_unit` advancement preserving untracked files,
+`task_commits`/`landing.landed` recording, structured `{ ok: false, landed: false, reason }`
+refusals (with `hold_reason` + `landing.failed` on `task.landConversation` so **Resolve & retry**
+appears), and no post-merge `jj new`/`jj git import` on `root`. (2) `Decide.tsx` (`runSettleAction`)
+no longer swallows rejected RPC promises or `{ landed: false }` / `{ started: false }` responses,
+clears errors on task switch, and marks alerts `role="alert"`. (3) Aligned `isTrunkBlockedReason`
+(`src/shared/tasks.ts`, `rpc/tasks_ext.rs`) to match Rust trunk-blocked phrasings and switched
+`resolve_trunk_cause_inner`'s `jj` hint from `jj new` to `git switch`. On Windows (2026-12-28):
+`typecheck`, `lint`, `npm test` (1,459 passed, 1 skipped), `cargo clippy -p warmstart-daemon --all-targets`
+(0 new warnings), and `cargo test --workspace` (611 passed, 1 ignored across 91 targets, including
+`t1764_conversation_landing` 4/4) all passed.
+
 **Stale `jj` pooled-slot recovery (t1781)** fixes `awardtracker` `t1779`'s `workspace held` stall
 (`could not prepare workspace slot ws4: jj log @ failed ... The working copy is stale`): when another
 workspace or `auto_land.rs::best_effort_sync_jj_bookmark` (`jj git import`) rewrites a commit that
@@ -118,29 +140,13 @@ missing `warmstart-agent` tools, and deliver `delegation.settled`/`delegation.to
 Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy
 --workspace --all-targets` (0 new warnings), and `cargo test --workspace` (565 passed, 1 ignored
 across 82 targets, including `t1761_delegation_and_aggregate_landing` 6/6) all passed.
-**Workspace-held self-deadlock & summary-vs-narration rendering (t1752 ← t1747)** fixes both
-defects observed on `awardtracker` `t1747`: (1) `settle_conversation_stream_result` gated claim
-release and `close_session` on 6 resting statuses, leaving an ended run's `Conversation` session
-holding `ws2` indefinitely when the operator replied quickly (`ready`) or `agent.complete` entered
-`landing_queued`, causing `workspace held: ... ws3: <branch> is already held by ws2`. Ended-run
-`result` settlement now always releases claims, closes the session, and nudges the scheduler (only
-releasing trunk leases when no other open run or active landing exists). `requeue_resting_for_message`,
-`task.resume`, `question.answer`, and `task.setWorkspaceMode` call `close_ended_sessions_for_task`;
-`handle_session_exit` nudges the scheduler when freeing claims; and `claim_worktree_workspace_with_guard`
-checks branch holders before trying other slots (pruning invalid ghost entries, closing ended own
-sessions with a clear wait reason, naming active holders accurately, and safely `park()`ing free
-out-of-pool slots via `WorktreePool::park`). (2) Closing markdown replies arriving after `await_human`
-or `task_complete` appended to `task_messages` without broadcasting `task.changed`, `consume_run_activity`
-wiped pre-tool `peephole.replies`, `runs.activity_json` duplicated trailing closing-reply lines,
-`rpc_agent_await_human` ignored `--state`, and `AgyDecoder` emitted `thought_delta`/`thought` as
-`AssistantText`. `AgyDecoder` now emits `StreamEvent::Thinking`, `PeepholeBuffer` tags
-`note_assistant_activity` lines and keeps `replies` until `forget_reply`, `turn_handler.rs` promotes
-substantive pre-tool reports (not brief transition narration), strips trailing reply lines from
-`runs.activity_json`, and broadcasts `task.changed` on closing-reply appends, and `agent.awaitHuman`
-persists `handoff_note` and returns reply guidance. On Windows (2026-12-28): `typecheck`, `lint`,
-`npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
-`cargo test --workspace` (559 passed, 1 ignored across 81 targets, including
-`t1752_workspace_held_and_summary` 5/5) all passed.
+**Workspace-held self-deadlock & summary-vs-narration (t1752 ← t1747)** always releases claims,
+closes ended `Conversation` sessions, and nudges the scheduler on `result` settlement (plus
+`requeue_resting_for_message`, `task.resume`, `question.answer`, `task.setWorkspaceMode`), prunes
+invalid ghost slots and safely `park()`s free out-of-pool slots; `AgyDecoder` emits `Thinking`,
+`PeepholeBuffer` keeps pre-tool `replies`, closing-reply appends broadcast `task.changed`, and
+`agent.awaitHuman` persists `handoff_note`. On Windows (2026-12-28): `typecheck`, `lint`,
+`npm test` (1,440 passed, 1 skipped), `cargo test --workspace` (559 passed, 1 ignored).
 
 **Prior milestones (t1724–t1746):** `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
 markdown-tolerant `TASK COMPLETE:` fallback; `t1745` made `project.migrateVcs` preserve broken pool
