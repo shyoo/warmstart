@@ -29,6 +29,7 @@ use crate::{parse_status, Result, WorkflowError};
 pub enum LandingStrategy {
     LeaveBranch,
     MergeLocal,
+    MergeBranch,
     CommitAndPush,
     PullRequest,
     CommitAndVerify,
@@ -174,7 +175,11 @@ where
         .ok_or_else(|| WorkflowError::NotFound(format!("task {}", req.task_id)))?;
     let current_status = parse_status(&task.status)?;
 
-    let baseline = landed_ref(backend, req.workspace_path, req.target)?;
+    let baseline = if req.strategy == LandingStrategy::MergeBranch {
+        req.target.to_string()
+    } else {
+        landed_ref(backend, req.workspace_path, req.target)?
+    };
     let own_commits = commits_only_on(
         backend,
         req.workspace_path,

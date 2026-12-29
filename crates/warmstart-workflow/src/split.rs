@@ -5,9 +5,10 @@
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use warmstart_core::modelclass::default_model_class;
+use warmstart_core::modeltags::{as_tier_tag, clean_tags, tag_key};
 use warmstart_db::{Db, Task};
 use warmstart_protocol::{ModelClass, TaskStatus};
 
@@ -23,6 +24,75 @@ pub const MIN_DELEGATION_PIECES: usize = 1;
 /// Default max lineage depth when a mandate does not specify one.
 pub const DEFAULT_MAX_DEPTH: i64 = 3;
 
+fn deserialize_allowed_tiers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    let Some(Value::Array(arr)) = val else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(s.to_string());
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn deserialize_allowed_models<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    let Some(Value::Array(arr)) = val else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(s.to_string());
+        } else if let Some(s) = item
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(s.to_string());
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn model_class_tier_key(cls: ModelClass) -> &'static str {
+    match cls {
+        ModelClass::High => "high",
+        ModelClass::Med => "med",
+        ModelClass::Low => "low",
+    }
+}
+
+fn model_class_tag(cls: ModelClass) -> String {
+    match cls {
+        ModelClass::High => as_tier_tag("High"),
+        ModelClass::Med => as_tier_tag("Med"),
+        ModelClass::Low => as_tier_tag("Low"),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mandate {
@@ -34,9 +104,9 @@ pub struct Mandate {
     pub max_depth: Option<i64>,
     #[serde(default)]
     pub delegation_token: Option<String>,
-    #[serde(default)]
-    pub allowed_tiers: Option<Vec<ModelClass>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_allowed_tiers")]
+    pub allowed_tiers: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_allowed_models")]
     pub allowed_models: Option<Vec<String>>,
 }
 
@@ -68,6 +138,8 @@ pub struct DelegationChildDefaults {
 pub struct SplitPiece {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
     pub instruction: String,
     #[serde(default)]
     pub depends_on: Vec<usize>,
@@ -81,6 +153,8 @@ pub struct SplitPiece {
     pub effort: Option<String>,
     #[serde(default)]
     pub class: Option<ModelClass>,
+    #[serde(default)]
+    pub model_tags: Vec<String>,
     #[serde(default)]
     pub priority: Option<String>,
 }
@@ -213,13 +287,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 fn effective_allowed_tiers(
     mandate: &Mandate,
     child_defaults: Option<&DelegationChildDefaults>,
-) -> Option<Vec<ModelClass>> {
-    let cd_tiers = child_defaults.and_then(|c| c.allowed_tiers.as_ref());
-    match (mandate.allowed_tiers.as_ref(), cd_tiers) {
+) -> Option<Vec<String>> {
+    let cd_tiers: Option<Vec<String>> = child_defaults
+        .and_then(|c| c.allowed_tiers.as_ref())
+        .map(|list| list.iter().map(|t| model_class_tier_key(*t).to_string()).collect());
+    match (mandate.allowed_tiers.as_ref(), cd_tiers.as_ref()) {
         (None, None) => None,
-        (Some(m), None) => Some(m.clone()),
+        (Some(m), None) => Some(m.iter().map(|t| tag_key(t)).collect()),
         (None, Some(c)) => Some(c.clone()),
-        (Some(m), Some(c)) => Some(m.iter().copied().filter(|t| c.contains(t)).collect()),
+        (Some(m), Some(c)) => Some(
+            m.iter()
+                .map(|t| tag_key(t))
+                .filter(|k| c.contains(k))
+                .collect(),
+        ),
     }
 }
 
@@ -255,7 +336,7 @@ pub fn delegation_refusal(
         || mandate
             .allowed
             .iter()
-            .any(|a| matches!(a.as_str(), "delegate" | "split" | "*"));
+            .any(|a| matches!(a.as_str(), "spawn_tasks" | "delegate" | "split" | "*"));
     if !has_authority {
         return Some("parent mandate does not allow delegation".into());
     }
@@ -290,9 +371,25 @@ pub fn delegation_target_refusal(
     let allowed_tiers = effective_allowed_tiers(mandate, child_defaults);
     let allowed_models = effective_allowed_models(mandate, child_defaults);
 
-    if let (Some(tiers), Some(cls)) = (allowed_tiers.as_deref(), piece.class) {
-        if !tiers.contains(&cls) {
-            return Some(format!("requested model class {cls:?} is not permitted by delegation policy"));
+    if let Some(tiers) = allowed_tiers.as_deref() {
+        if let Some(cls) = piece.class {
+            let key = model_class_tier_key(cls);
+            if !tiers.iter().any(|t| t == key) {
+                return Some(format!(
+                    "requested model class {cls:?} is not permitted by delegation policy"
+                ));
+            }
+        }
+        for tag in &piece.model_tags {
+            let key = tag_key(tag);
+            if (matches!(key.as_str(), "high" | "med" | "low")
+                || tag.to_ascii_lowercase().starts_with("tier:"))
+                && !tiers.iter().any(|t| t == &key)
+            {
+                return Some(format!(
+                    "requested tier tag '{tag}' is not permitted by delegation policy"
+                ));
+            }
         }
     }
 
@@ -307,7 +404,8 @@ pub fn delegation_target_refusal(
         }
         if let Some(tiers) = allowed_tiers.as_deref() {
             let inferred = default_model_class(Some(model));
-            if !tiers.contains(&inferred) {
+            let key = model_class_tier_key(inferred);
+            if !tiers.iter().any(|t| t == key) {
                 return Some(format!(
                     "requested model '{model}' (class {inferred:?}) is not permitted by allowed tiers"
                 ));
@@ -384,10 +482,10 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
     let mut seen_instructions: HashSet<String> = HashSet::new();
     let mut resolved = Vec::with_capacity(plan.pieces.len());
 
-    // Fetch worker catalog once for reference validation.
+    // Fetch worker catalog once for reference validation (matches by UUID or case-insensitive label).
     let workers = db.read(|conn| {
         let mut stmt = conn.prepare(
-            "select id, adapter_id, enabled, retired_at from workers",
+            "select id, label, adapter_id, enabled, retired_at from workers",
         )?;
         let mut rows = stmt.query(())?;
         let mut out = Vec::new();
@@ -395,8 +493,9 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             out.push((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ));
         }
         Ok(out)
@@ -433,7 +532,8 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             }
         }
 
-        // Validate worker reference if provided.
+        // Validate worker reference if provided (by id or case-insensitive label).
+        let mut resolved_worker_id: Option<String> = None;
         let worker_ref = piece
             .worker
             .as_deref()
@@ -442,13 +542,18 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             .filter(|w| !w.is_empty())
             .map(ToOwned::to_owned);
         if let Some(wref) = worker_ref.as_deref() {
-            match workers.iter().find(|(id, _, _, _)| id == wref) {
+            match workers
+                .iter()
+                .find(|(id, label, _, _, _)| id == wref || label.eq_ignore_ascii_case(wref))
+            {
                 None => errors.push(format!("piece {i}: unknown worker '{wref}'")),
-                Some((_, _, enabled, retired_at)) => {
+                Some((id, _, _, enabled, retired_at)) => {
                     if retired_at.is_some() {
                         errors.push(format!("piece {i}: worker '{wref}' is retired"));
                     } else if !*enabled {
                         errors.push(format!("piece {i}: worker '{wref}' is disabled"));
+                    } else {
+                        resolved_worker_id = Some(id.clone());
                     }
                 }
             }
@@ -466,7 +571,7 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             if !workers.is_empty()
                 && !workers
                     .iter()
-                    .any(|(_, aid, enabled, retired)| aid == aref && *enabled && retired.is_none())
+                    .any(|(_, _, aid, enabled, retired)| aid == aref && *enabled && retired.is_none())
             {
                 errors.push(format!(
                     "piece {i}: no enabled non-retired worker matches adapter '{aref}'"
@@ -485,11 +590,21 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             }
         }
 
+        let effective_class = piece
+            .class
+            .or_else(|| child_defaults.as_ref().and_then(|c| c.class));
+        let mut combined_tags = piece.model_tags.clone();
+        if let Some(cls) = effective_class {
+            combined_tags.push(model_class_tag(cls));
+        }
+        let cleaned_tags = clean_tags(&combined_tags);
+
         let effective_piece = SplitPiece {
             title: piece.title.clone(),
+            summary: piece.summary.clone(),
             instruction: trimmed.to_string(),
             depends_on: deps.clone(),
-            worker: worker_ref.clone(),
+            worker: resolved_worker_id.or(worker_ref.clone()),
             adapter: adapter_ref.clone(),
             model: piece
                 .model
@@ -505,9 +620,8 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
-            class: piece
-                .class
-                .or_else(|| child_defaults.as_ref().and_then(|c| c.class)),
+            class: effective_class,
+            model_tags: cleaned_tags.clone(),
             priority: piece.priority.clone(),
         };
 
@@ -522,15 +636,32 @@ pub fn validate_split(db: &Db, parent_id: &str, plan: &SplitPlan) -> Result<Vali
             }
         }
 
-        let constraints_json = serde_json::to_string(&json!({
-            "adapter": effective_piece.adapter,
-            "model": effective_piece.model,
-            "effort": effective_piece.effort,
-            "class": effective_piece.class,
-        }))?;
+        let mut constraints_map = serde_json::Map::new();
+        if let Some(ref wid) = effective_piece.worker {
+            constraints_map.insert("workerId".to_string(), Value::String(wid.clone()));
+        }
+        if let Some(ref aid) = effective_piece.adapter {
+            constraints_map.insert("adapterId".to_string(), Value::String(aid.clone()));
+        }
+        if let Some(ref model) = effective_piece.model {
+            constraints_map.insert("model".to_string(), Value::String(model.clone()));
+        }
+        if let Some(ref effort) = effective_piece.effort {
+            constraints_map.insert("effort".to_string(), Value::String(effort.clone()));
+        }
+        if !cleaned_tags.is_empty() {
+            constraints_map.insert("modelTags".to_string(), json!(cleaned_tags));
+        }
+        let constraints_json = serde_json::to_string(&Value::Object(constraints_map))?;
+
+        let explicit_title = piece
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(piece.title.as_deref());
 
         resolved.push(ResolvedPiece {
-            title: derive_piece_title(trimmed, piece.title.as_deref(), i),
+            title: derive_piece_title(trimmed, explicit_title, i),
             instruction: trimmed.to_string(),
             depends_on: deps,
             worker: effective_piece.worker,
@@ -711,15 +842,48 @@ where
                     now_ms,
                 ),
             )?;
+            let listed = seqs
+                .iter()
+                .map(|s| format!("t{s}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let one = seqs.len() == 1;
+            let headline = format!("Delegated to {listed}");
+            let detail = format!(
+                "{listed} {} committed and checked on {} own branch, cut from this one, and nothing is merged automatically. {}",
+                if one { "is" } else { "are" },
+                if one { "its" } else { "their" },
+                if parent.kind == "conversation" {
+                    "This conversation waits until every piece has settled — you can still write to it meanwhile — and then the agent is told how each turned out and reviews them."
+                } else {
+                    "This task waits for every piece to settle, then reviews and merges what came back."
+                }
+            );
+            tx.execute(
+                "insert into task_messages (task_id, role, text, ts, event, detail)
+                 values (?, 'system', ?, ?, 'delegation.filed', ?)",
+                (&parent.id, &headline, now_ms, &detail),
+            )?;
         }
 
         before_commit_hook()?;
 
         // Park non-conversation parents as `blocked` until children settle.
         if parent.kind != "conversation" {
+            let hold_reason = if validated.delegation {
+                let listed = seqs
+                    .iter()
+                    .map(|s| format!("t{s}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let plural = if seqs.len() == 1 { "" } else { "s" };
+                Some(format!("waiting on {} delegated piece{plural} ({listed})", seqs.len()))
+            } else {
+                None
+            };
             tx.execute(
-                "update tasks set status = ?, updated_at = ? where id = ?",
-                (status_to_str(TaskStatus::Blocked), now_ms, &parent.id),
+                "update tasks set status = ?, hold_reason = coalesce(?, hold_reason), updated_at = ? where id = ?",
+                (status_to_str(TaskStatus::Blocked), hold_reason, now_ms, &parent.id),
             )?;
         }
 
@@ -795,7 +959,8 @@ pub fn set_delegation_policy(
         (mandate.allowed_tiers.as_deref(), policy.allowed_tiers.as_deref())
     {
         for tier in p_tiers {
-            if !m_tiers.contains(tier) {
+            let key = model_class_tier_key(*tier);
+            if !m_tiers.iter().any(|t| tag_key(t) == key) {
                 return Err(WorkflowError::Forbidden(format!(
                     "delegation policy tier {tier:?} cannot widen mandate allowed_tiers"
                 )));

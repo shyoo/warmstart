@@ -38,6 +38,10 @@ pub mod workflow;
 /// Pending async question waiters keyed by question id (used by `agent.split` approval).
 pub type PendingQuestionWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
+/// Boxed future returned by [`AgentAuthHandler::handle_agent_rpc_async`].
+pub type AgentRpcFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, (u16, String)>> + Send + 'a>>;
+
 /// Pluggable per-session `/agent` authentication & dispatch hook.
 ///
 /// The HTTP layer calls this **before** checking the daemon bearer token, and never accepts the
@@ -53,6 +57,16 @@ pub trait AgentAuthHandler: Send + Sync {
         request: &RpcRequest,
         rpc_state: &RpcState,
     ) -> Result<Value, (u16, String)>;
+
+    /// Async variant enabling awaiting handlers (such as `agent.split`) over `POST /agent`.
+    fn handle_agent_rpc_async<'a>(
+        &'a self,
+        session_id: String,
+        request: RpcRequest,
+        rpc_state: RpcState,
+    ) -> AgentRpcFuture<'a> {
+        Box::pin(async move { self.handle_agent_rpc(&session_id, &request, &rpc_state) })
+    }
 }
 
 /// Default `/agent` handler that denies every token (fail-closed when no runner is attached).

@@ -1125,6 +1125,9 @@ fn try_settle_terminal_contracts(
         if let Ok(Some(updated)) = state.db.get_task(&task.id) {
             broadcast_task_changed(state, &updated);
         }
+        if !needs_auto_land {
+            crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
+        }
         for dep_id in blocked_dependents {
             if let Ok(Some(dep)) = state.db.get_task(&dep_id) {
                 if dep.status != "blocked" {

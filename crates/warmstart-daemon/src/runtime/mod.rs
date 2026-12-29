@@ -16,6 +16,7 @@ fn normalize_lease_path(path: &Path) -> PathBuf {
 pub mod auto_land;
 pub mod controller;
 pub mod debate;
+pub mod delegation;
 pub mod epoch;
 pub mod helpers;
 pub mod prompt_dispatch;

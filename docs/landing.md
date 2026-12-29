@@ -729,9 +729,13 @@ of this project's workspace pool are freed. The operator's trunk, and any worktr
 left exactly where they are and step 3 still refuses for them — a worktree holding a branch is somebody
 working, unless it is one of ours.
 
-⚠️ **Chosen from data, never from a task kind.** `strategyFor` picks it when the task's resolved landing
-target differs from the project's own — and only in place of a strategy that was going to merge anyway.
-A task told `commit-only` or `pull-request` keeps that answer whatever its target is.
+⚠️ **Chosen from data, never from a task kind.** `resolve_strategy_for_task` (`crates/warmstart-daemon/src/runtime/auto_land.rs`)
+picks `MergeBranch` when the task's resolved landing target differs from the project's own — for
+`commit-and-merge` / `commit-and-push`, and also for parent-aggregation children whose `finish_policy`
+is still `inherit` on a `pull-request` project (so `task_create --aggregate` children merge locally
+into their parent's branch instead of hitting `origin_refusal` trying to open a PR against a local
+branch, `t1761`). A task explicitly set to `commit-only`, `commit-and-verify`, or `pull-request`
+keeps that answer whatever its target is.
 
 ⚠️ Two pieces finishing together contend for the same branch, so the landing lease is keyed on the
 **branch** rather than the project — the same queue mechanism `merge-local` uses, under a different key,

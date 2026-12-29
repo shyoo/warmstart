@@ -1211,6 +1211,96 @@ fn validate_and_normalize_constraints(
     serde_json::to_string(&Value::Object(normalized)).map_err(err_str)
 }
 
+fn apply_delegation_policy_to_mandate(
+    mandate_json: &str,
+    params: Option<&Value>,
+) -> Result<(String, Option<bool>), String> {
+    let Some(p) = params else {
+        return Ok((mandate_json.to_string(), None));
+    };
+    let policy = p.get("delegationPolicy");
+    let flag = p.get("delegation").and_then(Value::as_bool);
+    if policy.is_none() && flag.is_none() {
+        return Ok((mandate_json.to_string(), None));
+    }
+
+    let mut mandate: Value =
+        serde_json::from_str(mandate_json).unwrap_or_else(|_| json!({ "allowed": [] }));
+    let Some(obj) = mandate.as_object_mut() else {
+        return Ok((mandate_json.to_string(), None));
+    };
+    let mut allowed: Vec<String> = obj
+        .get("allowed")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let was_on = allowed.iter().any(|a| a == "spawn_tasks");
+
+    let on = policy
+        .and_then(|v| v.get("on"))
+        .and_then(Value::as_bool)
+        .or(flag)
+        .unwrap_or(was_on);
+
+    if on {
+        if !allowed.iter().any(|a| a == "spawn_tasks") {
+            allowed.push("spawn_tasks".to_string());
+        }
+        if let Some(pol_obj) = policy.and_then(Value::as_object) {
+            if let Some(tiers) = pol_obj.get("allowedTiers") {
+                if let Some(arr) = tiers.as_array() {
+                    let cleaned: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if cleaned.is_empty() {
+                        obj.remove("allowedTiers");
+                    } else {
+                        obj.insert("allowedTiers".to_string(), json!(cleaned));
+                    }
+                } else if tiers.is_null() {
+                    obj.remove("allowedTiers");
+                }
+            }
+            if let Some(models) = pol_obj.get("allowedModels") {
+                if let Some(arr) = models.as_array() {
+                    if arr.is_empty() {
+                        obj.remove("allowedModels");
+                    } else {
+                        obj.insert("allowedModels".to_string(), Value::Array(arr.clone()));
+                    }
+                } else if models.is_null() {
+                    obj.remove("allowedModels");
+                }
+            }
+        }
+        // Rotate token on policy change so stale pre-change tokens cannot widen authority.
+        if !was_on || policy.is_some() {
+            obj.insert(
+                "delegationToken".to_string(),
+                Value::String(format!("dtok_{}", uuid::Uuid::new_v4().simple())),
+            );
+        }
+    } else {
+        allowed.retain(|a| a != "spawn_tasks");
+        obj.remove("allowedTiers");
+        obj.remove("allowedModels");
+        obj.remove("delegationToken");
+    }
+    obj.insert("allowed".to_string(), json!(allowed));
+
+    let toggled = if on != was_on { Some(on) } else { None };
+    Ok((mandate.to_string(), toggled))
+}
+
 fn rpc_task_create(
     state: &RpcState,
     params: Option<&Value>,
@@ -1238,7 +1328,7 @@ fn rpc_task_create(
         .and_then(|p| p.get("createdBy"))
         .map(|v| v.to_string())
         .unwrap_or_else(|| r#"{"kind":"human"}"#.to_string());
-    let mandate_json = params
+    let base_mandate_json = params
         .and_then(|p| p.get("mandate"))
         .map(|v| v.to_string())
         .unwrap_or_else(|| {
@@ -1250,6 +1340,7 @@ fn rpc_task_create(
             })
             .to_string()
         });
+    let (mandate_json, _) = apply_delegation_policy_to_mandate(&base_mandate_json, params)?;
     let budget_json = params
         .and_then(|p| p.get("budget"))
         .map(|v| v.to_string())
@@ -1389,8 +1480,28 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     if let Some(constraints) = params.and_then(|p| p.get("constraints")) {
         task.constraints_json = validate_and_normalize_constraints(state, Some(constraints))?;
     }
+    let (next_mandate, delegation_toggled) =
+        apply_delegation_policy_to_mandate(&task.mandate_json, params)?;
+    task.mandate_json = next_mandate;
     task.updated_at = now;
     state.db.update_task(&task).map_err(err_str)?;
+    if let Some(on) = delegation_toggled {
+        let note = if on {
+            "Delegation turned on — you may now call `delegation_status` and `task_split` to hand work to other agents."
+        } else {
+            "Delegation turned off — do not call `task_split` for new delegations."
+        };
+        let _ = append_task_message(
+            &state.db,
+            &task.id,
+            "system",
+            note,
+            None,
+            Some("delegation.toggled"),
+            None,
+            now,
+        );
+    }
 
     let mut deps_before: Vec<(String, String)> = Vec::new();
     if let Some(status_raw) = opt_str(params, "status") {
@@ -1414,6 +1525,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                     &reason,
                     now,
                 );
+                crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
             }
             TaskStatus::Failed => {
                 settle_overtaken_consults(
@@ -1423,6 +1535,7 @@ fn rpc_task_update(state: &RpcState, params: Option<&Value>) -> Result<Value, St
                     &reason,
                     now,
                 );
+                crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
             }
             TaskStatus::AwaitingHuman => {
                 settle_overtaken_consults(
@@ -1499,6 +1612,7 @@ pub(crate) fn rpc_task_cancel(state: &RpcState, params: Option<&Value>) -> Resul
                 "the task is cancelled",
                 now,
             );
+            crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
         }
         TaskStatus::PausedUser => settle_overtaken_consults(
             state,
@@ -1789,6 +1903,10 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             ))
         }
     };
+    let command_event: Option<&str> = match opt_str(params, "command") {
+        Some("delegate") => Some("command.delegate"),
+        _ => None,
+    };
     let task = resolve_task_id(state, id)?;
     let now = now_ms();
 
@@ -1816,7 +1934,7 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
             "human",
             text,
             None,
-            None,
+            command_event,
             None,
             active_turn,
             now,
@@ -1863,7 +1981,7 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                     && caps.prompt_during_turn.value != PromptDuringTurn::Queued
                 {
                     let msg_id = append_task_message(
-                        &state.db, &task.id, "human", text, None, None, None, now,
+                        &state.db, &task.id, "human", text, None, command_event, None, now,
                     )
                     .map_err(err_str)?;
                     if !attachment_ids.is_empty() {
@@ -1900,12 +2018,22 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                     }
                     let cur_named: Vec<String> =
                         current_atts.iter().map(format_followup_attachment).collect();
-                    let cur_part = if cur_named.is_empty() {
+                    let cur_raw = if command_event == Some("command.delegate") {
+                        crate::runtime::prompt_dispatch::delegate_command_prompt(
+                            text,
+                            crate::runtime::prompt_dispatch::PromptToolCaps::from_adapter(
+                                ad.info(),
+                            ),
+                        )
+                    } else {
                         text.to_string()
-                    } else if text.is_empty() {
+                    };
+                    let cur_part = if cur_named.is_empty() {
+                        cur_raw
+                    } else if cur_raw.is_empty() {
                         cur_named.join("\n")
                     } else {
-                        format!("{text}\n{}", cur_named.join("\n"))
+                        format!("{cur_raw}\n{}", cur_named.join("\n"))
                     };
                     if !cur_part.is_empty() {
                         parts.push(cur_part);
@@ -1982,7 +2110,7 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                 let caps = &ad.info().capabilities;
                 if caps.prompt_during_turn.value == PromptDuringTurn::Queued || has_folder {
                     let msg_id = append_task_message(
-                        &state.db, &task.id, "human", text, None, None, None, now,
+                        &state.db, &task.id, "human", text, None, command_event, None, now,
                     )
                     .map_err(err_str)?;
                     if !attachment_ids.is_empty() {
@@ -2084,7 +2212,7 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
         // Case 3: One-shot (`streamPrompts: 'once'`) or no steerable live session — queue cleanly
         // without advancing the peephole anchor so the active thinking bubble stays intact.
         let msg_id = append_task_message_queued(
-            &state.db, &task.id, "human", text, None, None, None, true, now,
+            &state.db, &task.id, "human", text, None, command_event, None, true, now,
         )
         .map_err(err_str)?;
         if !attachment_ids.is_empty() {
@@ -2100,7 +2228,7 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     }
 
     // Record the person's own message verbatim (never add a restating system line).
-    let msg_id = append_task_message(&state.db, &task.id, "human", text, None, None, None, now)
+    let msg_id = append_task_message(&state.db, &task.id, "human", text, None, command_event, None, now)
         .map_err(err_str)?;
     if !attachment_ids.is_empty() {
         bind_attachments_to_message(state, &task.id, msg_id, &attachment_ids)?;

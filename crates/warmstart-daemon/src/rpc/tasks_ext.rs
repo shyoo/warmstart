@@ -2325,6 +2325,39 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
         return fail("this task has no branch to land".to_string(), task);
     };
 
+    let cfg = project_config(&project);
+    if crate::runtime::auto_land::resolve_strategy_for_task(state, task, &cfg)
+        == warmstart_workflow::landing::LandingStrategy::MergeBranch
+    {
+        return match crate::runtime::auto_land::land_completed_task(
+            state,
+            &state.runtime_tracker,
+            &state.check_cache,
+            &task.id,
+            crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+            now,
+        ) {
+            Ok(crate::runtime::auto_land::AutoLandResult::Landed { .. }) => {
+                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+                Ok(json!({ "task": task_json(state, &fresh), "landed": true }))
+            }
+            Ok(crate::runtime::auto_land::AutoLandResult::Queued { reason, .. }) => {
+                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+                Ok(json!({ "task": task_json(state, &fresh), "landed": false, "queued": true, "reason": reason }))
+            }
+            Ok(crate::runtime::auto_land::AutoLandResult::Held { reason, .. })
+            | Ok(crate::runtime::auto_land::AutoLandResult::AutoRetried { reason, .. }) => {
+                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+                Ok(json!({ "task": task_json(state, &fresh), "landed": false, "reason": reason }))
+            }
+            Ok(crate::runtime::auto_land::AutoLandResult::LeftOnBranch { .. }) => {
+                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+                Ok(json!({ "task": task_json(state, &fresh), "landed": false }))
+            }
+            Err(err) => fail(err, task),
+        };
+    }
+
     match state
         .runtime_tracker
         .try_begin_project_landing(&project.id, &task.id, true)
@@ -2552,6 +2585,7 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
     .map_err(err_str)?;
 
     landing_guard.release();
+    crate::runtime::delegation::maybe_report_settled_delegations(state, &task.id, now);
     let out = broadcast_task(state, &landed_task);
     state.nudge_scheduler();
     Ok(json!({ "task": out, "landed": true }))

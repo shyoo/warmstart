@@ -18,8 +18,9 @@ use warmstart_workflow::lifecycle::{
 use warmstart_workflow::parse_status;
 use warmstart_workflow::questions::{create_question, NewQuestionInput};
 use warmstart_workflow::split::{
-    apply_split, delegation_status_for, delegations_for, validate_split, verify_delegation_token,
-    SplitPiece, SplitPlan,
+    apply_split, delegation_refusal, delegation_status_for, delegations_for,
+    ensure_delegation_token, validate_split, verify_delegation_token, Mandate, SplitPiece,
+    SplitPlan,
 };
 
 use super::projects::project_to_json;
@@ -527,6 +528,8 @@ fn rpc_agent_complete(state: &RpcState, params: Option<&Value>) -> Result<Value,
             crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
             now_ms(),
         );
+    } else {
+        crate::runtime::delegation::maybe_report_settled_delegations(state, &updated.id, now);
     }
     state.nudge_scheduler();
     Ok(json!({
@@ -838,7 +841,16 @@ fn rpc_agent_create_task(state: &RpcState, params: Option<&Value>) -> Result<Val
     Ok(resp)
 }
 
-fn parse_split_plan(params: Option<&Value>) -> Result<SplitPlan, String> {
+fn parse_model_class(raw: Option<&str>) -> Option<warmstart_protocol::ModelClass> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "high" | "tier:high" => Some(warmstart_protocol::ModelClass::High),
+        "med" | "medium" | "tier:med" | "tier:medium" => Some(warmstart_protocol::ModelClass::Med),
+        "low" | "tier:low" => Some(warmstart_protocol::ModelClass::Low),
+        _ => None,
+    }
+}
+
+fn parse_split_plan(params: Option<&Value>, parent: &Task) -> Result<SplitPlan, String> {
     let raw_pieces = params
         .and_then(|p| p.get("pieces"))
         .and_then(Value::as_array)
@@ -846,15 +858,53 @@ fn parse_split_plan(params: Option<&Value>) -> Result<SplitPlan, String> {
 
     let mut pieces = Vec::with_capacity(raw_pieces.len());
     for item in raw_pieces {
-        let title = item.get("title").and_then(Value::as_str).map(ToOwned::to_owned);
-        let instruction = item
+        // Support both wire shapes:
+        // - warmstart-agent/warmstart-mcp: { title: <instruction>, summary?, modelTags?, modelClass?, dependsOn }
+        // - direct callers: { instruction, title?, summary?, tags?, class?, dependsOn }
+        let (instruction, summary) = if let Some(instr) = item
             .get("instruction")
             .and_then(Value::as_str)
-            .or_else(|| item.get("title").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+        {
+            let sum = item
+                .get("summary")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("title").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            (instr.to_string(), sum)
+        } else {
+            let instr = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let sum = item
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            (instr, sum)
+        };
+        let model_tags: Vec<String> = item
+            .get("modelTags")
+            .or_else(|| item.get("tags"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let class = item
+            .get("modelClass")
+            .or_else(|| item.get("class"))
+            .and_then(Value::as_str)
+            .and_then(|s| parse_model_class(Some(s)));
         let depends_on = item
             .get("dependsOn")
+            .or_else(|| item.get("depends_on"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -863,24 +913,59 @@ fn parse_split_plan(params: Option<&Value>) -> Result<SplitPlan, String> {
             })
             .unwrap_or_default();
         pieces.push(SplitPiece {
-            title,
+            title: None,
+            summary,
             instruction,
             depends_on,
             worker: item.get("worker").and_then(Value::as_str).map(ToOwned::to_owned),
             adapter: item.get("adapter").and_then(Value::as_str).map(ToOwned::to_owned),
             model: item.get("model").and_then(Value::as_str).map(ToOwned::to_owned),
             effort: item.get("effort").and_then(Value::as_str).map(ToOwned::to_owned),
-            class: None,
+            class,
+            model_tags,
             priority: item.get("priority").and_then(Value::as_str).map(ToOwned::to_owned),
         });
     }
 
+    let default_delegation = !matches!(parent.kind.as_str(), "plan" | "debate");
+    let delegation = opt_bool(params, "delegation").unwrap_or(default_delegation);
+    let delegation_token = opt_str(params, "token")
+        .or_else(|| opt_str(params, "delegationToken"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     Ok(SplitPlan {
         pieces,
-        delegation: opt_bool(params, "delegation").unwrap_or(false),
-        delegation_token: opt_str(params, "delegationToken").map(ToOwned::to_owned),
+        delegation,
+        delegation_token,
         requested: opt_bool(params, "requested").unwrap_or(false),
     })
+}
+
+fn format_split_reply(parent: &Task, applied: &warmstart_workflow::split::AppliedSplit, delegation: bool) -> String {
+    let listed = applied
+        .child_seqs
+        .iter()
+        .map(|s| format!("t{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if delegation {
+        let one = applied.child_seqs.len() == 1;
+        let wait_clause = if parent.kind == "conversation" {
+            "The conversation stays open while they run and you will be woken with a `delegation.settled` report once every piece settles."
+        } else {
+            "This task is now waiting until every piece settles; stop here and you will be started again with a `delegation.settled` report."
+        };
+        format!(
+            "Delegated as {listed}. Each piece runs with `commit-and-verify` on its own branch cut from yours — nothing is merged or pushed automatically. Do not redo the delegated work yourself. {wait_clause}{}",
+            if one { "" } else { " Review and merge each branch you want when they settle." }
+        )
+    } else {
+        format!(
+            "Split into {listed}. This task is now waiting for all pieces to settle; stop here and you will be resumed to review and integrate them."
+        )
+    }
 }
 
 struct ValidatedAgentSplit {
@@ -906,7 +991,17 @@ fn validate_split_for_session(
         .get_task(&task_id)
         .map_err(err_str)?
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
-    let plan = parse_split_plan(params)?;
+    let plan = parse_split_plan(params, &task)?;
+    if plan.delegation {
+        if let Some(tok) = plan.delegation_token.as_deref() {
+            if !verify_delegation_token(&state.db, &task_id, tok).unwrap_or(false) {
+                return Ok(Err(json!({
+                    "ok": false,
+                    "reply": "That split was not filed: invalid or expired delegation token. Call `delegation_status` first to obtain the current token.",
+                })));
+            }
+        }
+    }
     if plan.pieces.len() < 2 && !plan.delegation {
         return Ok(Err(json!({
             "ok": false,
@@ -944,11 +1039,13 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         Err(refusal) => return Ok(refusal),
     };
 
-    let auto = opt_bool(params, "autoApprove").unwrap_or(false)
-        || plan
-            .delegation_token
-            .as_deref()
-            .is_some_and(|tok| verify_delegation_token(&state.db, &task_id, tok).unwrap_or(false));
+    let token_ok = plan
+        .delegation_token
+        .as_deref()
+        .is_some_and(|tok| verify_delegation_token(&state.db, &task_id, tok).unwrap_or(false));
+    let cmd_delegate = plan.delegation
+        && crate::runtime::delegation::pending_delegate_request(state, &task_id);
+    let auto = opt_bool(params, "autoApprove").unwrap_or(false) || token_ok || cmd_delegate;
     if !auto {
         return Ok(json!({
             "ok": false,
@@ -956,6 +1053,11 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         }));
     }
 
+    let mut plan = plan;
+    if cmd_delegate || token_ok {
+        plan.requested = true;
+    }
+    let parent_for_reply = state.db.get_task(&task_id).map_err(err_str)?;
     let now = now_ms();
     let applied = apply_split(&state.db, &task_id, &plan, now).map_err(err_str)?;
     settle_overtaken_consults(
@@ -965,6 +1067,10 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         "the plan task was split",
         now,
     );
+    let reply = parent_for_reply
+        .as_ref()
+        .map(|p| format_split_reply(p, &applied, plan.delegation))
+        .unwrap_or_else(|| format!("Filed {:?}.", applied.child_seqs));
     state.broadcast(&json!({
         "type": "task.split",
         "sessionId": session_id,
@@ -977,6 +1083,7 @@ fn rpc_agent_split_sync(state: &RpcState, params: Option<&Value>) -> Result<Valu
         "seqs": applied.child_seqs,
         "childIds": applied.child_ids,
         "delegationId": applied.delegation_id,
+        "reply": reply,
     }))
 }
 
@@ -994,11 +1101,17 @@ pub(crate) async fn rpc_agent_split_async(
         Err(refusal) => return Ok(refusal),
     };
 
-    let auto = opt_bool(params, "autoApprove").unwrap_or(false)
-        || plan
-            .delegation_token
-            .as_deref()
-            .is_some_and(|tok| verify_delegation_token(&state.db, &task_id, tok).unwrap_or(false));
+    let token_ok = plan
+        .delegation_token
+        .as_deref()
+        .is_some_and(|tok| verify_delegation_token(&state.db, &task_id, tok).unwrap_or(false));
+    let cmd_delegate = plan.delegation
+        && crate::runtime::delegation::pending_delegate_request(state, &task_id);
+    let auto = opt_bool(params, "autoApprove").unwrap_or(false) || token_ok || cmd_delegate;
+    let mut plan = plan;
+    if cmd_delegate || token_ok {
+        plan.requested = true;
+    }
 
     if !auto {
         let now = now_ms();
@@ -1069,6 +1182,7 @@ pub(crate) async fn rpc_agent_split_async(
         }
     }
 
+    let parent_for_reply = state.db.get_task(&task_id).map_err(err_str)?;
     let now = now_ms();
     let applied = apply_split(&state.db, &task_id, &plan, now).map_err(err_str)?;
     settle_overtaken_consults(
@@ -1078,6 +1192,10 @@ pub(crate) async fn rpc_agent_split_async(
         "the plan task was split",
         now,
     );
+    let reply = parent_for_reply
+        .as_ref()
+        .map(|p| format_split_reply(p, &applied, plan.delegation))
+        .unwrap_or_else(|| format!("Filed {:?}.", applied.child_seqs));
     state.broadcast(&json!({
         "type": "task.split",
         "sessionId": session_id,
@@ -1090,6 +1208,7 @@ pub(crate) async fn rpc_agent_split_async(
         "seqs": applied.child_seqs,
         "childIds": applied.child_ids,
         "delegationId": applied.delegation_id,
+        "reply": reply,
     }))
 }
 
@@ -2574,8 +2693,30 @@ fn rpc_agent_project_settings(state: &RpcState, params: Option<&Value>) -> Resul
 fn rpc_agent_delegation_status(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     let session_id = req_str(params, "sessionId")?;
     let Some((_, task_id, _)) = open_run_for_session(state, session_id)? else {
-        return Ok(json!({ "ok": false, "reason": "no open run for session" }));
+        return Ok(json!({
+            "ok": false,
+            "enabled": false,
+            "token": Value::Null,
+            "tiers": [],
+            "allowedTiers": [],
+            "allowedModels": [],
+            "delegations": [],
+            "reply": "This session is not working on a task.",
+        }));
     };
+    let Some(task) = state.db.get_task(&task_id).map_err(err_str)? else {
+        return Ok(json!({
+            "ok": false,
+            "enabled": false,
+            "token": Value::Null,
+            "tiers": [],
+            "allowedTiers": [],
+            "allowedModels": [],
+            "delegations": [],
+            "reply": format!("Task '{task_id}' not found."),
+        }));
+    };
+
     let dels = delegations_for(&state.db, &task_id).map_err(err_str)?;
     let mut statuses = Vec::with_capacity(dels.len());
     for d in dels {
@@ -2583,7 +2724,147 @@ fn rpc_agent_delegation_status(state: &RpcState, params: Option<&Value>) -> Resu
             statuses.push(st);
         }
     }
-    Ok(json!({ "ok": true, "delegations": statuses }))
+
+    let project_uses_branches = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten())
+        .is_some_and(|p| matches!(p.vcs.as_str(), "git" | "jj"));
+    let mandate: Mandate = serde_json::from_str(&task.mandate_json).unwrap_or_default();
+    let refusal = if !matches!(task.kind.as_str(), "work" | "conversation") {
+        Some(format!("t{} is a {} task, which uses its own split contract", task.seq, task.kind))
+    } else if !project_uses_branches {
+        Some("this project does not use git or jj branches".to_string())
+    } else {
+        delegation_refusal(&task, &mandate, mandate.delegation_token.as_deref(), None)
+    };
+
+    let enabled = refusal.is_none();
+    let token = if enabled {
+        ensure_delegation_token(&state.db, &task_id).ok()
+    } else {
+        None
+    };
+
+    let tiers_val: Value = state
+        .db
+        .get_setting::<Value>("autoModelTiers")
+        .ok()
+        .flatten()
+        .map(|(v, _)| v)
+        .unwrap_or_else(|| json!([]));
+    let tiers: Vec<Value> = tiers_val.as_array().cloned().unwrap_or_default();
+
+    let raw_mandate: Value =
+        serde_json::from_str(&task.mandate_json).unwrap_or_else(|_| json!({}));
+    let allowed_tiers: Vec<Value> = raw_mandate
+        .get("allowedTiers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let allowed_models: Vec<Value> = raw_mandate
+        .get("allowedModels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut tier_lines = Vec::new();
+    for t in &tiers {
+        let tag = t.get("tag").and_then(Value::as_str).unwrap_or("Tier");
+        let slug = warmstart_core::modeltags::tier_slug(tag);
+        let items: Vec<String> = t
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        let m = e.get("model").and_then(Value::as_str)?;
+                        let eff = e.get("effort").and_then(Value::as_str);
+                        Some(match eff {
+                            Some(ef) if !ef.is_empty() => format!("({m} · {ef})"),
+                            _ => format!("({m})"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let summary = if items.is_empty() {
+            "(no models assigned)".to_string()
+        } else {
+            items.join(", ")
+        };
+        tier_lines.push(format!("- {tag} [{slug}]: {summary}"));
+    }
+
+    let allowed_tier_text = if allowed_tiers.is_empty() {
+        "all tiers".to_string()
+    } else {
+        allowed_tiers
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|t| format!("[{}]", warmstart_core::modeltags::tier_slug(t)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let allowed_model_text = if allowed_models.is_empty() {
+        "all models in allowed tiers".to_string()
+    } else {
+        allowed_models
+            .iter()
+            .filter_map(|m| {
+                if let Some(s) = m.as_str() {
+                    Some(s.to_string())
+                } else {
+                    let name = m.get("model").and_then(Value::as_str)?;
+                    let eff = m.get("effort").and_then(Value::as_str);
+                    Some(match eff {
+                        Some(ef) if !ef.is_empty() => format!("{name} ({ef})"),
+                        _ => name.to_string(),
+                    })
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut reply_lines = Vec::new();
+    if enabled {
+        reply_lines.push(format!("Delegation: enabled for t{}", task.seq));
+    } else {
+        reply_lines.push(format!(
+            "Delegation: disabled ({})",
+            refusal.as_deref().unwrap_or("not allowed")
+        ));
+    }
+    if let Some(ref tok) = token {
+        reply_lines.push(format!("Delegation token: {tok}"));
+    }
+    reply_lines.push(format!("Allowed delegation tiers: {allowed_tier_text}"));
+    reply_lines.push(format!("Allowed delegation models: {allowed_model_text}"));
+    reply_lines.push(String::new());
+    reply_lines.push("Available models by capability tier:".to_string());
+    if tier_lines.is_empty() {
+        reply_lines.push("- (no tiers configured)".to_string());
+    } else {
+        reply_lines.extend(tier_lines);
+    }
+    if let Some(ref tok) = token {
+        reply_lines.push(String::new());
+        reply_lines.push(format!(
+            "Pass token \"{tok}\" to `task_split` (or `--token {tok}` with `warmstart-agent task_split`) with 1+ pieces targeting allowed tiers/models to delegate immediately. Pieces run as `commit-and-verify` on their own branches cut from yours and wake you via `delegation.settled` when all pieces settle."
+        ));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "enabled": enabled,
+        "token": token,
+        "tiers": tiers,
+        "allowedTiers": allowed_tiers,
+        "allowedModels": allowed_models,
+        "delegations": statuses,
+        "reply": reply_lines.join("\n"),
+    }))
 }
 
 #[cfg(test)]

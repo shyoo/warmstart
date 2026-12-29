@@ -81,6 +81,8 @@ struct MessageRow {
     id: i64,
     role: String,
     text: String,
+    event: Option<String>,
+    detail: Option<String>,
     delivered_at: Option<i64>,
 }
 
@@ -103,7 +105,7 @@ fn load_task_messages(state: &RpcState, task_id: &str) -> Vec<MessageRow> {
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select id, role, text, delivered_at
+                "select id, role, text, event, detail, delivered_at
                    from task_messages
                   where task_id = ?
                   order by coalesce(sort_order, id) asc, id asc",
@@ -115,7 +117,9 @@ fn load_task_messages(state: &RpcState, task_id: &str) -> Vec<MessageRow> {
                     id: r.get(0)?,
                     role: r.get(1)?,
                     text: r.get(2)?,
-                    delivered_at: r.get(3)?,
+                    event: r.get(3)?,
+                    detail: r.get(4)?,
+                    delivered_at: r.get(5)?,
                 });
             }
             Ok(out)
@@ -331,11 +335,101 @@ fn agent_cli_clause(has_project: bool) -> String {
     };
     format!(
         "Warmstart shell CLI `warmstart-agent` mirrors worker tools (`warmstart-agent help`, `warmstart-agent help <tool>`): \
-         tasks (task_read, task_list, task_create, task_resume, task_modify, task_split, debate_round), \
+         tasks (task_read, task_list, task_create, task_resume, task_modify, task_split, delegation_status, subtask_brief, subtask_brief_alarm, handoff, land_work, debate_round), \
          projects (project_list, project_add), {settings_part}, and folders (request_directory, directory_add). \
          For multi-line or large JSON payloads, pass `--args-file <path>` (or `--args-file -` to pipe JSON on stdin). \
          Stop immediately when a reply says STOP, and fall back to the text contracts if `warmstart-agent` is unreachable."
     )
+}
+
+fn is_delegation_event(event: Option<&str>) -> bool {
+    matches!(event, Some("delegation.settled" | "delegation.toggled"))
+}
+
+fn format_message_for_prompt(msg: &MessageRow, caps: PromptToolCaps) -> String {
+    if msg.role == "human" && msg.event.as_deref() == Some("command.delegate") {
+        delegate_command_prompt(&msg.text, caps)
+    } else if msg.role == "system" && is_delegation_event(msg.event.as_deref()) {
+        match msg.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(detail) => format!("{}\n{detail}", msg.text),
+            None => msg.text.clone(),
+        }
+    } else {
+        msg.text.clone()
+    }
+}
+
+/// Wrap a person's `/delegate` message with capability-driven delegation instructions.
+pub fn delegate_command_prompt(text: &str, caps: PromptToolCaps) -> String {
+    let asked = if text.trim().is_empty() {
+        "(what you and the person have just been discussing)"
+    } else {
+        text.trim()
+    };
+    let lead = format!(
+        "The person used /delegate: they want the following handed to other agents rather than done by you in this session.\n\n{asked}\n\n"
+    );
+    if caps.mcp {
+        format!(
+            "{lead}Prepare the delegation: commit any shared context or contracts the pieces will need from your branch, call `delegation_status` to inspect configured capability tiers and allowed tiers/models, then call `task_split` once with 1+ self-contained pieces (`instruction`, optional `summary`, `tags`, `depends_on`, and `token` if returned), because the agent running each piece has not read this conversation. Because the person asked, the pieces are filed without a further approval card. Prefer `task_split` over `task_create` with `aggregate`. Do not do the delegated work yourself; when `task_split` returns, do what its reply says."
+        )
+    } else if caps.agent_cli {
+        format!(
+            "{lead}Prepare the delegation: commit any shared context or contracts the pieces will need from your branch, run `warmstart-agent delegation_status` to inspect configured capability tiers, allowed tiers/models, and your session token, then run `warmstart-agent task_split --token <token> --args-file -` (piping JSON `{{\"pieces\": [...]}}` on stdin) once with 1+ self-contained pieces (`instruction`, optional `summary`, `tags`, `depends_on`), because the agent running each piece has not read this conversation. Because the person asked, the pieces are filed without a further approval card. Prefer `task_split` over `task_create --aggregate`. Do not do the delegated work yourself; when the command returns, do what its output says."
+        )
+    } else {
+        format!(
+            "{lead}This CLI has no Warmstart tools for filing work, so write a self-contained instruction for each piece in your reply — one piece if it is one job — so the person can file them. Do not do the delegated work yourself."
+        )
+    }
+}
+
+/// Capability-driven delegation clause appended to cold prompts when delegation is allowed.
+fn delegation_clause(task: &Task, project: Option<&Project>, caps: PromptToolCaps) -> Option<String> {
+    if !caps.mcp && !caps.agent_cli {
+        return None;
+    }
+    let project = project?;
+    if !matches!(project.vcs.as_str(), "git" | "jj") {
+        return None;
+    }
+    if !matches!(task.kind.as_str(), "work" | "conversation")
+        || task.finish_policy == "report-only"
+    {
+        return None;
+    }
+    let mandate: Value = serde_json::from_str(&task.mandate_json).ok()?;
+    let can_spawn = mandate
+        .get("allowed")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("spawn_tasks")));
+    if !can_spawn {
+        return None;
+    }
+    let (status_cmd, split_cmd, create_cmd) = if caps.mcp {
+        (
+            "`delegation_status`",
+            "`task_split` (with `token` and `pieces`)",
+            "`task_create` with `aggregate: true`",
+        )
+    } else {
+        (
+            "`warmstart-agent delegation_status`",
+            "`warmstart-agent task_split --token <token> --args-file -`",
+            "`warmstart-agent task_create --aggregate`",
+        )
+    };
+    let wait_note = if task.kind == "conversation" {
+        "The conversation carries on while they run."
+    } else {
+        "This task waits while they run and you are started again when they settle."
+    };
+    Some(format!(
+        "You may delegate: if part of this work is better done by another agent — in parallel, or on a cheaper tier — commit what the pieces need on your branch first, run {status_cmd} to inspect configured tiers (`[tier:low]`, `[tier:med]`, `[tier:high]`), allowed tiers/models, and your session token, then call {split_cmd} with 1+ self-contained pieces (each with `instruction`, optional `summary`, `tags`, and `depends_on`). \
+         Delegated pieces run as `commit-and-verify` on their own branches cut from yours — they commit and run checks without pushing or opening PRs, and nothing is merged automatically until you receive `delegation.settled` and review/merge what you want. \
+         Prefer `task_split` over {create_cmd} for delegated subtasks ({create_cmd} merges locally back into your branch without a delegation wave or `delegation.settled` wakeup). \
+         {wait_note} Do not delegate what you would finish sooner yourself."
+    ))
 }
 
 fn build_debate_verdict_section(verdict: &str, caps: PromptToolCaps) -> String {
@@ -530,9 +624,17 @@ pub fn build_task_prompt_for_caps(
     if warm_resume {
         let undelivered: Vec<&MessageRow> = messages
             .iter()
-            .filter(|m| m.role == "human" && m.delivered_at.is_none())
+            .filter(|m| {
+                m.delivered_at.is_none()
+                    && (m.role == "human"
+                        || (m.role == "system" && is_delegation_event(m.event.as_deref())))
+            })
             .collect();
-        let undelivered_ids: Vec<i64> = undelivered.iter().map(|m| m.id).collect();
+        let undelivered_ids: Vec<i64> = undelivered
+            .iter()
+            .filter(|m| m.role == "human")
+            .map(|m| m.id)
+            .collect();
         let mut parts = Vec::new();
         let latest_ended = load_prior_runs(state, &task.id)
             .into_iter()
@@ -551,7 +653,7 @@ pub fn build_task_prompt_for_caps(
         }
         if is_debate_arbitrating {
             for msg in undelivered {
-                parts.push(msg.text.clone());
+                parts.push(format_message_for_prompt(msg, caps));
             }
             parts.push(build_debate_arbitration_section(
                 state,
@@ -562,20 +664,20 @@ pub fn build_task_prompt_for_caps(
         } else if let Some(ref verdict) = debate_verdict {
             if !undelivered.is_empty() {
                 for msg in undelivered {
-                    parts.push(msg.text.clone());
+                    parts.push(format_message_for_prompt(msg, caps));
                 }
             } else if let Some(last_human) = messages.iter().rev().find(|m| m.role == "human") {
-                parts.push(last_human.text.clone());
+                parts.push(format_message_for_prompt(last_human, caps));
             } else {
                 parts.push(task.title.clone());
             }
             parts.push(build_debate_verdict_section(verdict, caps));
         } else if !undelivered.is_empty() {
             for msg in undelivered {
-                parts.push(msg.text.clone());
+                parts.push(format_message_for_prompt(msg, caps));
             }
         } else if let Some(last_human) = messages.iter().rev().find(|m| m.role == "human") {
-            parts.push(last_human.text.clone());
+            parts.push(format_message_for_prompt(last_human, caps));
         } else {
             parts.push(task.title.clone());
         }
@@ -713,6 +815,11 @@ pub fn build_task_prompt_for_caps(
                 .to_string(),
         );
     }
+    if !is_debate_arbitrating {
+        if let Some(clause) = delegation_clause(task, project, caps) {
+            ws_lines.push(clause);
+        }
+    }
     if let Some(hint) = smart_route_delegation_hint(task) {
         ws_lines.push(hint);
     }
@@ -769,14 +876,17 @@ pub fn build_task_prompt_for_caps(
         sections.push(recap.join("\n"));
     }
 
-    // Request body (human messages or title fallback).
-    let human_messages: Vec<&str> = messages
+    // Request body (human messages and delegation lifecycle events, or title fallback).
+    let request_messages: Vec<String> = messages
         .iter()
-        .filter(|m| m.role == "human")
-        .map(|m| m.text.as_str())
+        .filter(|m| {
+            m.role == "human"
+                || (m.role == "system" && is_delegation_event(m.event.as_deref()))
+        })
+        .map(|m| format_message_for_prompt(m, caps))
         .collect();
-    if !human_messages.is_empty() {
-        sections.push(format!("## Request\n{}", human_messages.join("\n\n")));
+    if !request_messages.is_empty() {
+        sections.push(format!("## Request\n{}", request_messages.join("\n\n")));
     } else {
         sections.push(format!("## Request\n{}", task.title));
     }
@@ -1592,13 +1702,17 @@ fn build_epoch_prompt(
     let granted_dirs = load_granted_dirs(state, &task.id, &attachments);
     let undelivered: Vec<String> = messages
         .iter()
-        .filter(|m| m.role == "human" && m.delivered_at.is_none())
-        .map(|m| m.text.clone())
+        .filter(|m| {
+            m.delivered_at.is_none()
+                && (m.role == "human"
+                    || (m.role == "system" && is_delegation_event(m.event.as_deref())))
+        })
+        .map(|m| format_message_for_prompt(m, caps))
         .collect();
     let human_msgs = if !undelivered.is_empty() {
         undelivered
     } else if let Some(last) = messages.iter().rev().find(|m| m.role == "human") {
-        vec![last.text.clone()]
+        vec![format_message_for_prompt(last, caps)]
     } else {
         vec![task.title.clone()]
     };

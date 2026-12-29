@@ -15,6 +15,32 @@ disabled when injecting runner events. On Windows (2026-12-28), the quota suite 
 quota regression failed with the guard removed and passed after it was restored. The daemon L2
 suite still fails its controller chat-history assertion on both installed `c054036d` and this build.
 
+**Aggregate/delegation landing & delegation RPC/prompt parity (t1761 ← t1757/t1760)** fixes why
+`awardtracker` `t1757` (and `t1756`/`t1758`/`t1759`) stopped at `origin_refusal` instead of merging
+into `t1747`'s branch, why `loomfs` `t1760` demanded the trunk checkout sit on `t1755`'s branch, and
+why `t1747`/`t1755` fell back from `warmstart-agent task_split` to `task_create --aggregate`:
+(1) Added `LandingStrategy::MergeBranch` (`crates/warmstart-workflow/src/landing.rs`,
+`crates/warmstart-daemon/src/runtime/auto_land.rs`, `rpc/tasks_ext.rs`): non-trunk aggregation/split
+targets now use trunk-free compare-and-swap `git update-ref` (auto-parking idle pooled slots holding
+the target, queueing when busy/leased, syncing colocated `jj` via best-effort `jj git import`, and
+never calling `origin_refusal`). Parent-aggregation children with `finish_policy: "inherit"` on
+`pull-request` projects now resolve to `MergeBranch` while standalone tasks keep `origin_refusal`.
+(2) Fixed delegation end-to-end: `warmstart-workflow/src/split.rs` accepts `spawn_tasks`, flexible
+tier/model mandate formats, worker labels, `summary`, and `modelTags` (writing scheduler-matching
+`workerId`/`adapterId`/`modelTags` constraints and `delegation.filed` notes); `/agent` routes through
+`AgentAuthHandler::handle_agent_rpc_async` so `agent.split` awaits approvals instead of failing sync;
+`agent.delegationStatus` returns `enabled`/`token`/`tiers`/`allowedTiers`/`allowedModels`/`reply`;
+`agent.split` defaults `delegation` on `work`/`conversation` tasks, supports both wire shapes, and
+auto-approves valid tokens or `/delegate`; `task.create`/`task.update` handle `delegationPolicy`
+(`delegation.toggled`); `task.message` records `command.delegate`; and `runtime/delegation.rs` fires
+single-shot `delegation.settled` parent wakeups across `auto_land`, `agent.complete`, `turn_handler`,
+`task.land`, `task.update`, and `task.cancel`.
+(3) Updated `prompt_dispatch.rs` to emit capability-driven `delegation_status` → `task_split`
+guidance (preferring `task_split` over `task_create --aggregate`), wrap `command.delegate`, list
+missing `warmstart-agent` tools, and deliver `delegation.settled`/`delegation.toggled` events. On
+Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy
+--workspace --all-targets` (0 new warnings), and `cargo test --workspace` (565 passed, 1 ignored
+across 82 targets, including `t1761_delegation_and_aggregate_landing` 6/6) all passed.
 **Workspace-held self-deadlock & summary-vs-narration rendering (t1752 ← t1747)** fixes both
 defects observed on `awardtracker` `t1747`: (1) `settle_conversation_stream_result` gated claim
 release and `close_session` on 6 resting statuses, leaving an ended run's `Conversation` session
@@ -98,44 +124,17 @@ and `cargo test --workspace` (542 passed, 1 ignored across 79 targets, including
 `t1744_debate_fixes` 4/4, `t1740_debate_routing` 4/4, and `wave6_ops` 6/6) all passed.
 
 **Workspace-held deadlock & recovery (t1743)** fixes permanent `workspace held` stalls when a
-pool slot directory is left unregistered or corrupted (e.g., half-removed Git worktree missing
-`.git` after an ACL-restricted leftover directory): `VcsBackend` adds `is_valid_workspace` and
-`prune_stale_workspace` (`GitBackend` checks `.git` and runs `git worktree prune`; `JjBackend`
-checks `.jj` and runs `jj workspace forget`), `WorktreePool` adds `slot_index`, validates
-membership with `is_valid_workspace`, recovers empty unregistered dirs, and skips non-empty
-unregistered or corrupted `wsN` slots (never deleting them) up to `size + 32`. Dispatch parses
-real `wsN` indices, prefers free slots already holding the task branch, and falls back across
-free slots on non-branch-contention `prepare` errors. `ensure_workspace_pool`,
-`update_workspace_resource`, `project.poolStorage`, and `project.pruneWorktrees` track active
-registered slots so shifted slots (e.g., `ws2`/`ws3`) are never pruned as `extraMembers`, and
-`task.setWorkspaceMode` clears `workspace held:` holds and nudges the scheduler. `QuotaDecide`
-and `Tasks` now show **Retry now**, **Run in trunk** (when eligible), and **Stop** for workspace
-holds without agent-reassignment prose.
-**Session TUI stream rendering (t1741)** fixes `Cannot read properties of undefined (reading 'seq')`
-in `SessionStream`: `crates/warmstart-runner/src/streamlog.rs` now formats decoded `StreamEvent`s
-into bounded wire `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) with monotonic `seq` and
-post-exit retention; `RunnerEvent::SessionStream` is renamed to `"session.stream.raw"` for internal
-consumers while `RunnerEvent::SessionStreamLine` broadcasts `{ type: "session.stream", sessionId,
-line }` over `/events`; `session.streamlog` serves the matching structured buffer (returning `[]`
-for unknown sessions); and `streamview.ts` / `SessionStream.tsx` validate incoming lines and merge
-backfill without dropping live events. On Windows (2026-12-28): `typecheck`, `lint`, `npm test`
-(1,438 passed, 1 skipped), `npm run build`, and `cargo test --workspace` (529 passed across 78
-binaries, including `streamlog::tests::*`, `runner_integration`, and `t1741_session_stream`) all
-passed.
+pool slot is unregistered or corrupted (`VcsBackend::is_valid_workspace` / `prune_stale_workspace`,
+`WorktreePool::slot_index` skipping bad `wsN` slots up to `size + 32`, dispatch preference for the
+branch's free slot, active-slot tracking in pool pruning, and **Retry now** / **Run in trunk** /
+**Stop** UI actions). **Session TUI stream rendering (t1741)** fixes `seq` crashes by formatting
+`StreamEvent`s into bounded `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) broadcast as
+`"session.stream"` and served by `session.streamlog`.
 
-**Debate start & unborn-HEAD `jj` workspaces (t1740)** fixes LoomFS debate tasks failing with
-`HEAD does not resolve to a commit` on colocated `jj` repos whose files live in `@` before the first
-Git commit: `VcsBackend::resolve_revision` now lets `JjBackend` fall back from unborn `HEAD`/`@` to
-the snapshotted `@` commit object (verified in Git, guarding `root()` all-zero SHAs), and
-`WorktreePool` delegates base resolution through the backend. Plain unborn Git repos keep the
-worktree invariant with an actionable hold suggesting an initial commit or `trunk` mode. Also
-reuses `project_pool_dir` in dispatch, materializes `jj` pools in `ensure_workspace_pool`, updates
-`build_task_prompt` for `report-only` seats and debate arbitration/verdict turns, fixes
-`agent.debateRound` (`rounds` cap, `roster_len` slicing, 1-based `seat` brief matching, and
-`exchange: "full"` peer positions), persists `debate_json["verdict"]` in `question.answer`, and
-keeps `kind: "debate"` organizers from scoring `Low` in `complexity.rs`. Also serializes
-per-project `WorktreePool::ensure` calls and scheduler ticks in `RuntimeTracker` so concurrent
-dispatches or `project.setPolicy` cannot race inside `jj workspace add` / `git worktree add`.
+**Debate start & unborn-HEAD `jj` workspaces (t1740)** lets `JjBackend::resolve_revision` fall
+back from unborn `HEAD`/`@` to the snapshotted `@` commit object (keeping plain unborn Git repos
+guarded), serializes per-project `WorktreePool::ensure` and scheduler ticks in `RuntimeTracker`,
+and fixes `agent.debateRound`, `question.answer` verdict persistence, and `kind: "debate"` routing.
 
 **Smart Route (t1736)** adds an opt-in (`smartRouteEnabled`, default `false`) two-stage routing
 layer with zero schema migration: before first dispatch with `modelPolicy: 'smart'`, the tool-less

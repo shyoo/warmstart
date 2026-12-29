@@ -150,6 +150,17 @@ impl AgentAuthHandler for RunnerAgentAuth {
         let (code, resp) = dispatch_rpc(rpc_state, &sanitized);
         unwrap_rpc_response(code, resp)
     }
+
+    fn handle_agent_rpc_async<'a>(
+        &'a self,
+        session_id: String,
+        request: RpcRequest,
+        rpc_state: RpcState,
+    ) -> crate::rpc::AgentRpcFuture<'a> {
+        Box::pin(async move {
+            RunnerAgentAuth::handle_agent_rpc_async(self, &session_id, &request, &rpc_state).await
+        })
+    }
 }
 
 fn unwrap_rpc_response(code: u16, resp: RpcResponse) -> Result<Value, (u16, String)> {

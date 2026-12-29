@@ -16,8 +16,8 @@ use warmstart_db::{Project, Task};
 use warmstart_os::{canonical_path, hide_window, path_key, same_path, spawn_env};
 use warmstart_protocol::TaskStatus;
 use warmstart_vcs::{
-    commits_only_on, git, landed_ref, origin_refusal, push_to_target, GitBackend, RepoTrust,
-    VcsBackend,
+    commits_only_on, git, landed_ref, origin_refusal, push_to_target, GitBackend, JjBackend,
+    RepoTrust, VcsBackend, WorktreePool,
 };
 use warmstart_workflow::landing::LandingStrategy;
 use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra};
@@ -904,28 +904,90 @@ fn resolve_strategy(state: &RpcState, task_policy: &str, project_cfg: &Value) ->
             LandingStrategy::LeaveBranch
         }
         "commit-and-verify" | "verify-only" => LandingStrategy::CommitAndVerify,
-        "commit-and-merge" | "merge-local" | "merge-branch" => LandingStrategy::MergeLocal,
+        "merge-branch" => LandingStrategy::MergeBranch,
+        "commit-and-merge" | "merge-local" => LandingStrategy::MergeLocal,
         "commit-and-push" | "auto-land" => LandingStrategy::CommitAndPush,
         "pull-request" => LandingStrategy::PullRequest,
         _ => LandingStrategy::MergeLocal,
     }
 }
 
+pub(crate) fn resolve_project_target(project_cfg: &Value) -> String {
+    project_cfg
+        .get("landing")
+        .and_then(|l| l.get("target"))
+        .and_then(Value::as_str)
+        .or_else(|| project_cfg.get("landingTarget").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
+
 fn resolve_target(task_target: Option<&str>, project_cfg: &Value) -> String {
     task_target
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            project_cfg
-                .get("landing")
-                .and_then(|l| l.get("target"))
-                .and_then(Value::as_str)
-                .or_else(|| project_cfg.get("landingTarget").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("main")
-        .to_string()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resolve_project_target(project_cfg))
+}
+
+fn is_parent_aggregation_target(
+    state: &RpcState,
+    task: &Task,
+    target: &str,
+    project_target: &str,
+) -> bool {
+    let Some(parent_id) = task.parent_task_id.as_deref() else {
+        return false;
+    };
+    if let Ok(Some(parent)) = state.db.get_task(parent_id) {
+        if parent.branch.as_deref().map(str::trim) == Some(target) {
+            return true;
+        }
+    }
+    task.landing_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|t| t != project_target)
+}
+
+/// Resolve the effective landing strategy for `task`.
+///
+/// Tasks targeting a non-trunk branch (for example `task_create --aggregate` or Plan & Split
+/// children targeting their parent's branch) merge locally via `MergeBranch` using a
+/// compare-and-swap `git update-ref` rather than demanding the operator's trunk checkout sit on
+/// that branch. For parent-aggregation children whose `finish_policy` is still `"inherit"`, a
+/// project configured for `pull-request` also resolves to `MergeBranch` so subtasks merge into
+/// the parent's local branch without opening pull requests or hitting `origin_refusal`.
+pub(crate) fn resolve_strategy_for_task(
+    state: &RpcState,
+    task: &Task,
+    project_cfg: &Value,
+) -> LandingStrategy {
+    let raw = resolve_strategy(state, &task.finish_policy, project_cfg);
+    let project_target = resolve_project_target(project_cfg);
+    let target = resolve_target(task.landing_target.as_deref(), project_cfg);
+    let has_custom_target = task
+        .landing_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|t| t != project_target);
+    if !has_custom_target {
+        return raw;
+    }
+    match raw {
+        LandingStrategy::MergeLocal | LandingStrategy::CommitAndPush => LandingStrategy::MergeBranch,
+        LandingStrategy::PullRequest
+            if task.finish_policy == "inherit"
+                && is_parent_aggregation_target(state, task, &target, &project_target) =>
+        {
+            LandingStrategy::MergeBranch
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn format_landing_queue_reason(state: &RpcState, holder_id: &str) -> String {
@@ -958,7 +1020,7 @@ pub fn task_needs_auto_land(state: &RpcState, task: &Task) -> bool {
     };
     let project_cfg: Value =
         serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-    resolve_strategy(state, &task.finish_policy, &project_cfg) != LandingStrategy::LeaveBranch
+    resolve_strategy_for_task(state, task, &project_cfg) != LandingStrategy::LeaveBranch
 }
 
 fn blocked_dependent_ids(state: &RpcState, task_id: &str) -> Vec<String> {
@@ -1219,6 +1281,139 @@ impl WorktreeLocation {
             }
         }
     }
+
+    fn release_without_trunk_merge(self) {
+        match self {
+            Self::PoolWorktree(mut guard) => {
+                let _ = git(guard.path(), &["switch", "--detach", "HEAD"]);
+                guard.release();
+            }
+            Self::Root => {}
+            Self::Temp(mut guard) => {
+                guard.cleanup();
+            }
+        }
+    }
+}
+
+fn list_all_workspaces(root: &Path, project: &Project) -> Vec<warmstart_vcs::WorkspaceEntry> {
+    let mut entries = GitBackend.list_workspaces(root).unwrap_or_default();
+    if project.vcs == "jj" && root.join(".jj").is_dir() {
+        for jw in JjBackend.list_workspaces(root).unwrap_or_default() {
+            if !entries.iter().any(|e| same_path(&e.path, &jw.path)) {
+                entries.push(jw);
+            } else if let Some(existing) = entries.iter_mut().find(|e| same_path(&e.path, &jw.path))
+            {
+                if existing.branch.is_none() {
+                    existing.branch = jw.branch;
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn is_pooled_slot_path(path: &Path, root: &Path, pool_dir: &Path) -> bool {
+    !same_path(path, root)
+        && path
+            .parent()
+            .is_some_and(|parent| same_path(parent, pool_dir))
+}
+
+fn park_pooled_holders_for_merge_branch(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
+    project: &Project,
+    root: &Path,
+    target: &str,
+    project_target: &str,
+) -> Result<Option<String>, String> {
+    let pool_dir = crate::rpc::projects::project_pool_dir(project);
+    let workspaces = list_all_workspaces(root, project);
+    let live_sessions = state.sessions.list_live();
+    let jj = JjBackend;
+    let git_backend = GitBackend;
+    let backend: &dyn VcsBackend = if project.vcs == "jj" && root.join(".jj").is_dir() {
+        &jj
+    } else {
+        &git_backend
+    };
+
+    for ws in workspaces {
+        if ws.branch.as_deref() != Some(target) {
+            continue;
+        }
+        if !is_pooled_slot_path(&ws.path, root, &pool_dir) {
+            continue;
+        }
+        if !backend.is_valid_workspace(&ws.path) {
+            let _ = backend.prune_stale_workspace(root, &ws.path);
+            continue;
+        }
+        let has_live_session = live_sessions
+            .iter()
+            .any(|s| same_path(&s.cwd, &ws.path) && s.state != warmstart_runner::SessionState::Closing);
+        if has_live_session || tracker.is_workspace_leased(&ws.path) {
+            return Ok(Some(format!(
+                "waiting for workspace '{}' holding '{target}' to become free",
+                ws.path.display()
+            )));
+        }
+        let Some(slot_idx) = WorktreePool::slot_index(&ws.path) else {
+            continue;
+        };
+        let Ok(park_guard) =
+            tracker.try_acquire_workspace_guard(ws.path.clone(), format!("park:{task_id}"))
+        else {
+            return Ok(Some(format!(
+                "waiting for workspace '{}' holding '{target}' to become free",
+                ws.path.display()
+            )));
+        };
+        let mut pool = WorktreePool::new(backend, root, &pool_dir)
+            .map_err(|e| format!("could not open workspace pool for '{}': {e}", project.name))?;
+        let park_base = if backend.resolve_revision(root, project_target).is_ok() {
+            project_target
+        } else {
+            "HEAD"
+        };
+        pool.park(slot_idx, park_base).map_err(|e| {
+            format!(
+                "could not park pooled workspace '{}' holding '{target}': {e}",
+                ws.path.display()
+            )
+        })?;
+        drop(park_guard);
+    }
+    Ok(None)
+}
+
+fn best_effort_sync_jj_bookmark(root: &Path, project: &Project) {
+    if project.vcs != "jj" || !root.join(".jj").is_dir() {
+        return;
+    }
+    let mut cmd = Command::new("jj");
+    cmd.arg("-R")
+        .arg(root)
+        .args(["git", "import"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    match cmd.output() {
+        Ok(out) if !out.status.success() => {
+            tracing::warn!(
+                root = %root.display(),
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "jj git import after merge-branch update-ref returned non-zero"
+            );
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(root = %root.display(), error = %err, "failed to invoke jj git import");
+        }
+        _ => {}
+    }
 }
 
 fn prepare_worktree(
@@ -1441,7 +1636,7 @@ fn land_completed_task_inner(
     let project_cfg: Value =
         serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
     let target = resolve_target(task.landing_target.as_deref(), &project_cfg);
-    let strategy = resolve_strategy(state, &task.finish_policy, &project_cfg);
+    let strategy = resolve_strategy_for_task(state, &task, &project_cfg);
 
     let Some(branch) = task
         .branch
@@ -1586,9 +1781,68 @@ fn land_completed_task_guarded(
         );
     }
 
-    let baseline = landed_ref(&backend, &root, target).map_err(|e| e.to_string())?;
-    let unique =
-        commits_only_on(&backend, &root, branch, target, &[]).map_err(|e| e.to_string())?;
+    if strategy == LandingStrategy::MergeBranch {
+        if branch == target {
+            return hold_task(
+                state,
+                task_id,
+                &format!("cannot merge branch '{branch}' into itself"),
+                "landing.failed",
+                elapsed_now(),
+                false,
+            );
+        }
+        let project_target = resolve_project_target(project_cfg);
+        match park_pooled_holders_for_merge_branch(
+            state,
+            tracker,
+            task_id,
+            project,
+            &root,
+            target,
+            &project_target,
+        ) {
+            Ok(Some(wait_reason)) => {
+                return queue_task_inner(
+                    state,
+                    task_id,
+                    previous_status,
+                    &wait_reason,
+                    elapsed_now(),
+                    false,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return hold_task(state, task_id, &err, "landing.failed", elapsed_now(), false);
+            }
+        }
+    }
+
+    let target_ref = format!("refs/heads/{target}^{{commit}}");
+    let baseline = if strategy == LandingStrategy::MergeBranch {
+        if try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &target_ref]).is_none() {
+            return hold_task(
+                state,
+                task_id,
+                &format!("target branch '{target}' does not exist in '{}'", project.name),
+                "landing.failed",
+                elapsed_now(),
+                false,
+            );
+        }
+        target.to_string()
+    } else {
+        landed_ref(&backend, &root, target).map_err(|e| e.to_string())?
+    };
+    let unique = if strategy == LandingStrategy::MergeBranch {
+        let range = format!("{target}..{branch}");
+        try_git_trimmed(&root, &["rev-list", "--count", &range])
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        commits_only_on(&backend, &root, branch, target, &[]).map_err(|e| e.to_string())?
+    };
     if unique == 0 {
         let reason = format!(
             "empty_commit_guard: branch '{branch}' has no commits ahead of '{baseline}'"
@@ -1617,7 +1871,10 @@ fn land_completed_task_guarded(
 
     if matches!(
         strategy,
-        LandingStrategy::MergeLocal | LandingStrategy::CommitAndPush | LandingStrategy::PullRequest
+        LandingStrategy::MergeLocal
+            | LandingStrategy::MergeBranch
+            | LandingStrategy::CommitAndPush
+            | LandingStrategy::PullRequest
     ) {
         let already_based = git(&work_dir, &["merge-base", "--is-ancestor", target, branch])
             .is_ok();
@@ -1691,9 +1948,167 @@ fn land_completed_task_guarded(
             finish_now,
         )
         .map_err(|e| e.to_string())?;
+        crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
         return Ok(AutoLandResult::LeftOnBranch {
             task_id: task_id.to_string(),
             branch: branch.to_string(),
+        });
+    }
+
+    if strategy == LandingStrategy::MergeBranch {
+        // Step 4: Verify `target` is checked out in NO worktree before compare-and-swap update-ref.
+        let pool_dir = crate::rpc::projects::project_pool_dir(project);
+        for ws in list_all_workspaces(&root, project) {
+            if ws.branch.as_deref() == Some(target) {
+                if is_pooled_slot_path(&ws.path, &root, &pool_dir) {
+                    let wait_reason = format!(
+                        "waiting for workspace '{}' holding '{target}' to become free",
+                        ws.path.display()
+                    );
+                    return queue_task_inner(
+                        state,
+                        task_id,
+                        previous_status,
+                        &wait_reason,
+                        finish_now,
+                        false,
+                    );
+                }
+                let reason = format!(
+                    "target branch '{target}' is currently checked out in '{}'; switch it away or merge manually",
+                    ws.path.display()
+                );
+                return hold_task(state, task_id, &reason, "landing.failed", finish_now, false);
+            }
+        }
+
+        // Step 5: Fast-forward `refs/heads/<target>` via compare-and-swap without touching trunk.
+        let target_full_ref = format!("refs/heads/{target}");
+        let target_commit_ref = format!("{target_full_ref}^{{commit}}");
+        let old_sha = try_git_trimmed(&root, &["rev-parse", "--verify", "--quiet", &target_commit_ref])
+            .ok_or_else(|| format!("target branch '{target}' does not resolve"))?;
+        let new_sha = try_git_trimmed(&work_dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .ok_or_else(|| format!("branch '{branch}' does not resolve"))?;
+        if old_sha == new_sha {
+            let reason = format!(
+                "empty_commit_guard: branch '{branch}' has no commits ahead of '{target}'"
+            );
+            return hold_task(state, task_id, &reason, "empty_commit_guard", finish_now, false);
+        }
+        let branch_commits = collect_branch_commits(&work_dir, &old_sha, "HEAD");
+        if branch_commits.is_empty() {
+            let reason = format!(
+                "empty_commit_guard: branch '{branch}' has no commits ahead of '{target}'"
+            );
+            return hold_task(state, task_id, &reason, "empty_commit_guard", finish_now, false);
+        }
+        if git(&root, &["merge-base", "--is-ancestor", &old_sha, &new_sha]).is_err() {
+            let wait_reason = format!(
+                "target branch '{target}' moved while landing '{branch}'; queued to retry rebase"
+            );
+            return queue_task_inner(
+                state,
+                task_id,
+                previous_status,
+                &wait_reason,
+                finish_now,
+                false,
+            );
+        }
+        if let Err(err) = git(&root, &["update-ref", &target_full_ref, &new_sha, &old_sha]) {
+            let wait_reason = format!(
+                "target branch '{target}' moved during update-ref ({err}); queued to retry"
+            );
+            return queue_task_inner(
+                state,
+                task_id,
+                previous_status,
+                &wait_reason,
+                elapsed_now(),
+                false,
+            );
+        }
+        best_effort_sync_jj_bookmark(&root, project);
+
+        // Step 6: Release the worktree off `branch`, delete `branch`, record commits, complete.
+        worktree.release_without_trunk_merge();
+        let branch_deleted = git(&root, &["branch", "-d", branch]).is_ok();
+        let finish_now = elapsed_now();
+        let commits_recorded = record_landed_commits_and_range(
+            state,
+            task_id,
+            target,
+            &old_sha,
+            &new_sha,
+            &branch_commits,
+            finish_now,
+        )?;
+        let blocked_before = blocked_dependent_ids(state, task_id);
+        set_status(
+            &state.db,
+            task_id,
+            TaskStatus::Completed,
+            StatusExtra {
+                hold_reason: Some(None),
+                hold_until: Some(None),
+                ..Default::default()
+            },
+            finish_now,
+        )
+        .map_err(|e| e.to_string())?;
+        broadcast_unblocked_dependents(state, &blocked_before);
+
+        let short = &new_sha[..new_sha.len().min(8)];
+        let headline = format!("Landed as `{short}` onto `{target}` — local only, not pushed");
+        let mut parts = Vec::new();
+        if verified {
+            parts.push(format!(
+                "Verified first: {} project check(s) passed{}.",
+                check_res.passed,
+                if check_res.cache_hit {
+                    " (cache hit)"
+                } else {
+                    ""
+                }
+            ));
+        } else {
+            parts.push(
+                "Nothing was verified — this project declares no check commands. Add them in Project settings."
+                    .to_string(),
+            );
+        }
+        if branch_deleted {
+            parts.push(format!(
+                "`{branch}` held nothing `{target}` does not now have, so it was deleted."
+            ));
+        } else {
+            parts.push(format!("`{branch}` was kept."));
+        }
+        if let Some(ref w) = check_res.slow_warning {
+            parts.push(format!("⚠️ {w}"));
+        }
+        let detail = parts.join(" ");
+        append_task_message(
+            &state.db,
+            task_id,
+            "system",
+            &headline,
+            None,
+            Some("landing.landed"),
+            Some(&detail),
+            finish_now,
+        )
+        .map_err(|e| e.to_string())?;
+        crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
+
+        return Ok(AutoLandResult::Landed {
+            task_id: task_id.to_string(),
+            target: target.to_string(),
+            base_sha: old_sha,
+            head_sha: new_sha,
+            commits_recorded,
+            verified,
+            cache_hit: check_res.cache_hit,
         });
     }
 
@@ -1825,6 +2240,7 @@ fn land_completed_task_guarded(
         finish_now,
     )
     .map_err(|e| e.to_string())?;
+    crate::runtime::delegation::maybe_report_settled_delegations(state, task_id, finish_now);
 
     Ok(AutoLandResult::Landed {
         task_id: task_id.to_string(),
@@ -1866,9 +2282,22 @@ fn eligible_queued_landing_ids(state: &RpcState, tracker: &RuntimeTracker) -> Ve
             {
                 continue;
             }
-            if tracker
-                .trunk_holder(pid)
-                .is_some_and(|holder| holder != task_id)
+            let needs_trunk = state
+                .db
+                .get_task(&task_id)
+                .ok()
+                .flatten()
+                .and_then(|task| {
+                    let project = load_project_for_task(state, task.project_id.as_deref()).ok()?;
+                    let cfg: Value =
+                        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+                    Some(resolve_strategy_for_task(state, &task, &cfg).requires_trunk_lease())
+                })
+                .unwrap_or(true);
+            if needs_trunk
+                && tracker
+                    .trunk_holder(pid)
+                    .is_some_and(|holder| holder != task_id)
             {
                 continue;
             }
@@ -1964,7 +2393,7 @@ pub fn spawn_land_completed_task(
         if let Ok(project) = load_project_for_task(state, task.project_id.as_deref()) {
             let cfg: Value =
                 serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
-            let strategy = resolve_strategy(state, &task.finish_policy, &cfg);
+            let strategy = resolve_strategy_for_task(state, task, &cfg);
             if strategy == LandingStrategy::LeaveBranch {
                 settle_leave_branch_queued_task(state, task, now);
                 return false;
