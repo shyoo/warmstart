@@ -2629,7 +2629,7 @@ export interface RpcMap {
    */
   'task.landConversation': {
     params: { id: string; finishPolicy: FinishPolicy }
-    result: { ok: boolean; reason?: string }
+    result: { ok: boolean; landed?: boolean; reason?: string }
   }
   /**
    * Dispatch this task now even though the account it needs is at or past the 92% water mark.

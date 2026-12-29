@@ -7,6 +7,28 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Live landing progress & unified manual landing (t1770 ← t1754)** fixes clicking **Land** making the
+button vanish with no visible feedback (`t1754` ran on `88cb0f0e` before `t1764` added
+`landing.landed` messages, and the Rust daemon still lacked live `landingProgress`, inline settle
+feedback, and a unified manual `task.land` path): (1) `RuntimeTracker` (`runtime/mod.rs`) now tracks
+`LandingProgress` (`preparing`, `rebasing`, `queued_checks`, `running_checks`, `merging`, `pushing`),
+`active_check`, and `queued_check_waiters`; `task_to_json_with` (`rpc/tasks.rs`) emits
+`landingProgress` while `landing` is true. (2) `auto_land.rs` broadcasts live phase updates (with
+check-lock queue depth/command via `run_check_stages_with_env_progress`), loads fresh on-disk config
+in `land_completed_task_inner`, exports `jj` bookmarks in `land_completed_task_guarded`, and adds
+`land_completed_task_manual` (`allow_auto_retry = false`). (3) `tasks_ext.rs` exports `jj` bookmarks
+in `compute_pending_work` and replaces the legacy `attempt_land_task` merge stub by routing open
+conversations to `land_conversation_task` and other tasks to `land_completed_task_manual` (explicit
+`LeaveBranch` refusal). (4) `Decide.tsx` (`TaskThread.tsx` passes `now`) tracks `activeAction`,
+switches the button to `Landing…`, stays mounted with a `role="status"` progress note when
+`unlandedCommits` drops to `0` mid-landing, and checks `result.landed !== false` for landing levels
+(`landed?: boolean` added to `protocol.ts`). On Windows (2026-12-28): `runtime::tests` (5/5),
+`t1770_landing_feedback` (3/3), `t1764_conversation_landing` (4/4),
+`t1761_delegation_and_aggregate_landing` (6/6), `wave6_tasks` (8/8), `wave13_tauri_runtime_parity`
+(5/5), `wave8_auto_land` (14/14, updated for progressive `[true, ..., false]` broadcasts),
+`cargo clippy -p warmstart-daemon --all-targets` (0 warnings in touched files), `typecheck`, `lint`,
+`npm test` (1,473 passed, 1 skipped), and `test:contract` (65/65) all passed.
+
 **Epoch brief completeness & cold-start contract (t1768 ← t1754)** fixes gutted/truncated Epoch
 briefs affecting both the UI disclosure (`epoch.rolled_over`) and the actual prompt sent to Epoch
 N+1 (`runs.prompt`): (1) `warmstart-vcs` adds read-only `recent_branch_commits` (`git log
@@ -103,23 +125,7 @@ errors), `test:perf` (6/6; 500t/5kq seed 27ms, p95=79ms, `/health` p95=4ms, rebu
 `tauri-smoke` (11/11) all passed. Workspace clippy reports 0 warnings in `t1771` files (16
 pre-existing warnings in untouched `warmstart-daemon` code under `rustc 1.99.1`).
 
-**Opening prompt persistence & Migration 105 backfill (t1763 ← t1754)** fixes missing opening
-regression where tasks filed without a separate `prompt` field or attachments (e.g. `t1747`, `t1753`,
-`t1754`, `t1755`) omitted their opening `task_messages` row, leaving the Thread header blank and
-pushing Run #1's prompt chip into the live bubble: (1) `rpc_task_create` (`task.create`/`task.plan`),
-`rpc_task_debate` (parent with `attachmentIds` binding + seat tasks), `rpc_agent_create_task`, and
-controller `decompose` children now unconditionally record an opening message and advance the
-peephole anchor; `rpc_looseend_reclaim` / `rpc_looseend_delegate_all` now write `role = "human"`
-instead of `"user"`; `rpc_task_update` supports editing the opening prompt via `prompt` while keeping
-title-only renames untouched. (2) Replay-safe Migration 105 (`crates/warmstart-db/src/migrations.rs`)
-normalizes `role = 'user'` to `'human'` and backfills missing opening prompts at `sort_order = 0`
-(`ts = created_at`, `delivered_at = created_at` for tasks with runs or terminal status so active
-conversations never re-deliver the prompt on resume). On Windows (2026-12-28): `typecheck`, `lint`,
-`npm test` (1,440 passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
-`cargo test --workspace` (575 passed, 1 ignored across 84 targets, including
-`migration_105_backfill_opening_prompts_is_replay_safe` and `t1763_opening_prompt` 3/3) all passed.
-
-**Prior milestones (t1724–t1762):** `t1762` ported `subtask_brief.rs` completion wakeups and
+**Prior milestones (t1724–t1763):** `t1763` restored opening `task_messages` persistence on task creation (`task.create`/`task.plan`/`task.debate`/`agent.createTask`/controller `decompose`), normalized legacy `role = 'user'` → `'human'`, and added replay-safe Migration 105 backfill (`t1763_opening_prompt` 3/3); `t1762` ported `subtask_brief.rs` completion wakeups and
 unified `delegation::on_task_settled` across all settlement sites; `t1761` added trunk-free
 `LandingStrategy::MergeBranch` for aggregation/split landings plus `task_split`/`delegation_status`
 parity and `delegation.settled` wakeups; `t1753` gated Muse quota screen probes on nonempty

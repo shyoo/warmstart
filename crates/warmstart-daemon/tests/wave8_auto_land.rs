@@ -669,10 +669,11 @@ fn project_with_no_checks_lands_unverified_with_explicit_thread_message() {
         .filter(|ev| ev["type"] == "task.changed" && ev["task"]["id"] == task.id)
         .filter_map(|ev| ev["task"]["landing"].as_bool())
         .collect();
-    assert_eq!(
-        landing_flags,
-        vec![true, false],
-        "expected landing=true on enter and landing=false after guard drop"
+    assert!(
+        landing_flags.len() >= 2
+            && landing_flags[..landing_flags.len() - 1].iter().all(|&f| f)
+            && landing_flags.last() == Some(&false),
+        "expected landing=true through phases and landing=false after guard drop, got: {landing_flags:?}"
     );
 }
 
@@ -801,7 +802,9 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut landed_flags = Vec::new();
-    while landed_flags.len() < 2 && std::time::Instant::now() < deadline {
+    while (landed_flags.len() < 2 || landed_flags.last() != Some(&false))
+        && std::time::Instant::now() < deadline
+    {
         for ev in env.drain_events() {
             if ev["type"] == "task.changed" && ev["task"]["id"] == contended.id {
                 if let Some(flag) = ev["task"]["landing"].as_bool() {
@@ -809,7 +812,7 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
                 }
             }
         }
-        if landed_flags.len() < 2 {
+        if landed_flags.len() < 2 || landed_flags.last() != Some(&false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
@@ -818,10 +821,11 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
         "completed"
     );
     assert!(!tracker.is_task_landing(&contended.id));
-    assert_eq!(
-        landed_flags,
-        vec![true, false],
-        "normal completion via spawn_land_completed_task must emit landing=[true, false]"
+    assert!(
+        landed_flags.len() >= 2
+            && landed_flags[..landed_flags.len() - 1].iter().all(|&f| f)
+            && landed_flags.last() == Some(&false),
+        "normal completion via spawn_land_completed_task must emit landing=[true, ..., false], got: {landed_flags:?}"
     );
 }
 
@@ -904,7 +908,9 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut fail_events = Vec::new();
-    while fail_events.len() < 2 && std::time::Instant::now() < deadline {
+    while (fail_events.len() < 2 || fail_events.last().map(|(_, f)| *f) != Some(false))
+        && std::time::Instant::now() < deadline
+    {
         for ev in env.drain_events() {
             if ev["type"] == "task.changed" && ev["task"]["id"] == fail_task.id {
                 if let (Some(status), Some(flag)) = (
@@ -915,7 +921,7 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
                 }
             }
         }
-        if fail_events.len() < 2 {
+        if fail_events.len() < 2 || fail_events.last().map(|(_, f)| *f) != Some(false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
@@ -924,10 +930,12 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
         "awaiting_human"
     );
     assert!(!tracker.is_task_landing(&fail_task.id));
-    assert_eq!(
-        fail_events.iter().map(|(_, flag)| *flag).collect::<Vec<_>>(),
-        vec![true, false],
-        "check failure via spawn_land_completed_task must emit landing=[true, false]"
+    let fail_flags: Vec<bool> = fail_events.iter().map(|(_, flag)| *flag).collect();
+    assert!(
+        fail_flags.len() >= 2
+            && fail_flags[..fail_flags.len() - 1].iter().all(|&f| f)
+            && fail_flags.last() == Some(&false),
+        "check failure via spawn_land_completed_task must emit landing=[true, ..., false], got: {fail_flags:?}"
     );
     assert_eq!(
         fail_events.last().cloned(),
@@ -1029,7 +1037,12 @@ fn rebase_conflict_auto_retries_once_then_holds_on_repeat() {
         .filter(|ev| ev["type"] == "task.changed" && ev["task"]["id"] == task.id)
         .filter_map(|ev| ev["task"]["landing"].as_bool())
         .collect();
-    assert_eq!(landing_flags, vec![true, false]);
+    assert!(
+        landing_flags.len() >= 2
+            && landing_flags[..landing_flags.len() - 1].iter().all(|&f| f)
+            && landing_flags.last() == Some(&false),
+        "expected landing=[true, ..., false], got: {landing_flags:?}"
+    );
 
     // A second failure after the automatic retry has been spent must hold for human review.
     let second = land_completed_task(&env.state, &tracker, &cache, &task.id, 10_000, 3_000)

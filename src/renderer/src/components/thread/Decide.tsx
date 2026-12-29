@@ -666,6 +666,7 @@ export function Decide({
   inheritedFinish,
   inheritedWorkspaceMode,
   landingTarget,
+  now,
   onRefresh
 }: {
   task: Task
@@ -691,14 +692,18 @@ export function Decide({
   inheritedWorkspaceMode?: WorkspaceMode
   /** The branch this task lands onto, so each level's label names it rather than a generic trunk. */
   landingTarget?: string | null
+  /** Current clock timestamp (ms) for live landing progress elapsed formatting. */
+  now?: number
   onRefresh: () => Promise<void>
 }): React.JSX.Element | null {
-  const [busy, setBusy] = useState(false)
+  const [activeAction, setActiveAction] = useState<'land' | 'commit' | 'reland' | 'resolve' | null>(null)
+  const busy = activeAction !== null
   const [commitError, setCommitError] = useState<string | null>(null)
   useEffect(() => {
     setCommitError(null)
   }, [task.id])
   const landing = Boolean(task.landing)
+  const landingActive = landing || activeAction === 'land' || activeAction === 'reland'
   // ⛔ Disable on `task.landing` as well as local `busy`: navigating away and back, or a landing
   // started from another client/background path, remounts `Decide` with `busy = false` while the
   // daemon is still rebasing, checking, or merging the branch (t1453).
@@ -756,18 +761,22 @@ export function Decide({
   }
   const resolveCauses = resolveRetryCauses(task).map((key) => resolveCauseCopy[key])
 
-  const act = (fn: () => Promise<string | null | void>, fallbackError: string): Promise<void> =>
+  const act = (
+    action: 'land' | 'commit' | 'reland' | 'resolve',
+    fn: () => Promise<string | null | void>,
+    fallbackError: string
+  ): Promise<void> =>
     runSettleAction({
       run: fn,
       fallbackError,
-      setBusy,
+      setBusy: (b) => setActiveAction(b ? action : null),
       setError: setCommitError,
       onRefresh,
       reread: work.reread
     })
 
   const handleResolveRetry = () =>
-    act(async () => {
+    act('resolve', async () => {
       const selected = choice.model
       const isAuto = selected.startsWith('__auto__')
       const result = await rpc('task.resolveRetry', {
@@ -782,13 +791,13 @@ export function Decide({
     }, 'the retry could not be started')
 
   const handleReland = () =>
-    act(async () => {
+    act('reland', async () => {
       const result = await rpc('task.land', { id: task.id })
       return result.landed ? null : (result.reason ?? 'the branch could not be landed')
     }, 'the branch could not be landed')
 
   const handleCommit = (finishPolicy: FinishPolicy) =>
-    act(async () => {
+    act('commit', async () => {
       const result = await rpc('task.commitConversation', { id: task.id, finishPolicy })
       return result.ok ? null : (result.reason ?? 'the commit could not be started')
     }, 'the commit could not be started')
@@ -796,10 +805,12 @@ export function Decide({
   // ⚠️ The same shape as `handleCommit` and a different call, because it is a different action: this
   // one spends no turn. Its failure lands in the same place, so one line carries either.
   const handleLand = (finishPolicy: FinishPolicy) =>
-    act(async () => {
+    act('land', async () => {
       if (conversation) {
         const result = await rpc('task.landConversation', { id: task.id, finishPolicy })
-        return result.ok ? null : (result.reason ?? 'the branch could not be landed')
+        return result.ok && (result.landed !== false || finishPolicy === 'commit-and-verify')
+          ? null
+          : (result.reason ?? 'the branch could not be landed')
       }
       if (finishPolicy !== task.finishPolicy) {
         const update = await rpc('task.setFinishPolicy', { id: task.id, finishPolicy })
@@ -873,7 +884,7 @@ export function Decide({
     return `Landing is already in progress.${detail} ${text}`
   }
   const anyAction = controls.commit || unlandedNow || resolveCauses.length > 0 || (canReland && !unlandedNow)
-  if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine) return null
+  if (!anyAction && !uncommittedNow && !cannotLook && !commitError && !waitingLine && !landingActive) return null
 
   return (
     <div className="decide decide--strip">
@@ -902,7 +913,7 @@ export function Decide({
           {unlandedNow && (
             <SplitButton
               className="commit-select"
-              label="Land"
+              label={landing || activeAction === 'land' ? 'Landing…' : 'Land'}
               tone="primary"
               value={landLevel}
               disabled={actionDisabled}
@@ -931,6 +942,11 @@ export function Decide({
         </div>
       )}
 
+      {landingActive && (
+        <div className="decide-note" role="status">
+          {formatLandingProgress(task.landingProgress, now)}
+        </div>
+      )}
       {uncommittedNow && (
         <div className="decide-note decide-warn">
           ⚠️ {uncommittedShort} —{' '}

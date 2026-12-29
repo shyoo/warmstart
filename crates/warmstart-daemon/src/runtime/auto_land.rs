@@ -24,7 +24,7 @@ use warmstart_workflow::lifecycle::{append_task_message, set_status, StatusExtra
 
 use crate::rpc::tasks::task_to_json;
 use crate::rpc::RpcState;
-use crate::runtime::{RuntimeTracker, WorkspaceLeaseGuard};
+use crate::runtime::{LandingProgress, RuntimeTracker, WorkspaceLeaseGuard};
 
 /// Maximum number of clean-tree passing entries retained in [`CheckPassCache`].
 pub const MAX_CHECK_CACHE_ENTRIES: usize = 64;
@@ -608,6 +608,33 @@ pub fn run_check_stages(
     run_check_stages_with_env(project_id, cwd, stages, &[], timeout_ms, cache, now)
 }
 
+struct CheckProgressCtx<'a> {
+    state: &'a RpcState,
+    tracker: &'a RuntimeTracker,
+    task_id: &'a str,
+    project_name: &'a str,
+    task_seq: i64,
+    base_now: i64,
+    started: Instant,
+}
+
+impl CheckProgressCtx<'_> {
+    fn elapsed_now(&self) -> i64 {
+        self.base_now
+            .saturating_add(self.started.elapsed().as_millis() as i64)
+    }
+}
+
+fn update_landing_progress(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    task_id: &str,
+    progress: LandingProgress,
+) {
+    tracker.set_landing_progress(task_id, progress);
+    broadcast_task(state, task_id);
+}
+
 fn run_check_stages_with_env(
     project_id: &str,
     cwd: &Path,
@@ -616,6 +643,29 @@ fn run_check_stages_with_env(
     timeout_ms: u64,
     cache: &CheckPassCache,
     now: i64,
+) -> CheckStageResult {
+    run_check_stages_with_env_progress(
+        project_id,
+        cwd,
+        stages,
+        sorted_env_pairs,
+        timeout_ms,
+        cache,
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_check_stages_with_env_progress(
+    project_id: &str,
+    cwd: &Path,
+    stages: &[Vec<String>],
+    sorted_env_pairs: &[(String, String)],
+    timeout_ms: u64,
+    cache: &CheckPassCache,
+    now: i64,
+    progress_ctx: Option<CheckProgressCtx<'_>>,
 ) -> CheckStageResult {
     let normalized = normalize_stages(stages);
     if normalized.is_empty() {
@@ -642,10 +692,46 @@ fn run_check_stages_with_env(
     }
 
     // Serialize landing checks across projects so concurrent suites do not starve CPU/disk.
-    let _check_lock = CHECK_EXECUTION_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let check_mutex = CHECK_EXECUTION_LOCK.get_or_init(|| Mutex::new(()));
+    let _check_lock = match check_mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if let Some(ref ctx) = progress_ctx {
+                struct CheckQueueGuard<'b>(&'b RuntimeTracker);
+                impl Drop for CheckQueueGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.leave_check_queue();
+                    }
+                }
+                let (queued_behind, active) = ctx.tracker.enter_check_queue();
+                let _queue_guard = CheckQueueGuard(ctx.tracker);
+                let (active_project, active_task_seq, active_command) = match active {
+                    Some((proj, seq, cmd)) => (Some(proj), Some(seq), Some(cmd)),
+                    None => (None, None, None),
+                };
+                update_landing_progress(
+                    ctx.state,
+                    ctx.tracker,
+                    ctx.task_id,
+                    LandingProgress::queued_checks(
+                        ctx.elapsed_now(),
+                        queued_behind,
+                        active_project,
+                        active_task_seq,
+                        active_command,
+                    ),
+                );
+                check_mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            } else {
+                check_mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
 
     // Re-check after acquiring the lock in case an earlier queued landing just warmed the cache.
     if let Some(ref key) = initial_key {
@@ -660,12 +746,39 @@ fn run_check_stages_with_env(
         }
     }
 
+    struct ActiveCheckGuard<'b> {
+        tracker: &'b RuntimeTracker,
+        task_id: &'b str,
+    }
+    impl Drop for ActiveCheckGuard<'_> {
+        fn drop(&mut self) {
+            self.tracker.clear_active_check(self.task_id);
+        }
+    }
+    let _active_check_guard = progress_ctx.as_ref().map(|ctx| ActiveCheckGuard {
+        tracker: ctx.tracker,
+        task_id: ctx.task_id,
+    });
+
     let started = Instant::now();
     let env = build_check_env(sorted_env_pairs);
     let mut passed = 0usize;
     let mut command_timings: Vec<(String, i64)> = Vec::new();
+    let total_steps = normalized.iter().map(Vec::len).sum::<usize>();
+    let mut step = 1usize;
 
     for stage in &normalized {
+        if let Some(ref ctx) = progress_ctx {
+            let cmd_label = stage.join(" && ");
+            ctx.tracker
+                .set_active_check(ctx.task_id, ctx.project_name, ctx.task_seq, &cmd_label);
+            update_landing_progress(
+                ctx.state,
+                ctx.tracker,
+                ctx.task_id,
+                LandingProgress::running_checks(ctx.elapsed_now(), cmd_label, step, total_steps),
+            );
+        }
         let outcomes: Vec<(String, i64, Result<(), String>)> = thread::scope(|scope| {
             let handles: Vec<_> = stage
                 .iter()
@@ -720,6 +833,7 @@ fn run_check_stages_with_env(
                 slow_warning: None,
             };
         }
+        step = step.saturating_add(stage.len());
     }
 
     // Re-verify the tree remained clean before caching so dirty side effects are never cached.
@@ -1751,9 +1865,42 @@ pub fn land_completed_task(
     check_timeout_ms: u64,
     now: i64,
 ) -> Result<AutoLandResult, String> {
-    land_completed_task_inner(state, tracker, cache, task_id, check_timeout_ms, now, None)
+    land_completed_task_inner(
+        state,
+        tracker,
+        cache,
+        task_id,
+        check_timeout_ms,
+        now,
+        None,
+        true,
+    )
 }
 
+/// Manual landing entry point (e.g. `task.land`, `task.setFinishPolicy`) using the same
+/// rebase, check, merge, push, and progress pipeline as auto-land without triggering automatic
+/// agent resolve-and-retry on failure.
+pub fn land_completed_task_manual(
+    state: &RpcState,
+    tracker: &RuntimeTracker,
+    cache: &CheckPassCache,
+    task_id: &str,
+    check_timeout_ms: u64,
+    now: i64,
+) -> Result<AutoLandResult, String> {
+    land_completed_task_inner(
+        state,
+        tracker,
+        cache,
+        task_id,
+        check_timeout_ms,
+        now,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn land_completed_task_inner(
     state: &RpcState,
     tracker: &RuntimeTracker,
@@ -1762,6 +1909,7 @@ fn land_completed_task_inner(
     check_timeout_ms: u64,
     now: i64,
     slot_guard: Option<LandingSlotGuard>,
+    allow_auto_retry: bool,
 ) -> Result<AutoLandResult, String> {
     let task = state
         .db
@@ -1769,8 +1917,7 @@ fn land_completed_task_inner(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
     let project = load_project_for_task(state, task.project_id.as_deref())?;
-    let project_cfg: Value =
-        serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+    let project_cfg = load_fresh_project_config(&project);
     let target = resolve_target(task.landing_target.as_deref(), &project_cfg);
     let strategy = resolve_strategy_for_task(state, &task, &project_cfg);
 
@@ -1829,6 +1976,7 @@ fn land_completed_task_inner(
         &project,
         &project_cfg,
         task_id,
+        task.seq,
         &task.status,
         &branch,
         &target,
@@ -1843,27 +1991,29 @@ fn land_completed_task_inner(
     // Drop the guard BEFORE auto-retry or the final broadcast so listeners always see
     // `landing: false` and any freshly dispatched retry sees the trunk lease released.
     drop(guard);
-    if let Ok(AutoLandResult::Held {
-        ref task_id,
-        ref reason,
-    }) = result
-    {
-        let retry_now = now.saturating_add(started.elapsed().as_millis() as i64);
-        match crate::rpc::tasks_ext::try_auto_resolve_retry(state, task_id, retry_now) {
-            Ok(Some(cause)) => {
-                // `try_auto_resolve_retry` already broadcast `task.changed` with `status: "ready"`
-                // and `landing: false`.
-                broadcast_changed_dependents(state, &deps_before_land);
-                state.nudge_scheduler();
-                return Ok(AutoLandResult::AutoRetried {
-                    task_id: task_id.clone(),
-                    cause: cause.to_string(),
-                    reason: reason.clone(),
-                });
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!("automatic resolve-and-retry failed for {task_id}: {err}");
+    if allow_auto_retry {
+        if let Ok(AutoLandResult::Held {
+            ref task_id,
+            ref reason,
+        }) = result
+        {
+            let retry_now = now.saturating_add(started.elapsed().as_millis() as i64);
+            match crate::rpc::tasks_ext::try_auto_resolve_retry(state, task_id, retry_now) {
+                Ok(Some(cause)) => {
+                    // `try_auto_resolve_retry` already broadcast `task.changed` with `status: "ready"`
+                    // and `landing: false`.
+                    broadcast_changed_dependents(state, &deps_before_land);
+                    state.nudge_scheduler();
+                    return Ok(AutoLandResult::AutoRetried {
+                        task_id: task_id.clone(),
+                        cause: cause.to_string(),
+                        reason: reason.clone(),
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("automatic resolve-and-retry failed for {task_id}: {err}");
+                }
             }
         }
     }
@@ -1880,6 +2030,7 @@ fn land_completed_task_guarded(
     project: &Project,
     project_cfg: &Value,
     task_id: &str,
+    task_seq: i64,
     previous_status: &str,
     branch: &str,
     target: &str,
@@ -1892,6 +2043,16 @@ fn land_completed_task_guarded(
 ) -> Result<AutoLandResult, String> {
     let elapsed_now = || now.saturating_add(started.elapsed().as_millis() as i64);
     let root = PathBuf::from(&project.root);
+
+    // Export jj bookmarks into git refs before inspecting git state without touching working copy
+    // or HEAD.
+    if project.vcs == "jj" && warmstart_os::which("jj").is_some() {
+        let root_str = root.to_string_lossy().into_owned();
+        let _ = crate::rpc::projects::run_jj(
+            &root,
+            &["--ignore-working-copy", "-R", &root_str, "git", "export"],
+        );
+    }
 
     if let Some(action) = strategy.origin_action() {
         let trust = configured_trust(project_cfg);
@@ -2015,6 +2176,12 @@ fn land_completed_task_guarded(
         let already_based = git(&work_dir, &["merge-base", "--is-ancestor", target, branch])
             .is_ok();
         if !already_based {
+            update_landing_progress(
+                state,
+                tracker,
+                task_id,
+                LandingProgress::rebasing(elapsed_now()),
+            );
             if let Err(err) = git(&work_dir, &["rebase", target]) {
                 let conflicted = collect_conflicted_files(&work_dir);
                 let _ = git(&work_dir, &["rebase", "--abort"]);
@@ -2027,7 +2194,7 @@ fn land_completed_task_guarded(
     let stages = read_project_check_stages(project_cfg);
     let env_pairs = read_sorted_env_pairs(project_cfg);
     let verified = !normalize_stages(&stages).is_empty();
-    let check_res = run_check_stages_with_env(
+    let check_res = run_check_stages_with_env_progress(
         &project.id,
         &work_dir,
         &stages,
@@ -2035,6 +2202,15 @@ fn land_completed_task_guarded(
         check_timeout_ms,
         cache,
         now,
+        Some(CheckProgressCtx {
+            state,
+            tracker,
+            task_id,
+            project_name: &project.name,
+            task_seq,
+            base_now: now,
+            started,
+        }),
     );
     let finish_now = elapsed_now();
     if let Some(reason) = check_res.failed {
@@ -2150,6 +2326,12 @@ fn land_completed_task_guarded(
                 false,
             );
         }
+        update_landing_progress(
+            state,
+            tracker,
+            task_id,
+            LandingProgress::merging(elapsed_now()),
+        );
         if let Err(err) = git(&root, &["update-ref", &target_full_ref, &new_sha, &old_sha]) {
             let wait_reason = format!(
                 "target branch '{target}' moved during update-ref ({err}); queued to retry"
@@ -2277,6 +2459,12 @@ fn land_completed_task_guarded(
 
     worktree.release_for_trunk_merge(&root, target)?;
 
+    update_landing_progress(
+        state,
+        tracker,
+        task_id,
+        LandingProgress::merging(elapsed_now()),
+    );
     if git(&root, &["merge", "--ff-only", branch]).is_err() {
         if let Err(err) = git(&root, &["merge", "--no-edit", branch]) {
             let conflicted = collect_conflicted_files(&root);
@@ -2290,6 +2478,12 @@ fn land_completed_task_guarded(
         .ok_or_else(|| format!("target branch '{target}' missing after merge"))?;
 
     let pushed = if strategy == LandingStrategy::CommitAndPush {
+        update_landing_progress(
+            state,
+            tracker,
+            task_id,
+            LandingProgress::pushing(elapsed_now()),
+        );
         let trust = configured_trust(project_cfg);
         if let Err(err) = push_to_target(&root, target, target, |_| trust, None) {
             let reason = format!(
@@ -2580,6 +2774,7 @@ pub fn spawn_land_completed_task(
             check_timeout_ms,
             now,
             Some(slot_guard),
+            true,
         ) {
             tracing::warn!("auto-land failed for {task_id_clone}: {err}");
         }
@@ -3188,6 +3383,12 @@ fn land_conversation_task_guarded(
     ) {
         let already_based = git(&work_dir, &["merge-base", "--is-ancestor", target, branch]).is_ok();
         if !already_based {
+            update_landing_progress(
+                state,
+                tracker,
+                &task.id,
+                LandingProgress::rebasing(elapsed_now()),
+            );
             if let Err(err) = git(&work_dir, &["rebase", target]) {
                 let conflicted = collect_conflicted_files(&work_dir);
                 let _ = git(&work_dir, &["rebase", "--abort"]);
@@ -3200,7 +3401,7 @@ fn land_conversation_task_guarded(
     let stages = read_project_check_stages(project_cfg);
     let env_pairs = read_sorted_env_pairs(project_cfg);
     let verified = !normalize_stages(&stages).is_empty();
-    let check_res = run_check_stages_with_env(
+    let check_res = run_check_stages_with_env_progress(
         &project.id,
         &work_dir,
         &stages,
@@ -3208,6 +3409,15 @@ fn land_conversation_task_guarded(
         opts.check_timeout_ms,
         cache,
         now,
+        Some(CheckProgressCtx {
+            state,
+            tracker,
+            task_id: &task.id,
+            project_name: &project.name,
+            task_seq: task.seq,
+            base_now: now,
+            started,
+        }),
     );
     let finish_now = elapsed_now();
     if let Some(reason) = check_res.failed {
@@ -3334,6 +3544,12 @@ fn land_conversation_task_guarded(
                     "landing.failed",
                 );
             }
+            update_landing_progress(
+                state,
+                tracker,
+                &task.id,
+                LandingProgress::merging(elapsed_now()),
+            );
             if let Err(err) = git(root, &["update-ref", &target_full_ref, &new_sha, &old_sha]) {
                 return fail(
                     format!("target branch '{target}' moved during update-ref ({err}); retry landing"),
@@ -3377,6 +3593,12 @@ fn land_conversation_task_guarded(
                 }
             }
 
+            update_landing_progress(
+                state,
+                tracker,
+                &task.id,
+                LandingProgress::merging(elapsed_now()),
+            );
             if git(root, &["merge", "--ff-only", branch]).is_err() {
                 if let Err(err) = git(root, &["merge", "--no-edit", branch]) {
                     let conflicted = collect_conflicted_files(root);
@@ -3396,6 +3618,12 @@ fn land_conversation_task_guarded(
             };
 
             if strategy == LandingStrategy::CommitAndPush {
+                update_landing_progress(
+                    state,
+                    tracker,
+                    &task.id,
+                    LandingProgress::pushing(elapsed_now()),
+                );
                 let trust = configured_trust(project_cfg);
                 if let Err(err) = push_to_target(root, target, target, |_| trust, None) {
                     return fail(

@@ -5,7 +5,143 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use warmstart_os::{canonical_path, same_path};
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Live in-memory landing phase and check/queue detail matching `src/shared/tasks.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingProgress {
+    pub phase: String,
+    pub started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_behind: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_task_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_command: Option<String>,
+}
+
+impl LandingProgress {
+    pub fn preparing(started_at: i64) -> Self {
+        Self {
+            phase: "preparing".to_string(),
+            started_at,
+            command: None,
+            step: None,
+            total_steps: None,
+            queued_behind: None,
+            active_project: None,
+            active_task_seq: None,
+            active_command: None,
+        }
+    }
+
+    pub fn rebasing(started_at: i64) -> Self {
+        Self {
+            phase: "rebasing".to_string(),
+            started_at,
+            command: None,
+            step: None,
+            total_steps: None,
+            queued_behind: None,
+            active_project: None,
+            active_task_seq: None,
+            active_command: None,
+        }
+    }
+
+    pub fn queued_checks(
+        started_at: i64,
+        queued_behind: usize,
+        active_project: Option<String>,
+        active_task_seq: Option<i64>,
+        active_command: Option<String>,
+    ) -> Self {
+        Self {
+            phase: "queued_checks".to_string(),
+            started_at,
+            command: None,
+            step: None,
+            total_steps: None,
+            queued_behind: Some(queued_behind),
+            active_project,
+            active_task_seq,
+            active_command,
+        }
+    }
+
+    pub fn running_checks(
+        started_at: i64,
+        command: String,
+        step: usize,
+        total_steps: usize,
+    ) -> Self {
+        Self {
+            phase: "running_checks".to_string(),
+            started_at,
+            command: Some(command),
+            step: Some(step),
+            total_steps: Some(total_steps),
+            queued_behind: None,
+            active_project: None,
+            active_task_seq: None,
+            active_command: None,
+        }
+    }
+
+    pub fn merging(started_at: i64) -> Self {
+        Self {
+            phase: "merging".to_string(),
+            started_at,
+            command: None,
+            step: None,
+            total_steps: None,
+            queued_behind: None,
+            active_project: None,
+            active_task_seq: None,
+            active_command: None,
+        }
+    }
+
+    pub fn pushing(started_at: i64) -> Self {
+        Self {
+            phase: "pushing".to_string(),
+            started_at,
+            command: None,
+            step: None,
+            total_steps: None,
+            queued_behind: None,
+            active_project: None,
+            active_task_seq: None,
+            active_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveCheckInfo {
+    task_id: String,
+    project_name: String,
+    task_seq: i64,
+    command: String,
+}
 
 fn normalize_lease_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
@@ -52,6 +188,12 @@ struct TrackerInner {
     project_landings: HashMap<String, String>,
     /// Tasks with an active or queued landing (exempt from false stall confirmations, t1663).
     landing_tasks: HashSet<String>,
+    /// Live landing phase and check/queue detail keyed by `task_id`.
+    landing_progress: HashMap<String, LandingProgress>,
+    /// Check stage currently holding the machine-wide landing check lock.
+    active_check: Option<ActiveCheckInfo>,
+    /// Number of landings waiting to acquire the machine-wide landing check lock.
+    queued_check_waiters: usize,
     /// Tasks whose active turn is being paused to deliver a reply and resume the conversation.
     restarting_for_reply: HashSet<String>,
     /// Active pool-worktree leases: `(workspace_path, holder)` matched via `same_path`.
@@ -183,6 +325,10 @@ impl RuntimeTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.landing_tasks.insert(task_id.to_string());
+        inner
+            .landing_progress
+            .entry(task_id.to_string())
+            .or_insert_with(|| LandingProgress::preparing(now_ms()));
     }
 
     /// Atomically mark `task_id` as landing if it is not already marked.
@@ -192,7 +338,14 @@ impl RuntimeTracker {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.landing_tasks.insert(task_id.to_string())
+        let inserted = inner.landing_tasks.insert(task_id.to_string());
+        if inserted {
+            inner
+                .landing_progress
+                .entry(task_id.to_string())
+                .or_insert_with(|| LandingProgress::preparing(now_ms()));
+        }
+        inserted
     }
 
     /// Clear the landing mark for `task_id`.
@@ -202,6 +355,86 @@ impl RuntimeTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.landing_tasks.remove(task_id);
+        inner.landing_progress.remove(task_id);
+        if inner
+            .active_check
+            .as_ref()
+            .is_some_and(|info| info.task_id == task_id)
+        {
+            inner.active_check = None;
+        }
+    }
+
+    /// Update live landing progress for `task_id` when it is currently marked as landing.
+    pub fn set_landing_progress(&self, task_id: &str, progress: LandingProgress) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.landing_tasks.contains(task_id) {
+            inner.landing_progress.insert(task_id.to_string(), progress);
+        }
+    }
+
+    /// Return the live landing progress for `task_id`, if any.
+    pub fn landing_progress(&self, task_id: &str) -> Option<LandingProgress> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.landing_progress.get(task_id).cloned()
+    }
+
+    /// Register a waiter on the machine-wide check lock and return `(waiters, active_check)`.
+    pub fn enter_check_queue(&self) -> (usize, Option<(String, i64, String)>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.queued_check_waiters = inner.queued_check_waiters.saturating_add(1);
+        let active = inner
+            .active_check
+            .as_ref()
+            .map(|info| (info.project_name.clone(), info.task_seq, info.command.clone()));
+        (inner.queued_check_waiters, active)
+    }
+
+    /// Remove a waiter from the machine-wide check lock queue.
+    pub fn leave_check_queue(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.queued_check_waiters = inner.queued_check_waiters.saturating_sub(1);
+    }
+
+    /// Record the check stage currently holding the machine-wide check lock.
+    pub fn set_active_check(&self, task_id: &str, project_name: &str, task_seq: i64, command: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_check = Some(ActiveCheckInfo {
+            task_id: task_id.to_string(),
+            project_name: project_name.to_string(),
+            task_seq,
+            command: command.to_string(),
+        });
+    }
+
+    /// Clear the active check record if it still belongs to `task_id`.
+    pub fn clear_active_check(&self, task_id: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner
+            .active_check
+            .as_ref()
+            .is_some_and(|info| info.task_id == task_id)
+        {
+            inner.active_check = None;
+        }
     }
 
     /// Return `true` when `task_id` is currently marked as landing.
@@ -263,6 +496,10 @@ impl RuntimeTracker {
                 .insert(project_id.to_string(), task_id.to_string());
         }
         let inserted_flag = inner.landing_tasks.insert(task_id.to_string());
+        inner
+            .landing_progress
+            .entry(task_id.to_string())
+            .or_insert_with(|| LandingProgress::preparing(now_ms()));
         Ok(!already_held || inserted_flag)
     }
 
@@ -274,6 +511,14 @@ impl RuntimeTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.landing_tasks.remove(task_id);
+        inner.landing_progress.remove(task_id);
+        if inner
+            .active_check
+            .as_ref()
+            .is_some_and(|info| info.task_id == task_id)
+        {
+            inner.active_check = None;
+        }
         if inner
             .project_landings
             .get(project_id)
@@ -602,5 +847,67 @@ mod tests {
         );
         assert!(!tracker.is_task_landing("t2"));
         assert_eq!(tracker.project_landing_holder("p1"), None);
+    }
+
+    #[test]
+    fn landing_progress_tracks_lifecycle_updates_and_check_queue() {
+        use super::LandingProgress;
+
+        let tracker = RuntimeTracker::new();
+        assert_eq!(tracker.landing_progress("t1"), None);
+
+        // Updates for a task that is not landing are ignored.
+        tracker.set_landing_progress("t1", LandingProgress::rebasing(10));
+        assert_eq!(tracker.landing_progress("t1"), None);
+
+        tracker.mark_landing("t1");
+        let initial = tracker.landing_progress("t1").expect("preparing progress");
+        assert_eq!(initial.phase, "preparing");
+
+        tracker.set_landing_progress(
+            "t1",
+            LandingProgress::running_checks(20, "npm test".to_string(), 1, 2),
+        );
+        let running = tracker.landing_progress("t1").expect("running_checks progress");
+        assert_eq!(running.phase, "running_checks");
+        assert_eq!(running.command.as_deref(), Some("npm test"));
+        assert_eq!(running.step, Some(1));
+        assert_eq!(running.total_steps, Some(2));
+
+        tracker.set_active_check("t1", "warmstart", 1770, "npm test");
+        let (waiters, active) = tracker.enter_check_queue();
+        assert_eq!(waiters, 1);
+        assert_eq!(
+            active,
+            Some(("warmstart".to_string(), 1770, "npm test".to_string()))
+        );
+        let (waiters2, _) = tracker.enter_check_queue();
+        assert_eq!(waiters2, 2);
+        tracker.leave_check_queue();
+        tracker.leave_check_queue();
+        tracker.leave_check_queue(); // saturates at 0
+        let (waiters_after, _) = tracker.enter_check_queue();
+        assert_eq!(waiters_after, 1);
+        tracker.leave_check_queue();
+
+        // Clearing landing removes both progress and active check belonging to that task.
+        tracker.clear_landing("t1");
+        assert_eq!(tracker.landing_progress("t1"), None);
+        let (_, active_after) = tracker.enter_check_queue();
+        assert_eq!(active_after, None);
+        tracker.leave_check_queue();
+
+        // Project landing also initializes and clears progress.
+        assert_eq!(tracker.try_begin_project_landing("p1", "t2", false), Ok(true));
+        assert_eq!(
+            tracker.landing_progress("t2").map(|p| p.phase),
+            Some("preparing".to_string())
+        );
+        tracker.set_active_check("t2", "proj", 42, "cargo test");
+        tracker.end_project_landing("p1", "t2", false);
+        assert_eq!(tracker.landing_progress("t2"), None);
+        let (_, active_after_end) = tracker.enter_check_queue();
+        assert_eq!(active_after_end, None);
+        tracker.leave_check_queue();
     }
 }

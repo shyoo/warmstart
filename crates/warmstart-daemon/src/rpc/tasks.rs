@@ -3580,10 +3580,16 @@ pub(crate) fn task_to_json_with(
     map.insert("qualityReviewedAt".to_string(), json!(t.quality_review_at));
     map.insert("qualityReviewer".to_string(), json!(t.quality_reviewer));
     map.insert("qualityManualCount".to_string(), json!(quality_manual_count));
-    map.insert(
-        "landing".to_string(),
-        json!(state.runtime_tracker.is_task_landing(&t.id)),
-    );
+    let is_landing = state.runtime_tracker.is_task_landing(&t.id);
+    map.insert("landing".to_string(), json!(is_landing));
+    if is_landing {
+        if let Some(progress) = state.runtime_tracker.landing_progress(&t.id) {
+            map.insert(
+                "landingProgress".to_string(),
+                serde_json::to_value(&progress).unwrap_or(Value::Null),
+            );
+        }
+    }
     map.insert("excludedFromStats".to_string(), json!(t.stats_excluded));
     map.insert("nonGradable".to_string(), json!(t.non_gradable));
     map.insert("deletedAt".to_string(), json!(t.deleted_at));

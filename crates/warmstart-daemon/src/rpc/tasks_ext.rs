@@ -13,7 +13,7 @@ use warmstart_db::{Project, Task};
 use warmstart_protocol::{Objective, ObjectivePreset, TaskStatus};
 use warmstart_scheduler::objective::normalise_objective;
 use warmstart_vcs::{
-    commits_only_on, git, landed_ref, origin_refusal, GitBackend, OriginAction, OriginApproval,
+    commits_only_on, git, origin_refusal, GitBackend, OriginAction, OriginApproval,
     RepoTrust, VcsBackend,
 };
 use warmstart_workflow::lifecycle::{
@@ -1030,6 +1030,13 @@ pub(super) fn compute_pending_work(state: &RpcState, task: &Task) -> Result<Valu
     }
 
     let root = Path::new(&project.root);
+    if project.vcs == "jj" && warmstart_os::which("jj").is_some() {
+        let root_str = root.to_string_lossy().into_owned();
+        let _ = crate::rpc::projects::run_jj(
+            root,
+            &["--ignore-working-copy", "-R", &root_str, "git", "export"],
+        );
+    }
     let backend = GitBackend;
     let target = landing_target_for(task, &project);
     let in_trunk = effective_workspace_mode(None, Some(task), Some(&project)) == "trunk";
@@ -2322,281 +2329,111 @@ pub(crate) fn attempt_land_task(state: &RpcState, task: &Task) -> Result<Value, 
     if !project_uses_git_branches(&project) {
         return fail("this project is not a git repository".to_string(), task);
     }
-    let Some(branch) = task.branch.as_deref() else {
+    let Some(_branch) = task.branch.as_deref() else {
         return fail("this task has no branch to land".to_string(), task);
     };
 
-    let cfg = project_config(&project);
-    if crate::runtime::auto_land::resolve_strategy_for_task(state, task, &cfg)
-        == warmstart_workflow::landing::LandingStrategy::MergeBranch
-    {
-        return match crate::runtime::auto_land::land_completed_task(
+    if task.kind == "conversation" && task.finish_policy == "inherit" {
+        let val = crate::runtime::auto_land::land_conversation_task(
             state,
             &state.runtime_tracker,
             &state.check_cache,
             &task.id,
-            crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+            crate::runtime::auto_land::ConversationLandOptions {
+                finish_policy: None,
+                target: None,
+                summary: None,
+                run_id: None,
+                set_aside: Vec::new(),
+                record_failure_on_task: true,
+                allow_non_landing_policies: false,
+                check_delegated_children: false,
+                check_timeout_ms: crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+            },
             now,
-        ) {
-            Ok(crate::runtime::auto_land::AutoLandResult::Landed { .. }) => {
-                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-                Ok(json!({ "task": task_json(state, &fresh), "landed": true }))
+        )?;
+        let fresh = state
+            .db
+            .get_task(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| task.clone());
+        let landed = val.get("landed").and_then(Value::as_bool).unwrap_or(false);
+        let mut out = json!({ "task": task_json(state, &fresh), "landed": landed });
+        if !landed {
+            if let Some(reason) = val.get("reason").and_then(Value::as_str) {
+                out["reason"] = Value::String(reason.to_string());
             }
-            Ok(crate::runtime::auto_land::AutoLandResult::Queued { reason, .. }) => {
-                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-                Ok(json!({ "task": task_json(state, &fresh), "landed": false, "queued": true, "reason": reason }))
-            }
-            Ok(crate::runtime::auto_land::AutoLandResult::Held { reason, .. })
-            | Ok(crate::runtime::auto_land::AutoLandResult::AutoRetried { reason, .. }) => {
-                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-                Ok(json!({ "task": task_json(state, &fresh), "landed": false, "reason": reason }))
-            }
-            Ok(crate::runtime::auto_land::AutoLandResult::LeftOnBranch { .. }) => {
-                let fresh = state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-                Ok(json!({ "task": task_json(state, &fresh), "landed": false }))
-            }
-            Err(err) => fail(err, task),
-        };
+        }
+        return Ok(out);
     }
 
-    match state
-        .runtime_tracker
-        .try_begin_project_landing(&project.id, &task.id, true)
+    let (disk_cfg, disk_path) = crate::rpc::projects::load_project_config(Path::new(&project.root));
+    let cfg = if disk_path.is_some() {
+        disk_cfg
+    } else {
+        project_config(&project)
+    };
+    if crate::runtime::auto_land::resolve_strategy_for_task(state, task, &cfg)
+        == warmstart_workflow::landing::LandingStrategy::LeaveBranch
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return Ok(json!({
-                "task": task_json(state, task),
-                "landed": false,
-                "reason": "task is already landing"
-            }));
-        }
-        Err(holder) => {
-            let reason = crate::runtime::auto_land::format_landing_queue_reason(state, &holder);
-            let queued_task = set_status(
-                &state.db,
-                &task.id,
-                TaskStatus::LandingQueued,
-                StatusExtra {
-                    assignee: Some(None),
-                    hold_reason: Some(Some(reason.clone())),
-                    ..Default::default()
-                },
-                now,
-            )
-            .map_err(err_str)?;
-            if task.status != "landing_queued" {
-                let _ = append_task_message(
-                    &state.db,
-                    &task.id,
-                    "system",
-                    &reason,
-                    None,
-                    Some("landing_queued"),
-                    None,
-                    now,
-                );
-            }
-            let out = broadcast_task(state, &queued_task);
-            return Ok(json!({ "task": out, "landed": false, "queued": true, "reason": reason }));
-        }
+        return fail(
+            "finish policy does not land commits; choose a landing level".to_string(),
+            task,
+        );
     }
-    struct AttemptLandingGuard<'a> {
-        state: &'a RpcState,
-        project_id: &'a str,
-        task_id: &'a str,
-        armed: bool,
-    }
-    impl AttemptLandingGuard<'_> {
-        fn release(&mut self) {
-            if self.armed {
-                self.armed = false;
-                self.state
-                    .runtime_tracker
-                    .end_project_landing(self.project_id, self.task_id, true);
-            }
-        }
-    }
-    impl Drop for AttemptLandingGuard<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.armed = false;
-                self.state
-                    .runtime_tracker
-                    .end_project_landing(self.project_id, self.task_id, true);
-                if let Ok(Some(fresh)) = self.state.db.get_task(self.task_id) {
-                    broadcast_task(self.state, &fresh);
-                }
-                self.state.nudge_scheduler();
-            }
-        }
-    }
-    let mut landing_guard = AttemptLandingGuard {
+
+    match crate::runtime::auto_land::land_completed_task_manual(
         state,
-        project_id: &project.id,
-        task_id: &task.id,
-        armed: true,
-    };
-    let fail_guarded = |reason: String, t: &Task, guard: &mut AttemptLandingGuard<'_>| {
-        guard.release();
-        let res = fail(reason, t);
-        state.nudge_scheduler();
-        res
-    };
-    broadcast_task(state, task);
-
-    let root = Path::new(&project.root);
-    let backend = GitBackend;
-    let target = landing_target_for(task, &project);
-    let ref_name = match landed_ref(&backend, root, &target) {
-        Ok(r) => r,
-        Err(e) => return fail_guarded(e.to_string(), task, &mut landing_guard),
-    };
-    let unique = match commits_only_on(&backend, root, branch, &target, &[]) {
-        Ok(n) => n,
-        Err(e) => return fail_guarded(e.to_string(), task, &mut landing_guard),
-    };
-    if unique == 0 {
-        return fail_guarded(
-            format!("branch '{branch}' has no commits beyond '{ref_name}'"),
-            task,
-            &mut landing_guard,
-        );
-    }
-
-    let policy = effective_finish_policy(None, Some(task), Some(&project));
-    if matches!(policy.as_str(), "commit-and-push" | "pull-request") {
-        let trust = configured_trust(&project);
-        if let Some(refusal) = origin_refusal(root, OriginAction::Push, |_| trust, None)
-            .map_err(err_str)?
-        {
-            return fail_guarded(refusal, task, &mut landing_guard);
+        &state.runtime_tracker,
+        &state.check_cache,
+        &task.id,
+        crate::scheduler_loop::DEFAULT_CHECK_TIMEOUT_MS,
+        now,
+    ) {
+        Ok(crate::runtime::auto_land::AutoLandResult::Landed { .. }) => {
+            let fresh = state
+                .db
+                .get_task(&task.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
+            Ok(json!({ "task": task_json(state, &fresh), "landed": true }))
         }
+        Ok(crate::runtime::auto_land::AutoLandResult::Queued { reason, .. }) => {
+            let fresh = state
+                .db
+                .get_task(&task.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
+            Ok(json!({ "task": task_json(state, &fresh), "landed": false, "queued": true, "reason": reason }))
+        }
+        Ok(crate::runtime::auto_land::AutoLandResult::Held { reason, .. })
+        | Ok(crate::runtime::auto_land::AutoLandResult::AutoRetried { reason, .. }) => {
+            let fresh = state
+                .db
+                .get_task(&task.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
+            Ok(json!({ "task": task_json(state, &fresh), "landed": false, "reason": reason }))
+        }
+        Ok(crate::runtime::auto_land::AutoLandResult::LeftOnBranch { .. }) => {
+            let fresh = state
+                .db
+                .get_task(&task.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
+            Ok(json!({
+                "task": task_json(state, &fresh),
+                "landed": false,
+                "reason": "Verified on branch; nothing landed",
+            }))
+        }
+        Err(err) => fail(err, task),
     }
-
-    // Refuse merging into a dirty trunk or a trunk sitting on another branch.
-    let current = backend.current_branch(root).ok().flatten();
-    if current.as_deref() != Some(target.as_str()) {
-        return fail_guarded(
-            format!(
-                "trunk checkout is on '{}' instead of '{target}'",
-                current.as_deref().unwrap_or("detached HEAD")
-            ),
-            task,
-            &mut landing_guard,
-        );
-    }
-    let changes = backend.changes(root).map_err(err_str)?;
-    if !changes.dirty_files.is_empty() || !changes.untracked_files.is_empty() {
-        return fail_guarded(
-            format!(
-                "trunk has {} uncommitted file(s); clean the trunk before landing",
-                changes.dirty_files.len() + changes.untracked_files.len()
-            ),
-            task,
-            &mut landing_guard,
-        );
-    }
-
-    let base_sha = try_git_text(root, &["rev-parse", &target])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("target branch '{target}' not found"))?;
-    let branch_shas: Vec<String> =
-        try_git_text(root, &["rev-list", "--reverse", &format!("{base_sha}..{branch}")])
-            .map(|s| {
-                s.lines()
-                    .map(str::trim)
-                    .filter(|l| is_sha40(l))
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-    if let Err(err) = git(root, &["merge", "--no-edit", branch]) {
-        let conflicted = crate::runtime::auto_land::collect_conflicted_files(root);
-        let _ = git(root, &["merge", "--abort"]);
-        return fail_guarded(
-            crate::runtime::auto_land::format_conflict_reason(
-                "merge",
-                branch,
-                &target,
-                &conflicted,
-                &err,
-            ),
-            task,
-            &mut landing_guard,
-        );
-    }
-
-    let head_sha = try_git_text(root, &["rev-parse", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    // Record landed commits in `task_commits`.
-    for (idx, sha) in branch_shas.iter().enumerate() {
-        let subject = try_git_text(root, &["log", "-1", "--format=%s", sha])
-            .map(|s| s.trim().to_string());
-        let _ = state.db.write(|tx| {
-            tx.execute(
-                "insert or ignore into task_commits (task_id, sha, subject, authored_at, target, recorded_at, source, position)
-                 values (?, ?, ?, ?, ?, ?, 'landing', ?)",
-                (
-                    &task.id,
-                    sha,
-                    &subject,
-                    now,
-                    &target,
-                    now,
-                    idx as i64,
-                ),
-            )?;
-            Ok(())
-        });
-    }
-
-    let mut updated = task.clone();
-    updated.landed_base_sha = Some(base_sha);
-    updated.landed_head_sha = head_sha.clone();
-    updated.updated_at = now;
-    state.db.update_task(&updated).map_err(err_str)?;
-
-    let landed_task = set_status(
-        &state.db,
-        &task.id,
-        TaskStatus::Completed,
-        StatusExtra {
-            hold_reason: Some(None),
-            hold_until: Some(None),
-            ..Default::default()
-        },
-        now,
-    )
-    .map_err(err_str)?;
-
-    let short = head_sha
-        .as_deref()
-        .map(|s| &s[..s.len().min(8)])
-        .unwrap_or("head");
-    append_task_message(
-        &state.db,
-        &task.id,
-        "system",
-        &format!("Landed as {short} on {target}"),
-        None,
-        Some("landing.landed"),
-        Some(&format!(
-            "Merged {unique} commit(s) from '{branch}' onto '{target}'."
-        )),
-        now,
-    )
-    .map_err(err_str)?;
-
-    landing_guard.release();
-    crate::runtime::delegation::on_task_settled(state, &task.id, now);
-    let out = broadcast_task(state, &landed_task);
-    state.nudge_scheduler();
-    Ok(json!({ "task": out, "landed": true }))
 }
 
 fn rpc_task_land(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

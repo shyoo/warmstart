@@ -536,3 +536,97 @@ describe('orchestration mode hides Land and Retry landing (t1767)', () => {
     expect(markup).toContain('aria-label="Land this conversation"')
   })
 })
+
+describe('live landing feedback in settle strip (t1770)', () => {
+  const workState = (land: boolean): PendingWorkState => ({
+    pending: {
+      supported: true,
+      reason: '',
+      branch: 'warmstart/t1770-feedback',
+      unclaimed: false,
+      dirtyFiles: 0,
+      untrackedFiles: 0,
+      unlandedCommits: land ? 1 : 0,
+      hasDiff: false
+    },
+    reread: async () => {},
+    controls: { commit: false, land, cannotLook: false, uncommitted: false },
+    confirmFinish: false,
+    setConfirmFinish: () => {}
+  })
+
+  const landingTask = (over: Partial<Task> = {}): Task =>
+    ({
+      id: 't1770',
+      seq: 1770,
+      kind: 'conversation',
+      status: 'awaiting_human',
+      branch: 'warmstart/t1770-feedback',
+      finishPolicy: 'inherit',
+      workspaceMode: 'inherit',
+      holdReason: null,
+      landing: true,
+      ...over
+    }) as Task
+
+  it('shows Landing… label and default role="status" progress note while landing', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={landingTask()}
+        blocking={0}
+        work={workState(true)}
+        choice={choice()}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('aria-label="Land this conversation"')
+    expect(markup).toContain('>Landing…</button>')
+    expect(markup).toContain('role="status"')
+    expect(markup).toContain('Landing — rebasing, verifying and merging…')
+  })
+
+  it('formats active landingProgress with phase, command, and elapsed time', () => {
+    const now = 1_700_000_012_000
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={landingTask({
+          landingProgress: {
+            phase: 'running_checks',
+            startedAt: now - 5_000,
+            command: 'cargo xtask verify-landing',
+            step: 1,
+            totalSteps: 2
+          }
+        })}
+        blocking={0}
+        work={workState(true)}
+        choice={choice()}
+        now={now}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).toContain('role="status"')
+    expect(markup).toContain('Running check 1/2: cargo xtask verify-landing · 5s')
+  })
+
+  it('stays mounted with role="status" note when unlandedCommits drops to 0 mid-landing', () => {
+    const markup = renderToStaticMarkup(
+      <Decide
+        task={landingTask({
+          landingProgress: {
+            phase: 'merging',
+            startedAt: 1_700_000_000_000
+          }
+        })}
+        blocking={0}
+        work={workState(false)}
+        choice={choice()}
+        now={1_700_000_003_000}
+        onRefresh={async () => {}}
+      />
+    )
+    expect(markup).not.toBe('')
+    expect(markup).toContain('role="status"')
+    expect(markup).toContain('Merging into target… · 3s')
+  })
+})
