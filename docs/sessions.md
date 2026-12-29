@@ -148,9 +148,20 @@ and the continuous `task_messages` thread intact.
   (`cache_expires_at > now + 15s`) and `briefMode` is `hybrid`, Warmstart marks the epoch
   `rolling_out` before sending one bounded graceful wrap-up turn (90s timeout, preferring a fresh
   `handoff_note` or closing reply), then merges it with a zero-token **Live Orchestration Snapshot**
-  (children, delegations, brief alarms, recent commits, open questions). If the cache has lapsed,
-  `daemon` mode is selected, or wrap-up fails/times out, Warmstart falls back immediately to a
-  zero-token deterministic Daemon Brief.
+  (children, delegations, brief alarms, recent commits, open questions). If the cache has lapsed
+  (including adapters with `cache.kind: "unpriced"`), `daemon` mode is selected, or wrap-up
+  fails/times out, Warmstart falls back immediately to a zero-token deterministic **Daemon Brief**
+  built from chronological `sort_order` messages: task objective (first delivered human prompt),
+  `handoff_note`, read-only VCS workspace state (branch, unlanded commits via
+  `recent_branch_commits`, modified/untracked files) plus recent runs (notes or last activity lines),
+  delivered prior turns (excluding undelivered triggering messages like `Resume`), and the
+  protected live orchestration snapshot. Both brief builders budget within `12,000` chars with
+  Markdown-safe truncation (never leaving unclosed fences or inline backticks, demoting embedded
+  headings, quoting multi-line replies, and never chopping the live snapshot).
+- **Shared cold-start contract.** `build_epoch_cold_start_prompt_for_caps` reuses
+  `build_workspace_contract_section` from `prompt_dispatch.rs` so Epoch N+1 keeps branch safety,
+  CLI/MCP, delegation, and Smart Route guidance without duplicating orientation files;
+  `finalize_epoch_rollout` records monotonic `sort_order` on `epoch.rolled_over` rows.
 - **No mid-flight interruption.** Automatic rollouts run at turn boundaries (`turn_handler.rs`)
   and pre-dispatch (`prompt_dispatch.rs`). Manual rollout (`task.rolloutEpoch`) refuses while a task
   is `running`. Startup recovery resets orphaned `rolling_out` epochs back to `active`.

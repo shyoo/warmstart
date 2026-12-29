@@ -5,7 +5,8 @@ use std::{
 
 use crate::command::{checked, path_from_bytes, run, text_line};
 use crate::{
-    rescue_message, Rescue, Result, VcsBackend, VcsError, WorkspaceChanges, WorkspaceEntry,
+    rescue_message, RecentCommit, Rescue, Result, VcsBackend, VcsError, WorkspaceChanges,
+    WorkspaceEntry,
 };
 
 /// Run Git directly with a scrubbed environment, returning stdout verbatim.
@@ -144,6 +145,66 @@ pub(crate) fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> Resul
         Some(1),
     )?
     .is_some())
+}
+
+/// Return unlanded commits on `HEAD` relative to `target` (or default trunk refs) in newest-first order.
+/// Read-only and returns an empty list when no base ref or `HEAD` resolves.
+pub fn recent_branch_commits(
+    cwd: &Path,
+    target: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RecentCommit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if revision(cwd, "HEAD")?.is_none() {
+        return Ok(Vec::new());
+    }
+    let candidates: Vec<String> = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => {
+            branch_ref(cwd, t)?;
+            vec![format!("refs/remotes/origin/{t}"), format!("refs/heads/{t}")]
+        }
+        None => vec![
+            "refs/remotes/origin/HEAD".to_string(),
+            "refs/heads/main".to_string(),
+            "refs/heads/master".to_string(),
+        ],
+    };
+    let mut base = None;
+    for cand in candidates {
+        if revision(cwd, &cand)?.is_some() {
+            base = Some(cand);
+            break;
+        }
+    }
+    let Some(base) = base else {
+        return Ok(Vec::new());
+    };
+    let raw = git(
+        cwd,
+        &[
+            "log",
+            "--no-merges",
+            &format!("--max-count={limit}"),
+            "--format=%h%x09%s",
+            &format!("{base}..HEAD"),
+        ],
+    )?;
+    let text = String::from_utf8(raw)?;
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((sha, subject)) = line.split_once('\t') {
+            commits.push(RecentCommit {
+                short_sha: sha.trim().to_string(),
+                subject: subject.trim().to_string(),
+            });
+        }
+    }
+    Ok(commits)
 }
 
 #[derive(Debug, Default, Clone, Copy)]

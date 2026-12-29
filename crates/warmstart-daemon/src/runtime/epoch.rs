@@ -42,10 +42,15 @@ pub const MIN_THRESHOLD_TOKENS: u64 = 50_000;
 pub const MAX_THRESHOLD_TOKENS: u64 = 2_000_000;
 pub const MIN_THRESHOLD_PCT: f64 = 0.25;
 pub const MAX_THRESHOLD_PCT: f64 = 0.95;
-const MAX_BRIEF_CHARS: usize = 8_000;
+const MAX_BRIEF_CHARS: usize = 12_000;
+const MAX_TASK_OBJECTIVE_CHARS: usize = 1_600;
 const MAX_RECAP_ITEM_CHARS: usize = 1_200;
+const MAX_RECAP_MESSAGES: usize = 6;
 const MAX_SNAPSHOT_CHILDREN: usize = 25;
 const MAX_SNAPSHOT_COMMITS: usize = 10;
+const MAX_SNAPSHOT_BRANCH_COMMITS: usize = 8;
+const MAX_SNAPSHOT_DIRTY_FILES: usize = 15;
+const MAX_SNAPSHOT_RUNS: usize = 6;
 
 /// Unified context strategy for a task (`Q4:A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +171,323 @@ fn truncate_chars(text: &str, max: usize) -> String {
         format!("{collected}…")
     } else {
         collected
+    }
+}
+
+/// Truncate text at a readable boundary without leaving unclosed inline backticks or fenced code blocks.
+fn truncate_markdown_safe(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let limit = max_chars.saturating_sub(1);
+    let mut slice: String = text.chars().take(limit).collect();
+
+    // Prefer trimming back to a clean boundary in the trailing 25% of the slice.
+    let min_char_idx = (limit * 3) / 4;
+    let min_byte = slice
+        .char_indices()
+        .nth(min_char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &slice[min_byte..];
+    let cut_offset = tail
+        .rfind('\n')
+        .map(|i| min_byte + i)
+        .or_else(|| {
+            tail.rfind(". ")
+                .or_else(|| tail.rfind("! "))
+                .or_else(|| tail.rfind("? "))
+                .map(|i| min_byte + i + 1)
+        })
+        .or_else(|| tail.rfind([' ', '\t']).map(|i| min_byte + i));
+    if let Some(byte_idx) = cut_offset {
+        slice.truncate(byte_idx);
+    }
+    let trimmed_end = slice.trim_end_matches([' ', '\t']).len();
+    slice.truncate(trimmed_end);
+
+    // Track fenced code blocks so we never leave one dangling open.
+    let mut open_fence: Option<&'static str> = None;
+    for line in slice.lines() {
+        let t = line.trim_start();
+        if let Some(marker) = open_fence {
+            if t.starts_with(marker) {
+                open_fence = None;
+            }
+        } else if t.starts_with("```") {
+            open_fence = Some("```");
+        } else if t.starts_with("~~~") {
+            open_fence = Some("~~~");
+        }
+    }
+
+    if open_fence.is_none() {
+        // Avoid leaving an unclosed inline backtick on the final line (e.g. `` `tauri-s… ``).
+        let last_line_start = slice.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let last_line = &slice[last_line_start..];
+        if last_line.chars().filter(|&c| c == '`').count() % 2 == 1 {
+            if let Some(rel_tick) = last_line.rfind('`') {
+                slice.truncate(last_line_start + rel_tick);
+                let trimmed = slice.trim_end_matches([' ', '\t']).len();
+                slice.truncate(trimmed);
+            }
+        }
+    }
+
+    if let Some(marker) = open_fence {
+        format!("{slice}…\n{marker}")
+    } else {
+        format!("{slice}…")
+    }
+}
+
+/// Demote embedded ATX headings (`#`–`######`) so quoted agent prose never collides with Epoch Brief sections.
+fn demote_markdown_headings(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            if (1..=6).contains(&hashes) {
+                let after = &trimmed[hashes..];
+                if let Some(rest) = after.strip_prefix(' ').or_else(|| after.strip_prefix('\t')) {
+                    let heading = rest.trim();
+                    if !heading.is_empty() {
+                        return format!("**{heading}**");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Format a prior delivered message safely for `## Prior Thread Context`.
+/// Multi-line messages render as a blockquote so embedded lists/fences stay contained.
+fn format_recap_message(role: &str, text: &str, max_chars: usize) -> String {
+    let clipped = truncate_markdown_safe(text.trim(), max_chars);
+    let body = demote_markdown_headings(&clipped);
+    if !body.contains('\n') {
+        format!("- **[{role}]** {body}")
+    } else {
+        let mut lines = vec![format!("**[{role}]**")];
+        for line in body.lines() {
+            if line.trim().is_empty() {
+                lines.push(">".to_string());
+            } else {
+                lines.push(format!("> {line}"));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+fn project_landing_target_for_snapshot(task: &Task, project: Option<&Project>) -> String {
+    if let Some(t) = task
+        .landing_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return t.to_string();
+    }
+    if let Some(t) = project
+        .and_then(|p| serde_json::from_str::<Value>(&p.config_json).ok())
+        .and_then(|v| {
+            v.get("landing")
+                .and_then(|l| l.get("target"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    {
+        return t;
+    }
+    "main".to_string()
+}
+
+/// Zero-token, strictly read-only summary of VCS workspace state and recent prior runs.
+fn build_workspace_state_section(
+    state: &RpcState,
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+) -> Option<String> {
+    let mut lines = Vec::new();
+
+    if let Some(proj) = project {
+        if matches!(proj.vcs.as_str(), "git" | "jj") && workspace_path.is_dir() {
+            use warmstart_vcs::{GitBackend, JjBackend, VcsBackend};
+            let target = project_landing_target_for_snapshot(task, Some(proj));
+            let branch = if proj.vcs == "jj" {
+                JjBackend.current_branch(workspace_path).ok().flatten()
+            } else {
+                GitBackend.current_branch(workspace_path).ok().flatten()
+            }
+            .or_else(|| task.branch.clone().filter(|s| !s.trim().is_empty()));
+            if let Some(ref b) = branch {
+                lines.push(format!("- Branch: `{b}` (target `{target}`)"));
+            }
+
+            let unlanded = warmstart_vcs::recent_branch_commits(
+                workspace_path,
+                Some(&target),
+                MAX_SNAPSHOT_BRANCH_COMMITS,
+            )
+            .unwrap_or_default();
+            if !unlanded.is_empty() {
+                lines.push("- Unlanded commits on branch:".to_string());
+                for c in unlanded {
+                    lines.push(format!(
+                        "  - `{}` {}",
+                        c.short_sha,
+                        truncate_markdown_safe(&c.subject, 120)
+                    ));
+                }
+            }
+
+            let changes_res = if proj.vcs == "jj" {
+                JjBackend.changes(workspace_path)
+            } else {
+                GitBackend.changes(workspace_path)
+            };
+            if let Ok(changes) = changes_res {
+                let dirty_count = changes.dirty_files.len();
+                let untracked_count = changes.untracked_files.len();
+                if dirty_count == 0 && untracked_count == 0 {
+                    if branch.is_some() {
+                        lines.push("- Working tree: clean".to_string());
+                    }
+                } else {
+                    if dirty_count > 0 {
+                        let shown: Vec<String> = changes
+                            .dirty_files
+                            .iter()
+                            .take(MAX_SNAPSHOT_DIRTY_FILES)
+                            .map(|p| format!("`{}`", p.display()))
+                            .collect();
+                        let extra = if dirty_count > MAX_SNAPSHOT_DIRTY_FILES {
+                            format!(" (… and {} more)", dirty_count - MAX_SNAPSHOT_DIRTY_FILES)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!(
+                            "- Modified files ({dirty_count}): {}{extra}",
+                            shown.join(", ")
+                        ));
+                    }
+                    if untracked_count > 0 {
+                        let shown: Vec<String> = changes
+                            .untracked_files
+                            .iter()
+                            .take(MAX_SNAPSHOT_DIRTY_FILES)
+                            .map(|p| format!("`{}`", p.display()))
+                            .collect();
+                        let extra = if untracked_count > MAX_SNAPSHOT_DIRTY_FILES {
+                            format!(
+                                " (… and {} more)",
+                                untracked_count - MAX_SNAPSHOT_DIRTY_FILES
+                            )
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!(
+                            "- Untracked files ({untracked_count}): {}{extra}",
+                            shown.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    struct RunSummaryRow {
+        id: String,
+        outcome: Option<String>,
+        note: Option<String>,
+        activity_json: Option<String>,
+    }
+    let runs: Vec<RunSummaryRow> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id, outcome, note, activity_json
+                   from runs
+                  where task_id = ?
+                  order by started_at asc",
+            )?;
+            let mut rows = stmt.query((&task.id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(RunSummaryRow {
+                    id: r.get(0)?,
+                    outcome: r.get(1)?,
+                    note: r.get(2)?,
+                    activity_json: r.get(3)?,
+                });
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    if !runs.is_empty() {
+        let total = runs.len();
+        let skip = total.saturating_sub(MAX_SNAPSHOT_RUNS);
+        if skip > 0 {
+            lines.push(format!("- _({skip} earlier run(s) omitted)_"));
+        }
+        for run in runs.into_iter().skip(skip) {
+            let RunSummaryRow {
+                id,
+                outcome,
+                note,
+                activity_json,
+            } = run;
+            let short_id: String = id.chars().take(8).collect();
+            let out_label = outcome.as_deref().unwrap_or("open");
+            if let Some(n) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!(
+                    "- Run `{short_id}` ({out_label}): {}",
+                    truncate_markdown_safe(n, 300)
+                ));
+            } else if let Some(act_raw) = activity_json.as_deref() {
+                let items: Vec<String> = serde_json::from_str::<Vec<Value>>(act_raw)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| {
+                        v.get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| truncate_markdown_safe(s, 160))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    lines.push(format!("- Run `{short_id}` ({out_label})"));
+                } else {
+                    let act_skip = items.len().saturating_sub(3);
+                    let tail = items[act_skip..].join("; ");
+                    lines.push(format!(
+                        "- Run `{short_id}` ({out_label}) — recent activity: {tail}"
+                    ));
+                }
+            } else {
+                lines.push(format!("- Run `{short_id}` ({out_label})"));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("## Workspace & Run State\n{}", lines.join("\n")))
     }
 }
 
@@ -961,88 +1283,249 @@ pub fn build_daemon_epoch_brief(
     trigger: &str,
     trigger_context_tokens: Option<i64>,
 ) -> String {
-    let mut parts = Vec::new();
     let ctx_note = trigger_context_tokens
         .filter(|&c| c > 0)
         .map(|c| format!(" at ~{}", fmt_tokens_short(c as u64)))
         .unwrap_or_default();
-    parts.push(format!(
+    let intro = format!(
         "Rolled over from Epoch {closing_epoch_num}{ctx_note} (trigger: `{trigger}`). \
          Context was rebuilt cleanly from task records and workspace state."
-    ));
+    );
+    let docs_line = orientation_docs_line(project, workspace_path);
+    let instr_section = (!instructions.trim().is_empty())
+        .then(|| format!("## Rollout Instructions\n{}", instructions.trim()));
 
-    if let Some(docs) = orientation_docs_line(project, workspace_path) {
-        parts.push(docs);
-    }
-
-    if !instructions.trim().is_empty() {
-        parts.push(format!(
-            "## Rollout Instructions\n{}",
-            instructions.trim()
-        ));
-    }
-
-    if let Some(note) = task
-        .handoff_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!(
-            "## Handoff Note\n{}",
-            truncate_chars(note, MAX_RECAP_ITEM_CHARS)
-        ));
-    }
-
-    let recent_msgs: Vec<(String, String)> = state
+    // Read messages chronologically honoring `sort_order` (Migration 105 backfills opening prompts at sort_order = 0).
+    let thread_msgs: Vec<(String, String, Option<i64>)> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "select role, text from task_messages
+                "select role, text, delivered_at
+                   from task_messages
                   where task_id = ? and role in ('human', 'agent')
-                  order by id desc
-                  limit 6",
+                  order by coalesce(sort_order, id) asc, ts asc, id asc",
             )?;
             let mut rows = stmt.query((&task.id,))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                out.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+                out.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ));
             }
             Ok(out)
         })
         .unwrap_or_default();
-    if !recent_msgs.is_empty() {
-        let mut recap = vec!["## Recent Thread Context".to_string()];
-        for (role, text) in recent_msgs.into_iter().rev() {
-            recap.push(format!(
-                "- [{role}] {}",
-                truncate_chars(text.trim(), MAX_RECAP_ITEM_CHARS)
-            ));
+
+    // Task Objective: first delivered human message, falling back to `task.title`.
+    let objective_idx = thread_msgs
+        .iter()
+        .position(|(role, text, delivered)| {
+            role == "human" && delivered.is_some() && !text.trim().is_empty()
+        });
+    let objective_text = objective_idx
+        .map(|i| thread_msgs[i].1.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| task.title.trim());
+    let mut objective_section = (!objective_text.is_empty()).then(|| {
+        format!(
+            "## Task Objective\n{}",
+            truncate_markdown_safe(objective_text, MAX_TASK_OBJECTIVE_CHARS)
+        )
+    });
+
+    let mut handoff_section = task
+        .handoff_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|note| {
+            format!(
+                "## Handoff Note\n{}",
+                truncate_markdown_safe(note, MAX_RECAP_ITEM_CHARS)
+            )
+        });
+
+    let mut workspace_section = build_workspace_state_section(state, task, project, workspace_path);
+    let snapshot = build_live_orchestration_snapshot(state, task);
+
+    // Ensure protected sections fit inside `MAX_BRIEF_CHARS` while preserving the live snapshot verbatim.
+    let fixed_overhead = |obj: &Option<String>,
+                          ho: &Option<String>,
+                          ws: &Option<String>|
+     -> usize {
+        let mut total = intro.chars().count();
+        for s in [
+            docs_line.as_deref(),
+            instr_section.as_deref(),
+            obj.as_deref(),
+            ho.as_deref(),
+            ws.as_deref(),
+            (!snapshot.is_empty()).then_some(snapshot.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total += 2 + s.chars().count();
         }
-        parts.push(recap.join("\n"));
+        total
+    };
+
+    if fixed_overhead(&objective_section, &handoff_section, &workspace_section) > MAX_BRIEF_CHARS {
+        let overflow =
+            fixed_overhead(&objective_section, &handoff_section, &workspace_section) - MAX_BRIEF_CHARS;
+        if let Some(ref ho) = handoff_section {
+            let cur = ho.chars().count();
+            let header = "## Handoff Note\n".len();
+            let target = cur.saturating_sub(overflow).max(header + 120);
+            if target < cur {
+                let raw = task.handoff_note.as_deref().unwrap_or("").trim();
+                handoff_section = Some(format!(
+                    "## Handoff Note\n{}",
+                    truncate_markdown_safe(raw, target.saturating_sub(header))
+                ));
+            }
+        }
+    }
+    if fixed_overhead(&objective_section, &handoff_section, &workspace_section) > MAX_BRIEF_CHARS {
+        let overflow =
+            fixed_overhead(&objective_section, &handoff_section, &workspace_section) - MAX_BRIEF_CHARS;
+        if let Some(ref ws) = workspace_section {
+            let cur = ws.chars().count();
+            let header = "## Workspace & Run State\n".len();
+            let target = cur.saturating_sub(overflow).max(header + 160);
+            if target < cur {
+                let body = ws.strip_prefix("## Workspace & Run State\n").unwrap_or(ws);
+                workspace_section = Some(format!(
+                    "## Workspace & Run State\n{}",
+                    truncate_markdown_safe(body, target.saturating_sub(header))
+                ));
+            }
+        }
+    }
+    if fixed_overhead(&objective_section, &handoff_section, &workspace_section) > MAX_BRIEF_CHARS {
+        let overflow =
+            fixed_overhead(&objective_section, &handoff_section, &workspace_section) - MAX_BRIEF_CHARS;
+        if let Some(ref obj) = objective_section {
+            let cur = obj.chars().count();
+            let header = "## Task Objective\n".len();
+            let target = cur.saturating_sub(overflow).max(header + 120);
+            if target < cur {
+                objective_section = Some(format!(
+                    "## Task Objective\n{}",
+                    truncate_markdown_safe(objective_text, target.saturating_sub(header))
+                ));
+            }
+        }
     }
 
-    let snapshot = build_live_orchestration_snapshot(state, task);
+    // Collect only delivered prior turns (excluding undelivered triggering messages like `Resume`).
+    let prior_delivered: Vec<(String, String)> = thread_msgs
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, (role, text, delivered))| {
+            Some(*idx) != objective_idx
+                && !text.trim().is_empty()
+                && (role == "agent" || (role == "human" && delivered.is_some()))
+        })
+        .map(|(_, (role, text, _))| (role, text))
+        .collect();
+
+    let protected_len = fixed_overhead(&objective_section, &handoff_section, &workspace_section);
+    let recap_budget = MAX_BRIEF_CHARS.saturating_sub(protected_len + 2);
+    let recap_header = "## Prior Thread Context";
+    let mut recap_section: Option<String> = None;
+
+    if !prior_delivered.is_empty() && recap_budget > recap_header.len() + 40 {
+        let total_prior = prior_delivered.len();
+        let candidate_start = total_prior.saturating_sub(MAX_RECAP_MESSAGES);
+        let candidates = &prior_delivered[candidate_start..];
+        let mut chosen_rev: Vec<String> = Vec::new();
+        let mut used = recap_header.chars().count() + 1;
+        // Reserve room for an omission notice in case not all messages fit.
+        let omission_reserve = 48usize;
+
+        for (role, text) in candidates.iter().rev() {
+            let formatted = format_recap_message(role, text, MAX_RECAP_ITEM_CHARS);
+            let item_len = formatted.chars().count() + 1;
+            let reserve = if total_prior > chosen_rev.len() + 1 {
+                omission_reserve
+            } else {
+                0
+            };
+            if used + item_len + reserve > recap_budget {
+                break;
+            }
+            used += item_len;
+            chosen_rev.push(formatted);
+        }
+
+        if !chosen_rev.is_empty() {
+            chosen_rev.reverse();
+            let omitted = total_prior.saturating_sub(chosen_rev.len());
+            let mut lines = vec![recap_header.to_string()];
+            if omitted > 0 {
+                lines.push(format!("_({omitted} earlier thread message(s) omitted)_"));
+            }
+            lines.extend(chosen_rev);
+            recap_section = Some(lines.join("\n"));
+        }
+    }
+
+    let mut parts = vec![intro];
+    if let Some(docs) = docs_line {
+        parts.push(docs);
+    }
+    if let Some(instr) = instr_section {
+        parts.push(instr);
+    }
+    if let Some(obj) = objective_section {
+        parts.push(obj);
+    }
+    if let Some(ho) = handoff_section {
+        parts.push(ho);
+    }
+    if let Some(ws) = workspace_section {
+        parts.push(ws);
+    }
+    if let Some(recap) = recap_section {
+        parts.push(recap);
+    }
     if !snapshot.is_empty() {
         parts.push(snapshot);
     }
-
-    truncate_chars(&parts.join("\n\n"), MAX_BRIEF_CHARS)
+    parts.join("\n\n")
 }
 
-fn combine_brief_with_snapshot(state: &RpcState, task: &Task, brief: &str, instructions: &str) -> String {
-    let mut parts = vec![brief.trim().to_string()];
-    if !instructions.trim().is_empty() && !brief.contains(instructions.trim()) {
-        parts.push(format!(
-            "## Rollout Instructions\n{}",
-            instructions.trim()
-        ));
+fn combine_brief_with_snapshot(
+    state: &RpcState,
+    task: &Task,
+    brief: &str,
+    instructions: &str,
+) -> String {
+    let trimmed_brief = brief.trim();
+    let mut reserved_tail = Vec::new();
+    if !instructions.trim().is_empty() && !trimmed_brief.contains(instructions.trim()) {
+        reserved_tail.push(format!("## Rollout Instructions\n{}", instructions.trim()));
     }
     let snapshot = build_live_orchestration_snapshot(state, task);
-    if !snapshot.is_empty() && !brief.contains("## Live Orchestration Snapshot") {
-        parts.push(snapshot);
+    if !snapshot.is_empty() && !trimmed_brief.contains("## Live Orchestration Snapshot") {
+        reserved_tail.push(snapshot);
     }
-    truncate_chars(&parts.join("\n\n"), MAX_BRIEF_CHARS)
+
+    let tail_len: usize = reserved_tail.iter().map(|s| 2 + s.chars().count()).sum();
+    let head = if trimmed_brief.chars().count() + tail_len <= MAX_BRIEF_CHARS {
+        trimmed_brief.to_string()
+    } else {
+        let notice = "\n\n_(brief trimmed to fit budget; live snapshot preserved below)_";
+        let avail = MAX_BRIEF_CHARS.saturating_sub(tail_len + notice.chars().count());
+        format!("{}{notice}", truncate_markdown_safe(trimmed_brief, avail))
+    };
+
+    let mut parts = vec![head];
+    parts.extend(reserved_tail);
+    parts.join("\n\n")
 }
 
 /// Concise graceful wrap-up prompt sent only when Epoch N's cache is still warm.
@@ -1114,35 +1597,24 @@ pub fn build_epoch_cold_start_prompt_for_caps(
         task.seq, task.title, epoch.epoch_num
     ));
 
-    // Workspace contract.
-    let mut ws_lines = vec!["## Workspace".to_string()];
-    if is_trunk {
-        ws_lines.push(format!(
-            "You are working directly in the trunk checkout at `{}` under a one-holder trunk lease.",
-            workspace_path.display()
-        ));
-    } else {
-        let branch_name = task
-            .branch
-            .as_deref()
-            .unwrap_or("(task branch)");
-        ws_lines.push(format!(
-            "You are working in a pooled worktree at `{}` on branch `{branch_name}`.",
-            workspace_path.display()
-        ));
-    }
-    let finish_line = if caps.mcp {
-        "Commit your work cleanly on your branch. When finished, call `task_complete` (or emit `TASK COMPLETE: <summary>`)."
-    } else if caps.agent_cli {
-        "Commit your work cleanly on your branch. When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`)."
-    } else {
-        "Commit your work cleanly on your branch. When finished, end your reply with `TASK COMPLETE: <summary>`."
-    };
-    ws_lines.push(finish_line.to_string());
-    sections.push(ws_lines.join("\n"));
+    // Shared workspace contract (branch rules, CLI/MCP/delegation guidance, Smart Route hint).
+    sections.push(super::prompt_dispatch::build_workspace_contract_section(
+        task,
+        project,
+        workspace_path,
+        is_trunk,
+        false,
+        caps,
+    ));
 
-    if let Some(docs) = orientation_docs_line(project, workspace_path) {
-        sections.push(docs);
+    if epoch
+        .handoff_brief
+        .as_deref()
+        .is_none_or(|b| !b.contains("Read these orientation files first"))
+    {
+        if let Some(docs) = orientation_docs_line(project, workspace_path) {
+            sections.push(docs);
+        }
     }
 
     if let Some(brief) = epoch
@@ -1302,10 +1774,15 @@ pub fn finalize_epoch_rollout(
                 threshold_tokens,
                 handoff_source,
             );
+            let sort_order: i64 = tx.query_row(
+                "select coalesce(max(coalesce(sort_order, id)), 0) + 1 from task_messages where task_id = ?",
+                (task_id,),
+                |r| r.get(0),
+            )?;
             tx.execute(
-                "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, detail, queued)
-                 values (?, 'system', ?, null, ?, ?, 'epoch.rolled_over', ?, 0)",
-                (task_id, &summary, now, now, brief),
+                "insert into task_messages (task_id, role, text, run_id, ts, delivered_at, event, detail, queued, sort_order)
+                 values (?, 'system', ?, null, ?, ?, 'epoch.rolled_over', ?, 0, ?)",
+                (task_id, &summary, now, now, brief, sort_order),
             )?;
             let msg_id = tx.last_insert_rowid();
             let inserted = {

@@ -8,7 +8,7 @@ mod pool;
 
 use std::path::{Path, PathBuf};
 
-pub use git::{git, GitBackend, StatusEntry};
+pub use git::{git, recent_branch_commits, GitBackend, StatusEntry};
 pub use jj::{ensure_git_info_excludes, prepare_windows_junction_excludes, JjBackend};
 pub use origin::{
     guard_origin, origin_refusal, push_to_target, OriginAction, OriginApproval, PushOutcome,
@@ -37,6 +37,12 @@ pub enum VcsError {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentCommit {
+    pub short_sha: String,
+    pub subject: String,
 }
 
 #[derive(Debug, Clone)]

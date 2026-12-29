@@ -75,4 +75,63 @@ describe('Thread epoch.rolled_over divider (t1728)', () => {
     expect(html).toContain('<strong>t12</strong>')
     expect(html).not.toContain('<script>')
   })
+
+  it('renders full multi-section daemon brief with blockquotes, code fences, and trailing snapshot', () => {
+    const detail = [
+      'Rolled over from Epoch 1 at ~231k (trigger: `vendor_compact`). Context was rebuilt cleanly from task records and workspace state.',
+      'Read these orientation files first if relevant: `AGENTS.md`, `HANDOFF.md`, `README.md`.',
+      '## Task Objective',
+      'Audit all 2026 state return forms and prepare ready ones.',
+      '## Workspace & Run State',
+      '- Branch: `warmstart/t1754-state-forms` (target `main`)',
+      '- Unlanded commits on branch:',
+      '  - `abc12345` feat: intake AZ and GA',
+      '- Modified files (1): `src/va.rs`',
+      '- Untracked files (1): `notes/nm.md`',
+      '## Prior Thread Context',
+      '_(1 earlier thread message(s) omitted)_',
+      '**[agent]**',
+      '> First line of agent reply.',
+      '> ```rust',
+      '> let ok = true;',
+      '> ```',
+      '## Live Orchestration Snapshot (daemon-verified)',
+      '### Children & Delegations',
+      '- t1755 [running] Finish GA validation'
+    ].join('\n\n')
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={[
+          {
+            id: 43,
+            taskId: 't1754',
+            role: 'system',
+            event: 'epoch.rolled_over',
+            text: 'Epoch 2 started — rolled over after vendor auto-compact (was 231k) (daemon snapshot)',
+            detail,
+            runId: null,
+            ts: 1_700_000_000_000,
+            deliveredAt: 1_700_000_000_000,
+            queued: false,
+            attachments: []
+          }
+        ]}
+        runs={[]}
+        activity={[]}
+        live={false}
+        landing={false}
+        working={false}
+      />
+    )
+    expect(html).toContain('Task Objective')
+    expect(html).toContain('Workspace &amp; Run State')
+    expect(html).toContain('warmstart/t1754-state-forms')
+    expect(html).toContain('abc12345')
+    expect(html).toContain('src/va.rs')
+    expect(html).toContain('notes/nm.md')
+    expect(html).toContain('Prior Thread Context')
+    expect(html).toContain('md-quote')
+    expect(html).toContain('Live Orchestration Snapshot (daemon-verified)')
+    expect(html).toContain('t1755 [running] Finish GA validation')
+  })
 })

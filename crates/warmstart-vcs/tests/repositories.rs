@@ -8,9 +8,9 @@ use std::{
 
 use warmstart_os::fspath::same_path;
 use warmstart_vcs::{
-    commits_only_on, git, guard_origin, landed_ref, origin_refusal, push_to_target, GitBackend,
-    JjBackend, OriginAction, OriginApproval, PushOutcome, RepoTrust, Rescue, VcsBackend,
-    WorktreePool, RESCUE_TRAILER,
+    commits_only_on, git, guard_origin, landed_ref, origin_refusal, push_to_target,
+    recent_branch_commits, GitBackend, JjBackend, OriginAction, OriginApproval, PushOutcome,
+    RepoTrust, Rescue, VcsBackend, WorktreePool, RESCUE_TRAILER,
 };
 
 static NEXT_REPO: AtomicUsize = AtomicUsize::new(0);
@@ -841,4 +841,44 @@ fn jj_recovers_stale_pooled_slot_on_prepare_and_park() {
         all_files.contains("late-dirty.txt"),
         "dirty file in stale jj slot must be preserved in jj history, got:\n{all_files}"
     );
+}
+
+#[test]
+fn recent_branch_commits_reports_unlanded_commits_newest_first_with_limit() {
+    let fixture = Fixture::new();
+    let backend = GitBackend;
+
+    // At main, there are no unlanded commits.
+    assert!(recent_branch_commits(&fixture.repo, Some("main"), 5)
+        .unwrap()
+        .is_empty());
+    assert!(recent_branch_commits(&fixture.repo, None, 5)
+        .unwrap()
+        .is_empty());
+
+    // Create a task branch with three unlanded commits.
+    backend
+        .switch_branch(&fixture.repo, "warmstart/t1768-demo", Some("main"))
+        .unwrap();
+    for i in 1..=3 {
+        fs::write(fixture.repo.join(format!("f{i}.txt")), format!("v{i}\n")).unwrap();
+        commit(&fixture.repo, &format!("feat: step {i}"));
+    }
+
+    let all = recent_branch_commits(&fixture.repo, Some("main"), 5).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(),
+        vec!["feat: step 3", "feat: step 2", "feat: step 1"]
+    );
+    assert!(all.iter().all(|c| !c.short_sha.is_empty()));
+
+    let limited = recent_branch_commits(&fixture.repo, Some("main"), 2).unwrap();
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[0].subject, "feat: step 3");
+    assert_eq!(limited[1].subject, "feat: step 2");
+
+    assert!(recent_branch_commits(&fixture.repo, Some("main"), 0)
+        .unwrap()
+        .is_empty());
 }

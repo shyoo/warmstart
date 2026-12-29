@@ -599,6 +599,132 @@ pub fn build_task_prompt(
     )
 }
 
+/// Build the shared `## Workspace` contract section (workspace/branch safety rules, completion &
+/// tool guidance adapted to `caps`, delegation guidance, and Smart Route hint).
+pub(crate) fn build_workspace_contract_section(
+    task: &Task,
+    project: Option<&Project>,
+    workspace_path: &Path,
+    is_trunk: bool,
+    is_debate_arbitrating: bool,
+    caps: PromptToolCaps,
+) -> String {
+    let reports_only = task.finish_policy == "report-only";
+    let mut ws_lines = Vec::new();
+    ws_lines.push("## Workspace".to_string());
+    if is_trunk {
+        let target = task
+            .landing_target
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .or_else(|| project.and_then(project_landing_target_owned))
+            .unwrap_or_else(|| "main".to_string());
+        ws_lines.push(format!(
+            "You are working directly in the trunk checkout at `{}` under a one-holder trunk lease (target `{target}`).",
+            workspace_path.display()
+        ));
+        if reports_only || is_debate_arbitrating {
+            ws_lines.push(
+                "This is a read-only report/arbitration turn — do not edit, commit, or push files."
+                    .to_string(),
+            );
+            if reports_only && !is_debate_arbitrating {
+                ws_lines.push(
+                    "Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
+                        .to_string(),
+                );
+            }
+        } else {
+            ws_lines.push(
+                "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
+                    .to_string(),
+            );
+        }
+    } else {
+        let branch_name = task
+            .branch
+            .clone()
+            .unwrap_or_else(|| default_task_branch(task));
+        if let Some(proj) = project {
+            ws_lines.push(format!(
+                "You are working in a pooled worktree at `{}` (separate from the main checkout at `{}`). Your branch is `{branch_name}`.",
+                workspace_path.display(),
+                proj.root
+            ));
+        } else {
+            ws_lines.push(format!(
+                "You are working in workspace `{}` on branch `{branch_name}`.",
+                workspace_path.display()
+            ));
+        }
+        if reports_only {
+            ws_lines.push(
+                "This is a report-only task whose deliverable is your answer on the thread. Do not edit, commit, or push files. Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
+                    .to_string(),
+            );
+        } else if is_debate_arbitrating {
+            ws_lines.push(
+                "You are arbitrating this debate — do not edit, commit, or push files during arbitration."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "Commit your work on this branch and do not push or modify the main checkout directly."
+                    .to_string(),
+            );
+        }
+    }
+    if caps.mcp {
+        if is_debate_arbitrating {
+            ws_lines.push(
+                "When ready, call `debate_round` once with either `continue` or `converged` (see Debate Arbitration below)."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
+                    .to_string(),
+            );
+        }
+        ws_lines.push(
+            "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
+                .to_string(),
+        );
+    } else if caps.agent_cli {
+        if is_debate_arbitrating {
+            ws_lines.push(
+                "When ready, run `warmstart-agent debate_round` once with either `continue` or `converged` (see Debate Arbitration below), or emit the terminal fallback block if `warmstart-agent` is unreachable."
+                    .to_string(),
+            );
+        } else {
+            ws_lines.push(
+                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
+                    .to_string(),
+            );
+        }
+        ws_lines.push(agent_cli_clause(project.is_some()));
+    } else if is_debate_arbitrating {
+        ws_lines.push(
+            "You do not have MCP or `warmstart-agent` tools in this session. Emit your arbitration decision as a terminal contract block at the end of your response (see Debate Arbitration below)."
+                .to_string(),
+        );
+    } else {
+        ws_lines.push(
+            "When finished, end your reply with a line beginning `TASK COMPLETE: ` followed by a one-line summary. If you need a decision from a person, end your reply with `NEEDS DECISION: <question>` (with `- <option> — <detail>` lines directly beneath it for choices) and stop."
+                .to_string(),
+        );
+    }
+    if !is_debate_arbitrating {
+        if let Some(clause) = delegation_clause(task, project, caps) {
+            ws_lines.push(clause);
+        }
+    }
+    if let Some(hint) = smart_route_delegation_hint(task) {
+        ws_lines.push(hint);
+    }
+    ws_lines.join("\n")
+}
+
 /// Assemble the prompt delivered to an agent session for `task`, tailoring tool instructions to
 /// the target adapter's declared capabilities (`mcp` / `agent_cli`).
 pub fn build_task_prompt_for_caps(
@@ -740,122 +866,15 @@ pub fn build_task_prompt_for_caps(
     let mut sections: Vec<String> = Vec::new();
     sections.push(format!("# Task t{}: {}", task.seq, task.title));
 
-    let reports_only = task.finish_policy == "report-only";
-
     // Workspace contract.
-    let mut ws_lines = Vec::new();
-    ws_lines.push("## Workspace".to_string());
-    if is_trunk {
-        let target = task
-            .landing_target
-            .as_deref()
-            .map(ToOwned::to_owned)
-            .or_else(|| project.and_then(project_landing_target_owned))
-            .unwrap_or_else(|| "main".to_string());
-        ws_lines.push(format!(
-            "You are working directly in the trunk checkout at `{}` under a one-holder trunk lease (target `{target}`).",
-            workspace_path.display()
-        ));
-        if reports_only || is_debate_arbitrating {
-            ws_lines.push(
-                "This is a read-only report/arbitration turn — do not edit, commit, or push files."
-                    .to_string(),
-            );
-            if reports_only && !is_debate_arbitrating {
-                ws_lines.push(
-                    "Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
-                        .to_string(),
-                );
-            }
-        } else {
-            ws_lines.push(
-                "Commit your changes cleanly and leave no merge, rebase, or cherry-pick in progress."
-                    .to_string(),
-            );
-        }
-    } else {
-        let branch_name = task
-            .branch
-            .clone()
-            .unwrap_or_else(|| default_task_branch(task));
-        if let Some(proj) = project {
-            ws_lines.push(format!(
-                "You are working in a pooled worktree at `{}` (separate from the main checkout at `{}`). Your branch is `{branch_name}`.",
-                workspace_path.display(),
-                proj.root
-            ));
-        } else {
-            ws_lines.push(format!(
-                "You are working in workspace `{}` on branch `{branch_name}`.",
-                workspace_path.display()
-            ));
-        }
-        if reports_only {
-            ws_lines.push(
-                "This is a report-only task whose deliverable is your answer on the thread. Do not edit, commit, or push files. Write your complete answer on the thread before signaling completion (or end your final reply with a standalone `TASK COMPLETE: <one-line summary>` line)."
-                    .to_string(),
-            );
-        } else if is_debate_arbitrating {
-            ws_lines.push(
-                "You are arbitrating this debate — do not edit, commit, or push files during arbitration."
-                    .to_string(),
-            );
-        } else {
-            ws_lines.push(
-                "Commit your work on this branch and do not push or modify the main checkout directly."
-                    .to_string(),
-            );
-        }
-    }
-    if caps.mcp {
-        if is_debate_arbitrating {
-            ws_lines.push(
-                "When ready, call `debate_round` once with either `continue` or `converged` (see Debate Arbitration below)."
-                    .to_string(),
-            );
-        } else {
-            ws_lines.push(
-                "When finished, call `task_complete` (or, if the tool is unavailable, end your reply with a standalone `TASK COMPLETE: <summary>` line). Use `ask_human` (or `NEEDS DECISION:`) when you need a decision, or `await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
-                    .to_string(),
-            );
-        }
-        ws_lines.push(
-            "Worker tools `task_read`, `task_list`, `task_create`, `task_resume`, and `task_modify` work within this project and across accessible projects."
-                .to_string(),
-        );
-    } else if caps.agent_cli {
-        if is_debate_arbitrating {
-            ws_lines.push(
-                "When ready, run `warmstart-agent debate_round` once with either `continue` or `converged` (see Debate Arbitration below), or emit the terminal fallback block if `warmstart-agent` is unreachable."
-                    .to_string(),
-            );
-        } else {
-            ws_lines.push(
-                "When finished, run `warmstart-agent task_complete --summary \"<summary>\"` (or emit `TASK COMPLETE: <summary>`). Use `warmstart-agent ask_human` (or `NEEDS DECISION:`) when you need a decision, or `warmstart-agent await_human` if handing back to a person. Put full findings, designs, or questions in your response text, and keep `--summary`/`--reason` concise."
-                    .to_string(),
-            );
-        }
-        ws_lines.push(agent_cli_clause(project.is_some()));
-    } else if is_debate_arbitrating {
-        ws_lines.push(
-            "You do not have MCP or `warmstart-agent` tools in this session. Emit your arbitration decision as a terminal contract block at the end of your response (see Debate Arbitration below)."
-                .to_string(),
-        );
-    } else {
-        ws_lines.push(
-            "When finished, end your reply with a line beginning `TASK COMPLETE: ` followed by a one-line summary. If you need a decision from a person, end your reply with `NEEDS DECISION: <question>` (with `- <option> — <detail>` lines directly beneath it for choices) and stop."
-                .to_string(),
-        );
-    }
-    if !is_debate_arbitrating {
-        if let Some(clause) = delegation_clause(task, project, caps) {
-            ws_lines.push(clause);
-        }
-    }
-    if let Some(hint) = smart_route_delegation_hint(task) {
-        ws_lines.push(hint);
-    }
-    sections.push(ws_lines.join("\n"));
+    sections.push(build_workspace_contract_section(
+        task,
+        project,
+        workspace_path,
+        is_trunk,
+        is_debate_arbitrating,
+        caps,
+    ));
 
     if let Some(ref verdict) = debate_verdict {
         sections.push(build_debate_verdict_section(verdict, caps));

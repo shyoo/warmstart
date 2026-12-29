@@ -7,6 +7,24 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Epoch brief completeness & cold-start contract (t1768 ← t1754)** fixes gutted/truncated Epoch
+briefs affecting both the UI disclosure (`epoch.rolled_over`) and the actual prompt sent to Epoch
+N+1 (`runs.prompt`): (1) `warmstart-vcs` adds read-only `recent_branch_commits` (`git log
+--no-merges`, newest-first). (2) `epoch.rs` replaces the blind tail `truncate_chars(..., 8_000)`
+with Markdown-safe `12_000`-char budgeting (`truncate_markdown_safe`, `demote_markdown_headings`,
+multi-line blockquote `format_recap_message`), adds `build_workspace_state_section` (branch,
+unlanded commits, modified/untracked files, recent run notes/activity), orders messages by
+`coalesce(sort_order, id)` to capture backfilled opening prompts in `## Task Objective`, excludes
+undelivered triggering messages (e.g. `Resume`, `Land the work`) from `## Prior Thread Context`,
+protects `## Rollout Instructions` and `## Live Orchestration Snapshot` in both daemon and
+combined briefs, and writes monotonic `sort_order` on `epoch.rolled_over` rows. (3)
+`prompt_dispatch.rs` extracts `build_workspace_contract_section` shared by cold starts and
+`build_epoch_cold_start_prompt_for_caps` (avoiding duplicate orientation-file lines); `app.css` adds
+`overflow-wrap: break-word` to `.epoch-divider-brief-body`. On Windows (2026-12-28): `warmstart-vcs`
+(4 unit + 19 integration, clippy `-D warnings`), `t1728_epoch_rollout` (3/3), `t1744_debate_fixes`
+(4/4), `t1768_epoch_brief_completeness` (2/2), `typecheck`, `lint`, `npm test` (1,470 passed, 1
+skipped), and `test:contract` (65/65) passed.
+
 **Hide Land during orchestration (t1767 ← t1755)** prevents accidental mid-orchestration landings
 that would retire/rotate a parent branch out from under in-flight subtasks: (1) `rpc_task_get`
 (`crates/warmstart-daemon/src/rpc/tasks.rs`) now exposes `subtaskBriefAlarm` (matching
@@ -101,54 +119,10 @@ conversations never re-deliver the prompt on resume). On Windows (2026-12-28): `
 `cargo test --workspace` (575 passed, 1 ignored across 84 targets, including
 `migration_105_backfill_opening_prompts_is_replay_safe` and `t1763_opening_prompt` 3/3) all passed.
 
-**Subtask brief alarms & completion wakeups (t1762 ← t1755/t1760)** fixes why `loomfs` `t1755` was
-never woken after its aggregate child `t1760` completed and landed despite an armed
-`subtask_brief_alarm` (`enabled: 1`, `interval_minutes: 15`, `early_on_settle: 1`):
-(1) Ported `subtaskbrief.ts` to [`crates/warmstart-daemon/src/runtime/subtask_brief.rs`](crates/warmstart-daemon/src/runtime/subtask_brief.rs)
-with `get_subtask_brief_alarm`, `set_subtask_brief_alarm` (preserving existing fields and reported
-settled IDs on partial updates), `build_subtask_brief`, `on_subtask_settled_for_brief` (CAS guards,
-auto-disable on final settle, `delegation_of_child` deferral so `delegation.settled` never double
-wakes, `paused_user` invariant), and `check_subtask_brief_alarms` (zero-token periodic sweep plus
-recovery for already-settled unreported children like live `t1755`), wired into `scheduler_loop.rs`
-and `rpc/ops_ext.rs`. (2) Unified `delegation::on_task_settled` and
-`wake_parent_for_delegation_message` across all settlement sites (adding missing hooks in
-`task.resolve`, debate verdict `complete`, `settle_leave_branch_queued_task`, and controller
-`GateVerdict::Reject`) with live steerable stdin delivery, open-question and unmet-prerequisite
-guards, `close_ended_sessions_for_task`, and `not_before` clearing. (3) Added `delegation.brief` to
-`is_delegation_event` and stamped `delivered_at` on `delegation.*` system rows in
-`prompt_dispatch.rs`; requeued parents in `turn_handler.rs` when a delegation/brief wake arrived
-mid-turn without live delivery. On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440
-passed, 1 skipped), `cargo clippy --workspace --all-targets` (0 new warnings), and
-`cargo test --workspace` (571 passed, 1 ignored across 83 targets, including
-`t1762_subtask_brief_wakeups` 5/5) all passed.
-
-**Aggregate/delegation landing & delegation RPC/prompt parity (t1761 ← t1757/t1760)** fixes why
-`awardtracker` `t1757` (and `t1756`/`t1758`/`t1759`) stopped at `origin_refusal` instead of merging
-into `t1747`'s branch, why `loomfs` `t1760` demanded the trunk checkout sit on `t1755`'s branch, and
-why `t1747`/`t1755` fell back from `warmstart-agent task_split` to `task_create --aggregate`:
-(1) Added `LandingStrategy::MergeBranch` (`crates/warmstart-workflow/src/landing.rs`,
-`crates/warmstart-daemon/src/runtime/auto_land.rs`, `rpc/tasks_ext.rs`): non-trunk aggregation/split
-targets now use trunk-free compare-and-swap `git update-ref` (auto-parking idle pooled slots holding
-the target, queueing when busy/leased, syncing colocated `jj` via best-effort `jj git import`, and
-never calling `origin_refusal`). Parent-aggregation children with `finish_policy: "inherit"` on
-`pull-request` projects now resolve to `MergeBranch` while standalone tasks keep `origin_refusal`.
-(2) Fixed delegation end-to-end: `warmstart-workflow/src/split.rs` accepts `spawn_tasks`, flexible
-tier/model mandate formats, worker labels, `summary`, and `modelTags` (writing scheduler-matching
-`workerId`/`adapterId`/`modelTags` constraints and `delegation.filed` notes); `/agent` routes through
-`AgentAuthHandler::handle_agent_rpc_async` so `agent.split` awaits approvals instead of failing sync;
-`agent.delegationStatus` returns `enabled`/`token`/`tiers`/`allowedTiers`/`allowedModels`/`reply`;
-`agent.split` defaults `delegation` on `work`/`conversation` tasks, supports both wire shapes, and
-auto-approves valid tokens or `/delegate`; `task.create`/`task.update` handle `delegationPolicy`
-(`delegation.toggled`); `task.message` records `command.delegate`; and `runtime/delegation.rs` fires
-single-shot `delegation.settled` parent wakeups across `auto_land`, `agent.complete`, `turn_handler`,
-`task.land`, `task.update`, and `task.cancel`.
-(3) Updated `prompt_dispatch.rs` to emit capability-driven `delegation_status` → `task_split`
-guidance (preferring `task_split` over `task_create --aggregate`), wrap `command.delegate`, list
-missing `warmstart-agent` tools, and deliver `delegation.settled`/`delegation.toggled` events. On
-Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,440 passed, 1 skipped), `cargo clippy
---workspace --all-targets` (0 new warnings), and `cargo test --workspace` (565 passed, 1 ignored
-across 82 targets, including `t1761_delegation_and_aggregate_landing` 6/6) all passed.
-**Prior milestones (t1724–t1753):** `t1753` gated Muse quota screen probes on nonempty
+**Prior milestones (t1724–t1762):** `t1762` ported `subtask_brief.rs` completion wakeups and
+unified `delegation::on_task_settled` across all settlement sites; `t1761` added trunk-free
+`LandingStrategy::MergeBranch` for aggregation/split landings plus `task_split`/`delegation_status`
+parity and `delegation.settled` wakeups; `t1753` gated Muse quota screen probes on nonempty
 `config/muse/auth.json` and kept debate-fixture synthetic workers disabled; `t1752` released claims,
 closed ended `Conversation` sessions, and pruned ghost slots on settlement while keeping pre-tool
 `replies` and `handoff_note`; `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
