@@ -16,7 +16,7 @@ fn creates_and_reopens_baseline_in_wal() {
     db.read(|conn| {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-            SCHEMA_BASELINE_VERSION + 6
+            SCHEMA_BASELINE_VERSION + 7
         );
         let objects = |kind| {
             conn.query_row(
@@ -25,8 +25,8 @@ fn creates_and_reopens_baseline_in_wal() {
                 |r| r.get::<_, i64>(0),
             )
         };
-        assert_eq!(objects("table")?, 41);
-        assert_eq!(objects("index")?, 44);
+        assert_eq!(objects("table")?, 42);
+        assert_eq!(objects("index")?, 47);
         assert_eq!(
             conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?,
             "wal"
@@ -74,7 +74,7 @@ fn assert_connection_pragmas(conn: &Connection) -> Result<(), DbError> {
 #[test]
 fn refuses_older_newer_and_nonempty_unversioned_files() {
     let dir = TestDir::new();
-    for version in [0, 50, 108] {
+    for version in [0, 50, 109] {
         let file = dir.path().join(format!("v{version}.db"));
         let conn = Connection::open(&file).unwrap();
         conn.execute_batch("create table evidence (id integer); insert into evidence values (42);")
@@ -97,11 +97,11 @@ fn refuses_older_newer_and_nonempty_unversioned_files() {
                     .to_string()
                     .contains("upgrade via Warmstart v0.3.18 first"));
             }
-            108 => assert!(matches!(
+            109 => assert!(matches!(
                 error,
                 DbError::NewerSchemaVersion {
-                    found: 108,
-                    supported: 107
+                    found: 109,
+                    supported: 108
                 }
             )),
             _ => unreachable!(),

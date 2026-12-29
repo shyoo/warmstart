@@ -83,6 +83,57 @@ fn migrate_107_runs_completed_tokens_index(tx: &Transaction<'_>) -> rusqlite::Re
     )
 }
 
+fn migrate_108_recurring_tasks(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "create table if not exists recurring_tasks (
+            id               text primary key,
+            seq              integer not null unique,
+            title            text not null,
+            prompt           text not null,
+            project_id       text references projects(id) on delete set null,
+            kind             text not null default 'work',
+            priority         text not null default 'P2',
+            finish_policy    text not null default 'inherit',
+            workspace_mode   text not null default 'inherit',
+            constraints_json text not null default '{}',
+            mandate_json     text not null default '{}',
+            budget_json      text not null default '{}',
+            schedule_json    text not null,
+            timezone         text not null default 'local',
+            enabled          integer not null default 1,
+            overlap_policy   text not null default 'allow',
+            missed_policy    text not null default 'run_once',
+            next_run_at      integer,
+            last_run_at      integer,
+            last_task_id     text references tasks(id) on delete set null,
+            last_status      text,
+            last_note        text,
+            run_count        integer not null default 0,
+            max_runs         integer,
+            created_by_json  text not null default '{\"kind\":\"human\"}',
+            created_at       integer not null,
+            updated_at       integer not null,
+            deleted_at       integer
+        );
+        create index if not exists recurring_tasks_due
+            on recurring_tasks(enabled, next_run_at)
+            where deleted_at is null and enabled = 1 and next_run_at is not null;
+        create index if not exists recurring_tasks_project
+            on recurring_tasks(project_id)
+            where deleted_at is null;",
+    )?;
+    if !has_column(tx, "tasks", "recurring_task_id")? {
+        tx.execute_batch(
+            "alter table tasks add column recurring_task_id text references recurring_tasks(id) on delete set null;",
+        )?;
+    }
+    tx.execute_batch(
+        "create index if not exists tasks_recurring
+            on tasks(recurring_task_id)
+            where recurring_task_id is not null;",
+    )
+}
+
 fn migrate_105_backfill_opening_prompts(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "update task_messages set role = 'human' where role = 'user';
@@ -142,6 +193,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 107,
         apply: migrate_107_runs_completed_tokens_index,
+    },
+    Migration {
+        version: 108,
+        apply: migrate_108_recurring_tasks,
     },
 ];
 
@@ -261,7 +316,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 107);
+        assert_eq!(version, 108);
 
         // Rewind to 101 and replay to prove Migrations 102-107 are idempotent.
         connection.pragma_update(None, "user_version", 101).unwrap();
@@ -269,7 +324,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 107);
+        assert_eq!(version_after, 108);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m102_test_{}",
@@ -336,7 +391,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 107);
+        assert_eq!(version_after, 108);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m103_test_{}",
@@ -384,7 +439,7 @@ mod tests {
         let version_after: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 107);
+        assert_eq!(version_after, 108);
 
         let dir = std::env::temp_dir().join(format!(
             "warmstart_db_m104_test_{}",
@@ -507,7 +562,7 @@ mod tests {
         let v_after: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v_after, 107);
+        assert_eq!(v_after, 108);
 
         // Verify t-1754 backfilled at sort_order = 0 with ts = delivered_at = created_at.
         let t1754_msgs: Vec<(String, String, i64, Option<i64>, i64)> = {
@@ -620,6 +675,35 @@ mod tests {
         let v: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 107);
+        assert_eq!(v, 108);
+    }
+
+    #[test]
+    fn migration_108_recurring_tasks_is_replay_safe() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let has_table: bool = conn
+            .query_row(
+                "select exists(select 1 from sqlite_schema where type = 'table' and name = 'recurring_tasks')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_table);
+        let has_col: bool = conn
+            .query_row(
+                "select exists(select 1 from pragma_table_info('tasks') where name = 'recurring_task_id')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_col);
+
+        conn.pragma_update(None, "user_version", 107).unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        let v: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 108);
     }
 }

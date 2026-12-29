@@ -1,3 +1,8 @@
+import type {
+  RecurringCreateParams,
+  RecurringTask,
+  RecurringUpdateParams
+} from './recurrence.js'
 import type { ManualReview, QualityReview } from './review.js'
 import type { ModelClass } from './modelclass.js'
 import type { ThreadCommandId } from './commands.js'
@@ -3575,6 +3580,79 @@ export interface RpcMap {
    * Look up available models per capability tier, whether delegation is enabled for this session,
    * which tiers and models are allowed for delegation, and the session's delegation token.
    */
+  'recurring.list': {
+    params: { projectId?: string | null; includeDisabled?: boolean } | void
+    result: { items: RecurringTask[] }
+  }
+  'recurring.get': {
+    params: { id: string }
+    result: RecurringTask | null
+  }
+  'recurring.create': {
+    params: RecurringCreateParams
+    result: RecurringTask
+  }
+  'recurring.update': {
+    params: RecurringUpdateParams
+    result: RecurringTask
+  }
+  'recurring.pause': {
+    params: { id: string }
+    result: RecurringTask
+  }
+  'recurring.resume': {
+    params: { id: string }
+    result: RecurringTask
+  }
+  'recurring.runNow': {
+    params: { id: string }
+    result: { recurring: RecurringTask; task: Task }
+  }
+  'recurring.delete': {
+    params: { id: string }
+    result: { ok: boolean; id: string }
+  }
+  'agent.recurringList': {
+    params: { sessionId: string; project?: string; includeDisabled?: boolean }
+    result: { ok: boolean; items?: RecurringTask[]; reply?: string; reason?: string }
+  }
+  'agent.recurringCreate': {
+    params: {
+      sessionId: string
+      title: string
+      prompt?: string
+      project?: string
+      schedule: RecurringCreateParams['schedule']
+      timezone?: string
+      kind?: string
+      priority?: string
+      finishPolicy?: string
+      workspaceMode?: string
+      overlapPolicy?: string
+      missedPolicy?: string
+      maxRuns?: number
+      enabled?: boolean
+    }
+    result: Record<string, unknown>
+  }
+  'agent.recurringUpdate': {
+    params: {
+      sessionId: string
+      id: string
+      title?: string
+      prompt?: string
+      schedule?: RecurringCreateParams['schedule']
+      timezone?: string
+      priority?: string
+      finishPolicy?: string
+      workspaceMode?: string
+      overlapPolicy?: string
+      missedPolicy?: string
+      maxRuns?: number | null
+      enabled?: boolean
+    }
+    result: Record<string, unknown>
+  }
   'agent.delegationStatus': {
     params: { sessionId: string }
     result: {
@@ -3922,6 +4000,7 @@ export type DaemonEvent =
   | { type: 'project.changed'; project: Project }
   | { type: 'resource.changed'; availability: ResourceAvailability }
   | { type: 'task.changed'; task: Task }
+  | { type: 'recurring.changed'; recurring: RecurringTask }
   | { type: 'run.changed'; run: Run }
   | { type: 'approval.opened'; approval: Approval }
   | { type: 'approval.answered'; approval: Approval }

@@ -1441,6 +1441,8 @@ export interface Task {
   epochPolicy?: TaskEpochPolicy | null
   /** Current highest epoch number recorded for this task, or null before first epoch. */
   currentEpochNum?: number | null
+  /** Recurring schedule that spawned this task, if any. */
+  recurringTaskId?: string | null
   /**
    * When the finish instruction was sent to the agent, if it has been.
    *

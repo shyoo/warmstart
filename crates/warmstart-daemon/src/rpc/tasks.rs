@@ -1056,7 +1056,7 @@ pub(crate) fn resolve_adapter_model_spec(
     Err(format!("'{model_id}' is not a model priced for {}", info.label))
 }
 
-fn validate_and_normalize_constraints(
+pub(crate) fn validate_and_normalize_constraints(
     state: &RpcState,
     raw: Option<&Value>,
 ) -> Result<String, String> {
@@ -3550,6 +3550,7 @@ pub(crate) fn task_to_json_with(
     map.insert("autoCompact".to_string(), json!(t.auto_compact));
     map.insert("epochPolicy".to_string(), epoch_policy);
     map.insert("currentEpochNum".to_string(), json!(current_epoch_num));
+    map.insert("recurringTaskId".to_string(), json!(t.recurring_task_id));
     map.insert("finishAskedAt".to_string(), json!(t.finish_asked_at));
     map.insert("conflictAskedAt".to_string(), json!(t.conflict_asked_at));
     map.insert("resolveRetryAskedAt".to_string(), json!(t.resolve_retry_asked_at));

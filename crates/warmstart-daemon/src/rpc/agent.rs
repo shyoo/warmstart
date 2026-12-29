@@ -120,7 +120,7 @@ fn mandate_allowed(mandate_json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn narrow_mandate_json(parent_mandate_json: &str) -> String {
+pub(crate) fn narrow_mandate_json(parent_mandate_json: &str) -> String {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(parent_mandate_json) else {
         return "{}".to_string();
     };
@@ -333,7 +333,7 @@ pub(crate) fn dispatch(
 }
 
 /// Look up the open run `(run_id, task_id, worker_id)` belonging to `session_id`.
-fn open_run_for_session(
+pub(crate) fn open_run_for_session(
     state: &RpcState,
     session_id: &str,
 ) -> Result<Option<(String, String, String)>, String> {
@@ -723,7 +723,7 @@ fn rpc_agent_project_list(state: &RpcState, params: Option<&Value>) -> Result<Va
     Ok(Value::Array(out))
 }
 
-fn resolve_target_project(state: &RpcState, query: &str) -> Result<Option<String>, String> {
+pub(crate) fn resolve_target_project(state: &RpcState, query: &str) -> Result<Option<String>, String> {
     if let Some(p) = state.db.get_project(query).map_err(err_str)? {
         if p.deleted_at.is_none() {
             return Ok(Some(p.id));

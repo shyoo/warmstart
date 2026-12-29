@@ -168,6 +168,42 @@ entity! {
         workspace_mode: String,
         land_after_turn: Option<String>,
         epoch_policy_json: Option<String>,
+        recurring_task_id: Option<String>,
+    }
+}
+
+entity! {
+    RecurringTask, NewRecurringTask, recurring_tasks, get_recurring_task, insert_recurring_task, update_recurring_task,
+    required {
+        seq: i64,
+        title: String,
+        prompt: String,
+        schedule_json: String,
+        created_at: i64,
+        updated_at: i64,
+        project_id: Option<String>,
+        next_run_at: Option<i64>,
+    }
+    stored {
+        kind: String,
+        priority: String,
+        finish_policy: String,
+        workspace_mode: String,
+        constraints_json: String,
+        mandate_json: String,
+        budget_json: String,
+        timezone: String,
+        enabled: bool,
+        overlap_policy: String,
+        missed_policy: String,
+        last_run_at: Option<i64>,
+        last_task_id: Option<String>,
+        last_status: Option<String>,
+        last_note: Option<String>,
+        run_count: i64,
+        max_runs: Option<i64>,
+        created_by_json: String,
+        deleted_at: Option<i64>,
     }
 }
 
@@ -461,6 +497,76 @@ impl Db {
                   limit 1",
             )?;
             Ok(query.query_row([task_id], TaskEpoch::from_row).optional()?)
+        })
+    }
+
+    pub fn next_recurring_seq(&self) -> Result<i64, DbError> {
+        self.read(|connection| {
+            let next: i64 = connection.query_row(
+                "select coalesce(max(seq), 0) + 1 from recurring_tasks",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(next)
+        })
+    }
+
+    pub fn get_recurring_task_by_seq(&self, seq: i64) -> Result<Option<RecurringTask>, DbError> {
+        self.read(|connection| {
+            let mut query = connection.prepare_cached(
+                "select * from recurring_tasks where seq = ? and deleted_at is null limit 1",
+            )?;
+            Ok(query.query_row([seq], RecurringTask::from_row).optional()?)
+        })
+    }
+
+    pub fn list_recurring_tasks(
+        &self,
+        project_id: Option<&str>,
+        include_disabled: bool,
+    ) -> Result<Vec<RecurringTask>, DbError> {
+        self.read(|connection| {
+            let mut sql = String::from("select * from recurring_tasks where deleted_at is null");
+            if !include_disabled {
+                sql.push_str(" and enabled = 1");
+            }
+            if project_id.is_some() {
+                sql.push_str(" and project_id = ?");
+            }
+            sql.push_str(" order by seq asc");
+            let mut stmt = connection.prepare(&sql)?;
+            let mut out = Vec::new();
+            if let Some(pid) = project_id {
+                let mut rows = stmt.query_map([pid], RecurringTask::from_row)?;
+                for row in &mut rows {
+                    out.push(row?);
+                }
+            } else {
+                let mut rows = stmt.query_map([], RecurringTask::from_row)?;
+                for row in &mut rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_due_recurring_tasks(&self, now_ms: i64) -> Result<Vec<RecurringTask>, DbError> {
+        self.read(|connection| {
+            let mut stmt = connection.prepare_cached(
+                "select * from recurring_tasks
+                  where deleted_at is null
+                    and enabled = 1
+                    and next_run_at is not null
+                    and next_run_at <= ?
+                  order by next_run_at asc, seq asc",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query_map([now_ms], RecurringTask::from_row)?;
+            for row in &mut rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 }

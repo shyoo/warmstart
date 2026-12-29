@@ -10,6 +10,7 @@ import { showsLiveOutput } from '../lib/live'
 import { tokens, whenParts } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
 import { TaskTypeIcon } from './TaskTypeIcon'
+import { RecurringTasksPanel } from './RecurringTasks'
 import { mergedSweepNote } from '../lib/looseends'
 import {
   PAGE_SIZE_OPTIONS,
@@ -270,6 +271,7 @@ export function Tasks({
   const [checkingMerged, setCheckingMerged] = useState(false)
   const [mergeNote, setMergeNote] = useState<string | null>(null)
   const [extraTasks, setExtraTasks] = useState<Record<string, Task>>({})
+  const [showRecurring, setShowRecurring] = useState(false)
 
   useEffect(() => {
     if (propsPendingDeliveries !== undefined) {
@@ -577,15 +579,32 @@ export function Tasks({
             Track and manage tasks for your AI agents. You, the controller, or an agent mid-run can create tasks.
           </p>
         </div>
-        <button
-          className="btn btn--primary"
-          onClick={() => window.dispatchEvent(new CustomEvent('warmstart:new-task', { detail: { projectId } }))}
-        >
-          New task
-        </button>
+        <div className="tasks-head-actions">
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showRecurring}
+            onClick={() => setShowRecurring((v) => !v)}
+          >
+            {showRecurring ? 'Hide recurring' : 'Recurring'}
+          </button>
+          <button
+            className="btn btn--primary"
+            onClick={() => window.dispatchEvent(new CustomEvent('warmstart:new-task', { detail: { projectId } }))}
+          >
+            New task
+          </button>
+        </div>
       </header>
 
       {error && <div className="alert">{error}</div>}
+      {showRecurring && (
+        <RecurringTasksPanel
+          projectId={projectId ?? null}
+          onOpenTask={onOpenTask}
+          onClose={() => setShowRecurring(false)}
+        />
+      )}
       {pendingDelete && (
         <div className="confirm-shade" role="presentation">
           <div

@@ -4,8 +4,8 @@ mod migrations;
 mod repositories;
 
 pub use repositories::{
-    NewProject, NewRun, NewSession, NewTask, NewTaskEpoch, NewWorker, Project, Run, Session, Task,
-    TaskEpoch, Worker,
+    NewProject, NewRecurringTask, NewRun, NewSession, NewTask, NewTaskEpoch, NewWorker, Project,
+    RecurringTask, Run, Session, Task, TaskEpoch, Worker,
 };
 pub use rusqlite::{Connection, Row};
 pub use warmstart_protocol::SCHEMA_BASELINE_VERSION;

@@ -41,6 +41,8 @@ pub enum FieldType {
     IntList,
     /// `task_create`'s `not_before`: `z.union([z.string(), z.number()])`.
     StringOrNumber,
+    /// Schedule shorthand string or structured JSON object.
+    StringOrJson,
     /// `ask_human`'s `options`: `z.union([z.array(z.union([z.string(), z.object({label, detail?})])), z.string()])`.
     AskOptions,
     /// `task_split`'s `pieces`.
@@ -65,7 +67,7 @@ impl FieldSpec {
         match self.field_type {
             FieldType::Boolean => FlagKind::Boolean,
             FieldType::Number | FieldType::Int => FlagKind::Number,
-            FieldType::String | FieldType::Enum(_) | FieldType::StringOrNumber => FlagKind::String,
+            FieldType::String | FieldType::Enum(_) | FieldType::StringOrNumber | FieldType::StringOrJson => FlagKind::String,
             FieldType::StringList | FieldType::IntList | FieldType::AskOptions => FlagKind::List,
             FieldType::SplitPieces | FieldType::DebateBriefs | FieldType::Unknown => FlagKind::Json,
         }
@@ -874,8 +876,74 @@ pub fn execute_tool(
                 Err(msg) => ToolResult::err(format!("Error: {msg}")),
             })
         }
+        "recurring_list" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_nonempty_str(&mut params, args, "project", "project");
+            insert_if_defined(&mut params, args, "include_disabled", "includeDisabled");
+            Ok(match call_rpc(client, "agent.recurringList", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
+        "recurring_create" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_nonempty_str(&mut params, args, "title", "title");
+            insert_if_nonempty_str(&mut params, args, "prompt", "prompt");
+            insert_schedule_arg(&mut params, args);
+            insert_if_nonempty_str(&mut params, args, "timezone", "timezone");
+            insert_if_nonempty_str(&mut params, args, "project", "project");
+            insert_if_nonempty_str(&mut params, args, "priority", "priority");
+            insert_if_nonempty_str(&mut params, args, "finish_policy", "finishPolicy");
+            insert_if_nonempty_str(&mut params, args, "workspace_mode", "workspaceMode");
+            insert_if_nonempty_str(&mut params, args, "overlap_policy", "overlapPolicy");
+            insert_if_nonempty_str(&mut params, args, "missed_policy", "missedPolicy");
+            insert_if_defined(&mut params, args, "max_runs", "maxRuns");
+            insert_if_defined(&mut params, args, "enabled", "enabled");
+            Ok(match call_rpc(client, "agent.recurringCreate", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
+        "recurring_update" => {
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(""));
+            insert_if_nonempty_str(&mut params, args, "id", "id");
+            insert_if_defined(&mut params, args, "title", "title");
+            insert_if_defined(&mut params, args, "prompt", "prompt");
+            insert_schedule_arg(&mut params, args);
+            insert_if_defined(&mut params, args, "timezone", "timezone");
+            insert_if_defined(&mut params, args, "priority", "priority");
+            insert_if_defined(&mut params, args, "finish_policy", "finishPolicy");
+            insert_if_defined(&mut params, args, "workspace_mode", "workspaceMode");
+            insert_if_defined(&mut params, args, "overlap_policy", "overlapPolicy");
+            insert_if_defined(&mut params, args, "missed_policy", "missedPolicy");
+            insert_if_defined(&mut params, args, "max_runs", "maxRuns");
+            insert_if_defined(&mut params, args, "enabled", "enabled");
+            Ok(match call_rpc(client, "agent.recurringUpdate", Value::Object(params))? {
+                Ok(val) => reply_ok_result(&val),
+                Err(msg) => ToolResult::err(msg),
+            })
+        }
         other => Ok(ToolResult::err(format!("No tool called '{other}'."))),
     }
+}
+
+fn insert_schedule_arg(obj: &mut Map<String, Value>, args: &Map<String, Value>) {
+    let Some(val) = args.get("schedule") else {
+        return;
+    };
+    if let Value::String(s) = val {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                obj.insert("schedule".to_string(), parsed);
+                return;
+            }
+        }
+    }
+    obj.insert("schedule".to_string(), val.clone());
 }
 
 fn fmt_num(v: &Value) -> String {
@@ -1208,6 +1276,53 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             description: "",
         }],
     },
+    ToolSpec {
+        name: "recurring_list",
+        title: "List recurring task schedules",
+        description: "List recurring tasks in this project, a named project, or \"all\" accessible projects.",
+        fields: &[
+            FieldSpec { key: "project", field_type: FieldType::String, required: false, nullable: false, description: "Project name, UUID, root path, or \"all\"" },
+            FieldSpec { key: "include_disabled", field_type: FieldType::Boolean, required: false, nullable: false, description: "Include paused schedules (default true)" },
+        ],
+    },
+    ToolSpec {
+        name: "recurring_create",
+        title: "Schedule a recurring task",
+        description: "Create a recurring task (daily, weekly, monthly, interval, or 5-field cron). E.g. --schedule \"daily 09:00\", \"weekdays 09:00\", \"weekly mon,fri 10:00\", \"every 2h\", or \"0 9 * * 1-5\".",
+        fields: &[
+            FieldSpec { key: "title", field_type: FieldType::String, required: true, nullable: false, description: "Title for each spawned task" },
+            FieldSpec { key: "schedule", field_type: FieldType::StringOrJson, required: true, nullable: false, description: "Schedule string or JSON object" },
+            FieldSpec { key: "prompt", field_type: FieldType::String, required: false, nullable: false, description: "Prompt for each spawned task (defaults to title)" },
+            FieldSpec { key: "timezone", field_type: FieldType::String, required: false, nullable: false, description: "\"local\" (default), \"UTC\", or offset like \"-08:00\"" },
+            FieldSpec { key: "project", field_type: FieldType::String, required: false, nullable: false, description: "Target project name, UUID, or root path" },
+            FieldSpec { key: "priority", field_type: FieldType::Enum(&["P0", "P1", "P2", "P3"]), required: false, nullable: false, description: "Task priority" },
+            FieldSpec { key: "finish_policy", field_type: FieldType::Enum(FINISH_POLICY_CHOICES), required: false, nullable: false, description: "Finish policy" },
+            FieldSpec { key: "workspace_mode", field_type: FieldType::Enum(&["inherit", "worktree", "trunk"]), required: false, nullable: false, description: "Workspace mode" },
+            FieldSpec { key: "overlap_policy", field_type: FieldType::Enum(&["allow", "skip_if_active"]), required: false, nullable: false, description: "Overlap handling (default allow)" },
+            FieldSpec { key: "missed_policy", field_type: FieldType::Enum(&["run_once", "skip"]), required: false, nullable: false, description: "Missed run handling (default run_once)" },
+            FieldSpec { key: "max_runs", field_type: FieldType::Int, required: false, nullable: false, description: "Optional max runs before auto-pausing" },
+            FieldSpec { key: "enabled", field_type: FieldType::Boolean, required: false, nullable: false, description: "Start active (default true)" },
+        ],
+    },
+    ToolSpec {
+        name: "recurring_update",
+        title: "Update, pause, or resume a recurring task",
+        description: "Modify a recurring task by r<seq> or UUID. Pass --enabled false to pause or --enabled true to resume.",
+        fields: &[
+            FieldSpec { key: "id", field_type: FieldType::String, required: true, nullable: false, description: "Recurring task ref (r1, 1, or UUID)" },
+            FieldSpec { key: "title", field_type: FieldType::String, required: false, nullable: false, description: "New title" },
+            FieldSpec { key: "prompt", field_type: FieldType::String, required: false, nullable: false, description: "New prompt" },
+            FieldSpec { key: "schedule", field_type: FieldType::StringOrJson, required: false, nullable: false, description: "New schedule string or JSON object" },
+            FieldSpec { key: "timezone", field_type: FieldType::String, required: false, nullable: false, description: "New timezone" },
+            FieldSpec { key: "priority", field_type: FieldType::Enum(&["P0", "P1", "P2", "P3"]), required: false, nullable: false, description: "New priority" },
+            FieldSpec { key: "finish_policy", field_type: FieldType::Enum(FINISH_POLICY_CHOICES), required: false, nullable: false, description: "New finish policy" },
+            FieldSpec { key: "workspace_mode", field_type: FieldType::Enum(&["inherit", "worktree", "trunk"]), required: false, nullable: false, description: "New workspace mode" },
+            FieldSpec { key: "overlap_policy", field_type: FieldType::Enum(&["allow", "skip_if_active"]), required: false, nullable: false, description: "New overlap policy" },
+            FieldSpec { key: "missed_policy", field_type: FieldType::Enum(&["run_once", "skip"]), required: false, nullable: false, description: "New missed policy" },
+            FieldSpec { key: "max_runs", field_type: FieldType::Int, required: false, nullable: true, description: "New max runs (or null)" },
+            FieldSpec { key: "enabled", field_type: FieldType::Boolean, required: false, nullable: false, description: "Pause (false) or resume (true)" },
+        ],
+    },
 ];
 
 #[cfg(test)]
@@ -1305,5 +1420,58 @@ mod tests {
         let both_res = execute_tool(tool.name, &both_args, &both_client).unwrap();
         assert!(both_res.is_error);
         assert!(both_client.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recurring_create_accepts_shorthand_and_json_schedule() {
+        let tool = tool_named(WORKER_TOOLS, "recurring_create").unwrap();
+        let parsed = parse_args(
+            tool,
+            &s(&["--title", "Daily check", "--schedule", "daily 09:00"]),
+        );
+        let args = match parsed {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &args), None);
+        let client = FakeClient::new(json!({ "ok": true, "reply": "Created r1" }));
+        let res = execute_tool(tool.name, &args, &client).unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.text, "Created r1");
+        assert_eq!(
+            client.calls.lock().unwrap()[0],
+            (
+                "agent.recurringCreate".to_string(),
+                json!({ "sessionId": "", "title": "Daily check", "schedule": "daily 09:00" })
+            )
+        );
+
+        let parsed_json = parse_args(
+            tool,
+            &s(&[
+                "--title",
+                "Weekly",
+                "--schedule",
+                r#"{"kind":"weekly","days":[1,3,5],"time":"10:00"}"#,
+                "--overlap-policy",
+                "skip_if_active",
+            ]),
+        );
+        let args_json = match parsed_json {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &args_json), None);
+        let client2 = FakeClient::new(json!({ "ok": true, "reply": "Created r2" }));
+        let res2 = execute_tool(tool.name, &args_json, &client2).unwrap();
+        assert!(!res2.is_error);
+        assert_eq!(
+            client2.calls.lock().unwrap()[0].1["schedule"],
+            json!({ "kind": "weekly", "days": [1, 3, 5], "time": "10:00" })
+        );
+        assert_eq!(
+            client2.calls.lock().unwrap()[0].1["overlapPolicy"],
+            json!("skip_if_active")
+        );
     }
 }

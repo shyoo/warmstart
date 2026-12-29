@@ -13,6 +13,7 @@ pub mod modelsort;
 pub mod modeltags;
 pub mod orchestrator;
 pub mod quotapace;
+pub mod recurrence;
 pub mod routing;
 pub mod smartroute;
 pub mod tasks;

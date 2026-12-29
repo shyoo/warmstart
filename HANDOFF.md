@@ -1,12 +1,14 @@
 # Warmstart — Session Handoff
 
 Warmstart now builds the Tauri desktop host, Rust daemon, native agent CLI and native MCP server.
-Vite builds the desktop and phone frontends. Migration 107 adds the partial covering index
-`runs_completed_tokens` (after Migration 106's worker watch columns, Migration 105's opening prompt
-backfill, Migration 104's `workers.default_efforts_json`, Migration 103's
-`workers.quota_pacing_json`, and Migration 102's `task_epochs`, `runs.epoch_id`, and
-`tasks.epoch_policy_json`). Older schemas need the v0.3.18 migration step documented in
-[Data model](docs/data-model.md).
+Vite builds the desktop and phone frontends. Migration 108 adds `recurring_tasks` and
+`tasks.recurring_task_id` (after Migration 107's `runs_completed_tokens` index, Migration 106's
+worker watch columns, Migration 105's opening prompt backfill, Migration 104's
+`workers.default_efforts_json`, Migration 103's `workers.quota_pacing_json`, and Migration 102's
+`task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
+migration step documented in [Data model](docs/data-model.md).
+
+**Add recurring task support across daemon, MCP, CLI & UI (t1827)** adds zero-token recurring schedules (`daily`, `weekly`, `monthly`, `interval`, and 5-field `cron`) with `timezone` (`local`/`UTC`/offset), `overlap_policy` (`allow` | `skip_if_active`), `missed_policy` (`run_once` | `skip`), and optional `max_runs`: (1) pure-`std` engine in [`recurrence.rs`](crates/warmstart-core/src/recurrence.rs), Migration 108 in [`migrations.rs`](crates/warmstart-db/src/migrations.rs), and `RecurringTask` CRUD in [`repositories.rs`](crates/warmstart-db/src/repositories.rs). (2) Zero-token scheduler firing with CAS on `next_run_at` in [`runtime/recurring.rs`](crates/warmstart-daemon/src/runtime/recurring.rs) and [`scheduler_loop.rs`](crates/warmstart-daemon/src/scheduler_loop.rs), plus `recurring.*` and worker-tier `agent.recurringList` / `agent.recurringCreate` / `agent.recurringUpdate` RPCs in [`rpc/recurring.rs`](crates/warmstart-daemon/src/rpc/recurring.rs) (mandate-scoped; delete is human-only). (3) Exposed `recurring_list`, `recurring_create`, and `recurring_update` in [`warmstart-mcp`](crates/warmstart-mcp/src/tools.rs) (worker + controller) and [`warmstart-agent`](crates/warmstart-agent/src/tools.rs) CLI (`FieldType::StringOrJson` accepts both shorthand strings and JSON objects). (4) Added shared TS types ([`recurrence.ts`](src/shared/recurrence.ts)) and a collapsible **Recurring** panel inside [`Tasks.tsx`](src/renderer/src/components/Tasks.tsx) ([`RecurringTasks.tsx`](src/renderer/src/components/RecurringTasks.tsx)).
 
 **Fix false green sidebar project completion dots after `completedLimit: 0` (t1820)** fixes previously completed projects (e.g. `warmstart`'s `t1809` from `00:24:31`, 7h before `orchestratord` pid 21488 started) lighting green (`project-dot--completed`) when switching/viewing projects: `t1717` switched `App.tsx` startup `task.list` to `completedLimit: 0`, leaving historical `completed` tasks out of `ProjectCompletions.statuses`; subsequent lazy `observeTasks` reads (`Tasks`, `Flow`, `TaskThread`) and `task.changed` updates called `observe(..., false)` and treated first-seen historical completions as unread. All three `App.tsx` `observe` calls now pass `knownTransitionsOnly = true` (removing unused `completionSnapshotLoaded`) so only transitions from a known non-`completed` status light a project green ([`projectcompletion.ts`](src/renderer/src/lib/projectcompletion.ts), [`App.tsx`](src/renderer/src/App.tsx)).
 

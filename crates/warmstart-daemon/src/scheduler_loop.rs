@@ -315,7 +315,9 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
 
     let admitted_sched = admit_scheduled(&state.db, now).map_err(|e| e.to_string())?;
     let admitted_blocked = admit_blocked(&state.db, now).map_err(|e| e.to_string())?;
-    let admitted = admitted_sched + admitted_blocked;
+    let admitted_recurring =
+        crate::runtime::recurring::fire_due_recurring_tasks(state, now).unwrap_or(0);
+    let admitted = admitted_sched + admitted_blocked + admitted_recurring;
 
     if defer_landings {
         let _ = crate::runtime::auto_land::spawn_queued_landings(

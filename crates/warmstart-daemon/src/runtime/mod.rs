@@ -157,6 +157,7 @@ pub mod epoch;
 pub mod helpers;
 pub mod prompt_dispatch;
 pub mod quota_poller;
+pub mod recurring;
 pub mod review_runner;
 pub mod subtask_brief;
 pub mod transcript_tailer;

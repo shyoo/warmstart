@@ -27,6 +27,7 @@ mod conversations;
 pub mod ops_ext;
 pub mod projects;
 pub mod projects_ext;
+pub mod recurring;
 pub mod remote_rpc;
 pub mod sessions;
 pub mod system;
@@ -294,6 +295,19 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         | "agent.taskModify"
         | "agent.projectSettings"
         | "agent.delegationStatus" => agent::dispatch,
+
+        // ---- recurring tasks
+        "recurring.list"
+        | "recurring.get"
+        | "recurring.create"
+        | "recurring.update"
+        | "recurring.pause"
+        | "recurring.resume"
+        | "recurring.runNow"
+        | "recurring.delete"
+        | "agent.recurringList"
+        | "agent.recurringCreate"
+        | "agent.recurringUpdate" => recurring::dispatch,
 
         // ---- chat & controller
         "chat.history" | "chat.send" | "controller.report" | "controller.drain" => {

@@ -1090,6 +1090,62 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                 &["note"],
             ),
         ),
+        def(
+            "recurring_list",
+            "List recurring task schedules",
+            "List recurring tasks in this project, a named `project`, or `\"all\"` accessible projects (respecting `mandate.projectIds`). Shows id (`r<seq>`), status, cadence, next run time, and run count.",
+            obj_schema(
+                json!({
+                    "project": { "type": "string", "description": "Optional project name, UUID, root path, or \"all\"." },
+                    "include_disabled": { "type": "boolean", "description": "Include paused schedules (default true)." }
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "recurring_create",
+            "Schedule a recurring task",
+            "Create a recurring task schedule (daily, weekly, monthly, interval, or 5-field cron) that automatically spawns a new task on each due occurrence without spending tokens in between. Accepts a shorthand string like \"daily 09:00\", \"weekdays 09:00\", \"weekly mon,wed,fri 10:00\", \"monthly 1 08:30\", \"every 2h\", or \"0 9 * * 1-5\", or a structured object `{ kind: \"daily\"|\"weekly\"|\"monthly\"|\"interval\"|\"cron\", ... }`.",
+            obj_schema(
+                json!({
+                    "title": { "type": "string", "description": "Title for each spawned task." },
+                    "prompt": { "type": "string", "description": "Full prompt sent to each spawned task (defaults to title)." },
+                    "schedule": { "description": "Schedule string (e.g. \"daily 09:00\", \"weekdays 09:00\", \"weekly mon,fri 10:00\", \"monthly 1 08:00\", \"every 2h\", \"0 9 * * 1-5\") or structured object." },
+                    "timezone": { "type": "string", "description": "\"local\" (default), \"UTC\", or fixed offset like \"-08:00\" / \"+09:00\"." },
+                    "project": { "type": "string", "description": "Optional target project (name, UUID, or root path; defaults to this task's project)." },
+                    "priority": { "type": "string", "enum": PRIORITY_CHOICES },
+                    "finish_policy": { "type": "string", "enum": FINISH_POLICY_CHOICES },
+                    "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
+                    "overlap_policy": { "type": "string", "enum": ["allow", "skip_if_active"], "description": "Skip spawning if the previous spawned task is still active (default \"allow\")." },
+                    "missed_policy": { "type": "string", "enum": ["run_once", "skip"], "description": "How to handle overdue occurrences after downtime (default \"run_once\")." },
+                    "max_runs": { "type": "integer", "description": "Optional maximum number of occurrences before auto-pausing." },
+                    "enabled": { "type": "boolean", "description": "Start active (true, default) or paused (false)." }
+                }),
+                &["title", "schedule"],
+            ),
+        ),
+        def(
+            "recurring_update",
+            "Update, pause, or resume a recurring task",
+            "Modify an existing recurring task (by `r<seq>` or UUID) within accessible projects. Pass `enabled: false` to pause or `enabled: true` to resume. Deleting recurring tasks is human-only.",
+            obj_schema(
+                json!({
+                    "id": { "type": "string", "description": "Recurring task ref (`r1`, `1`, or UUID)." },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "schedule": { "description": "New schedule string or structured object." },
+                    "timezone": { "type": "string" },
+                    "priority": { "type": "string", "enum": PRIORITY_CHOICES },
+                    "finish_policy": { "type": "string", "enum": FINISH_POLICY_CHOICES },
+                    "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
+                    "overlap_policy": { "type": "string", "enum": ["allow", "skip_if_active"] },
+                    "missed_policy": { "type": "string", "enum": ["run_once", "skip"] },
+                    "max_runs": { "type": ["integer", "null"] },
+                    "enabled": { "type": "boolean" }
+                }),
+                &["id"],
+            ),
+        ),
     ]
 }
 
@@ -1877,6 +1933,113 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
                 Err(err) => ToolResult::failed(err),
             }
         }
+        "recurring_list" => {
+            let project = match opt_str(name, args, "project") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let include_disabled = match opt_bool(name, args, "include_disabled") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            insert_if_non_empty(&mut params, "project", project);
+            if let Some(inc) = include_disabled {
+                params.insert("includeDisabled".into(), json!(inc));
+            }
+            match ctx.rpc_call("agent.recurringList", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "recurring_create" => {
+            let title = match req_str(name, args, "title") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(schedule) = args.get("schedule") else {
+                return invalid_args(name, "expected `schedule`");
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            params.insert("title".into(), json!(title));
+            params.insert("schedule".into(), schedule.clone());
+            for (from, to) in [
+                ("prompt", "prompt"),
+                ("timezone", "timezone"),
+                ("project", "project"),
+                ("priority", "priority"),
+                ("finish_policy", "finishPolicy"),
+                ("workspace_mode", "workspaceMode"),
+                ("overlap_policy", "overlapPolicy"),
+                ("missed_policy", "missedPolicy"),
+            ] {
+                match opt_str(name, args, from) {
+                    Ok(v) => insert_if_non_empty(&mut params, to, v),
+                    Err(e) => return e,
+                }
+            }
+            match opt_i64(name, args, "max_runs") {
+                Ok(Some(v)) => {
+                    params.insert("maxRuns".into(), json!(v));
+                }
+                Ok(None) => {}
+                Err(e) => return e,
+            }
+            match opt_bool(name, args, "enabled") {
+                Ok(Some(v)) => {
+                    params.insert("enabled".into(), json!(v));
+                }
+                Ok(None) => {}
+                Err(e) => return e,
+            }
+            match ctx.rpc_call("agent.recurringCreate", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "recurring_update" => {
+            let id = match req_str(name, args, "id") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("sessionId".into(), json!(ctx.session_id));
+            params.insert("id".into(), json!(id));
+            if let Some(schedule) = args.get("schedule") {
+                params.insert("schedule".into(), schedule.clone());
+            }
+            for (from, to) in [
+                ("title", "title"),
+                ("prompt", "prompt"),
+                ("timezone", "timezone"),
+                ("priority", "priority"),
+                ("finish_policy", "finishPolicy"),
+                ("workspace_mode", "workspaceMode"),
+                ("overlap_policy", "overlapPolicy"),
+                ("missed_policy", "missedPolicy"),
+            ] {
+                match opt_str(name, args, from) {
+                    Ok(v) => insert_if_non_empty(&mut params, to, v),
+                    Err(e) => return e,
+                }
+            }
+            if let Some(v) = args.get("max_runs") {
+                params.insert("maxRuns".into(), v.clone());
+            }
+            match opt_bool(name, args, "enabled") {
+                Ok(Some(v)) => {
+                    params.insert("enabled".into(), json!(v));
+                }
+                Ok(None) => {}
+                Err(e) => return e,
+            }
+            match ctx.rpc_call("agent.recurringUpdate", Value::Object(params)) {
+                Ok(res) => reply_from_rpc(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
         _ => ToolResult::failed(format!("Tool {name} not found")),
     }
 }
@@ -2230,6 +2393,63 @@ fn controller_tool_defs() -> Vec<ToolDef> {
                 &["id"],
             ),
         ),
+        def(
+            "recurring_list",
+            "List recurring task schedules",
+            "List recurring tasks across all projects or filtered by `project_id`.",
+            obj_schema(
+                json!({
+                    "project_id": { "type": "string" },
+                    "include_disabled": { "type": "boolean" }
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "recurring_create",
+            "Schedule a recurring task",
+            "Create a recurring task schedule (daily, weekly, monthly, interval, or 5-field cron). Accepts shorthand string or structured schedule object.",
+            obj_schema(
+                json!({
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "schedule": { "description": "e.g. \"daily 09:00\", \"weekdays 09:00\", \"weekly mon,fri 10:00\", \"every 2h\", \"0 9 * * 1-5\" or structured object." },
+                    "timezone": { "type": "string" },
+                    "priority": { "type": "string", "enum": PRIORITY_CHOICES },
+                    "finish_policy": { "type": "string", "enum": FINISH_POLICY_CHOICES },
+                    "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
+                    "overlap_policy": { "type": "string", "enum": ["allow", "skip_if_active"] },
+                    "missed_policy": { "type": "string", "enum": ["run_once", "skip"] },
+                    "max_runs": { "type": "integer" },
+                    "enabled": { "type": "boolean" }
+                }),
+                &["title", "schedule"],
+            ),
+        ),
+        def(
+            "recurring_update",
+            "Update, pause, or resume a recurring task",
+            "Modify an existing recurring task by `r<seq>` or UUID (`enabled: false` pauses; `enabled: true` resumes).",
+            obj_schema(
+                json!({
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "project_id": { "type": ["string", "null"] },
+                    "schedule": {},
+                    "timezone": { "type": "string" },
+                    "priority": { "type": "string", "enum": PRIORITY_CHOICES },
+                    "finish_policy": { "type": "string", "enum": FINISH_POLICY_CHOICES },
+                    "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
+                    "overlap_policy": { "type": "string", "enum": ["allow", "skip_if_active"] },
+                    "missed_policy": { "type": "string", "enum": ["run_once", "skip"] },
+                    "max_runs": { "type": ["integer", "null"] },
+                    "enabled": { "type": "boolean" }
+                }),
+                &["id"],
+            ),
+        ),
     ]
 }
 
@@ -2575,6 +2795,96 @@ fn dispatch_controller(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Val
                 None => ToolResult::failed("no settings provided to update"),
             }
         }
+        "recurring_list" => {
+            let mut params = Map::new();
+            if let Ok(v) = opt_str(name, args, "project_id") {
+                insert_if_non_empty(&mut params, "projectId", v);
+            }
+            if let Ok(Some(inc)) = opt_bool(name, args, "include_disabled") {
+                params.insert("includeDisabled".into(), json!(inc));
+            }
+            match ctx.rpc_call("recurring.list", Value::Object(params)) {
+                Ok(res) => ToolResult::from_value(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "recurring_create" => {
+            let title = match req_str(name, args, "title") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(schedule) = args.get("schedule") else {
+                return invalid_args(name, "expected `schedule`");
+            };
+            let mut params = Map::new();
+            params.insert("title".into(), json!(title));
+            params.insert("schedule".into(), schedule.clone());
+            for (from, to) in [
+                ("prompt", "prompt"),
+                ("project_id", "projectId"),
+                ("timezone", "timezone"),
+                ("priority", "priority"),
+                ("finish_policy", "finishPolicy"),
+                ("workspace_mode", "workspaceMode"),
+                ("overlap_policy", "overlapPolicy"),
+                ("missed_policy", "missedPolicy"),
+            ] {
+                match opt_str(name, args, from) {
+                    Ok(v) => insert_if_non_empty(&mut params, to, v),
+                    Err(e) => return e,
+                }
+            }
+            if let Ok(Some(v)) = opt_i64(name, args, "max_runs") {
+                params.insert("maxRuns".into(), json!(v));
+            }
+            if let Ok(Some(v)) = opt_bool(name, args, "enabled") {
+                params.insert("enabled".into(), json!(v));
+            }
+            params.insert("createdBy".into(), json!({ "kind": "controller" }));
+            match ctx.rpc_call("recurring.create", Value::Object(params)) {
+                Ok(res) => ToolResult::from_value(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
+        "recurring_update" => {
+            let id = match req_str(name, args, "id") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut params = Map::new();
+            params.insert("id".into(), json!(id));
+            if let Some(schedule) = args.get("schedule") {
+                params.insert("schedule".into(), schedule.clone());
+            }
+            for (from, to) in [
+                ("title", "title"),
+                ("prompt", "prompt"),
+                ("timezone", "timezone"),
+                ("priority", "priority"),
+                ("finish_policy", "finishPolicy"),
+                ("workspace_mode", "workspaceMode"),
+                ("overlap_policy", "overlapPolicy"),
+                ("missed_policy", "missedPolicy"),
+            ] {
+                match opt_str(name, args, from) {
+                    Ok(v) => insert_if_non_empty(&mut params, to, v),
+                    Err(e) => return e,
+                }
+            }
+            if let Some(v) = args.get("project_id") {
+                params.insert("projectId".into(), v.clone());
+            }
+            if let Some(v) = args.get("max_runs") {
+                params.insert("maxRuns".into(), v.clone());
+            }
+            if let Ok(Some(v)) = opt_bool(name, args, "enabled") {
+                params.insert("enabled".into(), json!(v));
+            }
+            match ctx.rpc_call("recurring.update", Value::Object(params)) {
+                Ok(res) => ToolResult::from_value(&res),
+                Err(err) => ToolResult::failed(err),
+            }
+        }
         _ => ToolResult::failed(format!("Tool {name} not found")),
     }
 }
@@ -2610,13 +2920,15 @@ mod tests {
         let worker_names: Vec<String> = list_tools(Tier::Worker).into_iter().map(|t| t.name).collect();
         let controller_names: Vec<String> = list_tools(Tier::Controller).into_iter().map(|t| t.name).collect();
 
-        assert_eq!(worker_names.len(), 26);
-        assert_eq!(controller_names.len(), 14);
+        assert_eq!(worker_names.len(), 29);
+        assert_eq!(controller_names.len(), 17);
         assert_eq!(worker_names[0], "approve");
         assert_eq!(controller_names[0], "approve");
 
         assert!(!worker_names.contains(&"task_delete".into()));
         assert!(!controller_names.contains(&"task_delete".into()));
+        assert!(!worker_names.contains(&"recurring_delete".into()));
+        assert!(!controller_names.contains(&"recurring_delete".into()));
 
         for name in [
             "task_read",
@@ -2644,6 +2956,9 @@ mod tests {
             "debate_round",
             "task_depend",
             "handoff",
+            "recurring_list",
+            "recurring_create",
+            "recurring_update",
         ] {
             assert!(worker_names.contains(&name.into()), "missing worker tool {name}");
         }
@@ -2662,6 +2977,9 @@ mod tests {
             "project_list",
             "project_add",
             "project_settings_update",
+            "recurring_list",
+            "recurring_create",
+            "recurring_update",
         ] {
             assert!(
                 controller_names.contains(&name.into()),

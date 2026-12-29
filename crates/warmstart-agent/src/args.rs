@@ -452,6 +452,18 @@ fn validate_field(field: &FieldSpec, value: &Value, issues: &mut Vec<String>) {
                 );
             }
         }
+        FieldType::StringOrJson => {
+            if !(value.is_string() || value.is_object()) {
+                push_issue(
+                    issues,
+                    &[field.key],
+                    format!(
+                        "Expected schedule string or object, received {}",
+                        json_type_name(value)
+                    ),
+                );
+            }
+        }
         FieldType::AskOptions => match value {
             Value::String(_) => {}
             Value::Array(arr) => {
@@ -766,6 +778,9 @@ mod tests {
             "project_list",
             "project_settings",
             "project_settings_update",
+            "recurring_create",
+            "recurring_list",
+            "recurring_update",
             "request_directory",
             "subtask_brief",
             "subtask_brief_alarm",
