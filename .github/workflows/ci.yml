@@ -59,6 +59,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          cache: npm
+      - run: npm ci
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -78,6 +80,38 @@ jobs:
       - run: npm run test:rust:phase1
       - run: npm run test:daemon
       - run: node test/rust-rpc-coverage.test.mjs
+      - run: npm run test:contract
+      - run: npm run test:perf
+  # L3 headless browser UI suite driving the built renderer against an isolated Rust daemon.
+  ui:
+    name: ui · ${{ matrix.os }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-
+      - run: npm ci
+      - run: npm run build
+      - run: npm run build:rust
+      - run: npm run test:ui -- --require-browser
   # Isolated Tauri 2 desktop shell crate (`src-tauri/`).
   tauri:
     name: tauri · ${{ matrix.os }}
@@ -113,8 +147,12 @@ jobs:
           key: tauri-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
           restore-keys: |
             tauri-${{ runner.os }}-${{ runner.arch }}-
+      - run: npm run build:rust
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Tauri shell integration tests against live daemon
+        env:
+          WARMSTART_REQUIRE_DAEMON: '1'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: npm run test:tauri:pack
       - name: Build Tauri 2 sidecars and desktop binary
         if: github.event_name != 'pull_request'
@@ -125,3 +163,21 @@ jobs:
       - name: Smoke-test packaged Tauri app
         if: github.event_name != 'pull_request' && runner.os != 'Linux'
         run: npm run test:pack
+
+  # On-demand and main-branch coverage summary across TypeScript and Rust.
+  coverage:
+    name: coverage
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: npm ci
+      - run: npm run coverage
+      - run: cargo llvm-cov --workspace --summary-only

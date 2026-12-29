@@ -9,16 +9,19 @@ databases and repositories.
 | Scope | Command | What it exercises |
 |---|---|---|
 | Frontend and tooling | `npm test` | Shared contracts, renderer, mobile UI and development scripts |
-| Rust workspace | `cargo test --workspace` | Unit tests and integration tests for the daemon, workflow, VCS, agent CLI and MCP |
-| Tauri host | `npm run build` then `cargo test --manifest-path src-tauri/Cargo.toml` | Host commands, lifecycle, window state, events and the desktop client |
+| Rust workspace | `cargo test --workspace` | Unit tests, adapter golden fixtures (`crates/warmstart-adapters/tests/fixtures/`), edge-case suites, and daemon E2E suites (`routing_e2e`, `debate_e2e`, `runtime_lifecycle_e2e`) |
+| Tauri host | `npm run build`, `npm run build:rust`, then `WARMSTART_REQUIRE_DAEMON=1 cargo test --manifest-path src-tauri/Cargo.toml` | Host commands, lifecycle, window state, events, desktop client, and live-daemon shell integration (`src-tauri/tests/shell_integration.rs`) |
 | Daemon binary | `npm run build:rust` then `npm run test:daemon` | HTTP/WS, authentication, task and project lifecycle, remote pairing, data adoption and shutdown |
-| CLI and RPC contract | `npm run build:rust` then `npm run test:rust:phase1` and `node test/rust-rpc-coverage.test.mjs` | CLI and MCP commands, and coverage of the TypeScript RPC catalog by the running daemon |
-| Desktop package | `npm run build`, `npm run pack:tauri`, then `npm run test:pack` | Headless desktop startup, bundled resources, isolated daemon, PTY output and graceful shutdown |
+| CLI and RPC contract | `npm run build:rust` then `npm run test:rust:phase1`, `node test/rust-rpc-coverage.test.mjs`, and `npm run test:contract` | CLI and MCP commands, RPC catalog coverage, and runtime TS-AST wire validation of live `/rpc` responses and `/events` WebSocket payloads against `src/shared/protocol.ts` |
+| L3 UI (headless browser) | `npm run build`, `npm run build:rust`, then `npm run test:ui -- --require-browser` | Built desktop bundle served behind a token-free test bridge against a live isolated `warmstart-daemon`, driven over CDP (WS push, `DebateBoard`, controller chat refusal, zero uncaught exceptions) |
+| Daemon performance | `npm run build:rust` then `npm run test:perf` | Latency and payload sanity checks for the running Rust daemon |
+| Desktop package | `npm run build`, `npm run pack:tauri`, then `npm run test:pack` | Headless desktop startup, bundled resources, isolated daemon, PTY output, structured RPC errors, live WS events, and graceful shutdown |
 | Live agent | `npm run test:e2e` | A real agent completing and landing a task |
 
 `npm run test:rust` runs both Rust test commands. `npm run test:all` builds the frontend, runs
-the frontend and Rust tests, builds the debug desktop app and sidecars, and drives the daemon and
-desktop smoke suites. `npm run test:tauri:pack` checks packager configuration without compiling.
+the frontend and Rust tests, builds the debug desktop app and sidecars, and drives the daemon,
+contract, UI, performance, and desktop smoke suites. `npm run test:tauri:pack` checks packager
+configuration without compiling.
 
 The binary suites test the build products already on disk. Rebuild before using them to verify a
 source change. Use the debug profile for the daemon suite and `npm run pack` for the release
@@ -56,7 +59,8 @@ desktop app as well.
 ## 3. Coverage and timing
 
 `npm run coverage` measures TypeScript sources with V8, without adding a coverage threshold.
-Rust suites and work exercised in the packaged app are outside that measurement.
+`cargo llvm-cov --workspace --summary-only` measures Rust coverage (run in the CI `coverage` job on
+`main` and `workflow_dispatch` via `taiki-e/install-action@cargo-llvm-cov`).
 
 `npm test` retains a one-minute wall-time warning (`WARMSTART_TEST_WARN_MS` overrides it).
 Treat times during concurrent builds as separate measurements. Record the host, invocation and

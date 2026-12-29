@@ -7,7 +7,34 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
-**Opening prompt persistence & Migration 105 backfill (t1763 ← t1754)** fixes the Warmstart-Tauri
+**Tauri/Rust seams & test coverage recovery (t1771)** fixes live regressions uncovered by reviewing
+post-`620d3ebb` Tauri/Rust code paths and restores zero-token contract, E2E, L3 UI, shell, edge,
+and perf coverage: (1) `controller.rs` records human prompt before no-controller/spawn refusals
+(`test:daemon` green); `src-tauri` extracts `{ error: { message } }` & `{ error: "..." }`;
+`scheduler_loop.rs` wires all 10 severed scheduler inputs plus pure `prepaid.rs` and live
+`rate_limit_samples`; `debate.rs`/RPC/prompt dispatch fix citations, flip reports, convergence
+validation, attachment/lens inheritance, parked `task.message`, `discuss` verdict retention, and
+`DebateBoard` live seat refresh + singular/plural warning; `review_runner.rs` runs cross-adapter
+peer reviews (Windows `.cmd` spaced-path quoting fixed). (2) Runtime wire validation caught and
+fixed 10 drifts across `doctor.run` (`path`/`version`, `tailscale`), capability-driven
+`worker.unattendedAuthority`, `fleet.list` (`unavailable`/`atCapacity`/`reservedSlots`),
+`project.config.schema_version`, `task.estimate`/`estimatePreview`, canonical `CancelRecord`,
+`question.answer` normalization, and `DaemonEvent` (`settings.changed`, `approval.ruleChanged`,
+`approval.ruleRemoved`). (3) Added golden parity fixtures, `routing_e2e`/`debate_e2e`/
+`runtime_lifecycle_e2e`, `rpc-contract.test.mjs`, headless-CDP `ui-l3.test.mjs`,
+`rust-performance.test.mjs`, `shell_integration.rs`, upgraded `tauri-smoke.test.mjs`, recovered
+8 adapter fixtures (`adapters_suite.rs`), `cost_edge_cases.rs`, `workflow_edge_cases.rs`, 4 Vitest
+suites, and CI gates (`ui`, `contract`, `perf`, `WARMSTART_REQUIRE_DAEMON=1`, `coverage`). On
+Windows (2026-12-28): `typecheck`, `lint`, `npm test` (136/137 files, 1,454 passed, 1 skipped),
+`src-tauri` clippy `-D warnings` (0 warnings), `cargo test --workspace` (670 passed, 0 failed,
+1 ignored across 94 targets), `src-tauri` with `WARMSTART_REQUIRE_DAEMON=1` (63 unit + 2
+`shell_integration`), `test:rust:phase1`, `test:daemon` (57/57), `rust-rpc-coverage` (6/6),
+`test:contract` (65/65, 61 RPCs + 26 WS events), `test:ui -- --require-browser` (12/12, 0 JS
+errors), `test:perf` (6/6; 500t/5kq seed 27ms, p95=79ms, `/health` p95=4ms, rebuilds=1), and
+`tauri-smoke` (11/11) all passed. Workspace clippy reports 0 warnings in `t1771` files (16
+pre-existing warnings in untouched `warmstart-daemon` code under `rustc 1.99.1`).
+
+**Opening prompt persistence & Migration 105 backfill (t1763 ← t1754)** fixes missing opening
 regression where tasks filed without a separate `prompt` field or attachments (e.g. `t1747`, `t1753`,
 `t1754`, `t1755`) omitted their opening `task_messages` row, leaving the Thread header blank and
 pushing Run #1's prompt chip into the live bubble: (1) `rpc_task_create` (`task.create`/`task.plan`),
@@ -50,8 +77,7 @@ latest recorded session was from 2026-10-07. Screen probes now check local prere
 launch; Muse needs a nonempty `config/muse/auth.json`. The debate fixtures keep synthetic workers
 disabled when injecting runner events. On Windows (2026-12-28), the quota suite passed 8 tests
 (1 ignored), the debate suites passed 10, and the release smoke test passed all 8 checks. The new
-quota regression failed with the guard removed and passed after it was restored. The daemon L2
-suite still fails its controller chat-history assertion on both installed `c054036d` and this build.
+quota regression failed with the guard removed and passed after it was restored.
 
 **Aggregate/delegation landing & delegation RPC/prompt parity (t1761 ← t1757/t1760)** fixes why
 `awardtracker` `t1757` (and `t1756`/`t1758`/`t1759`) stopped at `origin_refusal` instead of merging
@@ -103,55 +129,16 @@ persists `handoff_note` and returns reply guidance. On Windows (2026-12-28): `ty
 `cargo test --workspace` (559 passed, 1 ignored across 81 targets, including
 `t1752_workspace_held_and_summary` 5/5) all passed.
 
-**Debate seat stall panic & terminal completion fallback (t1746 ← t1737/t1738/t1739)** fixed `t1738`
-panicking on UTF-8 byte-index slicing in `debate.rs` (discarding `TurnTracker` silently in
-`lifecycle.rs`) and `t1739` stalling on markdown-formatted `**TASK COMPLETE:**` on `Once` streams.
-Now `debate.rs`/`muse.rs` use `.get(..n)`, `lifecycle.rs` keeps `TurnTracker` behind `Arc<Mutex<_>>`
-with daily logging, `turn_handler.rs` unifies markdown-tolerant fence-safe end-of-reply contracts,
-and `threadbubble.ts` deduplicates echoes. **VCS migration skips broken pool slots (t1745)** lets
-`project.migrateVcs` (`rpc/projects.rs`) lock the pool, preserve unregistered non-empty slots (e.g.
-ACL-denied `ws1`), rebuild via `WorktreePool::ensure`, persist returned slots, and roll back cleanly
-on failure. **Debate arbitration, `warmstart-agent` prompts & seat extraction (t1744 ← t1737)** added
-shared `runtime/debate.rs` (round-grouped position extraction, markdown-tolerant arbitration,
-`DEBATE ROUND CONTINUE/CONVERGED` parsing), capability-driven `PromptToolCaps`, root debate
-mandates, and clean `discuss` → `conversation` transitions.
-
-**Workspace-held deadlock & recovery (t1743)** fixes permanent `workspace held` stalls when a
-pool slot is unregistered or corrupted (`VcsBackend::is_valid_workspace` / `prune_stale_workspace`,
-`WorktreePool::slot_index` skipping bad `wsN` slots up to `size + 32`, dispatch preference for the
-branch's free slot, active-slot tracking in pool pruning, and **Retry now** / **Run in trunk** /
-**Stop** UI actions). **Session TUI stream rendering (t1741)** fixes `seq` crashes by formatting
-`StreamEvent`s into bounded `SessionStreamLine` records (`STREAM_LOG_LINES = 500`) broadcast as
-`"session.stream"` and served by `session.streamlog`.
-
-**Debate start & unborn-HEAD `jj` workspaces (t1740)** lets `JjBackend::resolve_revision` fall
-back from unborn `HEAD`/`@` to the snapshotted `@` commit object (keeping plain unborn Git repos
-guarded), serializes per-project `WorktreePool::ensure` and scheduler ticks in `RuntimeTracker`,
-and fixes `agent.debateRound`, `question.answer` verdict persistence, and `kind: "debate"` routing.
-
-**Smart Route (t1736)** adds an opt-in (`smartRouteEnabled`, default `false`) two-stage routing
-layer with zero schema migration: before first dispatch with `modelPolicy: 'smart'`, the tool-less
-Judgment & summary model picks `{ tier, featureTags, delegationTiers, why, summary? }` while the
-zero-token scheduler chooses `(worker, model, effort)`, with `controller_notify` wakeup, `60/hr` cap,
-`45s` timeout, `complexity.rs` fallback, `[tier:low]` delegation hints, and Smart Route UI/ledger.
-**Assignment & visual refresh (t1735)** unifies worker/model/effort pickers across desktop and
-phone with updated theme switcher and design tokens ([UI](docs/ui.md#5-styling)). **Controller loop
-(t1734)** restored `crates/warmstart-daemon/src/runtime/controller.rs` (30s `ControllerLoop`, 20/hr
-cap, closed-set JSON validators, `controller.drain`, warm `chat.send`, and shared Judgment &
-summary `ModelEffortPicker` in `ModelTable.tsx`).
-
-**Fleet settings epoch layout (t1733)** moved epoch brief/auto-compact/instructions rows out of
-`.setting-row-extra` into flat full-width `.setting-list` siblings, guarded by
-`FleetSettings.test.tsx`. **Conversation history (t1730)** restored `conversation.list` work
-sessions and run timelines. **Per-pool default efforts (t1732)** persist independently in
-`workers.default_efforts_json` across DB, RPC, scheduler, and `ModelTable.tsx`. **Window bounds
-restore (t1731)** restores `window-state.json` synchronously across mixed-DPI monitors via Win32
-`SetWindowPos`. **Aggressive Early Quota Pacing (t1729)** adds per-worker `quotaPacing`
-(`steady`/`front_loaded`/`aggressive`) on long windows (`≥ 24h`) in `quotapace.rs`/`quotapace.ts`,
-`quota.resetSummary`, and pace ticks/UI. **Auto Rollout / Epochs (t1728)** covers same-epoch
-resume, `epoch.rs` policy resolution (`500k`/`65%` cap), Live Orchestration Snapshot, hybrid
-wrap-up, and `autocompactCeiling` flags. Earlier highlights: Auto Model tier/availability filtering
-(t1726–t1727), unified tabbed utility pages (t1724), and Light/Dark/System theme switcher (t1725).
+**Prior milestones (t1724–t1746):** `t1746` fixed UTF-8 panic slicing in `debate.rs`/`muse.rs` and
+markdown-tolerant `TASK COMPLETE:` fallback; `t1745` made `project.migrateVcs` preserve broken pool
+slots; `t1744` added shared `runtime/debate.rs`, `PromptToolCaps`, and `discuss` → `conversation`;
+`t1743` fixed `workspace held` stalls (`is_valid_workspace`, slot recovery); `t1741` added bounded
+`session.stream` / `session.streamlog`; `t1740` fixed unborn-HEAD `jj` workspaces and debate
+serialization; `t1736` added opt-in Smart Route; `t1735` unified model/effort pickers and tokens
+([UI](docs/ui.md#5-styling)); `t1734` restored `runtime/controller.rs`; `t1729–t1733` added quota
+pacing, conversation history, per-pool default efforts, and mixed-DPI window restore; `t1728` added
+Auto Rollout / Epochs (`500k`/`65%` cap); `t1724–t1727` covered Auto Model filtering, tabbed utility
+pages, and theme switching.
 
 ## Remaining work — ordered by payoff
 
