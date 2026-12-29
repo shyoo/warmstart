@@ -1630,11 +1630,12 @@ fn workspace_contention_reason(
     let live_sessions = state.sessions.list_live();
     if strategy == LandingStrategy::MergeBranch {
         let pool_dir = crate::rpc::projects::project_pool_dir(project);
+        let slot_subdir = crate::rpc::projects::project_loomfs_slot_subdir(project);
         for ws in workspaces {
             if ws.branch.as_deref() != Some(target) {
                 continue;
             }
-            if !is_pooled_slot_path(&ws.path, root, &pool_dir) {
+            if !is_pooled_slot_path_in(&ws.path, root, &pool_dir, slot_subdir) {
                 continue;
             }
             let has_live_session = live_sessions.iter().any(|s| {
@@ -1677,10 +1678,19 @@ fn workspace_contention_reason(
     None
 }
 
-fn is_pooled_slot_path(path: &Path, root: &Path, pool_dir: &Path) -> bool {
+fn is_pooled_slot_path_in(
+    path: &Path,
+    root: &Path,
+    pool_dir: &Path,
+    slot_subdir: Option<&str>,
+) -> bool {
+    let slot_dir = match slot_subdir {
+        Some(_) => path.parent(),
+        None => Some(path),
+    };
     !same_path(path, root)
-        && path
-            .parent()
+        && slot_dir
+            .and_then(|p| p.parent())
             .is_some_and(|parent| same_path(parent, pool_dir))
 }
 
@@ -1694,6 +1704,7 @@ fn park_pooled_holders_for_merge_branch(
     project_target: &str,
 ) -> Result<Option<String>, String> {
     let pool_dir = crate::rpc::projects::project_pool_dir(project);
+    let slot_subdir = crate::rpc::projects::project_loomfs_slot_subdir(project);
     let workspaces = list_all_workspaces(root, project);
     let live_sessions = state.sessions.list_live();
     let jj = JjBackend;
@@ -1708,7 +1719,7 @@ fn park_pooled_holders_for_merge_branch(
         if ws.branch.as_deref() != Some(target) {
             continue;
         }
-        if !is_pooled_slot_path(&ws.path, root, &pool_dir) {
+        if !is_pooled_slot_path_in(&ws.path, root, &pool_dir, slot_subdir) {
             continue;
         }
         if !backend.is_valid_workspace(&ws.path) {
@@ -1724,7 +1735,7 @@ fn park_pooled_holders_for_merge_branch(
                 ws.path.display()
             )));
         }
-        let Some(slot_idx) = WorktreePool::slot_index(&ws.path) else {
+        let Some(slot_idx) = WorktreePool::slot_index_in(&ws.path, slot_subdir) else {
             continue;
         };
         let Ok(park_guard) =
@@ -1736,7 +1747,8 @@ fn park_pooled_holders_for_merge_branch(
             )));
         };
         let mut pool = WorktreePool::new(backend, root, &pool_dir)
-            .map_err(|e| format!("could not open workspace pool for '{}': {e}", project.name))?;
+            .map_err(|e| format!("could not open workspace pool for '{}': {e}", project.name))?
+            .with_slot_subdir(slot_subdir);
         let park_base = if backend.resolve_revision(root, project_target).is_ok() {
             project_target
         } else {
@@ -2499,9 +2511,10 @@ fn land_completed_task_guarded(
     if strategy == LandingStrategy::MergeBranch {
         // Step 4: Verify `target` is checked out in NO worktree before compare-and-swap update-ref.
         let pool_dir = crate::rpc::projects::project_pool_dir(project);
+        let slot_subdir = crate::rpc::projects::project_loomfs_slot_subdir(project);
         for ws in list_all_workspaces(&root, project) {
             if ws.branch.as_deref() == Some(target) {
-                if is_pooled_slot_path(&ws.path, &root, &pool_dir) {
+                if is_pooled_slot_path_in(&ws.path, &root, &pool_dir, slot_subdir) {
                     let wait_reason = format!(
                         "waiting for workspace '{}' holding '{target}' to become free",
                         ws.path.display()
@@ -3795,9 +3808,10 @@ fn land_conversation_task_guarded(
     let (base_sha, head_sha, branch_commits, branch_deleted) =
         if strategy == LandingStrategy::MergeBranch {
             let pool_dir = crate::rpc::projects::project_pool_dir(project);
+            let slot_subdir = crate::rpc::projects::project_loomfs_slot_subdir(project);
             for ws in list_all_workspaces(root, project) {
                 if ws.branch.as_deref() == Some(target) {
-                    let reason = if is_pooled_slot_path(&ws.path, root, &pool_dir) {
+                    let reason = if is_pooled_slot_path_in(&ws.path, root, &pool_dir, slot_subdir) {
                         format!(
                             "waiting for workspace '{}' holding '{target}' to become free",
                             ws.path.display()

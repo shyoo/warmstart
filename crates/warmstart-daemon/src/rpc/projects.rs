@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_db::{NewProject, Project};
 use warmstart_vcs::{
-    git, prepare_windows_junction_excludes, GitBackend, JjBackend, VcsBackend, WorktreePool,
+    attach_base_snapshot, ensure_base_snapshot, ensure_pool_mount, ensure_slot_mount, git,
+    parse_and_validate_loomfs_value, pool_workspace_name, prepare_windows_junction_excludes,
+    slot_workspace_name, GitBackend, JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode, VcsBackend,
+    WorktreePool,
 };
 
 use super::{err_str, opt_bool, opt_str, req_str, RpcState};
@@ -99,7 +102,23 @@ fn rpc_project_add(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         }
     }
 
-    let (config_val, config_path) = load_project_config(&canonical);
+    let (mut config_val, config_path) = load_project_config(&canonical);
+    let mut patch = serde_json::Map::new();
+    if let Some(Value::Object(policy)) = params.and_then(|p| p.get("policy")) {
+        for (k, v) in policy {
+            patch.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(loomfs_val) = params.and_then(|p| p.get("loomfs")) {
+        patch.insert("loomfs".to_string(), loomfs_val.clone());
+    }
+    let has_patch = !patch.is_empty();
+    let patch_pool_size = if has_patch {
+        apply_project_policy_patch(&canonical, &mut config_val, &patch)?.pool_size
+    } else {
+        None
+    };
+
     let config_name = config_val
         .get("name")
         .and_then(Value::as_str)
@@ -147,10 +166,17 @@ fn rpc_project_add(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         })
         .map_err(err_str)?;
 
-    if config_path.is_some() {
+    if has_patch {
+        write_project_config_atomic(&mut project, &config_val)?;
+        state.db.update_project(&project).map_err(err_str)?;
+    } else if config_path.is_some() {
         project.config_json = serde_json::to_string(&config_val).unwrap_or_else(|_| "{}".into());
         project.config_path = config_path.map(|p| p.to_string_lossy().into_owned());
         state.db.update_project(&project).map_err(err_str)?;
+    }
+
+    if let Some(size) = patch_pool_size {
+        sync_workspace_pool_size(state, &project, size)?;
     }
 
     let json_project = project_to_json(&project);
@@ -733,6 +759,21 @@ fn apply_project_policy_patch_obj(
                 }
                 push_unique_field(&mut outcome.updated_fields, "workspaces.cow");
             }
+            "loomfs" => {
+                match parse_and_validate_loomfs_value(v).map_err(err_str)? {
+                    None => {
+                        if let Some(ws) = obj.get_mut("workspaces").and_then(Value::as_object_mut) {
+                            ws.remove("loomfs");
+                        }
+                        remove_if_empty_obj(obj, "workspaces");
+                    }
+                    Some(cfg) => {
+                        let normalized = serde_json::to_value(cfg).map_err(err_str)?;
+                        ensure_obj(obj, "workspaces").insert("loomfs".to_string(), normalized);
+                    }
+                }
+                push_unique_field(&mut outcome.updated_fields, "workspaces.loomfs");
+            }
             "prepare" => {
                 if v.is_null() {
                     obj.remove("prepare");
@@ -900,10 +941,101 @@ pub(crate) fn project_pool_dir(project: &Project) -> PathBuf {
     PathBuf::from(format!("{}_workspaces", project.root))
 }
 
+pub(crate) fn project_loomfs_config(project: &Project) -> Option<LoomFsConfig> {
+    let config: Value = serde_json::from_str(&project.config_json).unwrap_or_else(|_| json!({}));
+    LoomFsConfig::from_project_config(&config)
+}
+
+pub(crate) fn project_loomfs_slot_subdir(project: &Project) -> Option<&'static str> {
+    let cfg = project_loomfs_config(project)?;
+    if cfg.enabled {
+        cfg.slot_subdir()
+    } else {
+        None
+    }
+}
+
+/// Ensure LoomFS mounts are ready when `workspaces.loomfs.enabled == true`.
+///
+/// Returns `Ok(None)` immediately with zero subprocess calls when omitted/disabled or Mode A
+/// (pool root mount); returns `Ok(Some("ws"))` when Mode B per-slot container mounts are ready.
+pub(crate) fn prepare_loomfs_pool(
+    project: &Project,
+    pool_dir: &Path,
+    pool_size: usize,
+    base: &str,
+) -> Result<Option<&'static str>, String> {
+    let Some(cfg) = project_loomfs_config(project).filter(|c| c.enabled) else {
+        return Ok(None);
+    };
+    let cfg = cfg.validate().map_err(err_str)?;
+    let client = LoomFsClient::from_config(&cfg).map_err(err_str)?;
+    match cfg.mode {
+        LoomFsMode::Pool => {
+            let ws_name = pool_workspace_name(&project.id);
+            ensure_pool_mount(&client, &ws_name, pool_dir, pool_size, &cfg).map_err(err_str)?;
+            Ok(None)
+        }
+        LoomFsMode::Slot => {
+            if project.vcs != "git" {
+                return Err(format!(
+                    "workspaces.loomfs.mode 'slot' (Mode B zero-checkout) requires a git project, got '{}'",
+                    project.vcs
+                ));
+            }
+            let root = Path::new(&project.root);
+            let mut snapshot_name: Option<String> = None;
+            for index in 1..=pool_size {
+                let slot_dir = pool_dir.join(format!("ws{index}"));
+                let ws_path = slot_dir.join("ws");
+                let slot_name = slot_workspace_name(&project.id, index);
+                ensure_slot_mount(&client, &slot_name, &slot_dir, &cfg).map_err(err_str)?;
+                if !ws_path.exists() {
+                    let snap = match snapshot_name.as_deref() {
+                        Some(s) => s.to_string(),
+                        None => {
+                            let s = ensure_base_snapshot(&client, root, base).map_err(err_str)?;
+                            snapshot_name = Some(s.clone());
+                            s
+                        }
+                    };
+                    let ws_path_str = ws_path.to_string_lossy().into_owned();
+                    git(
+                        root,
+                        &["worktree", "add", "--no-checkout", "--detach", &ws_path_str, base],
+                    )
+                    .map_err(err_str)?;
+                    attach_base_snapshot(&client, &slot_name, &snap, Some("ws"))
+                        .map_err(err_str)?;
+                    git(&ws_path, &["read-tree", "HEAD"]).map_err(err_str)?;
+                    git(&ws_path, &["update-index", "--refresh"]).map_err(err_str)?;
+                    if cfg.fsmonitor {
+                        let fsmonitor_cmd = client.fsmonitor_command(&slot_name, "ws");
+                        git(&ws_path, &["config", "core.fsmonitor", &fsmonitor_cmd])
+                            .map_err(err_str)?;
+                    }
+                }
+            }
+            Ok(Some("ws"))
+        }
+    }
+}
+
 fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Result<(), String> {
     let root = PathBuf::from(&project.root);
     let pool_dir = project_pool_dir(project);
     let mut ensured_slots: Option<Vec<PathBuf>> = None;
+
+    let loomfs_enabled = project_loomfs_config(project).is_some_and(|c| c.enabled);
+    let slot_subdir = if loomfs_enabled {
+        let pool_lock = state.runtime_tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prepare_loomfs_pool(project, &pool_dir, size, "HEAD")?
+    } else {
+        None
+    };
 
     if project.vcs == "jj" && root.join(".jj").exists() {
         let backend = JjBackend;
@@ -911,7 +1043,8 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
         let _pool_guard = pool_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
+        if let Ok(pool) = WorktreePool::new(&backend, &root, &pool_dir) {
+            let mut pool = pool.with_slot_subdir(slot_subdir);
             match pool.ensure(size, "HEAD") {
                 Ok(slots) => ensured_slots = Some(slots),
                 Err(err) => {
@@ -925,7 +1058,8 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
         let _pool_guard = pool_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(mut pool) = WorktreePool::new(&backend, &root, &pool_dir) {
+        if let Ok(pool) = WorktreePool::new(&backend, &root, &pool_dir) {
+            let mut pool = pool.with_slot_subdir(slot_subdir);
             match pool.ensure(size, "HEAD") {
                 Ok(slots) => ensured_slots = Some(slots),
                 Err(err) => {
@@ -941,7 +1075,14 @@ fn ensure_workspace_pool(state: &RpcState, project: &Project, size: usize) -> Re
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         None => (1..=size)
-            .map(|i| pool_dir.join(format!("ws{i}")).to_string_lossy().into_owned())
+            .map(|i| {
+                let slot = pool_dir.join(format!("ws{i}"));
+                let p = match slot_subdir {
+                    Some(sub) => slot.join(sub),
+                    None => slot,
+                };
+                p.to_string_lossy().into_owned()
+            })
             .collect(),
     };
     let members_json = serde_json::to_string(&members).unwrap_or_else(|_| "[]".into());

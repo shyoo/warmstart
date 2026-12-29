@@ -3,6 +3,7 @@
 mod command;
 mod git;
 mod jj;
+pub mod loomfs;
 mod origin;
 mod pool;
 
@@ -10,6 +11,12 @@ use std::path::{Path, PathBuf};
 
 pub use git::{branch_commits_equivalent_to, git, recent_branch_commits, GitBackend, StatusEntry};
 pub use jj::{ensure_git_info_excludes, prepare_windows_junction_excludes, JjBackend};
+pub use loomfs::{
+    attach_base_snapshot, ensure_base_snapshot, ensure_mount_target_absent, ensure_pool_mount,
+    ensure_slot_mount, parse_and_validate_loomfs_value, pool_workspace_name, recycle_slot,
+    slot_workspace_name, LoomFsClient, LoomFsConfig, LoomFsDoctor, LoomFsMode, LoomFsMountOptions,
+    LoomFsWorkspace,
+};
 pub use origin::{
     guard_origin, origin_refusal, push_to_target, OriginAction, OriginApproval, PushOutcome,
     RepoTrust,

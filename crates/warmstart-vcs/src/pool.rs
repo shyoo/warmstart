@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
 };
@@ -48,6 +49,7 @@ pub struct WorktreePool<'a> {
     backend: &'a dyn VcsBackend,
     root: PathBuf,
     directory: PathBuf,
+    slot_subdir: Option<String>,
 }
 
 impl<'a> WorktreePool<'a> {
@@ -56,17 +58,48 @@ impl<'a> WorktreePool<'a> {
             backend,
             root: fs::canonicalize(root)?,
             directory: std::path::absolute(directory)?,
+            slot_subdir: None,
         })
+    }
+
+    /// Configure an optional container child subdirectory (e.g. `Some("ws")` for LoomFS Mode B)
+    /// so pool slots live at `<pool_dir>/ws<N>/<subdir>` instead of `<pool_dir>/ws<N>`.
+    pub fn with_slot_subdir(mut self, slot_subdir: Option<&str>) -> Self {
+        self.slot_subdir = slot_subdir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self
     }
 
     /// Parse the 1-based numeric index from a pool slot path named `ws<N>`.
     pub fn slot_index(path: &Path) -> Option<usize> {
-        let name = path.file_name()?.to_str()?;
+        Self::slot_index_in(path, None)
+    }
+
+    /// Parse the 1-based numeric index from a pool slot path, honoring an optional container
+    /// child subdirectory (e.g. `<pool_dir>/ws<N>/ws` when `slot_subdir` is `Some("ws")`).
+    pub fn slot_index_in(path: &Path, slot_subdir: Option<&str>) -> Option<usize> {
+        let slot_dir = match slot_subdir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sub) => {
+                if path.file_name()? != OsStr::new(sub) {
+                    return None;
+                }
+                path.parent()?
+            }
+            None => path,
+        };
+        let name = slot_dir.file_name()?.to_str()?;
         let digits = name.strip_prefix("ws")?;
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         digits.parse::<usize>().ok().filter(|&n| n >= 1)
+    }
+
+    /// Parse the 1-based numeric index using this pool's configured `slot_subdir`.
+    pub fn slot_index_for(&self, path: &Path) -> Option<usize> {
+        Self::slot_index_in(path, self.slot_subdir.as_deref())
     }
 
     /// Ensure `size` usable `wsN` slots exist. Existing slots are reused, including slots with work.
@@ -122,11 +155,21 @@ impl<'a> WorktreePool<'a> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     let slot_name = format!("ws{index}");
                     let has_stale_entry = entries.iter().any(|entry| {
-                        let same_slot = same_path(&entry.path, &slot)
-                            || entry
+                        let matches_name = match self.slot_subdir.as_deref() {
+                            Some(sub) => {
+                                entry.path.file_name().is_some_and(|n| n == OsStr::new(sub))
+                                    && entry
+                                        .path
+                                        .parent()
+                                        .and_then(|p| p.file_name())
+                                        .is_some_and(|n| n == slot_name.as_str())
+                            }
+                            None => entry
                                 .path
                                 .file_name()
-                                .is_some_and(|n| n == slot_name.as_str());
+                                .is_some_and(|n| n == slot_name.as_str()),
+                        };
+                        let same_slot = same_path(&entry.path, &slot) || matches_name;
                         same_slot && !entry.path.exists()
                     });
                     if has_stale_entry {
@@ -189,7 +232,11 @@ impl<'a> WorktreePool<'a> {
     }
 
     fn slot(&self, index: usize) -> PathBuf {
-        self.directory.join(format!("ws{index}"))
+        let container = self.directory.join(format!("ws{index}"));
+        match self.slot_subdir.as_deref() {
+            Some(sub) => container.join(sub),
+            None => container,
+        }
     }
 
     fn require_member(&self, path: &Path, entries: &[WorkspaceEntry]) -> Result<PathBuf> {
@@ -200,9 +247,19 @@ impl<'a> WorktreePool<'a> {
             ));
         }
         let directory = fs::canonicalize(&self.directory)?;
-        if path
-            .file_name()
-            .is_some_and(|name| same_path(directory.join(name), &real))
+        let in_pool = match self.slot_subdir.as_deref() {
+            Some(sub) => {
+                path.file_name().is_some_and(|name| name == OsStr::new(sub))
+                    && path
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .is_some_and(|name| same_path(directory.join(name).join(sub), &real))
+            }
+            None => path
+                .file_name()
+                .is_some_and(|name| same_path(directory.join(name), &real)),
+        };
+        if in_pool
             && entries.iter().any(|entry| {
                 // A stale entry cannot establish membership.
                 fs::canonicalize(&entry.path).is_ok_and(|registered| same_path(registered, &real))
@@ -221,6 +278,119 @@ impl<'a> WorktreePool<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeBackend;
+
+    impl VcsBackend for FakeBackend {
+        fn resolve_revision(&self, _root: &Path, rev: &str) -> Result<String> {
+            Ok(rev.to_string())
+        }
+        fn add_workspace(&self, _root: &Path, path: &Path, _base: &str) -> Result<()> {
+            fs::create_dir_all(path)?;
+            Ok(())
+        }
+        fn list_workspaces(&self, _root: &Path) -> Result<Vec<WorkspaceEntry>> {
+            Ok(Vec::new())
+        }
+        fn current_branch(&self, _path: &Path) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn changes(&self, _path: &Path) -> Result<crate::WorkspaceChanges> {
+            Ok(crate::WorkspaceChanges::default())
+        }
+        fn branch_exists(&self, _root: &Path, _branch: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn create_branch(&self, _root: &Path, _branch: &str, _base: &str) -> Result<()> {
+            Ok(())
+        }
+        fn switch_branch(&self, _path: &Path, _branch: &str, _create_from: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn catch_up_empty_branch(&self, _path: &Path, _branch: &str, _base: &str) -> Result<()> {
+            Ok(())
+        }
+        fn detach_workspace(&self, _path: &Path, _base: &str) -> Result<()> {
+            Ok(())
+        }
+        fn rescue_dirty(&self, _path: &Path, _destination: &str) -> Result<Option<Rescue>> {
+            Ok(None)
+        }
+        fn landed_ref(&self, _path: &Path, target: &str) -> Result<String> {
+            Ok(target.to_string())
+        }
+        fn commits_only_on(
+            &self,
+            _path: &Path,
+            _branch: &str,
+            _target: &str,
+            _also: &[&str],
+        ) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn slot_index_handles_default_and_container_subdir() {
+        assert_eq!(WorktreePool::slot_index(Path::new("/pool/ws1")), Some(1));
+        assert_eq!(WorktreePool::slot_index(Path::new("/pool/ws12")), Some(12));
+        assert_eq!(WorktreePool::slot_index(Path::new("/pool/ws0")), None);
+        assert_eq!(WorktreePool::slot_index(Path::new("/pool/ws1/ws")), None);
+
+        assert_eq!(
+            WorktreePool::slot_index_in(Path::new("/pool/ws1/ws"), Some("ws")),
+            Some(1)
+        );
+        assert_eq!(
+            WorktreePool::slot_index_in(Path::new("/pool/ws12/ws"), Some("ws")),
+            Some(12)
+        );
+        assert_eq!(
+            WorktreePool::slot_index_in(Path::new("/pool/ws1/other"), Some("ws")),
+            None
+        );
+        assert_eq!(
+            WorktreePool::slot_index_in(Path::new("/pool/ws1"), Some("ws")),
+            None
+        );
+    }
+
+    #[test]
+    fn require_member_validates_container_subdir_layout() {
+        let base = std::env::temp_dir().join(format!(
+            "warmstart-pool-subdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let pool_dir = base.join("pool");
+        let slot_ws = pool_dir.join("ws1").join("ws");
+        let wrong_child = pool_dir.join("ws1").join("other");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&slot_ws).unwrap();
+        fs::create_dir_all(&wrong_child).unwrap();
+
+        let backend = FakeBackend;
+        let pool = WorktreePool::new(&backend, &root, &pool_dir)
+            .unwrap()
+            .with_slot_subdir(Some("ws"));
+        assert_eq!(pool.slot(1), slot_ws);
+        assert_eq!(pool.slot_index_for(&slot_ws), Some(1));
+
+        let entries = vec![WorkspaceEntry {
+            path: slot_ws.clone(),
+            branch: None,
+        }];
+        assert!(pool.require_member(&slot_ws, &entries).is_ok());
+        assert!(pool.require_member(&wrong_child, &entries).is_err());
+        assert!(pool.require_member(&pool_dir.join("ws1"), &entries).is_err());
+
+        // Default pool (no slot_subdir) rejects `<pool_dir>/ws1/ws`.
+        let default_pool = WorktreePool::new(&backend, &root, &pool_dir).unwrap();
+        assert!(default_pool.require_member(&slot_ws, &entries).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn workspace_mode_prefers_task_then_project() {

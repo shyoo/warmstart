@@ -979,7 +979,7 @@ fn rpc_agent_project_add(state: &RpcState, params: Option<&Value>) -> Result<Val
         }
     }
     if let Some(Value::Object(top)) = params {
-        for key in ["workspaceLocation", "workspaceRoot", "poolSize"] {
+        for key in ["workspaceLocation", "workspaceRoot", "poolSize", "loomfs"] {
             if let Some(val) = top.get(key) {
                 policy_patch.insert(key.to_string(), val.clone());
             }
@@ -1171,6 +1171,7 @@ fn rpc_agent_project_update_settings(
         "promptSeed",
         "dependencyStore",
         "cow",
+        "loomfs",
     ];
     if let Some(Value::Object(top)) = params {
         for key in TOP_LEVEL_POLICY_KEYS {

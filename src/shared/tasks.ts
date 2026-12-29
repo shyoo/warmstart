@@ -63,6 +63,7 @@ export interface ProjectConfig {
     pruneOnRelease?: string[]
     dependencyStore?: DependencyStoreConfig
     cow?: CowCloneConfig
+    loomfs?: LoomFsConfig
   }
   prepare?: string[]
   check?: string[]
@@ -222,6 +223,8 @@ export interface ProjectPolicyPatch {
   dependencyStore?: DependencyStoreConfig | null
   /** See `ProjectConfig.workspaces.cow`. Null (or `{ enabled: false }` with no seedPaths) removes the key. */
   cow?: CowCloneConfig | null
+  /** See `ProjectConfig.workspaces.loomfs`. Null (or `{ enabled: false }`) removes the key. */
+  loomfs?: LoomFsConfig | null
   /** See `ProjectConfig.prompt.orientation`. */
   promptOrientation?: OrientationChoice
   /**
@@ -370,6 +373,31 @@ export interface CowCloneConfig {
   seedPaths?: string[]
 }
 
+export type LoomFsMode = 'pool' | 'slot'
+
+export interface LoomFsConfig {
+  enabled: boolean
+  mode?: LoomFsMode
+  cliPath?: string
+  endpoint?: string
+  passthroughDirs?: string[]
+  readonlyGlobs?: string[]
+  fsmonitor?: boolean
+}
+
+export interface LoomFsStatus {
+  configured: boolean
+  enabled: boolean
+  mode: LoomFsMode | null
+  daemonReachable: boolean
+  mountMode: string | null
+  mounted: boolean
+  workspaceId: string | null
+  writeStats: Record<string, unknown> | null
+  casBytes: number | null
+  reason: string
+}
+
 /** Combined read-only disk report for a project's pool slots, volume CoW probe, and shared dependency store. */
 export interface PoolStorageReport {
   members: PoolMemberSize[]
@@ -377,6 +405,7 @@ export interface PoolStorageReport {
   extraMembers?: PoolMemberSize[]
   cow: CowCapability
   dependencyStore: DependencyStoreStatus
+  loomfs?: LoomFsStatus
 }
 
 /** The three orientation files, and the only names the scaffolder will write. */

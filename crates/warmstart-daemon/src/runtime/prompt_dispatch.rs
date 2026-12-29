@@ -1102,9 +1102,30 @@ fn claim_worktree_workspace_with_guard(
     let backend: &dyn VcsBackend = if project.vcs == "jj" { &jj } else { &git };
     let base = resolve_base_ref(backend, &root, task, project);
 
-    let mut pool = WorktreePool::new(backend, &root, &pool_dir).map_err(|e| WorkspaceHold {
-        reason: format!("could not open workspace pool for '{}': {e}", project.name),
-    })?;
+    let slot_subdir = if crate::rpc::projects::project_loomfs_config(project)
+        .is_some_and(|c| c.enabled)
+    {
+        let pool_lock = tracker.project_pool_lock(&project.id);
+        let _pool_guard = pool_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::rpc::projects::prepare_loomfs_pool(project, &pool_dir, pool_size, &base).map_err(
+            |e| WorkspaceHold {
+                reason: format!(
+                    "could not prepare LoomFS workspace pool for '{}': {e}",
+                    project.name
+                ),
+            },
+        )?
+    } else {
+        None
+    };
+
+    let mut pool = WorktreePool::new(backend, &root, &pool_dir)
+        .map_err(|e| WorkspaceHold {
+            reason: format!("could not open workspace pool for '{}': {e}", project.name),
+        })?
+        .with_slot_subdir(slot_subdir);
     let slots = {
         let pool_lock = tracker.project_pool_lock(&project.id);
         let _pool_guard = pool_lock
@@ -1133,7 +1154,7 @@ fn claim_worktree_workspace_with_guard(
 
     let mut free_slots: Vec<(usize, PathBuf, Option<String>)> = Vec::new();
     for slot_path in &slots {
-        let Some(slot_idx) = WorktreePool::slot_index(slot_path) else {
+        let Some(slot_idx) = WorktreePool::slot_index_in(slot_path, slot_subdir) else {
             continue;
         };
         let busy = live_sessions.iter().any(|s| same_path(&s.cwd, slot_path))
@@ -1222,9 +1243,13 @@ fn claim_worktree_workspace_with_guard(
                         ),
                     });
                 }
-                if let Some(holder_idx) = WorktreePool::slot_index(&holder_path) {
-                    let in_pool_dir = holder_path
-                        .parent()
+                if let Some(holder_idx) = WorktreePool::slot_index_in(&holder_path, slot_subdir) {
+                    let holder_container = match slot_subdir {
+                        Some(_) => holder_path.parent(),
+                        None => Some(holder_path.as_path()),
+                    };
+                    let in_pool_dir = holder_container
+                        .and_then(|p| p.parent())
                         .is_some_and(|p| same_path(p, &pool_dir));
                     if in_pool_dir && !same_path(&holder_path, &root) {
                         if let Ok(park_guard) = tracker.try_acquire_workspace_guard(

@@ -320,6 +320,7 @@ pub fn execute_tool(
             insert_if_defined(&mut policy, args, "landing_target", "landingTarget");
             insert_if_defined(&mut policy, args, "workspace_mode", "workspaceMode");
             insert_if_defined(&mut policy, args, "pool_size", "poolSize");
+            insert_if_defined(&mut policy, args, "loomfs", "loomfs");
 
             let mut params = Map::new();
             params.insert("sessionId".into(), json!(""));
@@ -373,6 +374,7 @@ pub fn execute_tool(
             insert_if_defined(&mut policy, args, "prompt_seed", "promptSeed");
             insert_if_defined(&mut policy, args, "dependency_store", "dependencyStore");
             insert_if_defined(&mut policy, args, "cow", "cow");
+            insert_if_defined(&mut policy, args, "loomfs", "loomfs");
 
             let mut params = Map::new();
             params.insert("sessionId".into(), json!(""));
@@ -1046,6 +1048,7 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             FieldSpec { key: "landing_target", field_type: FieldType::String, required: false, nullable: false, description: "Target branch (default main)" },
             FieldSpec { key: "workspace_mode", field_type: FieldType::Enum(&["worktree", "trunk"]), required: false, nullable: false, description: "Default workspace mode" },
             FieldSpec { key: "pool_size", field_type: FieldType::Int, required: false, nullable: false, description: "Workspace pool size (0–32)" },
+            FieldSpec { key: "loomfs", field_type: FieldType::Unknown, required: false, nullable: true, description: "Optional LoomFS pool backend config object (`workspaces.loomfs`) or null" },
             FieldSpec { key: "grant_directory", field_type: FieldType::Boolean, required: false, nullable: false, description: "Also attach the project root to this task" },
             FieldSpec { key: "restart", field_type: FieldType::Boolean, required: false, nullable: false, description: "With `grant_directory`: restart this run so sandboxes pick it up (default true)" },
         ],
@@ -1081,6 +1084,7 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
             FieldSpec { key: "post_landing", field_type: FieldType::StringList, required: false, nullable: false, description: "Commands run after landing" },
             FieldSpec { key: "dependency_store", field_type: FieldType::Unknown, required: false, nullable: true, description: "Shared dependency store config object or null" },
             FieldSpec { key: "cow", field_type: FieldType::Unknown, required: false, nullable: true, description: "Copy-on-write clone config object or null" },
+            FieldSpec { key: "loomfs", field_type: FieldType::Unknown, required: false, nullable: true, description: "Optional LoomFS pool backend config object (`workspaces.loomfs`) or null" },
         ],
     },
     ToolSpec {

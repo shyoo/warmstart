@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_db::{NewProject, Project, Task};
 use warmstart_os::{canonical_path, probe_cow_support, same_path, which, within_path};
-use warmstart_vcs::{commits_only_on, git, landed_ref, GitBackend, JjBackend, VcsBackend};
+use warmstart_vcs::{
+    commits_only_on, git, landed_ref, pool_workspace_name, slot_workspace_name, GitBackend,
+    JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode, VcsBackend,
+};
 use warmstart_workflow::landing::{
     dismiss_loose_end, filter_undismissed_loose_ends, loose_end_id, LooseEnd, LooseEndKind,
 };
@@ -2408,12 +2411,159 @@ fn rpc_project_pool_storage(state: &RpcState, params: Option<&Value>) -> Result<
         }),
     };
 
+    let loomfs = build_loomfs_storage_status(&project, &ws_root, &cfg);
+
     Ok(json!({
         "members": members,
         "extraMembers": extra_members,
         "cow": cow_json,
         "dependencyStore": dependency_store,
+        "loomfs": loomfs,
     }))
+}
+
+fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -> Value {
+    let Some(loomfs_cfg) = LoomFsConfig::from_project_config(cfg) else {
+        return json!({
+            "configured": false,
+            "enabled": false,
+            "mode": Value::Null,
+            "daemonReachable": false,
+            "mountMode": Value::Null,
+            "mounted": false,
+            "workspaceId": Value::Null,
+            "writeStats": Value::Null,
+            "casBytes": Value::Null,
+            "reason": "not configured",
+        });
+    };
+
+    let mode_str = loomfs_cfg.mode.as_str();
+    if !loomfs_cfg.enabled {
+        return json!({
+            "configured": true,
+            "enabled": false,
+            "mode": mode_str,
+            "daemonReachable": false,
+            "mountMode": Value::Null,
+            "mounted": false,
+            "workspaceId": Value::Null,
+            "writeStats": Value::Null,
+            "casBytes": Value::Null,
+            "reason": "configured but disabled",
+        });
+    }
+
+    let client = match LoomFsClient::from_config(&loomfs_cfg) {
+        Ok(c) => c,
+        Err(err) => {
+            return json!({
+                "configured": true,
+                "enabled": true,
+                "mode": mode_str,
+                "daemonReachable": false,
+                "mountMode": Value::Null,
+                "mounted": false,
+                "workspaceId": Value::Null,
+                "writeStats": Value::Null,
+                "casBytes": Value::Null,
+                "reason": err.to_string(),
+            });
+        }
+    };
+
+    let doctor = match client.doctor() {
+        Ok(d) => d,
+        Err(err) => {
+            return json!({
+                "configured": true,
+                "enabled": true,
+                "mode": mode_str,
+                "daemonReachable": false,
+                "mountMode": Value::Null,
+                "mounted": false,
+                "workspaceId": Value::Null,
+                "writeStats": Value::Null,
+                "casBytes": Value::Null,
+                "reason": format!("loomfs daemon unreachable: {err}"),
+            });
+        }
+    };
+
+    let mount_mode = doctor.mount_mode.clone();
+    let expected_name = match loomfs_cfg.mode {
+        LoomFsMode::Pool => pool_workspace_name(&project.id),
+        LoomFsMode::Slot => slot_workspace_name(&project.id, 1),
+    };
+    let slot_prefix = match loomfs_cfg.mode {
+        LoomFsMode::Pool => None,
+        LoomFsMode::Slot => {
+            let first = slot_workspace_name(&project.id, 1);
+            first.strip_suffix("ws1").map(ToOwned::to_owned)
+        }
+    };
+
+    let matched = client.list_workspaces().ok().and_then(|list| {
+        list.into_iter().find(|ws| {
+            if let Some(mp) = ws.mount_path.as_deref() {
+                if same_path(mp, ws_root) {
+                    return true;
+                }
+                if loomfs_cfg.mode == LoomFsMode::Slot && within_path(ws_root, mp) {
+                    return true;
+                }
+            }
+            if ws.name.as_deref() == Some(expected_name.as_str()) {
+                return true;
+            }
+            if let Some(prefix) = slot_prefix.as_deref() {
+                if ws.name.as_deref().is_some_and(|n| n.starts_with(prefix)) {
+                    return true;
+                }
+            }
+            false
+        })
+    });
+
+    let mounted = matched.as_ref().is_some_and(|ws| ws.mounted);
+    let workspace_id = matched.as_ref().map(|ws| ws.workspace_id.clone());
+
+    let stats = client.stats(workspace_id.as_deref()).ok();
+    let cas_bytes = stats
+        .as_ref()
+        .and_then(|s| s.get("cas"))
+        .and_then(|c| c.get("total_pack_bytes"))
+        .and_then(Value::as_u64);
+    let write_stats = stats.as_ref().and_then(|s| {
+        s.get("workspace")
+            .and_then(|w| w.get("write_stats"))
+            .or_else(|| s.get("cas").and_then(|c| c.get("write_accounting")))
+            .cloned()
+    });
+
+    let reason = if mounted {
+        match mount_mode.as_deref() {
+            Some(mm) => format!("mounted ({mode_str}, {mm})"),
+            None => format!("mounted ({mode_str})"),
+        }
+    } else if workspace_id.is_some() {
+        "workspace registered; not currently mounted".to_string()
+    } else {
+        "daemon reachable; workspace not mounted yet".to_string()
+    };
+
+    json!({
+        "configured": true,
+        "enabled": true,
+        "mode": mode_str,
+        "daemonReachable": true,
+        "mountMode": mount_mode,
+        "mounted": mounted,
+        "workspaceId": workspace_id,
+        "writeStats": write_stats,
+        "casBytes": cas_bytes,
+        "reason": reason,
+    })
 }
 
 fn rpc_project_activity(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {

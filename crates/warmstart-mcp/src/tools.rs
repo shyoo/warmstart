@@ -444,6 +444,9 @@ fn build_policy_patch(tool: &str, args: &Map<String, Value>) -> Result<Map<Strin
     if let Some(v) = args.get("cow") {
         policy.insert("cow".into(), v.clone());
     }
+    if let Some(v) = args.get("loomfs") {
+        policy.insert("loomfs".into(), v.clone());
+    }
     if let Some(v) = args.get("epoch") {
         policy.insert("epoch".into(), v.clone());
     }
@@ -764,6 +767,7 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                     "landing_target": { "type": "string", "description": "Target branch (default main)" },
                     "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES, "description": "Default workspace mode" },
                     "pool_size": { "type": "integer", "description": "Workspace pool size (0\u{2013}32)" },
+                    "loomfs": { "description": "Optional LoomFS pool backend config object (`workspaces.loomfs`) or null" },
                     "grant_directory": { "type": "boolean", "description": "Also attach the project root to this task" },
                     "restart": { "type": "boolean", "description": "With `grant_directory`: restart this run so sandboxes pick it up (default true)" }
                 }),
@@ -801,7 +805,8 @@ fn worker_tool_defs() -> Vec<ToolDef> {
                     "check_groups": { "type": ["array", "null"], "items": { "type": "array", "items": { "type": "string" } }, "description": "Optional staged landing verify checks (`checkGroups`) or null to clear" },
                     "post_landing": { "type": "array", "items": { "type": "string" }, "description": "Commands to run after landing" },
                     "dependency_store": { "description": "Shared dependency store config object or null" },
-                    "cow": { "description": "Copy-on-write clone config object or null" }
+                    "cow": { "description": "Copy-on-write clone config object or null" },
+                    "loomfs": { "description": "Optional LoomFS pool backend config object (`workspaces.loomfs`) or null" }
                 }),
                 &[],
             ),
@@ -2352,7 +2357,8 @@ fn controller_tool_defs() -> Vec<ToolDef> {
                     "finish": { "type": "string", "enum": FINISH_POLICY_CHOICES },
                     "landing_target": { "type": "string" },
                     "workspace_mode": { "type": "string", "enum": WORKSPACE_MODE_CHOICES },
-                    "pool_size": { "type": "integer" }
+                    "pool_size": { "type": "integer" },
+                    "loomfs": {}
                 }),
                 &["root"],
             ),
@@ -2388,7 +2394,8 @@ fn controller_tool_defs() -> Vec<ToolDef> {
                     "prompt_orientation": { "type": "string", "enum": ORIENTATION_CHOICES },
                     "prompt_seed": { "type": ["string", "null"] },
                     "dependency_store": {},
-                    "cow": {}
+                    "cow": {},
+                    "loomfs": {}
                 }),
                 &["id"],
             ),
