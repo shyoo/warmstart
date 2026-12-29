@@ -299,7 +299,6 @@ export function App({
   const [taskSnapshotReady, setTaskSnapshotReady] = useState(false)
   const taskSnapshotReadyRef = useRef(false)
   const projectCompletions = useRef(new ProjectCompletions())
-  const completionSnapshotLoaded = useRef(false)
   const [completedProjects, setCompletedProjects] = useState<Set<string>>(new Set())
   const { tasksByProject, unassignedTasks } = useMemo(() => {
     const byProject = new Map<string, Task[]>()
@@ -403,8 +402,8 @@ export function App({
         let merged = all
         for (const task of taskPatches.current.values()) merged = patchTask(merged, task)
         rememberTaskProjects(merged, true, target.id)
-        setCompletedProjects(projectCompletions.current.observe(merged, !completionSnapshotLoaded.current))
-        completionSnapshotLoaded.current = true
+        // `task.list` uses `completedLimit: 0`, so only previously seen open tasks can trigger a completion dot.
+        setCompletedProjects(projectCompletions.current.observe(merged, true))
         setTasks(pruneClosedTasks(merged))
         taskSnapshotReadyRef.current = true
         setTaskSnapshotReady(true)
@@ -481,7 +480,8 @@ export function App({
       if (reqTarget !== target.id || !taskSnapshotReadyRef.current || snapshotRunning.current) return
       const fresh = observed.filter((t) => !isObservedTaskStale(t.id, startedAtSeq, reqTarget))
       if (fresh.length === 0) return
-      setCompletedProjects(projectCompletions.current.observe(fresh, false))
+      // Observed page/detail reads (Tasks, Flow, TaskThread) include historical completed rows omitted by `completedLimit: 0`.
+      setCompletedProjects(projectCompletions.current.observe(fresh, true))
       setTasks((prev) => pruneClosedTasks(reconcileObservedTasksForTarget(prev, fresh, startedAtSeq, reqTarget).tasks))
     })
   }, [target.id])
@@ -490,7 +490,8 @@ export function App({
     if (event.type === 'task.changed') {
       noteTaskChangedEvent(event.task.id, target.id)
       rememberTaskProjects([event.task], false, target.id)
-      setCompletedProjects(projectCompletions.current.observe([event.task], !completionSnapshotLoaded.current))
+      // Historical completed tasks omitted by `completedLimit: 0` may still emit updates (e.g. grading/title).
+      setCompletedProjects(projectCompletions.current.observe([event.task], true))
       if (snapshotRunning.current) taskPatches.current.set(event.task.id, event.task)
       setTasks((prev) => pruneClosedTasks(patchTask(prev, event.task)))
     } else if (event.type === 'resource.changed') {

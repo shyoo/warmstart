@@ -42,6 +42,19 @@ describe('project completion notifications', () => {
     expect(tracker.observe([task('a', 'completed'), task('old', 'completed')], true)).toEqual(new Set(['p1']))
   })
 
+  it('does not light a project green for historical completed tasks omitted by completedLimit: 0 (t1820)', () => {
+    const tracker = new ProjectCompletions()
+    // Startup snapshot only returns open tasks.
+    expect(tracker.observe([task('open', 'awaiting_human', 'p2')], true).size).toBe(0)
+    // Lazy page/detail read returns an older completed task for another project (p1).
+    expect(tracker.observe([task('old-done', 'completed', 'p1')], true).size).toBe(0)
+    // A real transition from a known open task still lights its project green.
+    expect(tracker.observe([task('open', 'completed', 'p2')], true)).toEqual(new Set(['p2']))
+    // Re-observing the historical completed task (even after acknowledging p2) stays silent.
+    expect(tracker.acknowledge('p2').size).toBe(0)
+    expect(tracker.observe([task('old-done', 'completed', 'p1')], true).size).toBe(0)
+  })
+
   it('shows green only after agent and human work settles; acknowledgement restores the underlying dot', () => {
     expect(projectWorkState([], false, true)).toBe('completed')
     expect(projectWorkState([{ status: 'running' }], false, true)).toBe('working')

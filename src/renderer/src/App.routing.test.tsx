@@ -399,6 +399,8 @@ describe('Tauri renderer routing and regressions', () => {
     expect(appSrc).toContain("const connectedKey = status.state === 'connected' ? `${status.pid}:${status.connectedAt}` : null")
     expect(appSrc).toContain('if (connectedKey) void refreshProjects()')
     expect(appSrc).toContain('subscribeObservedTasks(')
+    expect(appSrc).toContain('projectCompletions.current.observe(fresh, true)')
+    expect(appSrc).toContain('projectCompletions.current.observe([event.task], true)')
     expect(appSrc).toContain('noteTaskChangedEvent(event.task.id, target.id)')
 
     const tasksSrc = readFileSync(resolve('src/renderer/src/components/Tasks.tsx'), 'utf8')
