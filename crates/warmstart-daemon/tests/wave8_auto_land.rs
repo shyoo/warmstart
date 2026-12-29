@@ -14,7 +14,7 @@ use warmstart_daemon::performance::TimingMetrics;
 use warmstart_daemon::rpc::dispatch_rpc;
 use warmstart_daemon::runtime::auto_land::{
     land_completed_task, retry_queued_landings, run_check_stages, spawn_land_completed_task,
-    AutoLandResult, CheckPassCache,
+    spawn_queued_landings, AutoLandResult, CheckPassCache,
 };
 use warmstart_daemon::runtime::prompt_dispatch::claim_task_workspace;
 use warmstart_daemon::runtime::RuntimeTracker;
@@ -1471,4 +1471,180 @@ fn auto_land_queues_when_pool_worktree_is_leased_by_another_holder() {
         "expected Landed after lease release, got {landed:?}"
     );
     assert!(!tracker.is_workspace_leased(&ws1));
+}
+
+#[tokio::test]
+async fn missing_target_branch_holds_queued_task_instead_of_cycling() {
+    let mut env = TestEnv::new("missing-target-no-loop");
+    let repo = env.tmp.0.join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    git_text(&repo, &["init", "-b", "master"]);
+    git_text(&repo, &["config", "user.email", "test@warmstart.local"]);
+    git_text(&repo, &["config", "user.name", "Warmstart Test"]);
+    // Create an orphan task branch commit while HEAD remains an unborn `master`,
+    // matching keylease / t1852 where neither `main` nor `origin/main` resolves.
+    git_text(&repo, &["checkout", "--orphan", "warmstart/t1-design"]);
+    commit_file(&repo, "docs/design.md", "# design\n", "docs: add design");
+    git_text(&repo, &["symbolic-ref", "HEAD", "refs/heads/master"]);
+
+    let project_id = env.insert_git_project(
+        "proj-missing-target",
+        "keylease-test",
+        &repo,
+        json!({ "landing": { "finish": "commit-and-merge", "target": "main" } }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "design vault".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t1-design".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+    env.state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update tasks set status = 'landing_queued', updated_at = ? where id = ?",
+                (1_500i64, &task.id),
+            )?;
+            Ok(())
+        })
+        .expect("mark landing_queued");
+
+    let tracker = env.state.runtime_tracker.clone();
+    let cache = CheckPassCache::new();
+    assert_eq!(
+        spawn_queued_landings(&env.state, &tracker, &cache, 10_000, 2_000),
+        1
+    );
+
+    let mut landing_flags = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == task.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    landing_flags.push(flag);
+                }
+            }
+        }
+        if landing_flags.last() == Some(&false) && !tracker.is_task_landing(&task.id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        landing_flags.last(),
+        Some(&false),
+        "expected landing to settle with landing=false, got {landing_flags:?}"
+    );
+
+    let after = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after.status, "awaiting_human");
+    assert!(
+        after
+            .hold_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("neither main nor origin/main resolves")),
+        "unexpected hold_reason: {:?}",
+        after.hold_reason
+    );
+    assert!(!tracker.is_task_landing(&task.id));
+    assert!(task_messages(&env, &task.id)
+        .iter()
+        .any(|(text, event, _)| {
+            event.as_deref() == Some("landing.failed")
+                && text.contains("neither main nor origin/main resolves")
+        }));
+    assert_eq!(
+        spawn_queued_landings(&env.state, &tracker, &cache, 10_000, 3_000),
+        0,
+        "held task must not be re-queued for landing"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_auto_land_error_holds_queued_task_instead_of_cycling() {
+    let mut env = TestEnv::new("unexpected-err-no-loop");
+    let non_git = env.tmp.0.join("not-a-repo");
+    std::fs::create_dir_all(&non_git).expect("create non-git dir");
+
+    let project_id = env.insert_git_project(
+        "proj-non-git",
+        "non-git-proj",
+        &non_git,
+        json!({ "landing": { "finish": "commit-and-merge", "target": "main" } }),
+    );
+    let task = create_task(
+        &env.state.db,
+        TaskCreateInput {
+            title: "queued task on broken repo".to_string(),
+            project_id: Some(project_id),
+            branch: Some("warmstart/t1-broken".to_string()),
+            finish_policy: "commit-and-merge".to_string(),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .expect("create task");
+    env.state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update tasks set status = 'landing_queued', updated_at = ? where id = ?",
+                (1_500i64, &task.id),
+            )?;
+            Ok(())
+        })
+        .expect("mark landing_queued");
+
+    let tracker = env.state.runtime_tracker.clone();
+    let cache = CheckPassCache::new();
+    assert_eq!(
+        spawn_queued_landings(&env.state, &tracker, &cache, 10_000, 2_000),
+        1
+    );
+
+    let mut landing_flags = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        for ev in env.drain_events() {
+            if ev["type"] == "task.changed" && ev["task"]["id"] == task.id {
+                if let Some(flag) = ev["task"]["landing"].as_bool() {
+                    landing_flags.push(flag);
+                }
+            }
+        }
+        if landing_flags.last() == Some(&false) && !tracker.is_task_landing(&task.id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        landing_flags.last(),
+        Some(&false),
+        "expected landing to settle with landing=false, got {landing_flags:?}"
+    );
+
+    let after = env.state.db.get_task(&task.id).expect("get task").unwrap();
+    assert_eq!(after.status, "awaiting_human");
+    assert!(
+        after.hold_reason.as_deref().is_some_and(|r| !r.is_empty()),
+        "expected non-empty hold_reason on error, got {:?}",
+        after.hold_reason
+    );
+    assert!(!tracker.is_task_landing(&task.id));
+    assert!(task_messages(&env, &task.id)
+        .iter()
+        .any(|(_, event, _)| event.as_deref() == Some("landing.failed")));
+    assert_eq!(
+        spawn_queued_landings(&env.state, &tracker, &cache, 10_000, 3_000),
+        0,
+        "held task must not be re-queued for landing"
+    );
 }

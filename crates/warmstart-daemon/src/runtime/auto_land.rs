@@ -1288,6 +1288,28 @@ fn hold_task(
     })
 }
 
+fn hold_if_still_queued_on_error(
+    state: &RpcState,
+    task_id: &str,
+    err: &str,
+    now: i64,
+    broadcast: bool,
+) {
+    let still_queued = state
+        .db
+        .get_task(task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.status == "landing_queued");
+    if still_queued {
+        if let Err(hold_err) = hold_task(state, task_id, err, "landing.failed", now, broadcast) {
+            tracing::warn!(
+                "failed to hold queued task {task_id} after auto-land error ({err}): {hold_err}"
+            );
+        }
+    }
+}
+
 fn queue_task_inner(
     state: &RpcState,
     task_id: &str,
@@ -2046,7 +2068,13 @@ fn land_completed_task_inner(
         .get_task(task_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
-    let project = load_project_for_task(state, task.project_id.as_deref())?;
+    let project = match load_project_for_task(state, task.project_id.as_deref()) {
+        Ok(project) => project,
+        Err(err) => {
+            hold_if_still_queued_on_error(state, task_id, &err, now, false);
+            return Err(err);
+        }
+    };
     let project_cfg = load_fresh_project_config(&project);
     let target = resolve_target(task.landing_target.as_deref(), &project_cfg);
     let strategy = resolve_strategy_for_task(state, &task, &project_cfg);
@@ -2149,6 +2177,11 @@ fn land_completed_task_inner(
     // Drop the guard BEFORE auto-retry or the final broadcast so listeners always see
     // `landing: false` and any freshly dispatched retry sees the trunk lease released.
     drop(guard);
+    if let Err(ref err) = result {
+        // Never leave a `landing_queued` task spinning on a persistent landing error.
+        let hold_now = now.saturating_add(started.elapsed().as_millis() as i64);
+        hold_if_still_queued_on_error(state, task_id, err, hold_now, false);
+    }
     if allow_auto_retry {
         if let Ok(AutoLandResult::Held {
             ref task_id,
@@ -2177,9 +2210,9 @@ fn land_completed_task_inner(
     }
     broadcast_task(state, task_id);
     broadcast_changed_dependents(state, &deps_before_land);
-    // Do not nudge the scheduler immediately when landing returned `Queued`; otherwise a
-    // still-contended task spins through `landing: true` -> `queued` -> `landing: false`.
-    if !matches!(result, Ok(AutoLandResult::Queued { .. })) {
+    // Do not nudge the scheduler immediately when landing returned `Queued` or `Err`; otherwise a
+    // contended or failing `landing_queued` task spins through `landing: true` -> `queued` -> `landing: false`.
+    if !matches!(result, Ok(AutoLandResult::Queued { .. }) | Err(_)) {
         state.nudge_scheduler();
     }
     result
@@ -2292,7 +2325,19 @@ fn land_completed_task_guarded(
         }
         target.to_string()
     } else {
-        landed_ref(&backend, &root, target).map_err(|e| e.to_string())?
+        match landed_ref(&backend, &root, target) {
+            Ok(b) => b,
+            Err(err) => {
+                return hold_task(
+                    state,
+                    task_id,
+                    &err.to_string(),
+                    "landing.failed",
+                    elapsed_now(),
+                    false,
+                );
+            }
+        }
     };
     let unique = if strategy == LandingStrategy::MergeBranch {
         let range = format!("{target}..{branch}");
@@ -2300,7 +2345,19 @@ fn land_completed_task_guarded(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0)
     } else {
-        commits_only_on(&backend, &root, branch, target, &[]).map_err(|e| e.to_string())?
+        match commits_only_on(&backend, &root, branch, target, &[]) {
+            Ok(count) => count,
+            Err(err) => {
+                return hold_task(
+                    state,
+                    task_id,
+                    &err.to_string(),
+                    "landing.failed",
+                    elapsed_now(),
+                    false,
+                );
+            }
+        }
     };
     if unique == 0 {
         let reason = format!(
@@ -3017,6 +3074,7 @@ pub fn spawn_land_completed_task(
             true,
         ) {
             tracing::warn!("auto-land failed for {task_id_clone}: {err}");
+            hold_if_still_queued_on_error(&task_state, &task_id_clone, &err, now, true);
         }
     });
     true
