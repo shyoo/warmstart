@@ -687,8 +687,9 @@ async fn agent_debate_round_and_land() {
             "sessionId": debate_sess_r2,
             "converged": true,
             "agreement": "Use approach B for clarity.",
-            "dissent": "Seat A prefers A for micro-perf.",
+            "dissent": "Seat A preferred approach A for micro-benchmark performance on tight loops.",
             "confidence": "high",
+            "unresolved": "Measure real-world latency under concurrent load.",
         })),
     )
     .await;

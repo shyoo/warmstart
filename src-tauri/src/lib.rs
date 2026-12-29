@@ -1219,8 +1219,7 @@ impl ShellState {
                 .json::<Value>()
                 .await
                 .ok()
-                .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
-                .filter(|s| !s.is_empty());
+                .and_then(|v| daemon::extract_rpc_error_message(&v));
             return Err(parsed_err.unwrap_or_else(|| format!("orchestratord returned HTTP {status}")));
         }
         let env: RpcEnvelope = res

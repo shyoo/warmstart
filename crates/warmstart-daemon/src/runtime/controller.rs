@@ -3510,6 +3510,7 @@ pub fn send_chat(state: &RpcState, text: &str, thread_id: &str) -> Result<Value,
             } else {
                 choice.reason
             };
+            let _ = append_chat_message(state, thread_id, "human", body, None, now);
             let _ = append_chat_message(
                 state,
                 thread_id,
@@ -3549,6 +3550,7 @@ pub fn send_chat(state: &RpcState, text: &str, thread_id: &str) -> Result<Value,
                 (sid, worker.adapter_id, sp, true)
             }
             Err(err) => {
+                let _ = append_chat_message(state, thread_id, "human", body, None, now);
                 let _ = append_chat_message(
                     state,
                     thread_id,

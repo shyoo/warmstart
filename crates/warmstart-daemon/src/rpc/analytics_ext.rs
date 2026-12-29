@@ -843,7 +843,10 @@ fn typical_review_ms(state: &RpcState, worker_id: &str) -> Option<i64> {
     Some(durations[(durations.len() - 1) / 2])
 }
 
-fn load_quality_review_json(state: &RpcState, review_id: &str) -> Result<Option<Value>, String> {
+pub(crate) fn load_quality_review_json(
+    state: &RpcState,
+    review_id: &str,
+) -> Result<Option<Value>, String> {
     state
         .db
         .read(|conn| {
@@ -900,6 +903,60 @@ fn load_quality_review_json(state: &RpcState, review_id: &str) -> Result<Option<
             })))
         })
         .map_err(err_str)
+}
+
+pub(crate) fn load_quality_reviews_for_task(
+    state: &RpcState,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    let ids: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id from quality_reviews where task_id = ? order by created_at desc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .map_err(err_str)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(val) = load_quality_review_json(state, &id)? {
+            out.push(val);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_manual_reviews_for_task(
+    state: &RpcState,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    let ids: Vec<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select id from manual_reviews where task_id = ? order by created_at desc",
+            )?;
+            let mut rows = stmt.query((task_id,))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .map_err(err_str)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(val) = load_manual_review_json(state, &id)? {
+            out.push(val);
+        }
+    }
+    Ok(out)
 }
 
 fn load_manual_review_json(state: &RpcState, review_id: &str) -> Result<Option<Value>, String> {
@@ -1449,19 +1506,24 @@ struct ReviewAggRow {
 }
 
 #[derive(Debug, Clone)]
-struct QualityKeyAgg {
-    adapter_id: String,
-    model: Option<String>,
-    samples: usize,
-    clean: usize,
-    mixed_authorship: usize,
-    blinding_leaks: usize,
-    composite: Option<f64>,
-    clean_composite: Option<f64>,
-    best: Option<f64>,
-    worst: Option<f64>,
-    dimensions: BTreeMap<String, f64>,
-    last_graded_at: Option<i64>,
+pub(crate) struct QualityKeyAgg {
+    pub(crate) adapter_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) samples: usize,
+    pub(crate) clean: usize,
+    pub(crate) mixed_authorship: usize,
+    pub(crate) blinding_leaks: usize,
+    pub(crate) composite: Option<f64>,
+    pub(crate) clean_composite: Option<f64>,
+    pub(crate) best: Option<f64>,
+    pub(crate) worst: Option<f64>,
+    pub(crate) dimensions: BTreeMap<String, f64>,
+    pub(crate) last_graded_at: Option<i64>,
+}
+
+pub(crate) fn load_quality_key_aggs(state: &RpcState) -> Result<Vec<QualityKeyAgg>, String> {
+    let reviews = load_review_agg_rows(state)?;
+    Ok(compute_quality_keys(&reviews))
 }
 
 fn load_review_agg_rows(state: &RpcState) -> Result<Vec<ReviewAggRow>, String> {
@@ -2357,6 +2419,41 @@ fn batch_store() -> &'static Mutex<HashMap<PathBuf, GradeBatch>> {
     BATCHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn record_batch_review_result(
+    state: &RpcState,
+    task_id: &str,
+    composite: Option<f64>,
+    reviewer: Option<&str>,
+    reviewer_model: Option<&str>,
+    error_reason: Option<&str>,
+    now: i64,
+) {
+    let mut guard = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(batch) = guard.get_mut(&state.data_dir) else {
+        return;
+    };
+    if let Some(entry) = batch.entries.iter_mut().find(|e| e.task_id == task_id) {
+        if let Some(err) = error_reason {
+            entry.state = "skipped".to_string();
+            entry.reason = err.to_string();
+        } else {
+            entry.state = "graded".to_string();
+            entry.composite = composite;
+            entry.reason.clear();
+        }
+        entry.reviewer = reviewer.map(ToOwned::to_owned);
+        entry.reviewer_model = reviewer_model.map(ToOwned::to_owned);
+        if batch
+            .entries
+            .iter()
+            .all(|e| e.state != "queued" && e.state != "grading")
+        {
+            batch.state = "complete".to_string();
+            batch.finished_at = Some(now);
+        }
+    }
+}
+
 fn rpc_quality_batch_start(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
     {
         let guard = batch_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -2524,19 +2621,19 @@ fn credited_keys(state: &RpcState, task_ids: &[String]) -> HashMap<String, Credi
     out
 }
 
-struct PaceKey {
-    adapter_id: String,
-    model: Option<String>,
-    samples: usize,
-    median_active_ms: f64,
-    ratio: f64,
-    factor: f64,
+pub(crate) struct PaceKey {
+    pub(crate) adapter_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) samples: usize,
+    pub(crate) median_active_ms: f64,
+    pub(crate) ratio: f64,
+    pub(crate) factor: f64,
 }
 
-struct PaceFactors {
-    keys: Vec<PaceKey>,
-    neutral_active_ms: f64,
-    samples: usize,
+pub(crate) struct PaceFactors {
+    pub(crate) keys: Vec<PaceKey>,
+    pub(crate) neutral_active_ms: f64,
+    pub(crate) samples: usize,
 }
 
 fn shrink_pace(ratio: f64, samples: usize) -> f64 {
@@ -2571,7 +2668,7 @@ fn format_minutes(ms: f64) -> String {
     }
 }
 
-fn compute_pace_factors(state: &RpcState, now: i64) -> PaceFactors {
+pub(crate) fn compute_pace_factors(state: &RpcState, now: i64) -> PaceFactors {
     let ids: Vec<String> = state
         .db
         .read(|conn| {
@@ -2649,14 +2746,14 @@ fn compute_pace_factors(state: &RpcState, now: i64) -> PaceFactors {
     }
 }
 
-struct PaceReading {
-    factor: f64,
-    samples: usize,
-    median_active_ms: Option<f64>,
-    basis: String,
+pub(crate) struct PaceReading {
+    pub(crate) factor: f64,
+    pub(crate) samples: usize,
+    pub(crate) median_active_ms: Option<f64>,
+    pub(crate) basis: String,
 }
 
-fn pace_for(factors: &PaceFactors, adapter_id: &str, model: Option<&str>) -> PaceReading {
+pub(crate) fn pace_for(factors: &PaceFactors, adapter_id: &str, model: Option<&str>) -> PaceReading {
     if let Some(exact) = factors
         .keys
         .iter()
@@ -2740,7 +2837,7 @@ struct BenchmarkFamilyEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct BenchmarkFile {
+pub(crate) struct BenchmarkFile {
     id: String,
     effective_from: String,
     #[serde(default)]
@@ -2757,7 +2854,7 @@ struct BenchmarkPrior {
     source: Option<String>,
 }
 
-fn load_benchmarks(state: &RpcState) -> Vec<BenchmarkFile> {
+pub(crate) fn load_benchmarks(state: &RpcState) -> Vec<BenchmarkFile> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
 
@@ -2869,14 +2966,14 @@ fn benchmark_prior(files: &[BenchmarkFile], model_id: Option<&str>) -> Benchmark
     }
 }
 
-struct Fitness {
-    measured: Option<f64>,
-    samples: usize,
-    value: Option<f64>,
-    basis: String,
+pub(crate) struct Fitness {
+    pub(crate) measured: Option<f64>,
+    pub(crate) samples: usize,
+    pub(crate) value: Option<f64>,
+    pub(crate) basis: String,
 }
 
-fn fitness_for(
+pub(crate) fn fitness_for(
     benchmarks: &[BenchmarkFile],
     keys: &[QualityKeyAgg],
     adapter_id: &str,

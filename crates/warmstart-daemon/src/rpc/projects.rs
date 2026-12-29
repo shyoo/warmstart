@@ -1911,7 +1911,10 @@ pub(crate) fn detect_vcs(path: &Path) -> String {
 }
 
 pub(crate) fn project_to_json(p: &Project) -> Value {
-    let config: Value = serde_json::from_str(&p.config_json).unwrap_or_else(|_| json!({}));
+    let mut config: Value = serde_json::from_str(&p.config_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = config.as_object_mut() {
+        obj.entry("schema_version").or_insert_with(|| json!(1));
+    }
     json!({
         "id": p.id,
         "name": p.name,

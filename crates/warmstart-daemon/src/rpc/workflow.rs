@@ -1397,7 +1397,18 @@ fn rpc_question_answer(state: &RpcState, params: Option<&Value>) -> Result<Value
     }
 
     let answer_val = if let Some(a) = params.and_then(|p| p.get("answer")) {
-        a.clone()
+        if let Some(obj) = a.as_object() {
+            let mut normalized = obj.clone();
+            normalized
+                .entry("optionIds".to_string())
+                .or_insert_with(|| json!([]));
+            normalized
+                .entry("text".to_string())
+                .or_insert(Value::Null);
+            Value::Object(normalized)
+        } else {
+            a.clone()
+        }
     } else {
         let mut obj = json!({
             "optionIds": params.and_then(|p| p.get("optionIds")).cloned().unwrap_or_else(|| json!([])),
@@ -1563,147 +1574,18 @@ fn finish_question_answer(
                         granted_dir = true;
                     }
                 } else if answered.origin == "debate" {
-                    let chosen = option_ids.first().copied();
-                    let persist_verdict = |verdict: &str| {
-                        if let Ok(Some(mut task)) = state.db.get_task(task_id) {
-                            let mut debate: Value = task
-                                .debate_json
-                                .as_deref()
-                                .and_then(|raw| serde_json::from_str(raw).ok())
-                                .unwrap_or_else(|| json!({}));
-                            if let Some(obj) = debate.as_object_mut() {
-                                obj.insert("verdict".to_string(), json!(verdict));
-                                if let Ok(serialized) = serde_json::to_string(&debate) {
-                                    task.debate_json = Some(serialized);
-                                    task.updated_at = now;
-                                    let _ = state.db.update_task(&task);
-                                }
-                            }
-                        }
-                    };
-                    match chosen {
-                        Some("implement") | Some("execute") | Some("delegate") | Some("split") => {
-                            let verdict = match chosen {
-                                Some("delegate") | Some("split") => "split",
-                                _ => "execute",
-                            };
-                            persist_verdict(verdict);
-                            if let Ok(Some(task)) = state.db.get_task(task_id) {
-                                if task.status == "awaiting_human" || task.status == "blocked" {
-                                    let _ = set_status(
-                                        &state.db,
-                                        task_id,
-                                        TaskStatus::Ready,
-                                        StatusExtra {
-                                            assignee: Some(None),
-                                            hold_reason: Some(None),
-                                            ..Default::default()
-                                        },
-                                        now,
-                                    );
-                                    let _ = admit(&state.db, task_id, now);
-                                    if let Ok(Some(fresh)) = state.db.get_task(task_id) {
-                                        let task_out = task_to_json(state, &fresh);
-                                        state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                                    }
-                                    state.nudge_scheduler();
-                                } else {
-                                    let task_out = task_to_json(state, &task);
-                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                                }
-                            }
-                            debate_handled = true;
-                        }
-                        Some("complete") => {
-                            persist_verdict("complete");
-                            if let Ok(t_updated) = set_status(
-                                &state.db,
-                                task_id,
-                                TaskStatus::Completed,
-                                StatusExtra {
-                                    hold_reason: Some(Some(
-                                        "debate converged and completed as report-only".to_string(),
-                                    )),
-                                    ..Default::default()
-                                },
-                                now,
-                            ) {
-                                let task_out = task_to_json(state, &t_updated);
-                                state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                                crate::runtime::delegation::on_task_settled(state, task_id, now);
-                            }
-                            debate_handled = true;
-                        }
-                        Some("stop") => {
-                            persist_verdict("stop");
-                            if let Ok(t_updated) = set_status(
-                                &state.db,
-                                task_id,
-                                TaskStatus::PausedUser,
-                                StatusExtra {
-                                    hold_reason: Some(Some(
-                                        "the operator stopped the work after reading the debate's agreement"
-                                            .to_string(),
-                                    )),
-                                    ..Default::default()
-                                },
-                                now,
-                            ) {
-                                let task_out = task_to_json(state, &t_updated);
-                                state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                            }
-                            debate_handled = true;
-                        }
-                        Some("discuss") => {
-                            persist_verdict("discuss");
-                            let has_followup = answer_val
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.trim().is_empty());
-                            let _ = state.db.write(|tx| {
-                                tx.execute(
-                                    "update tasks set kind = 'conversation', updated_at = ? where id = ?",
-                                    (now, task_id),
-                                )?;
-                                Ok(())
-                            });
-                            if has_followup {
-                                let _ = set_status(
-                                    &state.db,
-                                    task_id,
-                                    TaskStatus::Ready,
-                                    StatusExtra {
-                                        assignee: Some(None),
-                                        hold_reason: Some(None),
-                                        ..Default::default()
-                                    },
-                                    now,
-                                );
-                                let _ = admit(&state.db, task_id, now);
-                                if let Ok(Some(fresh)) = state.db.get_task(task_id) {
-                                    let task_out = task_to_json(state, &fresh);
-                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                                }
-                                state.nudge_scheduler();
-                            } else {
-                                let _ = set_status(
-                                    &state.db,
-                                    task_id,
-                                    TaskStatus::PausedUser,
-                                    StatusExtra {
-                                        hold_reason: Some(None),
-                                        ..Default::default()
-                                    },
-                                    now,
-                                );
-                                if let Ok(Some(fresh)) = state.db.get_task(task_id) {
-                                    let task_out = task_to_json(state, &fresh);
-                                    state.broadcast(&json!({ "type": "task.changed", "task": task_out }));
-                                }
-                            }
-                            debate_handled = true;
-                        }
-                        _ => {}
+                    let answer_text = answer_val.get("text").and_then(Value::as_str);
+                    if let Some(verdict) =
+                        crate::runtime::debate::verdict_from_answer(&option_ids, answer_text)
+                    {
+                        let _ = crate::runtime::debate::apply_debate_verdict(
+                            state,
+                            task_id,
+                            verdict,
+                            answer_text,
+                            now,
+                        );
+                        debate_handled = true;
                     }
                 }
 

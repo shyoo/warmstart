@@ -48,6 +48,15 @@ import {
   upgradeLegacyClass,
   withExclusiveTier
 } from './modeltags.js'
+import {
+  isOrchestratorModelId,
+  isOrchestratorPresetId,
+  makeOrchestratorPresetId,
+  orchestratorPresetLabel,
+  orchestratorPresetSlug,
+  readOrchestratorPresets,
+  type OrchestratorPreset
+} from './orchestrator.js'
 import type { QuotaSnapshot, QuotaWindow } from './protocol.js'
 import {
   formatWindowPaceTooltip,
@@ -59,6 +68,8 @@ import {
   type WindowPace
 } from './quotapace.js'
 import {
+  DEBATE_VERDICTS,
+  DEBATE_VERDICT_LABELS,
   isWorkerSubscriptionExpired,
   poolVerdict,
   quotaFreshness,
@@ -68,6 +79,7 @@ import {
   windowExpired,
   windowHighWater,
   windowsForPool,
+  type DebateVerdict,
   type PoolVerdict,
   type ResolvedModelChoice
 } from './tasks.js'
@@ -525,6 +537,91 @@ describe('shared-golden TS↔Rust parity fixtures', () => {
     for (const c of fixture.resolveModelChoice) {
       expect(
         resolveModelChoice(c.constraints, c.worker, c.selectableEffort, c.quota),
+        c.name
+      ).toEqual(c.expected)
+    }
+  })
+
+  it('matches debate_verdicts.json across button IDs, aliases, and typed reply prefixes', () => {
+    interface VerdictFixture {
+      cases: Array<{
+        name: string
+        optionIds: string[]
+        text: string | null
+        expected: DebateVerdict | null
+      }>
+    }
+    const fixture = loadFixture<VerdictFixture>('debate_verdicts.json')
+    const aliases: Record<string, DebateVerdict> = {
+      implement: 'execute',
+      delegate: 'split'
+    }
+    const labelsByVerdict: Record<DebateVerdict, string[]> = {
+      execute: [DEBATE_VERDICT_LABELS.execute.toLowerCase(), 'implement here'],
+      split: [DEBATE_VERDICT_LABELS.split.toLowerCase(), 'delegate pieces'],
+      discuss: [DEBATE_VERDICT_LABELS.discuss.toLowerCase(), 'keep discussing'],
+      complete: [DEBATE_VERDICT_LABELS.complete.toLowerCase(), 'complete as report'],
+      stop: [DEBATE_VERDICT_LABELS.stop.toLowerCase(), 'stop']
+    }
+    for (const c of fixture.cases) {
+      let got: DebateVerdict | null = null
+      for (const id of c.optionIds) {
+        if ((DEBATE_VERDICTS as readonly string[]).includes(id)) {
+          got = id as DebateVerdict
+          break
+        }
+        if (id in aliases) {
+          got = aliases[id]!
+          break
+        }
+      }
+      if (!got && c.text) {
+        const lower = c.text.trim().toLowerCase()
+        const hits = DEBATE_VERDICTS.filter((v) =>
+          labelsByVerdict[v].some((lbl) => lower.startsWith(lbl) && !/[a-z0-9]/.test(lower.charAt(lbl.length)))
+        )
+        got = hits.length === 1 ? hits[0]! : null
+      }
+      expect(got, c.name).toBe(c.expected)
+    }
+  })
+
+  it('matches orchestrator_presets.json across preset helpers and per-pool effort resolution', () => {
+    interface OrchFixture {
+      isPresetId: Array<{ id: string | null; expected: boolean }>
+      isModelId: Array<{ id: string | null; expected: boolean }>
+      slugs: Array<{ label: string; expected: string }>
+      makeId: Array<{ label: string; existing: string[]; expected: string }>
+      labels: Array<{ id: string; expected: string }>
+      readPresets: { raw: unknown; expected: OrchestratorPreset[] }
+      resolveOrchestratorChoices: Array<{
+        name: string
+        constraints: Parameters<typeof resolveModelChoice>[0]
+        worker: Parameters<typeof resolveModelChoice>[1]
+        selectableEffort: boolean
+        expected: ResolvedModelChoice
+      }>
+    }
+    const fixture = loadFixture<OrchFixture>('orchestrator_presets.json')
+    for (const c of fixture.isPresetId) {
+      expect(isOrchestratorPresetId(c.id)).toBe(c.expected)
+    }
+    for (const c of fixture.isModelId) {
+      expect(isOrchestratorModelId(c.id)).toBe(c.expected)
+    }
+    for (const c of fixture.slugs) {
+      expect(orchestratorPresetSlug(c.label)).toBe(c.expected)
+    }
+    for (const c of fixture.makeId) {
+      expect(makeOrchestratorPresetId(c.label, c.existing)).toBe(c.expected)
+    }
+    for (const c of fixture.labels) {
+      expect(orchestratorPresetLabel(c.id)).toBe(c.expected)
+    }
+    expect(readOrchestratorPresets(fixture.readPresets.raw)).toEqual(fixture.readPresets.expected)
+    for (const c of fixture.resolveOrchestratorChoices) {
+      expect(
+        resolveModelChoice(c.constraints, c.worker, c.selectableEffort, null),
         c.name
       ).toEqual(c.expected)
     }

@@ -17,7 +17,6 @@ use warmstart_scheduler::reserve::{
 };
 use warmstart_vcs::{GitBackend, VcsBackend};
 
-use super::workers::worker_to_json;
 use super::{err_str, opt_str, opt_u64, req_str, RpcState};
 use crate::performance::now_ms;
 use crate::scheduler_loop::{build_account_eligibility, load_default_objective, run_tick_once};
@@ -360,6 +359,8 @@ fn rpc_adapter_detect(state: &RpcState) -> Result<Value, String> {
             None => out.push(json!({
                 "adapterId": info.id,
                 "found": false,
+                "path": Value::Null,
+                "version": Value::Null,
                 "error": format!("'{}' is not on PATH", info.command),
             })),
         }
@@ -414,11 +415,67 @@ fn rpc_fleet_list(state: &RpcState) -> Result<Value, String> {
         let adapter = state.adapters.get(&worker.adapter_id).ok();
         let adapter_json = adapter.map(adapter_to_json);
         let status_facts = adapter.map(status_facts_for_adapter);
+        let elig = build_account_eligibility(&worker, &state.adapters);
+        let unavailable = warmstart_scheduler::eligibility::account_unavailability(&elig);
+        let live_work_task_ids: std::collections::HashSet<String> = sessions
+            .iter()
+            .filter(|s| {
+                s.get("purpose").and_then(Value::as_str) == Some("work")
+                    && !matches!(
+                        s.get("state").and_then(Value::as_str),
+                        Some("exited" | "dead" | "ended")
+                    )
+            })
+            .filter_map(|s| s.get("taskId").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+        let live_work = sessions
+            .iter()
+            .filter(|s| {
+                s.get("purpose").and_then(Value::as_str) == Some("work")
+                    && !matches!(
+                        s.get("state").and_then(Value::as_str),
+                        Some("exited" | "dead" | "ended")
+                    )
+            })
+            .count();
+        let reserved_slots: usize = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id, assignee, constraints_json from tasks
+                      where deleted_at is null
+                        and status in ('awaiting_human', 'finishing', 'landing')",
+                )?;
+                let mut rows = stmt.query(())?;
+                let mut count = 0usize;
+                while let Some(r) = rows.next()? {
+                    let tid: String = r.get(0)?;
+                    if live_work_task_ids.contains(&tid) {
+                        continue;
+                    }
+                    let assignee: Option<String> = r.get(1)?;
+                    let cjson: String = r.get(2)?;
+                    let pinned = serde_json::from_str::<Value>(&cjson)
+                        .ok()
+                        .and_then(|v| v.get("workerId").and_then(Value::as_str).map(ToOwned::to_owned));
+                    if assignee.as_deref() == Some(worker.id.as_str())
+                        || pinned.as_deref() == Some(worker.id.as_str())
+                    {
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            })
+            .unwrap_or(0);
+        let at_capacity = (live_work + reserved_slots) >= (worker.max_concurrent.max(1) as usize);
         out.push(json!({
-            "worker": worker_to_json(&worker),
+            "worker": super::workers::worker_to_json_with_adapters(&worker, &state.adapters),
             "quota": quota,
             "liveSessions": sessions.len(),
             "sessions": sessions,
+            "unavailable": unavailable,
+            "atCapacity": at_capacity,
+            "reservedSlots": reserved_slots,
             "adapter": adapter_json,
             "statusFacts": status_facts,
         }));
@@ -983,6 +1040,26 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
         };
         let reserve = evaluate_reserve(&w.id, req, &remaining, quota.as_ref(), &[], None, now);
         reserves.push(serde_json::to_value(&reserve).map_err(err_str)?);
+        let live_rate_limit_status: Option<String> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select status, sampled_at from rate_limit_samples
+                      where worker_id = ?
+                      order by sampled_at desc, id desc limit 1",
+                )?;
+                let mut rows = stmt.query((&w.id,))?;
+                if let Some(row) = rows.next()? {
+                    let status: String = row.get(0)?;
+                    let sampled_at: i64 = row.get(1)?;
+                    if now.saturating_sub(sampled_at) < warmstart_cost::quota::QUOTA_STALE_AFTER_MS {
+                        return Ok(Some(status));
+                    }
+                }
+                Ok(None)
+            })
+            .ok()
+            .flatten();
         workers_report.push(json!({
             "workerId": w.id,
             "label": w.label,
@@ -990,7 +1067,7 @@ fn rpc_cost_report(state: &RpcState) -> Result<Value, String> {
             "remainingBasis": remaining.basis,
             "windowResetsAt": Value::Null,
             "windowResetSource": Value::Null,
-            "liveRateLimitStatus": Value::Null,
+            "liveRateLimitStatus": live_rate_limit_status,
             "quotaAgeMs": quota.as_ref().map(|q| q.age_ms),
             "quotaStale": quota.as_ref().map(|q| q.stale),
         }));
@@ -1318,7 +1395,7 @@ fn rpc_doctor_run(state: &RpcState) -> Result<Value, String> {
     let tools: Vec<Value> = [
         ("git", "Git", "git", "required"),
         ("gh", "GitHub CLI", "gh", "pull-request"),
-        ("jj", "Jujutsu", "jj", "remote"),
+        ("tailscale", "Tailscale", "tailscale", "remote"),
     ]
     .into_iter()
     .map(|(id, label, cmd, need)| {

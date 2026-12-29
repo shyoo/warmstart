@@ -352,10 +352,7 @@ pub async fn pair_remote_exchange(
         );
     }
     if !status.is_success() {
-        let msg = body
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        let msg = crate::daemon::extract_rpc_error_message(&body)
             .unwrap_or_else(|| format!("pairing failed with HTTP {}", status.as_u16()));
         return Err(msg);
     }
@@ -430,10 +427,7 @@ pub async fn remote_rpc(
         RemoteRpcError::Transport(format!("invalid RPC response for '{method}': {e}"))
     })?;
     if !status.is_success() {
-        let msg = body
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        let msg = crate::daemon::extract_rpc_error_message(&body)
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(RemoteRpcError::Refused(format!(
             "{origin} refused '{method}': {msg}"
@@ -753,6 +747,16 @@ mod tests {
                 b3.len()
             );
             s3.write_all(r3.as_bytes()).await.unwrap();
+
+            // Request 4: 404 with daemon object error envelope.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = s4.read(&mut buf).await.unwrap();
+            let b4 = r#"{"ok":false,"error":{"message":"unknown method: bogus.rpc"}}"#;
+            let r4 = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b4}",
+                b4.len()
+            );
+            s4.write_all(r4.as_bytes()).await.unwrap();
         });
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -774,6 +778,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e426, RemoteRpcError::UpgradeRequired(_)));
         assert!(!e426.to_string().contains(TOK));
+
+        let e404 = remote_rpc(&http, &origin, &token, 1, 4, "bogus.rpc", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e404, RemoteRpcError::Refused(_)));
+        assert!(e404.to_string().contains("unknown method: bogus.rpc"), "got: {e404}");
 
         server.abort();
     }

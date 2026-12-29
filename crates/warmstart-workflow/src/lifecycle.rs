@@ -999,9 +999,10 @@ pub fn cancel_task(
     }
 
     let cancel_json = serde_json::to_string(&json!({
-        "by": opts.by,
+        "requestedBy": opts.by,
+        "requestedAt": now_ms,
         "reason": opts.reason,
-        "at": now_ms,
+        "restingState": status_to_str(target),
     }))?;
 
     let mut cancelled_children = Vec::new();

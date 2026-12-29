@@ -3910,6 +3910,9 @@ export type DaemonEvent =
   | { type: 'run.changed'; run: Run }
   | { type: 'approval.opened'; approval: Approval }
   | { type: 'approval.answered'; approval: Approval }
+  | { type: 'approval.ruleChanged'; rule: ApprovalRule }
+  | { type: 'approval.ruleRemoved'; id: string }
+  | { type: 'settings.changed'; key: string; value: unknown }
   | { type: 'question.opened'; question: Question }
   | { type: 'question.answered'; question: Question }
   /** ⚠️ Not closed. The asker has gone; the question is still open and still answerable. */

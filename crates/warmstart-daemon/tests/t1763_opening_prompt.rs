@@ -237,13 +237,22 @@ async fn task_debate_records_opening_prompt_binds_attachments_and_seeds_seats() 
         "expected Round 1 message after opening prompt: {parent_msgs:?}"
     );
 
-    for seq in seat_seqs {
+    for (idx, seq) in seat_seqs.iter().enumerate() {
         let s = seq.as_i64().unwrap();
         let seat_detail = rpc_ok(&daemon, "task.get", Some(json!({ "id": format!("t{s}") }))).await;
         let seat_msgs = seat_detail["messages"].as_array().unwrap();
         assert_eq!(seat_msgs.len(), 1, "expected opening message on seat t{s}: {seat_msgs:?}");
         assert_eq!(seat_msgs[0]["role"], "human");
-        assert_eq!(seat_msgs[0]["text"], seat_detail["task"]["title"]);
+        let seat_text = seat_msgs[0]["text"].as_str().unwrap_or("");
+        assert!(
+            seat_text.contains(&format!("you are seat {}", idx + 1)),
+            "expected seat {} header in opening prompt: {seat_text}",
+            idx + 1
+        );
+        assert!(
+            seat_text.contains("Compare approach A vs approach B"),
+            "expected parent question in seat opening prompt: {seat_text}"
+        );
     }
 
     daemon.shutdown().await;

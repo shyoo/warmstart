@@ -194,6 +194,46 @@ fn handle_session_stream(
         None
     };
 
+    if kind == "rate_limit" {
+        let info = event.get("info").unwrap_or(event);
+        let status = info
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(status) = status {
+            let window_id = info
+                .get("rate_limit_type")
+                .or_else(|| info.get("rateLimitType"))
+                .or_else(|| info.get("window_id"))
+                .or_else(|| info.get("windowId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let resets_at = info
+                .get("resets_at")
+                .or_else(|| info.get("resetsAt"))
+                .and_then(Value::as_i64)
+                .map(|raw| if raw < 10_000_000_000 { raw.saturating_mul(1000) } else { raw });
+            if let Ok(Some(worker_id)) = state.db.read(|conn| {
+                let mut stmt = conn.prepare("select worker_id from sessions where id = ?")?;
+                let mut rows = stmt.query((session_id,))?;
+                Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+            }) {
+                let _ = state.db.write(|tx| {
+                    tx.execute(
+                        "insert into rate_limit_samples (worker_id, session_id, window_id, status, resets_at, sampled_at)
+                         values (?, ?, ?, ?, ?, ?)",
+                        (&worker_id, session_id, window_id, status, resets_at, now),
+                    )?;
+                    Ok(())
+                });
+            }
+        }
+        return TurnOutcome::Updated;
+    }
+
     if kind == "compact" {
         let pre_tokens = event
             .get("pre_tokens")

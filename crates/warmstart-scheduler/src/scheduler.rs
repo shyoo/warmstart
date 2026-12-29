@@ -112,11 +112,31 @@ pub struct WorkerCandidate {
     pub warm_session: Option<HeldSessionInfo>,
     /// Closed-but-reopenable conversation for the current task.
     pub resumable_session: Option<HeldSessionInfo>,
+    /// Per-task live idle sessions (used by tick planning across multiple tasks in one pass).
+    pub warm_sessions_by_task: BTreeMap<String, HeldSessionInfo>,
+    /// Per-task closed-but-reopenable conversations.
+    pub resumable_sessions_by_task: BTreeMap<String, HeldSessionInfo>,
     /// Catalog metadata, including models that can only be explicitly pinned.
     pub models: Vec<CandidateModelSlot>,
     pub model_routes: Vec<ModelRoute>,
     /// Resolved against this account's quota. None means the CLI default.
     pub inherited_model: Option<String>,
+}
+
+impl WorkerCandidate {
+    /// Live idle session usable for `task_id` (falls back to global `warm_session` for single-task callers).
+    pub fn warm_session_for(&self, task_id: &str) -> Option<&HeldSessionInfo> {
+        self.warm_sessions_by_task
+            .get(task_id)
+            .or(self.warm_session.as_ref())
+    }
+
+    /// Closed-but-reopenable session usable for `task_id` (falls back to `resumable_session`).
+    pub fn resumable_session_for(&self, task_id: &str) -> Option<&HeldSessionInfo> {
+        self.resumable_sessions_by_task
+            .get(task_id)
+            .or(self.resumable_session.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -476,7 +496,7 @@ pub fn select_target(
         }
 
         // Capacity gate (warm session reuse starts no process and is exempt).
-        let reuse = worker.warm_session.as_ref();
+        let reuse = worker.warm_session_for(&task.id);
         let max_c = worker.max_concurrent.max(1);
         let effective_in_use = if reuse.is_some() {
             worker.slots_in_use.saturating_sub(1)
@@ -647,9 +667,9 @@ pub fn select_target(
             }
 
             let held = worker
-                .warm_session
-                .clone()
-                .or_else(|| worker.resumable_session.clone());
+                .warm_session_for(&task.id)
+                .cloned()
+                .or_else(|| worker.resumable_session_for(&task.id).cloned());
             raw_candidates.push(RawCandidate {
                 worker,
                 slot,

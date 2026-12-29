@@ -24,7 +24,6 @@ use warmstart_workflow::questions::{
 
 use super::projects::{detect_vcs, load_project_config, project_to_json};
 use super::tasks::task_to_json;
-use super::workers::worker_to_json;
 use super::{err_str, opt_bool, opt_i64, opt_str, opt_u64, req_str, RpcState};
 use crate::paths::DaemonPaths;
 use crate::performance::now_ms;
@@ -1855,7 +1854,7 @@ fn rpc_worker_set_credits_intent(
     worker.credits_intent_json = Some(intent.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
 
-    let mut out = worker_to_json(&worker);
+    let mut out = super::workers::worker_to_json_with_adapters(&worker, &state.adapters);
     out["creditsIntent"] = intent;
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     Ok(out)
@@ -1915,7 +1914,7 @@ fn rpc_worker_reorder(state: &RpcState, params: Option<&Value>) -> Result<Value,
     let mut out = Vec::with_capacity(ordered.len());
     for id in &ordered {
         if let Some(w) = state.db.get_worker(id).map_err(err_str)? {
-            out.push(worker_to_json(&w));
+            out.push(super::workers::worker_to_json_with_adapters(&w, &state.adapters));
         }
     }
 

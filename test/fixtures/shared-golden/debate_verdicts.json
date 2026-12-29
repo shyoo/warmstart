@@ -1,0 +1,19 @@
+{
+  "cases": [
+    { "name": "button execute", "optionIds": ["execute"], "text": null, "expected": "execute" },
+    { "name": "button implement alias", "optionIds": ["implement"], "text": null, "expected": "execute" },
+    { "name": "button split", "optionIds": ["split"], "text": null, "expected": "split" },
+    { "name": "button delegate alias", "optionIds": ["delegate"], "text": null, "expected": "split" },
+    { "name": "button discuss", "optionIds": ["discuss"], "text": null, "expected": "discuss" },
+    { "name": "button complete", "optionIds": ["complete"], "text": null, "expected": "complete" },
+    { "name": "button stop", "optionIds": ["stop"], "text": null, "expected": "stop" },
+    { "name": "typed Execute as agreed with note (t940)", "optionIds": [], "text": "Execute as agreed, here are a few clarifications.", "expected": "execute" },
+    { "name": "typed lowercase split the work", "optionIds": [], "text": "split the work: start with migrations", "expected": "split" },
+    { "name": "typed Ask follow-up questions", "optionIds": [], "text": "Ask follow-up questions about NTFS flushing", "expected": "discuss" },
+    { "name": "typed Mark completed", "optionIds": [], "text": "Mark completed.", "expected": "complete" },
+    { "name": "typed Stop the work", "optionIds": [], "text": "Stop the work for now", "expected": "stop" },
+    { "name": "mid-sentence mention returns null", "optionIds": [], "text": "I think we might split the work later, maybe not.", "expected": null },
+    { "name": "word prefix continuation returns null", "optionIds": [], "text": "Stopgap measure only", "expected": null },
+    { "name": "empty text returns null", "optionIds": [], "text": "   ", "expected": null }
+  ]
+}

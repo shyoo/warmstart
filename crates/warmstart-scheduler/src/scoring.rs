@@ -422,7 +422,7 @@ pub fn score_candidate(
         let pace = window_pace_for(win, now_ms, input.quota_pacing);
         let floor = match pace {
             Some(ref p) if p.front_loaded => {
-                p.target_pct.max(QUOTA_RISK_FLOOR).min(QUOTA_RISK_FRONT_LOADED_FLOOR_CAP)
+                p.target_pct.clamp(QUOTA_RISK_FLOOR, QUOTA_RISK_FRONT_LOADED_FLOOR_CAP)
             }
             _ => QUOTA_RISK_FLOOR,
         };

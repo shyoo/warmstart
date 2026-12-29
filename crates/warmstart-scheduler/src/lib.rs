@@ -4,11 +4,16 @@
 pub mod complexity;
 pub mod eligibility;
 pub mod objective;
+pub mod prepaid;
 pub mod reserve;
 pub mod scheduler;
 pub mod scoring;
 
 pub use complexity::{complexity_of, ComplexityInput, ComplexityResult};
+pub use prepaid::{
+    normalize_prepaid_field, prepaid_denominator, prepaid_evidence, PrepaidEvidenceInput,
+    PrepaidKind, PrepaidRawRecord, PrepaidWindowEvidence,
+};
 
 pub use eligibility::{
     account_refusal, account_unavailability, check_eligibility, AccountEligibilityInput,

@@ -815,8 +815,12 @@ fn rpc_task_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Strin
     out.insert("commits".to_string(), Value::Array(commits));
     out.insert("activity".to_string(), json!(activity));
     out.insert("activityCount".to_string(), json!(activity_count));
-    out.insert("reviews".to_string(), json!([]));
-    out.insert("manualReviews".to_string(), json!([]));
+    let reviews = super::analytics_ext::load_quality_reviews_for_task(state, &task.id)
+        .unwrap_or_default();
+    let manual_reviews = super::analytics_ext::load_manual_reviews_for_task(state, &task.id)
+        .unwrap_or_default();
+    out.insert("reviews".to_string(), Value::Array(reviews));
+    out.insert("manualReviews".to_string(), Value::Array(manual_reviews));
     out.insert("blocking".to_string(), json!(blocking));
     out.insert("deps".to_string(), Value::Array(deps));
     out.insert("dependencies".to_string(), Value::Array(dependencies));
@@ -2004,7 +2008,61 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
                 "task": out,
             }));
         }
-        let (outcome, updated) = requeue_resting_for_message(state, task, current, now)?;
+        // A thread reply while a debate verdict question is parked resolves the verdict instead of
+    // dropping back into organizer arbitration with verdict = null.
+    if current == TaskStatus::AwaitingHuman && task.kind == "debate" {
+        let open_debate_q: Option<String> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from questions
+                      where task_id = ? and origin = 'debate' and answered_at is null
+                      order by asked_at desc limit 1",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+            })
+            .ok()
+            .flatten();
+        if let Some(qid) = open_debate_q {
+            let verdict =
+                crate::runtime::debate::verdict_from_answer(&[], Some(text)).unwrap_or("discuss");
+            let answer_json = json!({ "optionIds": [verdict], "text": text }).to_string();
+            let _ = state.db.write(|tx| {
+                tx.execute(
+                    "update questions set answered_at = ?, answer_json = ?, answered_by = 'human'
+                      where id = ? and answered_at is null",
+                    (now, &answer_json, &qid),
+                )?;
+                Ok(())
+            });
+            if let Ok(Some(q_rec)) = warmstart_workflow::questions::get_question(&state.db, &qid) {
+                let q_val = super::workflow::question_record_to_json(&q_rec);
+                state.broadcast(&json!({ "type": "question.answered", "question": q_val }));
+            }
+            crate::runtime::debate::apply_debate_verdict(
+                state,
+                &task.id,
+                verdict,
+                Some(text),
+                now,
+            )?;
+            let fresh = state.db.get_task(&task.id).map_err(err_str)?.unwrap_or(task);
+            let out = task_to_json(state, &fresh);
+            let outcome = if matches!(verdict, "complete" | "stop") {
+                "recorded"
+            } else {
+                "requeued"
+            };
+            return Ok(json!({
+                "ok": true,
+                "outcome": outcome,
+                "task": out,
+            }));
+        }
+    }
+
+    let (outcome, updated) = requeue_resting_for_message(state, task, current, now)?;
         let out = task_to_json(state, &updated);
         state.broadcast(&json!({ "type": "task.changed", "task": out }));
         return Ok(json!({
@@ -2284,6 +2342,60 @@ fn rpc_task_message(state: &RpcState, params: Option<&Value>) -> Result<Value, S
     }
     anchor_thread_message(state, &task.id, msg_id);
 
+    // A thread reply while a debate verdict question is parked resolves the verdict instead of
+    // dropping back into organizer arbitration with verdict = null.
+    if current == TaskStatus::AwaitingHuman && task.kind == "debate" {
+        let open_debate_q: Option<String> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id from questions
+                      where task_id = ? and origin = 'debate' and answered_at is null
+                      order by asked_at desc limit 1",
+                )?;
+                let mut rows = stmt.query((&task.id,))?;
+                Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+            })
+            .ok()
+            .flatten();
+        if let Some(qid) = open_debate_q {
+            let verdict =
+                crate::runtime::debate::verdict_from_answer(&[], Some(text)).unwrap_or("discuss");
+            let answer_json = json!({ "optionIds": [verdict], "text": text }).to_string();
+            let _ = state.db.write(|tx| {
+                tx.execute(
+                    "update questions set answered_at = ?, answer_json = ?, answered_by = 'human'
+                      where id = ? and answered_at is null",
+                    (now, &answer_json, &qid),
+                )?;
+                Ok(())
+            });
+            if let Ok(Some(q_rec)) = warmstart_workflow::questions::get_question(&state.db, &qid) {
+                let q_val = super::workflow::question_record_to_json(&q_rec);
+                state.broadcast(&json!({ "type": "question.answered", "question": q_val }));
+            }
+            crate::runtime::debate::apply_debate_verdict(
+                state,
+                &task.id,
+                verdict,
+                Some(text),
+                now,
+            )?;
+            let fresh = state.db.get_task(&task.id).map_err(err_str)?.unwrap_or(task);
+            let out = task_to_json(state, &fresh);
+            let outcome = if matches!(verdict, "complete" | "stop") {
+                "recorded"
+            } else {
+                "requeued"
+            };
+            return Ok(json!({
+                "ok": true,
+                "outcome": outcome,
+                "task": out,
+            }));
+        }
+    }
+
     let (outcome, updated) = requeue_resting_for_message(state, task, current, now)?;
     let out = task_to_json(state, &updated);
     state.broadcast(&json!({ "type": "task.changed", "task": out }));
@@ -2429,11 +2541,18 @@ fn rpc_task_estimate(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         )
     };
 
+    let usd = super::tasks_ext::price_tokens_usd(state, opt_str(params, "workerId"), None, tokens);
+    let usd_confidence = if usd.is_some() { confidence } else { "none" };
     Ok(json!({
         "taskId": task.id,
         "tokens": tokens,
+        "pricedTokens": tokens,
+        "usd": usd,
+        "usdConfidence": usd_confidence,
         "confidence": confidence,
         "basis": basis,
+        "factor": 1.0,
+        "assumed": true,
     }))
 }
 
@@ -3500,7 +3619,23 @@ pub(crate) fn task_to_json_with(
     let cancel: Value = t
         .cancel_json
         .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .map(|val| {
+            if let Some(obj) = val.as_object() {
+                if obj.contains_key("requestedBy") {
+                    val
+                } else {
+                    json!({
+                        "requestedBy": obj.get("by").cloned().unwrap_or_else(|| json!("human")),
+                        "requestedAt": obj.get("at").cloned().unwrap_or_else(|| json!(t.updated_at)),
+                        "reason": obj.get("reason").cloned().unwrap_or(Value::Null),
+                        "restingState": obj.get("restingState").cloned().unwrap_or_else(|| json!(t.status)),
+                    })
+                }
+            } else {
+                Value::Null
+            }
+        })
         .unwrap_or(Value::Null);
     let objective: Value = t
         .objective_json

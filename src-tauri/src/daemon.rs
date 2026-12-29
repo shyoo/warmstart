@@ -122,6 +122,16 @@ pub fn read_endpoint_file(data_dir: &Path) -> Result<Option<DaemonEndpointRecord
     Ok(Some(record))
 }
 
+/// Extract an error message from either `{ "error": { "message": "..." } }` (daemon envelope)
+/// or `{ "error": "..." }` (plain string error body).
+pub fn extract_rpc_error_message(body: &Value) -> Option<String> {
+    body.get("error")
+        .and_then(|err| err.get("message").and_then(Value::as_str).or_else(|| err.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Probe `GET http://127.0.0.1:<port>/health` with bearer authentication inside Rust.
 pub async fn check_health(
     http: &reqwest::Client,
@@ -1322,5 +1332,30 @@ mod tests {
             ]
         );
         server_task.abort();
+    }
+
+    #[test]
+    fn extract_rpc_error_message_reads_object_and_string_shapes() {
+        assert_eq!(
+            extract_rpc_error_message(&serde_json::json!({
+                "ok": false,
+                "error": { "message": "unknown method: nope.method" }
+            }))
+            .as_deref(),
+            Some("unknown method: nope.method")
+        );
+        assert_eq!(
+            extract_rpc_error_message(&serde_json::json!({ "error": "  plain error  " }))
+                .as_deref(),
+            Some("plain error")
+        );
+        assert_eq!(
+            extract_rpc_error_message(&serde_json::json!({ "error": { "message": "   " } })),
+            None
+        );
+        assert_eq!(
+            extract_rpc_error_message(&serde_json::json!({ "ok": true })),
+            None
+        );
     }
 }

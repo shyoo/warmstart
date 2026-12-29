@@ -116,6 +116,8 @@ fn base_worker(id: &str, label: &str, adapter_id: &str) -> WorkerCandidate {
         credits: None,
         warm_session: None,
         resumable_session: None,
+        warm_sessions_by_task: Default::default(),
+        resumable_sessions_by_task: Default::default(),
         inherited_model: Some("m-std".into()),
         model_routes: vec![],
         models: vec![model_slot("m-std", None, Some(0.6), Some(0.05))],

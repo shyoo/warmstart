@@ -7,6 +7,7 @@ import {
   PROBE_ID,
   REPO,
   check,
+  connectDaemonEvents,
   killTree,
   section,
   skip,
@@ -89,6 +90,11 @@ const budget = startDeadline(120_000, 'tauri-smoke', stopApp)
 
 try {
   section('tauri headless smoke')
+  check(
+    'bundled renderer out/renderer/index.html exists',
+    existsSync(join(REPO, 'out', 'renderer', 'index.html')),
+    join(REPO, 'out', 'renderer', 'index.html')
+  )
   writeProbeAdapter(dataDir)
 
   const env = {
@@ -161,6 +167,40 @@ try {
       typeof doctor.daemon?.dbPath === 'string' && doctor.daemon.dbPath.startsWith(dataDir),
       doctor.daemon?.dbPath ?? '(missing)'
     )
+
+    // Unknown RPC method must return HTTP error with structured { ok: false, error: { message } }.
+    const badRes = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${endpoint.token}`
+      },
+      body: JSON.stringify({ id: 99, method: 'no.such.method', params: {} }),
+      signal: AbortSignal.timeout(5_000)
+    })
+    const badBody = await badRes.json()
+    check(
+      'unknown RPC method returns structured { ok: false, error: { message } }',
+      !badRes.ok && badBody?.ok === false && typeof badBody?.error?.message === 'string' && badBody.error.message.length > 0,
+      `status=${badRes.status} msg=${badBody?.error?.message ?? '(none)'}`
+    )
+
+    // Live WebSocket /events stream receives task.changed via bearer auth header.
+    const eventsWs = await connectDaemonEvents(endpoint.port, endpoint.token)
+    try {
+      const smokeTask = await rpc('task.create', {
+        title: 'Tauri smoke WS event check',
+        kind: 'conversation',
+        prompt: 'Verify live task.changed broadcast'
+      })
+      const ev = await eventsWs.nextEvent(
+        (e) => e?.type === 'task.changed' && e?.task?.id === smokeTask?.id,
+        5_000
+      )
+      check('live WebSocket /events delivers task.changed for created task', Boolean(ev?.task?.id), ev?.task?.id ?? '')
+    } finally {
+      eventsWs.close()
+    }
 
     const worker = await rpc('worker.create', { adapterId: PROBE_ID, label: 'Pack smoke', enabled: false })
     const session = await rpc('session.spawn', {

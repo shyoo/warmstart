@@ -2,47 +2,21 @@ import { useEffect, useState } from 'react'
 import type { RpcResult } from '@shared/protocol'
 import type { Task } from '@shared/tasks'
 import { DEBATE_VERDICT_LABELS } from '@shared/tasks'
-import { rpc } from '../../lib/daemon'
+import { rpc, useDaemonEvents } from '../../lib/daemon'
 import { Markdown } from './Markdown'
 
 /**
- * The debate board: one column per seat, one row per round, the organizer's words between them.
- *
- * ⛔ **Every cell is agent output, so it is text.** It is parsed by `lib/markdown.ts`'s closed
- * subset and drawn as elements this codebase writes — no raw HTML, no `dangerouslySetInnerHTML`,
- * and a link's `href` is whitelisted at the parse. A debate is the one screen in this app where
- * several untrusted agents' words sit next to each other, which makes that rule more load-bearing
- * here than anywhere else, not less.
- *
- * ⭐ **The citation report is beside the name that made the claim**, unresolved paths only. A
- * debater naming a file is making a claim about where something lives, and in a repository that
- * claim is checkable. ⛔ It is a report, never a penalty: it does not score the seat, does not
- * exclude it and does not edit its words.
+ * Pure presentation half of `DebateBoard`, exported separately so SSR tests can verify every
+ * round, confidence cell, citation warning, and XSS guard deterministically.
  */
-export function DebateBoard({ task }: { task: Task }): React.JSX.Element | null {
-  const [board, setBoard] = useState<RpcResult<'task.debateState'>>(null)
-
-  // ⚠️ Re-read whenever the task row changes, which is what a round landing looks like from here:
-  // `writeDebateState` emits `task.changed`, and `updatedAt` moves with it.
-  useEffect(() => {
-    if (task.kind !== 'debate') {
-      setBoard(null)
-      return
-    }
-    let live = true
-    void rpc('task.debateState', { id: task.id })
-      .then((next) => {
-        if (live) setBoard(next)
-      })
-      .catch(() => {
-        if (live) setBoard(null)
-      })
-    return () => {
-      live = false
-    }
-  }, [task.id, task.kind, task.updatedAt])
-
-  if (task.kind !== 'debate' || !board) return null
+export function DebateBoardView({
+  task,
+  board
+}: {
+  task: Task
+  board: RpcResult<'task.debateState'>
+}): React.JSX.Element | null {
+  if (!task.debate || !board) return null
   const { debate, seats, organizer } = board
   const rounds = Math.max(1, ...seats.map((s) => s.rounds.length))
 
@@ -82,7 +56,7 @@ export function DebateBoard({ task }: { task: Task }): React.JSX.Element | null 
                     </header>
                     {missing.length > 0 && (
                       <p className="debate-seat-citations">
-                        ⚠️ Cites {missing.length} path{missing.length === 1 ? '' : 's'} that do not
+                        ⚠️ Cites {missing.length} {missing.length === 1 ? 'path that does' : 'paths that do'} not
                         resolve in this repository: {missing.map((c) => c.path).join(', ')}.
                       </p>
                     )}
@@ -120,4 +94,44 @@ export function DebateBoard({ task }: { task: Task }): React.JSX.Element | null 
       )}
     </section>
   )
+}
+
+/**
+ * The debate board: one column per seat, one row per round, the organizer's words between them.
+ *
+ * Stays mounted even after a `discuss` verdict transitions `task.kind` from `'debate'` to
+ * `'conversation'`, because `task.debate` preserves the roster, rounds, and verdict.
+ */
+export function DebateBoard({ task }: { task: Task }): React.JSX.Element | null {
+  const [board, setBoard] = useState<RpcResult<'task.debateState'>>(null)
+  const [refreshRev, setRefreshRev] = useState(0)
+
+  useDaemonEvents((event) => {
+    if (
+      event.type === 'task.changed' &&
+      (event.task.id === task.id || event.task.parentTaskId === task.id)
+    ) {
+      setRefreshRev((rev) => rev + 1)
+    }
+  })
+
+  useEffect(() => {
+    if (!task.debate) {
+      setBoard(null)
+      return
+    }
+    let live = true
+    void rpc('task.debateState', { id: task.id })
+      .then((next) => {
+        if (live) setBoard(next)
+      })
+      .catch(() => {
+        if (live) setBoard(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [task.id, task.debate, task.updatedAt, refreshRev])
+
+  return <DebateBoardView task={task} board={board} />
 }

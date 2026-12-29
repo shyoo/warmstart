@@ -76,7 +76,7 @@ fn rpc_worker_list(state: &RpcState, params: Option<&Value>) -> Result<Value, St
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(w) = state.db.get_worker(&id).map_err(err_str)? {
-            out.push(worker_to_json(&w));
+            out.push(worker_to_json_with_adapters(&w, &state.adapters));
         }
     }
     Ok(Value::Array(out))
@@ -89,7 +89,7 @@ fn rpc_worker_get(state: &RpcState, params: Option<&Value>) -> Result<Value, Str
         .get_worker(id)
         .map_err(err_str)?
         .ok_or_else(|| format!("worker '{id}' not found"))?;
-    Ok(worker_to_json(&w))
+    Ok(worker_to_json_with_adapters(&w, &state.adapters))
 }
 
 fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
@@ -182,11 +182,22 @@ fn rpc_worker_create(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     if default_efforts_json.is_some() {
         worker.default_efforts_json = default_efforts_json;
     }
+    let unattended_authority = match opt_str(params, "unattendedAuthority") {
+        Some("sandboxed-only") => Some("sandboxed-only".to_string()),
+        Some("full-user") => Some("full-user".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "invalid unattendedAuthority '{other}'; expected 'full-user' or 'sandboxed-only'"
+            ))
+        }
+        None => Some(default_unattended_authority(&state.adapters, &worker.adapter_id).to_string()),
+    };
+    worker.unattended_authority = unattended_authority;
     let identity = probe_identity_for_worker(state, &worker, None);
     worker.identity_json = Some(identity.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
 
-    let out = worker_to_json(&worker);
+    let out = worker_to_json_with_adapters(&worker, &state.adapters);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     Ok(out)
 }
@@ -490,7 +501,7 @@ fn rpc_worker_update(state: &RpcState, params: Option<&Value>) -> Result<Value, 
         }
     }
     state.db.update_worker(&worker).map_err(err_str)?;
-    let out = worker_to_json(&worker);
+    let out = worker_to_json_with_adapters(&worker, &state.adapters);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     state.nudge_scheduler();
     Ok(out)
@@ -506,7 +517,7 @@ fn rpc_worker_retire(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     worker.retired_at = Some(now_ms());
     worker.enabled = false;
     state.db.update_worker(&worker).map_err(err_str)?;
-    let out = worker_to_json(&worker);
+    let out = worker_to_json_with_adapters(&worker, &state.adapters);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     Ok(out)
 }
@@ -1436,7 +1447,7 @@ pub(crate) fn refresh_worker_identity_opts(
     let identity = probe_identity_for_worker_opts(state, &worker, prev_checked_at, force_discovery);
     worker.identity_json = Some(identity.to_string());
     state.db.update_worker(&worker).map_err(err_str)?;
-    let out = worker_to_json(&worker);
+    let out = worker_to_json_with_adapters(&worker, &state.adapters);
     state.broadcast(&json!({ "type": "worker.changed", "worker": out }));
     Ok(Some(identity))
 }
@@ -1619,6 +1630,35 @@ pub(crate) fn dated_quota_to_flat_json(dated: &warmstart_cost::DatedQuota) -> Va
     map.insert("stale".to_string(), json!(dated.stale));
     map.insert("basis".to_string(), json!(dated.basis));
     Value::Object(map)
+}
+
+pub(crate) fn default_unattended_authority(
+    adapters: &warmstart_adapters::AdapterRegistry,
+    adapter_id: &str,
+) -> &'static str {
+    if adapters.get(adapter_id).is_ok_and(|ad| {
+        ad.info().policy.headless_authority == warmstart_adapters::spec::HeadlessAuthority::Sandboxed
+    }) {
+        "sandboxed-only"
+    } else {
+        "full-user"
+    }
+}
+
+pub(crate) fn worker_to_json_with_adapters(
+    w: &Worker,
+    adapters: &warmstart_adapters::AdapterRegistry,
+) -> Value {
+    let mut out = worker_to_json(w);
+    if let Some(obj) = out.as_object_mut() {
+        let resolved = w
+            .unattended_authority
+            .as_deref()
+            .filter(|s| matches!(*s, "full-user" | "sandboxed-only"))
+            .unwrap_or_else(|| default_unattended_authority(adapters, &w.adapter_id));
+        obj.insert("unattendedAuthority".to_string(), json!(resolved));
+    }
+    out
 }
 
 pub(crate) fn worker_to_json(w: &Worker) -> Value {

@@ -1,0 +1,296 @@
+;?:\Users\someone\AppData\Local\agy\bin\agy.EXE4;2m5u[?u q
+      ▄▀▀▄        Antigravity CLI 1.5.18
+     ▀▀▀▀▀▀       someone@example.com
+    ▀▀▀▀▀▀▀▀      C:/Dev/warmstart_workspaces/ws1
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Gemini 4 Neon (High)C:/Dev/warmstart_workspaces/ws1Gemini 4 Neon · highAuto mode: edits & safe commands auto-approved (shift+tab to cycle)auto · 
+ ┃ Gemini 4 Carbon now available!
+ ┃ Both Carbon and Argon are now included as part of the entire Gemini entitlement, so you can use them for much        
+ ┃ longer.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                              auto · Gemini 4 Neon · high (Google AI Pro)/> /add-dir             Add a directory to the workspace
+  /agents              List available custom agents
+  /artifact            View and review artifacts
+  /btw                 Ask a side question without interrupting the current task
+  /changelog           Show release notes and changes
+   ↓ 46 more  ↑/↓ Navigate · enter Select · tab Complete
+? for shortcuts                                                                              auto · Gemini 4 Neon · high/usageusage  View model quota usage
+
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                                auto · Gemini 4 Neon · high
+
+
+
+
+                                                                                                                        
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+esc to cancel                                                                                auto · Gemini 4 Neon · high
+
+
+                                                                                                                        
+
+
+
+
+                                                                                                                        
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ q────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: someone@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orc  Weekly Limit Remaining[████████████████████████████████████████░░░░░░░░░░] 80.36%Refreshes in 6d 9h 0m  Five Hour Limit Remaining[████████████████████████████░░░░░░░░░░░░░░░░░░░░░░] 56.81%Refreshes in 1h 4mCLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B  Weekly Limit Remaining[████████████████████████████████████████████████░░] 95.99%Refreshes in 6d 23h 58m  Five Hour Limit Remaining[██████████████████████████████████████████████░░░░] 92.61%Refreshes in 4h 58m  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Closeauto · Gemini 4 Neon · high79.8624%6.62%█░░░] 93.23

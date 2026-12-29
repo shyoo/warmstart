@@ -6,7 +6,7 @@
 //! - Uses `tokio::time::interval` + `Arc<tokio::sync::Notify>` for wakeups and `watch::Receiver<bool>`
 //!   for clean shutdown on `daemon.stop` / `daemon.shutdown`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use warmstart_adapters::capabilities::StreamPrompts;
 use warmstart_adapters::{AdapterRegistry, HeadlessAuthority, Transport};
 use warmstart_core::credits::CreditStatus;
 use warmstart_core::modelroutes::{
@@ -25,6 +26,11 @@ use warmstart_core::modelroutes::{
 use warmstart_core::modeltags::{clean_tags_json, upgrade_legacy_class};
 use warmstart_core::orchestrator::{is_orchestrator_model_id, read_orchestrator_presets};
 use warmstart_core::tasks::{pool_default_effort, resolve_model_choice, ModelChoiceWorker};
+use warmstart_cost::catalog::{PriceVerdict, RunUsage};
+use warmstart_cost::quota::{
+    pool_verdict, select_session_rate_limit, windows_for_pool, LiveRateLimit,
+    QUOTA_STALE_AFTER_MS,
+};
 use warmstart_cost::{stamp_quota_freshness, CostModel};
 use warmstart_db::{Db, Worker};
 use warmstart_protocol::{Objective, TaskStatus};
@@ -32,13 +38,20 @@ use warmstart_scheduler::eligibility::{
     AccountEligibilityInput, AdapterEligibility, UnattendedAuthority, WorkerHealth,
     WorkerHealthState, WorkerIdentityCheck, WorkerRole,
 };
-use warmstart_scheduler::objective::{normalise_objective, DEFAULT_OBJECTIVE};
-use warmstart_scheduler::reserve::ReserveVerdict;
+use warmstart_scheduler::objective::{
+    normalise_objective, resolve_objective, weight_formulas_map, weights, DEFAULT_OBJECTIVE,
+};
+use warmstart_scheduler::prepaid::{
+    normalize_prepaid_field, prepaid_evidence, PrepaidEvidenceInput, PrepaidRawRecord,
+};
+use warmstart_scheduler::reserve::{
+    evaluate_reserve, remaining_tokens_from, required_reserve, CalibrationSample, ReserveSession,
+};
 use warmstart_scheduler::scheduler::{
     plan_tick, CandidateModelSlot, Priority, SchedulerSettings, TaskCandidate, TickAction, TickPlan,
     WorkerCandidate,
 };
-use warmstart_scheduler::scoring::PrepaidTermInput;
+use warmstart_scheduler::scoring::{HeldSessionInfo, PrepaidTermInput};
 use warmstart_workflow::lifecycle::{admit, admit_blocked, admit_scheduled, set_status, StatusExtra};
 
 use crate::performance::now_ms;
@@ -116,7 +129,17 @@ pub fn build_account_eligibility(
         .as_deref()
     {
         Some("sandboxed-only") => UnattendedAuthority::SandboxedOnly,
-        _ => UnattendedAuthority::FullUser,
+        Some("full-user") => UnattendedAuthority::FullUser,
+        _ => {
+            if adapters.get(&worker.adapter_id).is_ok_and(|ad| {
+                ad.info().policy.headless_authority
+                    == warmstart_adapters::spec::HeadlessAuthority::Sandboxed
+            }) {
+                UnattendedAuthority::SandboxedOnly
+            } else {
+                UnattendedAuthority::FullUser
+            }
+        }
     };
 
     let adapter = match adapters.get(&worker.adapter_id) {
@@ -572,6 +595,28 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             .and_then(|o| serde_json::from_value::<Objective>(o).ok())
             .map(normalise_objective);
 
+        let sticky_worker_id = if task.kind == "conversation" {
+            state
+                .db
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "select s.worker_id
+                           from runs r
+                           join sessions s on s.id = r.session_id
+                          where r.task_id = ?
+                            and r.session_id is not null
+                          order by r.started_at desc
+                          limit 1",
+                    )?;
+                    let mut rows = stmt.query((&task.id,))?;
+                    Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
         task_candidates.push(TaskCandidate {
             id: task.id,
             seq: task.seq,
@@ -584,7 +629,7 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             complexity_band: cx.band,
             quota_override_until: task.quota_override_until,
             is_landing: false,
-            sticky_worker_id: None,
+            sticky_worker_id,
             pinned_worker_id: constraints
                 .get("workerId")
                 .and_then(Value::as_str)
@@ -641,6 +686,58 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
+    let default_objective = load_default_objective(&state.db);
+    let spend_credits_past_limit = state
+        .db
+        .get_setting::<bool>("spendCreditsPastLimit")
+        .ok()
+        .flatten()
+        .map(|(v, _)| v)
+        .unwrap_or(false);
+
+    // Hoist fleet-wide historical analytics once per tick (zero LLM calls).
+    let completed_workers: HashSet<String> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select distinct worker_id from runs where outcome = 'completed'",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut set = HashSet::new();
+            while let Some(r) = rows.next()? {
+                set.insert(r.get::<_, String>(0)?);
+            }
+            Ok(set)
+        })
+        .unwrap_or_default();
+    let pace_factors = crate::rpc::analytics_ext::compute_pace_factors(state, now);
+    let benchmarks = crate::rpc::analytics_ext::load_benchmarks(state);
+    let quality_keys = crate::rpc::analytics_ext::load_quality_key_aggs(state).unwrap_or_default();
+    let hist_median_tokens: i64 = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select input_tokens + output_tokens from runs
+                  where outcome = 'completed' and (input_tokens + output_tokens) > 0",
+            )?;
+            let mut rows = stmt.query(())?;
+            let mut vals = Vec::new();
+            while let Some(r) = rows.next()? {
+                vals.push(r.get::<_, i64>(0)?);
+            }
+            if vals.is_empty() {
+                return Ok(40_000_i64);
+            }
+            vals.sort_unstable();
+            Ok(vals[vals.len() / 2])
+        })
+        .unwrap_or(40_000);
+    let est_input_tokens = ((hist_median_tokens as f64) * 0.75).round().max(1.0) as u64;
+    let est_output_tokens = (hist_median_tokens.max(1) as u64).saturating_sub(est_input_tokens);
+    let rate_limit_cutoff = now.saturating_sub(24 * 60 * 60 * 1_000);
+
+    // Collect (worker_idx, slot_idx) prepaid raw records so we normalize across the whole field.
+    let mut prepaid_records: Vec<(usize, usize, PrepaidRawRecord)> = Vec::new();
     let mut worker_candidates = Vec::with_capacity(worker_ids.len());
     for wid in worker_ids {
         let Some(w) = state.db.get_worker(&wid).map_err(|e| e.to_string())? else {
@@ -650,7 +747,8 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
         if let Some(binary) = &opts.binary_override {
             account.adapter.installed = binary.is_file();
         }
-        let slots_in_use = state.sessions.sessions_for_worker(&w.id).len();
+        let live_sessions = state.sessions.sessions_for_worker(&w.id);
+        let slots_in_use = live_sessions.len();
         let quota = state
             .db
             .latest_quota_snapshot(&w.id)
@@ -664,15 +762,359 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             .and_then(|raw| serde_json::from_str::<CreditStatus>(raw).ok());
 
         let info = state.adapters.get(&w.adapter_id).ok().map(|a| a.info());
-        let cm = info.and_then(|i| state.cost_models.get(&i.policy.cost_model_id));
-        let (models, model_routes, inherited_model) = worker_models(
+        let cm = info
+            .as_ref()
+            .and_then(|i| state.cost_models.get(&i.policy.cost_model_id));
+        let (mut models, model_routes, inherited_model) = worker_models(
             &w,
             cm,
             tiers.as_deref(),
-            info.is_some_and(|i| i.capabilities.custom_orchestrator.value),
+            info.as_ref()
+                .is_some_and(|i| i.capabilities.custom_orchestrator.value),
             account.adapter.selectable_effort,
             quota.as_ref().map(|q| &q.snapshot),
         );
+
+        let ever_worked = completed_workers.contains(&w.id);
+
+        // Load recent live vendor rate-limit samples for this worker.
+        let rate_limits: Vec<LiveRateLimit> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select window_id, status, resets_at, sampled_at
+                       from rate_limit_samples
+                      where worker_id = ? and sampled_at >= ?
+                      order by sampled_at desc, id desc
+                      limit 20",
+                )?;
+                let mut rows = stmt.query((&w.id, rate_limit_cutoff))?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(LiveRateLimit {
+                        window_id: r.get(0)?,
+                        status: r.get(1)?,
+                        resets_at: r.get(2)?,
+                        sampled_at: r.get(3)?,
+                    });
+                }
+                Ok(out)
+            })
+            .unwrap_or_default();
+        let fresh_rate_limit: Option<LiveRateLimit> =
+            select_session_rate_limit(&rate_limits, now)
+                .and_then(|c| {
+                    if c.age_ms < QUOTA_STALE_AFTER_MS {
+                        let target_sampled_at = now.saturating_sub(c.age_ms);
+                        rate_limits
+                            .iter()
+                            .find(|r| r.window_id == c.window_id && (r.sampled_at - target_sampled_at).abs() <= 1)
+                            .cloned()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    rate_limits
+                        .iter()
+                        .find(|r| now.saturating_sub(r.sampled_at) < QUOTA_STALE_AFTER_MS)
+                        .cloned()
+                });
+
+        // Evaluate compaction reserve across live work sessions on this worker.
+        let reserve_sessions: Vec<ReserveSession> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select adapter_id, coalesce(context_tokens, 0), model
+                       from sessions
+                      where worker_id = ?
+                        and purpose = 'work'
+                        and closed_at is null
+                        and state not in ('closed', 'exited', 'failed')",
+                )?;
+                let mut rows = stmt.query((&w.id,))?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let model: Option<String> = r.get(2)?;
+                    let pool = cm
+                        .and_then(|c| model.as_deref().and_then(|m| c.model_spec(m)))
+                        .and_then(|s| s.pool);
+                    out.push(ReserveSession {
+                        adapter_id: r.get(0)?,
+                        context_tokens: r.get::<_, i64>(1)?.max(0) as u64,
+                        model,
+                        pool,
+                    });
+                }
+                Ok(out)
+            })
+            .unwrap_or_default();
+        let req_reserve = required_reserve(&reserve_sessions, |aid| {
+            state
+                .adapters
+                .get(aid)
+                .ok()
+                .and_then(|a| state.cost_models.get(&a.info().policy.cost_model_id))
+        });
+        let calibration: Option<CalibrationSample> = state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select tokens_per_percent, samples from calibration
+                      where worker_id = ? order by updated_at desc limit 1",
+                )?;
+                let mut rows = stmt.query((&w.id,))?;
+                if let Some(r) = rows.next()? {
+                    Ok(Some(CalibrationSample {
+                        tokens_per_percent: r.get(0)?,
+                        samples: r.get::<_, i64>(1)?.max(0) as u64,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })
+            .ok()
+            .flatten();
+        let fresh_session_pct = quota
+            .as_ref()
+            .filter(|q| !q.stale)
+            .and_then(|q| {
+                warmstart_cost::quota::session_window_for(&q.snapshot.windows, None)
+                    .or_else(|| q.snapshot.windows.first())
+                    .map(|win| (win.percent, q.snapshot.sampled_at))
+            });
+        let remaining_tok =
+            remaining_tokens_from(fresh_session_pct, ever_worked, calibration, now);
+        let reserve_verdict = evaluate_reserve(
+            &w.id,
+            req_reserve,
+            &remaining_tok,
+            quota.as_ref(),
+            &reserve_sessions,
+            fresh_rate_limit.as_ref(),
+            now,
+        )
+        .verdict;
+
+        // Per-task warm & resumable session maps for reuse scoring and slot exemption.
+        let mut warm_sessions_by_task: BTreeMap<String, HeldSessionInfo> = BTreeMap::new();
+        let mut resumable_sessions_by_task: BTreeMap<String, HeldSessionInfo> = BTreeMap::new();
+        let supports_warm_stream = info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.stream_prompts.value != StreamPrompts::Once);
+        let supports_resume = info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.resume_session.value);
+        let cache_ttl_ms = cm.and_then(|c| c.cache_ttl_ms());
+        for tc in &task_candidates {
+            let tid = &tc.id;
+            let pin_model = tc.models_by_worker.get(&w.id).or(tc.pinned_model.as_ref());
+            let pin_effort = tc
+                .efforts_by_worker
+                .get(&w.id)
+                .or(tc.pinned_effort.as_ref());
+            if supports_warm_stream {
+                if let Some(live_info) = state
+                    .db
+                    .read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "select s.id, s.project_id, s.cache_expires_at,
+                                    coalesce(s.context_tokens, 0), s.model, s.effort
+                               from runs r
+                               join sessions s on s.id = r.session_id
+                              where r.task_id = ?
+                                and s.worker_id = ?
+                                and s.closed_at is null
+                                and s.state not in ('closed', 'exited', 'failed')
+                                and not exists (
+                                    select 1 from runs r2
+                                     where r2.session_id = s.id and r2.ended_at is null
+                                )
+                              order by r.started_at desc
+                              limit 1",
+                        )?;
+                        let mut rows = stmt.query((tid, &w.id))?;
+                        if let Some(r) = rows.next()? {
+                            let model: Option<String> = r.get(4)?;
+                            let effort: Option<String> = r.get(5)?;
+                            if pin_model.is_some_and(|pin| model.as_deref() != Some(pin.as_str()))
+                                || pin_effort
+                                    .is_some_and(|eff| effort.as_deref() != Some(eff.as_str()))
+                            {
+                                return Ok(None);
+                            }
+                            let ctx_win = cm
+                                .and_then(|c| model.as_deref().and_then(|m| c.model_spec(m)))
+                                .and_then(|s| s.context_window)
+                                .unwrap_or(200_000);
+                            Ok(Some(HeldSessionInfo {
+                                project_id: r.get(1)?,
+                                cache_expires_at: r.get(2)?,
+                                cache_ttl_ms,
+                                context_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                                context_window: ctx_win,
+                                live: true,
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .ok()
+                    .flatten()
+                {
+                    warm_sessions_by_task.insert(tid.clone(), live_info);
+                    continue;
+                }
+            }
+            if supports_resume {
+                if let Some(res_info) = state
+                    .db
+                    .read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "select s.project_id, s.cache_expires_at,
+                                    coalesce(s.context_tokens, 0), s.model
+                               from runs r
+                               join sessions s on s.id = r.session_id
+                              where r.task_id = ?
+                                and s.worker_id = ?
+                                and s.vendor_session_id is not null
+                                and s.vendor_session_id <> ''
+                              order by r.started_at desc
+                              limit 1",
+                        )?;
+                        let mut rows = stmt.query((tid, &w.id))?;
+                        if let Some(r) = rows.next()? {
+                            let model: Option<String> = r.get(3)?;
+                            let ctx_win = cm
+                                .and_then(|c| model.as_deref().and_then(|m| c.model_spec(m)))
+                                .and_then(|s| s.context_window)
+                                .unwrap_or(200_000);
+                            Ok(Some(HeldSessionInfo {
+                                project_id: r.get(0)?,
+                                cache_expires_at: r.get(1)?,
+                                cache_ttl_ms,
+                                context_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                                context_window: ctx_win,
+                                live: false,
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .ok()
+                    .flatten()
+                {
+                    resumable_sessions_by_task.insert(tid.clone(), res_info);
+                }
+            }
+        }
+
+        // Populate pace, blended fitness, price estimates, and raw prepaid evidence per slot.
+        let sub_type: Option<String> = w
+            .identity_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| {
+                v.get("subscriptionType")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        let pricing_override: Option<(String, f64)> = w
+            .pricing_override_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| {
+                let monthly = v.get("monthlyUsd").and_then(Value::as_f64)?;
+                let label = v
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Custom")
+                    .to_string();
+                Some((label, monthly))
+            });
+        let fresh_quota_opt = quota
+            .as_ref()
+            .filter(|q| !q.stale && !q.snapshot.windows.is_empty());
+        let stale_evidence = quota
+            .as_ref()
+            .is_some_and(|q| q.stale && !q.snapshot.windows.is_empty());
+        let on_credits = spend_credits_past_limit
+            && credits.as_ref().is_some_and(|c| {
+                c.enabled && !warmstart_core::credits::credits_purse_empty(Some(c))
+            });
+        let w_idx = worker_candidates.len();
+        for (s_idx, slot) in models.iter_mut().enumerate() {
+            let pace = crate::rpc::analytics_ext::pace_for(
+                &pace_factors,
+                &w.adapter_id,
+                slot.model.as_deref(),
+            );
+            slot.pace_factor = (pace.samples > 0).then_some(pace.factor);
+            slot.pace_basis = pace.basis;
+
+            let fit = crate::rpc::analytics_ext::fitness_for(
+                &benchmarks,
+                &quality_keys,
+                &w.adapter_id,
+                slot.model.as_deref(),
+            );
+            slot.blended_fitness = fit.value.map(|v| (v, fit.basis));
+
+            if let Some(cm) = cm {
+                if let Some(model_id) = slot.model.as_deref() {
+                    if let PriceVerdict::Priced { value, .. } = cm.list_price_usd(
+                        model_id,
+                        RunUsage {
+                            input_tokens: est_input_tokens,
+                            output_tokens: est_output_tokens,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                        },
+                    ) {
+                        slot.estimated_usd = Some(value);
+                    }
+                    slot.estimated_priced_tokens = Some(hist_median_tokens as f64);
+                }
+            }
+
+            let trusted_pool_windows: Vec<warmstart_protocol::QuotaWindow> =
+                if let Some(fq) = fresh_quota_opt {
+                    let pool_wins: Vec<warmstart_protocol::QuotaWindow> =
+                        windows_for_pool(&fq.snapshot.windows, slot.pool.as_deref())
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    pool_verdict(&pool_wins, now).active
+                } else {
+                    Vec::new()
+                };
+            let blocking_window = quota
+                .as_ref()
+                .filter(|q| !q.snapshot.windows.is_empty())
+                .is_some_and(|q| {
+                    let pool_wins: Vec<warmstart_protocol::QuotaWindow> =
+                        windows_for_pool(&q.snapshot.windows, slot.pool.as_deref())
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    pool_verdict(&pool_wins, now).blocking.is_some()
+                });
+            let rec = prepaid_evidence(&PrepaidEvidenceInput {
+                cost_model: cm,
+                subscription_type: sub_type.as_deref(),
+                pricing_override: pricing_override
+                    .as_ref()
+                    .map(|(lbl, usd)| (lbl.as_str(), *usd)),
+                pool: slot.pool.as_deref(),
+                trusted_windows: &trusted_pool_windows,
+                inferred_ids: &[],
+                stale_evidence,
+                pay_now_blocking: on_credits && blocking_window,
+                now_ms: now,
+            });
+            prepaid_records.push((w_idx, s_idx, rec));
+        }
 
         worker_candidates.push(WorkerCandidate {
             model_routes,
@@ -681,30 +1123,36 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
             adapter_id: w.adapter_id,
             max_concurrent: w.max_concurrent.max(1) as usize,
             slots_in_use,
-            ever_worked: false,
+            ever_worked,
             quota: quota.clone(),
             last_known_quota: quota,
             quota_pacing: warmstart_core::quotapace::QuotaPacingMode::parse_json(
                 w.quota_pacing_json.as_deref(),
             ),
-            rate_limits: Vec::new(),
-            fresh_rate_limit: None,
-            reserve_verdict: ReserveVerdict::Unknown,
+            rate_limits,
+            fresh_rate_limit,
+            reserve_verdict,
             credits,
             warm_session: None,
             resumable_session: None,
+            warm_sessions_by_task,
+            resumable_sessions_by_task,
             models,
         });
     }
 
-    let default_objective = load_default_objective(&state.db);
-    let spend_credits_past_limit = state
-        .db
-        .get_setting::<bool>("spendCreditsPastLimit")
-        .ok()
-        .flatten()
-        .map(|(v, _)| v)
-        .unwrap_or(false);
+    // Finalize prepaid expiry pressure across the entire candidate field.
+    let raw_prepaid_slice: Vec<PrepaidRawRecord> =
+        prepaid_records.iter().map(|(_, _, r)| r.clone()).collect();
+    let finalized_prepaid = normalize_prepaid_field(&raw_prepaid_slice);
+    for ((w_idx, s_idx, _), term) in prepaid_records.into_iter().zip(finalized_prepaid) {
+        if let Some(slot) = worker_candidates
+            .get_mut(w_idx)
+            .and_then(|wc| wc.models.get_mut(s_idx))
+        {
+            slot.prepaid = term;
+        }
+    }
 
     let settings = SchedulerSettings {
         default_objective,
@@ -769,23 +1217,42 @@ fn run_tick_once_inner(state: &RpcState, defer_landings: bool) -> Result<TickOut
                             .routed_by
                             .map(|b| format!("{b:?}").to_ascii_lowercase())
                             .unwrap_or_else(|| "score".to_string());
-                        let obj_json =
-                            serde_json::to_string(&default_objective).unwrap_or_else(|_| "{}".into());
+                        let effective_objective = task_candidates
+                            .iter()
+                            .find(|t| t.id == *task_id)
+                            .map(|t| {
+                                resolve_objective(
+                                    t.project_objective,
+                                    t.objective,
+                                    default_objective,
+                                )
+                            })
+                            .unwrap_or(default_objective);
+                        let obj_json = serde_json::to_string(&effective_objective)
+                            .unwrap_or_else(|_| "{}".into());
+                        let weights_json = serde_json::to_string(
+                            &weights(effective_objective).as_map(),
+                        )
+                        .unwrap_or_else(|_| "{}".into());
+                        let formulas_json = serde_json::to_string(&weight_formulas_map())
+                            .unwrap_or_else(|_| "{}".into());
                         let cands_json =
                             serde_json::to_string(&choice.scored).unwrap_or_else(|_| "[]".into());
                         let _ = state.db.write(|tx| {
                             tx.execute(
                                 "insert into routing_decisions
-                                    (id, task_id, task_seq, task_title, chosen_worker_id, chosen_label,
+                                    (id, task_id, task_seq, task_title, project_id, chosen_worker_id, chosen_label,
                                      objective_json, weights_json, formulas_json, candidates_json,
                                      epsilon, basis, warm, decided_at)
-                                 select ?, id, seq, title, ?, ?, ?, '{}', '{}', ?, 0.1, ?, ?, ?
+                                 select ?, id, seq, title, project_id, ?, ?, ?, ?, ?, ?, 0.1, ?, ?, ?
                                    from tasks where id = ?",
                                 (
                                     &decision_id,
                                     &choice.worker_id,
                                     &choice.worker_label,
                                     &obj_json,
+                                    &weights_json,
+                                    &formulas_json,
                                     &cands_json,
                                     &basis,
                                     if choice.warm { 1i64 } else { 0i64 },
@@ -1123,6 +1590,10 @@ impl SchedulerLoop {
                     if let Err(err) = run_tick_once_inner(&tick_state, true) {
                         tracing::warn!("scheduler tick failed: {err}");
                     }
+                    let _ = crate::runtime::review_runner::drain_pending_reviews_once(
+                        &tick_state,
+                        now_ms(),
+                    );
                     if do_shrink {
                         tick_state.db.shrink_memory();
                     }

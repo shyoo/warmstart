@@ -1,0 +1,112 @@
+{
+  "isPresetId": [
+    { "id": "orchestrator:fast-pair", "expected": true },
+    { "id": "orchestrator:", "expected": false },
+    { "id": "gemini-pro-orchestrator", "expected": false },
+    { "id": null, "expected": false }
+  ],
+  "isModelId": [
+    { "id": "orchestrator:fast-pair", "expected": true },
+    { "id": "gemini-pro-orchestrator", "expected": true },
+    { "id": "gemini-pro-orchestrator-v2", "expected": true },
+    { "id": "claude-opus-5-5", "expected": false },
+    { "id": "myorchestrator", "expected": false },
+    { "id": null, "expected": false }
+  ],
+  "slugs": [
+    { "label": "Fast Planner / Careful Executor", "expected": "fast-planner-careful-executor" },
+    { "label": "  !!!  ", "expected": "custom" },
+    { "label": "Carbon High Orchestrator", "expected": "carbon-high-orchestrator" }
+  ],
+  "makeId": [
+    { "label": "Fast Pair", "existing": [], "expected": "orchestrator:fast-pair" },
+    { "label": "Fast Pair", "existing": ["orchestrator:fast-pair"], "expected": "orchestrator:fast-pair-2" },
+    { "label": "Fast Pair", "existing": ["orchestrator:fast-pair", "orchestrator:fast-pair-2"], "expected": "orchestrator:fast-pair-3" }
+  ],
+  "labels": [
+    { "id": "orchestrator:fast-pair", "expected": "Orchestrator: Fast Pair" },
+    { "id": "orchestrator:carbon_high", "expected": "Orchestrator: Carbon High" }
+  ],
+  "readPresets": {
+    "raw": [
+      {
+        "id": "orchestrator:carbon-high",
+        "label": "Carbon High",
+        "plannerModel": "claude-opus-5-5",
+        "plannerEffort": "high",
+        "executorModel": "gpt-6.2-sol",
+        "executorEffort": "medium"
+      },
+      {
+        "id": "orchestrator:no-efforts",
+        "label": "No Efforts",
+        "plannerModel": "gemini-4-hydrogen",
+        "executorModel": "gemini-helium"
+      },
+      {
+        "id": "not-a-preset-id",
+        "label": "Bad ID",
+        "plannerModel": "a",
+        "executorModel": "b"
+      },
+      {
+        "id": "orchestrator:missing-exec",
+        "label": "Missing",
+        "plannerModel": "a"
+      },
+      "garbage"
+    ],
+    "expected": [
+      {
+        "id": "orchestrator:carbon-high",
+        "label": "Carbon High",
+        "plannerModel": "claude-opus-5-5",
+        "plannerEffort": "high",
+        "executorModel": "gpt-6.2-sol",
+        "executorEffort": "medium"
+      },
+      {
+        "id": "orchestrator:no-efforts",
+        "label": "No Efforts",
+        "plannerModel": "gemini-4-hydrogen",
+        "plannerEffort": null,
+        "executorModel": "gemini-helium",
+        "executorEffort": null
+      }
+    ]
+  },
+  "resolveOrchestratorChoices": [
+    {
+      "name": "explicit preset clears effort to null",
+      "constraints": { "model": "orchestrator:carbon-high", "effort": "high" },
+      "worker": {
+        "defaultModel": "claude-opus-5-5",
+        "defaultEffort": "high",
+        "orchestratorPresets": [
+          {
+            "id": "orchestrator:carbon-high",
+            "label": "Carbon High",
+            "plannerModel": "claude-opus-5-5",
+            "plannerEffort": "high",
+            "executorModel": "gpt-6.2-sol",
+            "executorEffort": "medium"
+          }
+        ]
+      },
+      "selectableEffort": true,
+      "expected": { "model": "orchestrator:carbon-high", "modelSource": "task", "effort": null, "effortSource": "cli" }
+    },
+    {
+      "name": "per-pool defaultModels and defaultEfforts apply when no model pinned",
+      "constraints": {},
+      "worker": {
+        "defaultModel": "claude-sonnet-5",
+        "defaultEffort": "low",
+        "defaultModels": { "claude": "claude-opus-5-5" },
+        "defaultEfforts": { "claude": "high" }
+      },
+      "selectableEffort": true,
+      "expected": { "model": "claude-opus-5-5", "modelSource": "worker", "effort": "high", "effortSource": "worker" }
+    }
+  ]
+}

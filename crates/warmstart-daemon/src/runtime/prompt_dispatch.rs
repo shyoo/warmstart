@@ -468,6 +468,7 @@ fn build_debate_verdict_section(verdict: &str, caps: PromptToolCaps) -> String {
 
 fn build_debate_arbitration_section(
     state: &RpcState,
+    workspace_root: Option<&Path>,
     debate_val: &Value,
     debate_seats: &[(String, i64, String)],
     caps: PromptToolCaps,
@@ -487,12 +488,23 @@ fn build_debate_arbitration_section(
         ),
     ];
     for (idx, (seat_id, seat_seq, seat_status)) in debate_seats.iter().enumerate() {
-        let body = crate::runtime::debate::latest_seat_position(state, seat_id)
+        let positions = crate::runtime::debate::seat_positions_by_round(state, seat_id);
+        let body = positions
+            .last()
+            .cloned()
             .unwrap_or_else(|| format!("(no position — ended {seat_status})"));
-        arb_lines.push(format!(
-            "--- Seat {} · t{seat_seq} · {seat_status}\n{body}",
-            idx + 1
-        ));
+        let mut header = format!("--- Seat {} · t{seat_seq} · {seat_status}", idx + 1);
+        if let Some(last_pos) = positions.last() {
+            let cites = crate::runtime::debate::citation_report(last_pos, workspace_root);
+            if let Some(cite_line) = crate::runtime::debate::citation_line(&cites) {
+                header.push_str(&format!("\n  [citations] {cite_line}"));
+            }
+        }
+        let flip = crate::runtime::debate::flip_report(&positions, workspace_root);
+        if let Some(flip_note) = crate::runtime::debate::flip_line(flip.as_ref()) {
+            header.push_str(&format!("\n  [round-over-round] {flip_note}"));
+        }
+        arb_lines.push(format!("{header}\n{body}"));
     }
 
     let terminal_fallback_block = || -> String {
@@ -600,16 +612,30 @@ pub fn build_task_prompt_for_caps(
 ) -> String {
     let messages = load_task_messages(state, &task.id);
     let attachments = load_task_attachments(state, &task.id);
+    let mut inherited_parent_attachments: Vec<(String, AttachmentRow)> = Vec::new();
+    if let Some(ref pid) = task.parent_task_id {
+        if let Ok(Some(parent_task)) = state.db.get_task(pid) {
+            if parent_task.debate_json.is_some() {
+                for patt in load_task_attachments(state, pid) {
+                    if patt.kind != "folder" {
+                        let resolved = resolve_attachment_path(state, pid, &patt.file);
+                        let key = resolved.to_string_lossy().into_owned();
+                        if !inherited_parent_attachments.iter().any(|(k, _)| k == &key) {
+                            inherited_parent_attachments.push((key, patt));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let file_attachments: Vec<&AttachmentRow> =
         attachments.iter().filter(|a| a.kind != "folder").collect();
+    let project_root_path = project.map(|p| Path::new(p.root.as_str()));
 
-    let debate_val: Option<Value> = if task.kind == "debate" {
-        task.debate_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-    } else {
-        None
-    };
+    let debate_val: Option<Value> = task
+        .debate_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
     let debate_verdict = debate_val
         .as_ref()
         .and_then(|d| d.get("verdict"))
@@ -621,8 +647,10 @@ pub fn build_task_prompt_for_caps(
     } else {
         Vec::new()
     };
-    let is_debate_arbitrating =
-        debate_val.is_some() && debate_verdict.is_none() && !debate_seats.is_empty();
+    let is_debate_arbitrating = task.kind == "debate"
+        && debate_val.is_some()
+        && debate_verdict.is_none()
+        && !debate_seats.is_empty();
 
     if warm_resume {
         let undelivered: Vec<&MessageRow> = messages
@@ -660,6 +688,7 @@ pub fn build_task_prompt_for_caps(
             }
             parts.push(build_debate_arbitration_section(
                 state,
+                project_root_path,
                 debate_val.as_ref().expect("checked above"),
                 &debate_seats,
                 caps,
@@ -833,6 +862,7 @@ pub fn build_task_prompt_for_caps(
     } else if is_debate_arbitrating {
         sections.push(build_debate_arbitration_section(
             state,
+            project_root_path,
             debate_val.as_ref().expect("checked above"),
             &debate_seats,
             caps,
@@ -894,17 +924,23 @@ pub fn build_task_prompt_for_caps(
         sections.push(format!("## Request\n{}", task.title));
     }
 
-    // Attached files.
-    if !file_attachments.is_empty() {
+    // Attached files (including attachments inherited by debate seats from their parent debate).
+    if !file_attachments.is_empty() || !inherited_parent_attachments.is_empty() {
         let mut att_lines = vec!["## Attached files".to_string()];
+        let mut seen_paths: Vec<String> = Vec::new();
         for att in file_attachments {
             let resolved = resolve_attachment_path(state, &task.id, &att.file);
-            att_lines.push(format!(
-                "- {} ({}, {})",
-                resolved.display(),
-                att.kind,
-                att.media_type
-            ));
+            let key = resolved.to_string_lossy().into_owned();
+            if !seen_paths.contains(&key) {
+                seen_paths.push(key.clone());
+                att_lines.push(format!("- {key} ({}, {})", att.kind, att.media_type));
+            }
+        }
+        for (key, att) in inherited_parent_attachments {
+            if !seen_paths.contains(&key) {
+                seen_paths.push(key.clone());
+                att_lines.push(format!("- {key} ({}, {})", att.kind, att.media_type));
+            }
         }
         sections.push(att_lines.join("\n"));
     }

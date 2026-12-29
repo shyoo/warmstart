@@ -3426,86 +3426,116 @@ fn rpc_task_debate(state: &RpcState, params: Option<&Value>) -> Result<Value, St
         None => None,
     };
 
-    let mut seat_seqs = Vec::with_capacity(validated_seats.len());
-    let mut seat_labels = Vec::with_capacity(validated_seats.len());
-    for (idx, (worker, model, effort, lens)) in validated_seats.into_iter().enumerate() {
-        let mut seat_constraints = json!({
-            "workerId": worker.id,
-            "adapterId": worker.adapter_id,
-            "workerIds": [worker.id],
-        });
-        if let Some(obj) = seat_constraints.as_object_mut() {
-            if let Some(m) = model {
-                obj.insert("model".to_string(), Value::String(m));
+    let total_seats = validated_seats.len();
+    let mut created_seat_ids: Vec<String> = Vec::with_capacity(total_seats);
+    let mut seat_seqs = Vec::with_capacity(total_seats);
+    let mut seat_labels = Vec::with_capacity(total_seats);
+    let seat_setup: Result<(), String> = (|| {
+        for (idx, (worker, model, effort, lens)) in validated_seats.into_iter().enumerate() {
+            let mut seat_constraints = json!({
+                "workerId": worker.id,
+                "adapterId": worker.adapter_id,
+                "workerIds": [worker.id],
+            });
+            if let Some(obj) = seat_constraints.as_object_mut() {
+                if let Some(m) = model {
+                    obj.insert("model".to_string(), Value::String(m));
+                }
+                if let Some(e) = effort {
+                    obj.insert("effort".to_string(), Value::String(e));
+                }
             }
-            if let Some(e) = effort {
-                obj.insert("effort".to_string(), Value::String(e));
+            let lens_clean = lens.filter(|s| !s.trim().is_empty());
+            let mut seat_title = format!(
+                "Debate seat {}/{}: {}",
+                idx + 1,
+                total_seats,
+                title
+            );
+            if let Some(ref l) = lens_clean {
+                seat_title.push_str(&format!(" [{l}]"));
             }
+
+            let mut seat_task = create_task(
+                &state.db,
+                TaskCreateInput {
+                    title: seat_title,
+                    project_id: project_id.clone(),
+                    parent_task_id: Some(parent.id.clone()),
+                    kind: "work".to_string(),
+                    priority: priority.clone(),
+                    lineage_depth: parent.lineage_depth + 1,
+                    mandate_json: r#"{"allowed":["read"]}"#.to_string(),
+                    constraints_json: serde_json::to_string(&seat_constraints).map_err(err_str)?,
+                    finish_policy: "report-only".to_string(),
+                    landing_target: landing_target.clone(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(err_str)?;
+            created_seat_ids.push(seat_task.id.clone());
+            seat_task.session_sharing = "off".to_string();
+            seat_task.non_gradable = true;
+            seat_task.assignee_hint = Some(worker.id.clone());
+            state.db.update_task(&seat_task).map_err(err_str)?;
+
+            let opening_seat_prompt = crate::runtime::debate::seat_prompt_for(
+                initial_text,
+                lens_clean.as_deref(),
+                idx,
+                total_seats,
+            );
+            let seat_mid = append_task_message(
+                &state.db,
+                &seat_task.id,
+                "human",
+                &opening_seat_prompt,
+                None,
+                None,
+                None,
+                now,
+            )
+            .map_err(err_str)?;
+            super::tasks::anchor_thread_message(state, &seat_task.id, seat_mid);
+
+            admit(&state.db, &seat_task.id, now).map_err(err_str)?;
+            attach_dependency(
+                &state.db,
+                &parent.id,
+                &seat_task.id,
+                DependencyRequirement::Settled,
+                now,
+            )
+            .map_err(err_str)?;
+
+            seat_seqs.push(seat_task.seq);
+            seat_labels.push(format!("t{}", seat_task.seq));
+            let fresh_seat = state
+                .db
+                .get_task(&seat_task.id)
+                .map_err(err_str)?
+                .unwrap_or(seat_task);
+            broadcast_task(state, &fresh_seat);
         }
-        let mut seat_title = format!(
-            "Debate seat {}/{}: {}",
-            idx + 1,
-            seats.len(),
-            title
-        );
-        if let Some(l) = lens.filter(|s| !s.trim().is_empty()) {
-            seat_title.push_str(&format!(" [{l}]"));
+        Ok(())
+    })();
+    if let Err(err) = seat_setup {
+        for sid in created_seat_ids {
+            let _ = set_status(
+                &state.db,
+                &sid,
+                TaskStatus::Cancelled,
+                StatusExtra {
+                    hold_reason: Some(Some(
+                        "the debate it belonged to could not be opened".to_string(),
+                    )),
+                    ..Default::default()
+                },
+                now,
+            );
         }
-
-        let mut seat_task = create_task(
-            &state.db,
-            TaskCreateInput {
-                title: seat_title,
-                project_id: project_id.clone(),
-                parent_task_id: Some(parent.id.clone()),
-                kind: "work".to_string(),
-                priority: priority.clone(),
-                lineage_depth: parent.lineage_depth + 1,
-                mandate_json: r#"{"allowed":["read"]}"#.to_string(),
-                constraints_json: serde_json::to_string(&seat_constraints).map_err(err_str)?,
-                finish_policy: "report-only".to_string(),
-                landing_target: landing_target.clone(),
-                ..Default::default()
-            },
-            now,
-        )
-        .map_err(err_str)?;
-        seat_task.session_sharing = "off".to_string();
-        seat_task.non_gradable = true;
-        seat_task.assignee_hint = Some(worker.id.clone());
-        state.db.update_task(&seat_task).map_err(err_str)?;
-
-        let seat_mid = append_task_message(
-            &state.db,
-            &seat_task.id,
-            "human",
-            &seat_task.title,
-            None,
-            None,
-            None,
-            now,
-        )
-        .map_err(err_str)?;
-        super::tasks::anchor_thread_message(state, &seat_task.id, seat_mid);
-
-        admit(&state.db, &seat_task.id, now).map_err(err_str)?;
-        attach_dependency(
-            &state.db,
-            &parent.id,
-            &seat_task.id,
-            DependencyRequirement::Settled,
-            now,
-        )
-        .map_err(err_str)?;
-
-        seat_seqs.push(seat_task.seq);
-        seat_labels.push(format!("t{}", seat_task.seq));
-        let fresh_seat = state
-            .db
-            .get_task(&seat_task.id)
-            .map_err(err_str)?
-            .unwrap_or(seat_task);
-        broadcast_task(state, &fresh_seat);
+        return Ok(json!({ "ok": false, "reason": err }));
     }
 
     append_task_message(
@@ -3544,39 +3574,14 @@ fn rpc_task_debate_state(state: &RpcState, params: Option<&Value>) -> Result<Val
         return Ok(Value::Null);
     };
     let debate: Value = serde_json::from_str(debate_raw).map_err(err_str)?;
-    let roster_len = debate
-        .get("seats")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-
-    let child_ids: Vec<String> = state
-        .db
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "select t.id
-                   from task_deps d
-                   join tasks t on t.id = d.depends_on
-                  where d.task_id = ? and t.parent_task_id = ?
-                  order by t.seq asc",
-            )?;
-            let mut rows = stmt.query((&task.id, &task.id))?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(r.get::<_, String>(0)?);
-            }
-            Ok(out)
-        })
-        .map_err(err_str)?;
-
-    let seat_ids = if roster_len > 0 {
-        &child_ids[..child_ids.len().min(roster_len)]
-    } else {
-        &child_ids[..]
-    };
-
-    let mut seats_out = Vec::with_capacity(seat_ids.len());
-    for sid in seat_ids {
+    let workspace_root: Option<std::path::PathBuf> = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.db.get_project(pid).ok().flatten())
+        .map(|p| std::path::PathBuf::from(p.root));
+    let seat_rows = crate::runtime::debate::debate_seat_tasks(state, &task.id, &debate);
+    let mut seats_out = Vec::with_capacity(seat_rows.len());
+    for (sid, _, _) in &seat_rows {
         let Some(seat) = state.db.get_task(sid).map_err(err_str)? else {
             continue;
         };
@@ -3598,11 +3603,13 @@ fn rpc_task_debate_state(state: &RpcState, params: Option<&Value>) -> Result<Val
             .enumerate()
             .map(|(i, text)| {
                 let confidence = crate::runtime::debate::stated_confidence(&text);
+                let citations =
+                    crate::runtime::debate::citation_report(&text, workspace_root.as_deref());
                 json!({
                     "round": i + 1,
                     "text": text,
                     "confidence": confidence,
-                    "citations": [],
+                    "citations": citations,
                 })
             })
             .collect();
@@ -3644,7 +3651,7 @@ fn rpc_task_debate_state(state: &RpcState, params: Option<&Value>) -> Result<Val
     }))
 }
 
-fn price_tokens_usd(
+pub(crate) fn price_tokens_usd(
     state: &RpcState,
     worker_id: Option<&str>,
     model_id: Option<&str>,
@@ -3774,6 +3781,54 @@ fn rpc_task_estimate_preview(state: &RpcState, params: Option<&Value>) -> Result
         None
     };
 
+    let pool_cap: Option<usize> = opt_str(params, "projectId")
+        .and_then(|pid| state.db.get_project(pid).ok().flatten())
+        .map(|proj| {
+            let cfg: Value = serde_json::from_str(&proj.config_json).unwrap_or_else(|_| json!({}));
+            if cfg
+                .get("workspaces")
+                .and_then(|w| w.get("mode"))
+                .and_then(Value::as_str)
+                == Some("trunk")
+            {
+                1
+            } else {
+                cfg.get("workspaces")
+                    .and_then(|w| w.get("poolSize"))
+                    .and_then(Value::as_i64)
+                    .or_else(|| cfg.get("poolSize").and_then(Value::as_i64))
+                    .unwrap_or(3)
+                    .max(1) as usize
+            }
+        });
+    let parallel_seats = if let Some(seat_arr) = seats.filter(|a| !a.is_empty()) {
+        let mut worker_caps: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut unassigned = 0usize;
+        for seat in seat_arr {
+            if let Some(wid) = seat.get("workerId").and_then(Value::as_str) {
+                let cap = state
+                    .db
+                    .get_worker(wid)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.max_concurrent.max(1) as usize)
+                    .unwrap_or(1);
+                worker_caps.insert(wid.to_string(), cap);
+            } else {
+                unassigned += 1;
+            }
+        }
+        let fleet_parallel = worker_caps.values().copied().sum::<usize>() + unassigned;
+        let capped = match pool_cap {
+            Some(p) => fleet_parallel.min(p),
+            None => fleet_parallel,
+        };
+        capped.min(seat_count)
+    } else {
+        seat_count
+    };
+
     Ok(json!({
         "perSeatTokens": base_tokens,
         "perSeatUsd": per_seat_usd,
@@ -3785,6 +3840,8 @@ fn rpc_task_estimate_preview(state: &RpcState, params: Option<&Value>) -> Result
         "basis": format!("{basis} ({seat_count} seat(s) × {rounds} round(s))"),
         "assumed": true,
         "adapterSpread": adapter_spread,
+        "parallelSeats": parallel_seats,
+        "seatCount": seat_count,
         "serializationNote": Value::Null,
     }))
 }

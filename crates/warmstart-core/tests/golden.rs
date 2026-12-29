@@ -829,3 +829,91 @@ fn golden_quota_helpers() {
         );
     }
 }
+
+#[test]
+fn golden_orchestrator_presets() {
+    use warmstart_core::orchestrator::{
+        is_orchestrator_model_id, is_orchestrator_preset_id, make_orchestrator_preset_id,
+        orchestrator_preset_label, orchestrator_preset_slug, read_orchestrator_presets,
+        OrchestratorPreset,
+    };
+
+    #[derive(Deserialize)]
+    struct IdBool {
+        id: Option<String>,
+        expected: bool,
+    }
+    #[derive(Deserialize)]
+    struct SlugCase {
+        label: String,
+        expected: String,
+    }
+    #[derive(Deserialize)]
+    struct MakeIdCase {
+        label: String,
+        existing: Vec<String>,
+        expected: String,
+    }
+    #[derive(Deserialize)]
+    struct LabelCase {
+        id: String,
+        expected: String,
+    }
+    #[derive(Deserialize)]
+    struct ReadPresetsCase {
+        raw: Value,
+        expected: Vec<OrchestratorPreset>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResolveCase {
+        name: String,
+        constraints: Option<ModelChoiceConstraints>,
+        worker: Option<ModelChoiceWorker>,
+        selectable_effort: bool,
+        expected: ResolvedModelChoice,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fixture {
+        is_preset_id: Vec<IdBool>,
+        is_model_id: Vec<IdBool>,
+        slugs: Vec<SlugCase>,
+        make_id: Vec<MakeIdCase>,
+        labels: Vec<LabelCase>,
+        read_presets: ReadPresetsCase,
+        resolve_orchestrator_choices: Vec<ResolveCase>,
+    }
+
+    let raw = include_str!("../../../test/fixtures/shared-golden/orchestrator_presets.json");
+    let fixture: Fixture = serde_json::from_str(raw).unwrap();
+
+    for c in &fixture.is_preset_id {
+        assert_eq!(is_orchestrator_preset_id(c.id.as_deref()), c.expected);
+    }
+    for c in &fixture.is_model_id {
+        assert_eq!(is_orchestrator_model_id(c.id.as_deref()), c.expected);
+    }
+    for c in &fixture.slugs {
+        assert_eq!(orchestrator_preset_slug(&c.label), c.expected);
+    }
+    for c in &fixture.make_id {
+        let refs: Vec<&str> = c.existing.iter().map(String::as_str).collect();
+        assert_eq!(make_orchestrator_preset_id(&c.label, refs), c.expected);
+    }
+    for c in &fixture.labels {
+        assert_eq!(orchestrator_preset_label(&c.id), c.expected);
+    }
+    assert_eq!(
+        read_orchestrator_presets(&fixture.read_presets.raw),
+        fixture.read_presets.expected
+    );
+    for c in &fixture.resolve_orchestrator_choices {
+        assert_eq!(
+            resolve_model_choice(c.constraints.as_ref(), c.worker.as_ref(), c.selectable_effort, None),
+            c.expected,
+            "{}",
+            c.name
+        );
+    }
+}

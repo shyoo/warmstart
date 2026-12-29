@@ -342,6 +342,8 @@ fn select_target_via_persisted_worker_pacing_prefers_front_loaded_early_in_week(
             credits: None,
             warm_session: None,
             resumable_session: None,
+            warm_sessions_by_task: Default::default(),
+            resumable_sessions_by_task: Default::default(),
             inherited_model: Some("m".into()),
             model_routes: vec![],
             models: vec![CandidateModelSlot {
