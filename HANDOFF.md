@@ -7,6 +7,19 @@ to `'human'` and backfills missing opening prompts at `sort_order = 0` (after Mi
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Stale `jj` pooled-slot recovery (t1781)** fixes `awardtracker` `t1779`'s `workspace held` stall
+(`could not prepare workspace slot ws4: jj log @ failed ... The working copy is stale`): when another
+workspace or `auto_land.rs::best_effort_sync_jj_bookmark` (`jj git import`) rewrites a commit that
+an idle `jj` slot's `@` pointed to, Jujutsu marks that slot's working copy stale. `JjBackend`
+([`crates/warmstart-vcs/src/jj.rs`](crates/warmstart-vcs/src/jj.rs)) now runs `jj workspace update-stale`
+and retries once for pooled-slot mutating operations (`rescue_dirty`, `switch_branch`,
+`catch_up_empty_branch`, `detach_workspace`), leaving read-only queries and trunk untouched; `jj`
+0.46 snapshots uncommitted edits onto the prior commit before updating `@`. On Windows (2026-12-28):
+`cargo test -p warmstart-vcs` (4 unit + 18 integration, including
+`jj_recovers_stale_pooled_slot_on_prepare_and_park`), `cargo clippy -p warmstart-vcs --all-targets
+-- -D warnings`, `cargo test -p warmstart-daemon --test t1752_workspace_held_and_summary` (5/5), and
+`test/tooling/docs.test.ts` (6/6) all passed.
+
 **Tauri/Rust seams & test coverage recovery (t1771)** fixes live regressions uncovered by reviewing
 post-`620d3ebb` Tauri/Rust code paths and restores zero-token contract, E2E, L3 UI, shell, edge,
 and perf coverage: (1) `controller.rs` records human prompt before no-controller/spawn refusals

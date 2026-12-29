@@ -2,6 +2,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -89,6 +90,27 @@ impl Drop for Fixture {
 
 fn git_text(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8(git(cwd, args).unwrap())
+        .unwrap()
+        .trim_end_matches(['\r', '\n'])
+        .into()
+}
+
+fn jj_text(cwd: &Path, args: &[&str]) -> String {
+    let exe = if cfg!(windows) { "jj.exe" } else { "jj" };
+    let out = Command::new(warmstart_os::which(exe).expect("jj binary"))
+        .current_dir(cwd)
+        .args(["--no-pager", "--color=never"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "jj {} failed ({}): {}",
+        args.join(" "),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
         .unwrap()
         .trim_end_matches(['\r', '\n'])
         .into()
@@ -723,5 +745,100 @@ fn jj_skips_unregistered_slot_and_recovers_deleted_slot_registration() {
     assert_eq!(
         fs::read_to_string(orphan.join("orphan.txt")).unwrap(),
         "untouched\n"
+    );
+}
+
+#[test]
+fn jj_recovers_stale_pooled_slot_on_prepare_and_park() {
+    let exe = if cfg!(windows) { "jj.exe" } else { "jj" };
+    if warmstart_os::which(exe).is_none() {
+        eprintln!("skipping live jj test: jj 0.46+ is required");
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let backend = JjBackend;
+    backend.init_colocated(&fixture.repo, "main").unwrap();
+
+    let mut pool = WorktreePool::new(&backend, &fixture.repo, &fixture.pool).unwrap();
+    let slots = pool.ensure(2, "main").unwrap();
+    let ws1 = &slots[0];
+    let ws2 = &slots[1];
+
+    // 1. Clean stale slot (rewritten bookmark via git update-ref + jj git import, matching t1779).
+    let b1 = "warmstart/t1779-clean";
+    pool.prepare(1, b1, "main").unwrap();
+    fs::write(ws1.join("feat1.txt"), "from ws1\n").unwrap();
+    jj_text(ws1, &["describe", "-m", "feat1"]);
+
+    let orig_sha = git_text(&fixture.repo, &["rev-parse", b1]);
+    let tree_sha = git_text(&fixture.repo, &["show", "-s", "--format=%T", &orig_sha]);
+    let main_sha = git_text(&fixture.repo, &["rev-parse", "main"]);
+    let rewritten_sha = git_text(
+        &fixture.repo,
+        &[
+            "commit-tree",
+            &tree_sha,
+            "-p",
+            &main_sha,
+            "-m",
+            "rebased feat1",
+        ],
+    );
+    git_text(
+        &fixture.repo,
+        &["update-ref", &format!("refs/heads/{b1}"), &rewritten_sha],
+    );
+    jj_text(&fixture.repo, &["git", "import"]);
+
+    // Confirm ws1 really is stale before prepare().
+    let stale_out = Command::new(exe)
+        .current_dir(ws1)
+        .args(["--no-pager", "--color=never", "log", "--no-graph", "-r", "@"])
+        .output()
+        .unwrap();
+    assert!(!stale_out.status.success());
+    let stale_stderr = String::from_utf8_lossy(&stale_out.stderr);
+    assert!(
+        stale_stderr.contains("The working copy is stale"),
+        "expected stale ws1, got: {stale_stderr}"
+    );
+
+    // prepare() must auto-recover the stale slot and switch cleanly to the next task branch.
+    pool.prepare(1, "warmstart/t1779-next", "main").unwrap();
+    assert_eq!(
+        backend.current_branch(ws1).unwrap().as_deref(),
+        Some("warmstart/t1779-next")
+    );
+
+    // 2. Dirty stale slot on park(): uncommitted edit must be preserved in jj history, not lost.
+    let b2 = "warmstart/t1779-dirty";
+    pool.prepare(2, b2, "main").unwrap();
+    fs::write(ws2.join("feat2.txt"), "from ws2\n").unwrap();
+    jj_text(ws2, &["describe", "-m", "feat2"]);
+    let ws2_rev = jj_text(ws2, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
+    // Rewrite ws2's commit from trunk using pure jj so ws2 becomes stale.
+    fs::write(fixture.repo.join("trunk-note.txt"), "trunk\n").unwrap();
+    jj_text(&fixture.repo, &["describe", "-m", "trunk advance"]);
+    jj_text(&fixture.repo, &["rebase", "-r", &ws2_rev, "-d", "@"]);
+    // Write a dirty file after ws2 became stale.
+    fs::write(ws2.join("late-dirty.txt"), "must survive\n").unwrap();
+
+    pool.park(2, "main").unwrap();
+    assert!(backend.current_branch(ws2).unwrap().is_none());
+    let all_files = jj_text(
+        &fixture.repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "all()",
+            "-T",
+            r#"diff.files().map(|f| f.path()).join(",") ++ "\n""#,
+        ],
+    );
+    assert!(
+        all_files.contains("late-dirty.txt"),
+        "dirty file in stale jj slot must be preserved in jj history, got:\n{all_files}"
     );
 }

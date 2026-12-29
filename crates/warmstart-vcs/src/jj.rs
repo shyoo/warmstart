@@ -269,18 +269,55 @@ fn json_lines<T: serde::de::DeserializeOwned>(raw: Vec<u8>) -> Result<Vec<T>> {
         .collect()
 }
 
-fn read_revision(cwd: &Path, revset: &str, snapshot: bool) -> Result<Revision> {
-    let mut rows: Vec<Revision> = json_lines(jj(
-        cwd,
-        snapshot,
-        &["log", "--no-graph", "-r", revset, "-T", REVISION],
-    )?)?;
+fn is_stale_working_copy_error(err: &VcsError) -> bool {
+    matches!(
+        err,
+        VcsError::Command {
+            program: "jj",
+            stderr,
+            ..
+        } if stderr.contains("The working copy is stale")
+            && stderr.contains("workspace update-stale")
+    )
+}
+
+fn jj_recovering_stale(cwd: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+    match jj(cwd, true, args) {
+        Ok(out) => Ok(out),
+        Err(err) if is_stale_working_copy_error(&err) => {
+            jj(cwd, true, &["workspace", "update-stale"])?;
+            jj(cwd, true, args)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_revision_raw(raw: Vec<u8>, revset: &str) -> Result<Revision> {
+    let mut rows: Vec<Revision> = json_lines(raw)?;
     if rows.len() != 1 {
         return Err(VcsError::Message(format!(
             "{revset} must resolve to a single jj change"
         )));
     }
     Ok(rows.remove(0))
+}
+
+fn read_revision(cwd: &Path, revset: &str, snapshot: bool) -> Result<Revision> {
+    read_revision_raw(
+        jj(
+            cwd,
+            snapshot,
+            &["log", "--no-graph", "-r", revset, "-T", REVISION],
+        )?,
+        revset,
+    )
+}
+
+fn read_revision_recovering_stale(cwd: &Path, revset: &str) -> Result<Revision> {
+    read_revision_raw(
+        jj_recovering_stale(cwd, &["log", "--no-graph", "-r", revset, "-T", REVISION])?,
+        revset,
+    )
 }
 
 /// Jujutsu 0.46+ using a colocated Git store.
@@ -452,17 +489,17 @@ impl VcsBackend for JjBackend {
                     "branch already exists: {branch}"
                 )));
             }
-            jj(path, true, &["new", &self.resolve_revision(path, base)?])?;
+            jj_recovering_stale(path, &["new", &self.resolve_revision(path, base)?])?;
             jj(path, true, &["bookmark", "create", "-r", "@", "--", branch])?;
         } else {
             // A quoted bookmark revset detects divergent bookmarks rather than trusting a Git ref.
             let rev = serde_json::to_string(branch)?;
-            let target = read_revision(path, &rev, true)?;
+            let target = read_revision_recovering_stale(path, &rev)?;
             require_revision(path, &reference)?;
             if !target.immutable && target.bookmarks == [branch] {
-                jj(path, true, &["edit", &target.sha])?;
+                jj_recovering_stale(path, &["edit", &target.sha])?;
             } else {
-                jj(path, true, &["new", &target.sha])?;
+                jj_recovering_stale(path, &["new", &target.sha])?;
                 jj(path, true, &["bookmark", "set", "-r", "@", "--", branch])?;
             }
         }
@@ -470,7 +507,7 @@ impl VcsBackend for JjBackend {
     }
 
     fn catch_up_empty_branch(&self, path: &Path, branch: &str, base: &str) -> Result<()> {
-        let wc = read_revision(path, "@", true)?;
+        let wc = read_revision_recovering_stale(path, "@")?;
         if wc.immutable
             || wc.bookmarks != [branch]
             || !wc.description.trim().is_empty()
@@ -490,14 +527,14 @@ impl VcsBackend for JjBackend {
     }
 
     fn detach_workspace(&self, path: &Path, base: &str) -> Result<()> {
-        jj(path, true, &["new", &self.resolve_revision(path, base)?])?;
+        jj_recovering_stale(path, &["new", &self.resolve_revision(path, base)?])?;
         Ok(())
     }
 
     fn rescue_dirty(&self, path: &Path, _destination: &str) -> Result<Option<Rescue>> {
         // Snapshot the working copy. jj already keeps edits in its change, with the task bookmark
         // following snapshots. A detached change stays discoverable by its rescue description.
-        let wc = read_revision(path, "@", true)?;
+        let wc = read_revision_recovering_stale(path, "@")?;
         if wc.files.is_empty() || !wc.description.trim().is_empty() {
             return Ok(None);
         }
@@ -546,5 +583,56 @@ impl VcsBackend for JjBackend {
             ],
         )?;
         Ok(String::from_utf8(output)?.lines().count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_stale_working_copy_error;
+    use crate::VcsError;
+
+    fn exit_one() -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit 1"])
+                .status()
+                .unwrap()
+        }
+        #[cfg(unix)]
+        {
+            std::process::Command::new("sh")
+                .args(["-c", "exit 1"])
+                .status()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn detects_jj_stale_working_copy_error_only() {
+        let status = exit_one();
+        let stale = VcsError::Command {
+            program: "jj",
+            operation: "log @".into(),
+            status,
+            stderr: "Error: The working copy is stale (not updated since operation 3307f1b48259).\nHint: Run `jj workspace update-stale` to update it.".into(),
+        };
+        assert!(is_stale_working_copy_error(&stale));
+
+        let other_jj = VcsError::Command {
+            program: "jj",
+            operation: "log @".into(),
+            status,
+            stderr: "Error: Revision `foo` doesn't exist".into(),
+        };
+        assert!(!is_stale_working_copy_error(&other_jj));
+
+        let git_err = VcsError::Command {
+            program: "git",
+            operation: "status".into(),
+            status,
+            stderr: "The working copy is stale; run jj workspace update-stale".into(),
+        };
+        assert!(!is_stale_working_copy_error(&git_err));
     }
 }
