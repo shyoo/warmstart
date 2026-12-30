@@ -187,6 +187,11 @@ credential store. The renderer receives only target summaries.
 
 **Pairing.**
 
+When upgrading from the Electron desktop app to Tauri, pair remote desktops again. Electron
+stored the client pairing in `ui/remotes.json` using Electron's credential storage. Tauri keeps
+its own protected client credentials in `remotes.json` at the root of the data directory. Revoke
+the old desktop entry on the host when it is no longer in use.
+
 1. On the host: turn on *Allow paired desktops*, make sure the Tailscale HTTPS address is listed,
    and press **Generate desktop pairing code**. The code is eight characters, works once, and lasts
    two minutes. Copy the link shown with it.

@@ -8,6 +8,15 @@ worker watch columns, Migration 105's opening prompt backfill, Migration 104's
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Release readiness (2026-12-30, t1881).** The release base gate refused local `main` at `ef13667f`
+(187 ahead of GitHub's green `c430017a`, also the v0.3.18 commit). Strict daemon Clippy fails.
+Windows checks on the task base passed lint/build, 1,501 frontend tests (1 skipped), 66 Tauri host
+and shell tests, 66 wire-contract checks, and 12 browser checks. The Rust workspace had 672 passes,
+1 ignored, and 2 `wave8_auto_land` failures under concurrent build load (16/16 on both reruns).
+The extracted Windows x64 RC passed 11 smoke checks. A fixture created by the v0.3.18 store upgraded
+101 → 108 with history intact. Restore the Windows ARM64 asset, verify the installer upgrade and
+macOS Gatekeeper, and include desktop re-pairing in the notes. See [candidate checks](docs/development.md#verifying-the-release-candidate).
+
 **Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment
 was saved at 23:48:19 local, within Keylease's logged 23:48:16–23:49:07
 `cargo test --workspace` landing check. Eight four-second samples starting at 23:50 showed the

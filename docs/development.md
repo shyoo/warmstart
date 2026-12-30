@@ -149,11 +149,32 @@ took four agent turns, two "Prepare vX" commits, two CI runs (6–9 min each) an
 runs are gone. Notes are edited afterwards on GitHub (`gh release edit --notes-file`), never in git;
 `releases/` holds the notes of the three releases cut the old way and takes no new files.
 
+### Verifying the release candidate
+
+Push CI verifies source on Windows and Linux. Dispatch CI on `main` while it points at the
+candidate commit for macOS coverage. The CI desktop smoke drives a debug binary with sibling
+sidecars. Verify the downloaded release installers as well, since those exercise the installer,
+bundled sidecars and resources, platform signing, and the packaged WebView.
+
+- Compare the assets and `SHA256SUMS.txt` with the platforms and architectures promised in the
+  download instructions. Keep the architecture-specific `.exe` and `.dmg` names because installed
+  versions select an exact match. On macOS, check Gatekeeper on the app from the downloaded DMG.
+- On an isolated OS account or VM, install the candidate on a clean profile. Launch it, open a
+  project and task thread, and confirm that the daemon and bundled agent tools work.
+- On an isolated copy of a profile from the last stable release, use **Stop** to shut down the old
+  daemon before upgrading. Verify the existing projects, workers, task history, and attachments.
+  Keep the pre-upgrade profile for rollback because the old binary may reject a newer schema.
+  For the Electron-to-Tauri upgrade on Windows, check the installed-app entry and Start menu
+  shortcut. The two NSIS installers use different uninstall keys. See
+  [desktop pairing](remote.md#remote-desktops) for the steps to reconnect remote computers.
+- After promoting the tested commit, check the final asset list and run a previous stable build's
+  update check against it. Promotion rebuilds the installers with the final version.
+
 ### Release downloads
 
-On a packaged build, Warmstart polls the latest stable GitHub Release for the repository recorded in
-`version.json`. A newer release is downloaded only when it contains the exact builder filename for
-this OS and architecture (`warmstart-<version>-<os>-<arch>.<ext>`) and `SHA256SUMS.txt` names a
+On a packaged build, Warmstart polls the latest stable release in the Warmstart GitHub repository.
+A newer release is downloaded only when it contains the exact builder filename for this OS and
+architecture (`warmstart-<version>-<os>-<arch>.<ext>`) and `SHA256SUMS.txt` names a
 matching SHA-256. An installed pre-release treats the bare version of its own triple as newer; two
 pre-releases are never ordered. The file lands in `<dataDir>/updates/`; the footer exposes it once
 verified. ⛔ Warmstart never executes or installs the download. Opening its folder is the
