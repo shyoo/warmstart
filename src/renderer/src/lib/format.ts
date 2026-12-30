@@ -3,6 +3,8 @@ import {
   isWorkerSubscriptionExpired,
   type CowCapability,
   type DependencyStoreStatus,
+  type LoomFsStatus,
+  type LoomFsTrunkStatus,
   type PoolMemberSize,
   type RunQuota
 } from '@shared/tasks'
@@ -439,4 +441,26 @@ export function formatDependencyStoreStatus(status: DependencyStoreStatus, now =
     return `${status.mode} store · not populated yet · ${formatMeasuredAge(status.measuredAt, now)}`
   }
   return `${status.mode} store · ${formatPoolBytes(status.bytes)} · ${formatMeasuredAge(status.measuredAt, now)}`
+}
+
+/** Format LoomFS workspace backend status without masking unconfigured or unreachable states. */
+export function formatLoomFsStatus(status: LoomFsStatus | undefined): string {
+  if (!status || !status.configured) return 'Not configured'
+  if (!status.enabled) return 'Configured (disabled)'
+  if (!status.daemonReachable) return status.reason
+  const parts: string[] = [
+    status.mode === 'slot' ? 'Mode B (slot)' : 'Mode A (pool)',
+    status.mounted ? 'mounted' : status.reason || 'not mounted'
+  ]
+  if (status.mountMode) parts.push(status.mountMode)
+  if (status.casBytes !== null) parts.push(`CAS ${formatPoolBytes(status.casBytes)}`)
+  return parts.join(' · ')
+}
+
+/** Format LoomFS persistent trunk mount status for Project Settings diagnostics. */
+export function formatLoomFsTrunkStatus(trunk: LoomFsTrunkStatus | undefined): string {
+  if (!trunk || !trunk.configured) return 'Not configured'
+  if (!trunk.enabled) return 'Configured (disabled)'
+  if (trunk.mounted) return trunk.mountState ? `Mounted (${trunk.mountState})` : 'Mounted'
+  return trunk.reason || 'Not mounted'
 }

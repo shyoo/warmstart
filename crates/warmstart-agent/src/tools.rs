@@ -692,6 +692,7 @@ pub fn execute_tool(
             );
             insert_if_nonempty_str(&mut params, args, "prompt", "prompt");
             insert_if_nonempty_str(&mut params, args, "project", "project");
+            insert_if_nonempty_str(&mut params, args, "kind", "kind");
             insert_if_nonempty_str(&mut params, args, "priority", "priority");
             if let Some(nb) = not_before_val {
                 params.insert("notBefore".into(), nb);
@@ -1194,11 +1195,12 @@ pub const WORKER_TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "task_create",
         title: "File a follow-up task",
-        description: "File work that should not be part of this task. It inherits a narrowed version of this task's authority and a share of its budget, and goes through the admission gate. Pass `not_before` (ISO-8601 timestamp, relative delay like `+2h`/`30m`/`+2d`, or Unix epoch ms) to schedule the task to start no earlier than that time. Pass `project` (project name, UUID, or root directory path; see `project_list`) to file the task into another registered project — omitted, it defaults to this task’s project. Pass `aggregate` only within the same project when you will review and land the piece yourself: it branches off your branch and merges back into it, and nothing reaches the trunk until you land it. Telling the piece \"do not land to main\" in its prompt cannot do this — landing is the daemon’s job, not the agent’s, so the finish policy would merge it onto the trunk anyway.",
+        description: "File work that should not be part of this task. It inherits a narrowed version of this task's authority and a share of its budget, and goes through the admission gate. Pass `--kind conversation` for an interactive conversation task (cannot be combined with `aggregate`); omit for normal `work`. Pass `not_before` (ISO-8601 timestamp, relative delay like `+2h`/`30m`/`+2d`, or Unix epoch ms) to schedule the task to start no earlier than that time. Pass `project` (project name, UUID, or root directory path; see `project_list`) to file the task into another registered project — omitted, it defaults to this task’s project. Pass `aggregate` only within the same project when you will review and land the piece yourself: it branches off your branch and merges back into it, and nothing reaches the trunk until you land it. Telling the piece \"do not land to main\" in its prompt cannot do this — landing is the daemon’s job, not the agent’s, so the finish policy would merge it onto the trunk anyway.",
         fields: &[
             FieldSpec { key: "title", field_type: FieldType::String, required: true, nullable: false, description: "" },
             FieldSpec { key: "prompt", field_type: FieldType::String, required: false, nullable: false, description: "" },
             FieldSpec { key: "project", field_type: FieldType::String, required: false, nullable: false, description: "Target project by name, UUID, or root directory path (call `project_list` to inspect registered projects). Omit to file into this task’s project." },
+            FieldSpec { key: "kind", field_type: FieldType::Enum(&["work", "conversation"]), required: false, nullable: false, description: "Task kind (`work` default, or `conversation` for an interactive conversation thread; cannot be combined with `aggregate`)." },
             FieldSpec { key: "priority", field_type: FieldType::Enum(&["P0", "P1", "P2", "P3"]), required: false, nullable: false, description: "Priority (`P0` highest through `P3`, default `P2`)." },
             FieldSpec { key: "not_before", field_type: FieldType::StringOrNumber, required: false, nullable: false, description: "Schedule the task to start no earlier than this time (holds it in `scheduled` until due): ISO-8601 timestamp (e.g. \"2026-12-27T10:00:00-08:00\" or \"2026-12-27T18:00:00Z\"), relative delay (e.g. \"+2h\", \"30m\", \"+2d\"), or Unix epoch milliseconds. Omit to queue immediately." },
             FieldSpec { key: "assignee_hint", field_type: FieldType::Enum(&["human", "any"]), required: false, nullable: false, description: "" },
@@ -1477,5 +1479,33 @@ mod tests {
             client2.calls.lock().unwrap()[0].1["overlapPolicy"],
             json!("skip_if_active")
         );
+    }
+
+    #[test]
+    fn task_create_forwards_kind_conversation_and_rejects_invalid_kind() {
+        let tool = tool_named(WORKER_TOOLS, "task_create").unwrap();
+        let parsed = parse_args(tool, &s(&["Plan storage", "--kind", "conversation"]));
+        let args = match parsed {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(validate_args(tool, &args), None);
+        let client = FakeClient::new(json!({ "ok": true, "seq": 1874, "kind": "conversation", "status": "ready" }));
+        let res = execute_tool(tool.name, &args, &client).unwrap();
+        assert!(!res.is_error);
+        assert_eq!(
+            client.calls.lock().unwrap()[0],
+            (
+                "agent.createTask".to_string(),
+                json!({ "sessionId": "", "title": "Plan storage", "kind": "conversation" })
+            )
+        );
+
+        let bad = parse_args(tool, &s(&["Bad task", "--kind", "plan"]));
+        let bad_args = match bad {
+            ParseResult::Ok { args, .. } => args,
+            ParseResult::Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert!(validate_args(tool, &bad_args).is_some());
     }
 }

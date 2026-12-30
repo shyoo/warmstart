@@ -794,7 +794,21 @@ fn rpc_agent_create_task(state: &RpcState, params: Option<&Value>) -> Result<Val
         None => parent.project_id.clone(),
     };
 
+    let kind = opt_str(params, "kind").unwrap_or("work").to_string();
+    if !matches!(kind.as_str(), "work" | "conversation") {
+        return Ok(json!({
+            "ok": false,
+            "reason": format!("kind must be one of work, conversation (got \"{kind}\")"),
+        }));
+    }
+
     let aggregate = opt_bool(params, "aggregate").unwrap_or(false);
+    if aggregate && kind == "conversation" {
+        return Ok(json!({
+            "ok": false,
+            "reason": "cannot use aggregate with kind \"conversation\"",
+        }));
+    }
     let landing_target = if aggregate {
         if target_project_id != parent.project_id {
             return Ok(json!({
@@ -832,6 +846,7 @@ fn rpc_agent_create_task(state: &RpcState, params: Option<&Value>) -> Result<Val
             title: title.to_string(),
             project_id: target_project_id,
             parent_task_id: Some(parent_task_id),
+            kind,
             priority,
             lineage_depth: parent.lineage_depth + 1,
             mandate_json,
@@ -868,6 +883,7 @@ fn rpc_agent_create_task(state: &RpcState, params: Option<&Value>) -> Result<Val
         "ok": true,
         "id": fresh.id,
         "seq": fresh.seq,
+        "kind": fresh.kind,
         "projectId": fresh.project_id,
         "status": fresh.status,
     });
@@ -3220,6 +3236,80 @@ mod tests {
         assert_eq!(res["status"], "ready");
         let child_id = res["id"].as_str().unwrap();
         assert_eq!(t.pending_consult_count(Some("gate"), child_id), 0);
+    }
+
+    #[test]
+    fn agent_create_task_supports_conversation_kind_and_rejects_invalid_combinations() {
+        let t = TestState::new();
+        t.add_project("p1", "app");
+        t.seed_parent_run(
+            "s-kind",
+            Some("p1"),
+            "work",
+            0,
+            r#"{"allowed":["read"]}"#,
+            "{}",
+            None,
+        );
+
+        let default_res = rpc_agent_create_task(
+            &t.state,
+            Some(&json!({ "sessionId": "s-kind", "title": "default work task" })),
+        )
+        .expect("create default task");
+        assert_eq!(default_res["ok"], true);
+        assert_eq!(default_res["kind"], "work");
+        let default_task = t
+            .state
+            .db
+            .get_task(default_res["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_task.kind, "work");
+
+        let conv_res = rpc_agent_create_task(
+            &t.state,
+            Some(&json!({
+                "sessionId": "s-kind",
+                "title": "planning conversation",
+                "kind": "conversation"
+            })),
+        )
+        .expect("create conversation task");
+        assert_eq!(conv_res["ok"], true);
+        assert_eq!(conv_res["kind"], "conversation");
+        let conv_task = t
+            .state
+            .db
+            .get_task(conv_res["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv_task.kind, "conversation");
+
+        let bad_kind = rpc_agent_create_task(
+            &t.state,
+            Some(&json!({
+                "sessionId": "s-kind",
+                "title": "bad kind",
+                "kind": "plan"
+            })),
+        )
+        .expect("bad kind refusal");
+        assert_eq!(bad_kind["ok"], false);
+        assert!(bad_kind["reason"].as_str().unwrap().contains("work, conversation"));
+
+        let bad_agg = rpc_agent_create_task(
+            &t.state,
+            Some(&json!({
+                "sessionId": "s-kind",
+                "title": "bad agg",
+                "kind": "conversation",
+                "aggregate": true
+            })),
+        )
+        .expect("bad aggregate refusal");
+        assert_eq!(bad_agg["ok"], false);
+        assert!(bad_agg["reason"].as_str().unwrap().contains("aggregate"));
     }
 
     #[test]

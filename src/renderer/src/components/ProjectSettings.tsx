@@ -33,12 +33,21 @@ import {
   projectWorkspaceModeChoice,
   type WorkspaceMode,
   type DependencyStoreMode,
+  type LoomFsConfig,
+  type LoomFsMode,
+  type LoomFsTrunkConfig,
   type PoolStorageReport
 } from '@shared/tasks'
 import { projectOrientationChoice, resolveCompletionMode, resolveFinishPolicy, resolveSessionSharing } from '@shared/policy'
 import type { Settings } from '@shared/protocol'
 import { rpc } from '../lib/daemon'
-import { formatCowCapability, formatDependencyStoreStatus, formatPoolMemberSize } from '../lib/format'
+import {
+  formatCowCapability,
+  formatDependencyStoreStatus,
+  formatLoomFsStatus,
+  formatLoomFsTrunkStatus,
+  formatPoolMemberSize
+} from '../lib/format'
 import { SettingButtonSelect, type SettingOption } from './SettingButtonSelect'
 import { SettingRow, SettingSwitch } from './SettingRow'
 import { deleteProject, toggleArchive } from './ProjectMenus'
@@ -449,6 +458,8 @@ function PolicyPanel({
   const storedDepKey = JSON.stringify(storedDep)
   const storedCow = project.config.workspaces?.cow ?? null
   const storedCowKey = JSON.stringify(storedCow)
+  const storedLoomFs = project.config.workspaces?.loomfs ?? null
+  const storedLoomFsKey = JSON.stringify(storedLoomFs)
 
   const [depModeDraft, setDepModeDraft] = useState<DependencyStoreMode | 'off'>(storedDep?.mode ?? 'off')
   const [depCmdDraft, setDepCmdDraft] = useState(storedDep?.installCommand ?? '')
@@ -505,7 +516,16 @@ function PolicyPanel({
     return () => {
       cancelled = true
     }
-  }, [project.id, project.vcs, hasBranches, project.config.workspaces?.poolSize, storedDepKey, storedCowKey, trunkOnly])
+  }, [
+    project.id,
+    project.vcs,
+    hasBranches,
+    project.config.workspaces?.poolSize,
+    storedDepKey,
+    storedCowKey,
+    storedLoomFsKey,
+    trunkOnly
+  ])
 
   useEffect(() => {
     if (!poolStorage) return
@@ -685,8 +705,77 @@ function PolicyPanel({
 
   const cowEnabled = storedCow?.enabled === true
   const cowSeedPaths = storedCow?.seedPaths ?? []
+  const loomfsEnabled = storedLoomFs?.enabled === true
+  const loomfsMode: LoomFsMode = storedLoomFs?.mode === 'slot' ? 'slot' : 'pool'
+  const loomfsFsmonitor = storedLoomFs?.fsmonitor === true
+  const loomfsPassthroughDirs = storedLoomFs?.passthroughDirs ?? []
+  const loomfsReadonlyGlobs = storedLoomFs?.readonlyGlobs ?? []
+  const storedLoomFsTrunk = storedLoomFs?.trunk
+  const loomfsTrunkEnabled = storedLoomFsTrunk?.enabled === true
+  const loomfsTrunkWorkspaceName = storedLoomFsTrunk?.workspaceName ?? ''
+  const loomfsTrunkPassthroughDirs = storedLoomFsTrunk?.passthroughDirs ?? []
+  const loomfsTrunkSnapshotExcludes = storedLoomFsTrunk?.snapshotExcludes ?? []
+  const loomfsTrunkReadonlyGlobs = storedLoomFsTrunk?.readonlyGlobs ?? []
   const poolMembers = poolStorage?.members ?? []
   const extraPoolMembers = poolStorage?.extraMembers ?? []
+
+  const saveLoomFs = (
+    patch: Partial<LoomFsConfig>,
+    trunkPatch?: Partial<LoomFsTrunkConfig>
+  ): void => {
+    const enabled = patch.enabled ?? loomfsEnabled
+    if (!enabled) {
+      apply({ loomfs: null })
+      return
+    }
+    const mode = patch.mode ?? loomfsMode
+    const fsmonitor = patch.fsmonitor ?? loomfsFsmonitor
+    const passthroughDirs = patch.passthroughDirs ?? loomfsPassthroughDirs
+    const readonlyGlobs = patch.readonlyGlobs ?? loomfsReadonlyGlobs
+    const cliPath = patch.cliPath ?? storedLoomFs?.cliPath
+    const endpoint = patch.endpoint ?? storedLoomFs?.endpoint
+
+    const next: LoomFsConfig = {
+      enabled: true,
+      mode,
+      ...(cliPath ? { cliPath } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      ...(passthroughDirs.length > 0 ? { passthroughDirs } : {}),
+      ...(readonlyGlobs.length > 0 ? { readonlyGlobs } : {}),
+      ...(fsmonitor ? { fsmonitor: true } : {})
+    }
+
+    const baseTrunk = patch.trunk ?? storedLoomFsTrunk
+    if (baseTrunk || trunkPatch) {
+      const mergedTrunk: LoomFsTrunkConfig = {
+        enabled: trunkPatch?.enabled ?? baseTrunk?.enabled ?? false,
+        ...(trunkPatch?.workspaceName !== undefined
+          ? trunkPatch.workspaceName.trim()
+            ? { workspaceName: trunkPatch.workspaceName.trim() }
+            : {}
+          : baseTrunk?.workspaceName?.trim()
+            ? { workspaceName: baseTrunk.workspaceName.trim() }
+            : {})
+      }
+      const trunkPassthrough =
+        trunkPatch?.passthroughDirs ?? baseTrunk?.passthroughDirs ?? []
+      if (trunkPassthrough.length > 0) {
+        mergedTrunk.passthroughDirs = trunkPassthrough
+      }
+      const trunkReadonly = trunkPatch?.readonlyGlobs ?? baseTrunk?.readonlyGlobs ?? []
+      if (trunkReadonly.length > 0) {
+        mergedTrunk.readonlyGlobs = trunkReadonly
+      }
+      const trunkExcludes =
+        trunkPatch?.snapshotExcludes ?? baseTrunk?.snapshotExcludes ?? []
+      if (trunkExcludes.length > 0) {
+        mergedTrunk.snapshotExcludes = trunkExcludes
+      }
+      next.trunk = mergedTrunk
+    }
+
+    apply({ loomfs: next })
+  }
 
   const saveDependencyStore = (mode: DependencyStoreMode, rawCmd: string, rawLocks: string): void => {
     const installCommand = rawCmd.trim()
@@ -1226,6 +1315,186 @@ function PolicyPanel({
                     }}
                     description="Comma-separated repo-relative paths to copy-on-write clone into prepared slots."
                   />
+                )}
+
+                <SettingRow
+                  title="LoomFS workspace backend"
+                  description={
+                    <>
+                      <div>
+                        {poolStorage
+                          ? formatLoomFsStatus(poolStorage.loomfs)
+                          : 'Checking LoomFS status…'}
+                      </div>
+                      {poolStorage?.loomfs?.workspaceId && (
+                        <div className="tbl-path mono" title={poolStorage.loomfs.workspaceId}>
+                          {`workspace: ${poolStorage.loomfs.workspaceId}`}
+                        </div>
+                      )}
+                      {loomfsEnabled &&
+                        poolStorage?.loomfs &&
+                        (!poolStorage.loomfs.daemonReachable || !poolStorage.loomfs.mounted) && (
+                          <div className="warn">{poolStorage.loomfs.reason}</div>
+                        )}
+                    </>
+                  }
+                  control={
+                    <SettingSwitch
+                      label="LoomFS workspace backend"
+                      on={loomfsEnabled}
+                      busy={busy}
+                      title="Use an opt-in LoomFS daemon to deduplicate workspace storage across slots."
+                      onToggle={() => saveLoomFs({ enabled: !loomfsEnabled })}
+                    />
+                  }
+                />
+
+                {loomfsEnabled && (
+                  <>
+                    <SettingRow
+                      title="LoomFS mode"
+                      description={
+                        project.vcs === 'git'
+                          ? 'Mode A shares one pool root mount; Mode B mounts each slot with zero-checkout Git snapshots.'
+                          : 'Mode B (per-slot zero-checkout) requires a git project.'
+                      }
+                      control={
+                        <SettingButtonSelect
+                          className="finish-picker setting-row-control-select"
+                          value={loomfsMode}
+                          options={
+                            project.vcs === 'git'
+                              ? [
+                                  { value: 'pool', label: 'Mode A (pool root)' },
+                                  { value: 'slot', label: 'Mode B (per-slot zero-checkout)' }
+                                ]
+                              : [{ value: 'pool', label: 'Mode A (pool root)' }]
+                          }
+                          disabled={busy}
+                          ariaLabel="LoomFS mode"
+                          onChange={(val) => saveLoomFs({ mode: val as LoomFsMode })}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="LoomFS Git fsmonitor"
+                      description="Enable LoomFS-backed core.fsmonitor on Mode B slot checkouts."
+                      control={
+                        <SettingSwitch
+                          label="LoomFS Git fsmonitor"
+                          on={loomfsFsmonitor}
+                          busy={busy}
+                          title="Configure core.fsmonitor inside Mode B slot workspaces."
+                          onToggle={() => saveLoomFs({ fsmonitor: !loomfsFsmonitor })}
+                        />
+                      }
+                    />
+                    <TextPolicyRow
+                      title="LoomFS passthrough dirs"
+                      value={loomfsPassthroughDirs.join(', ')}
+                      placeholder="target, node_modules"
+                      disabled={busy}
+                      ariaLabel="LoomFS passthrough directories"
+                      onSave={(val) => saveLoomFs({ passthroughDirs: parseCsv(val) })}
+                      description="Comma-separated repo-relative directories passed through directly to NTFS (excluded from snapshots)."
+                    />
+                    <TextPolicyRow
+                      title="LoomFS read-only globs"
+                      value={loomfsReadonlyGlobs.join(', ')}
+                      placeholder="assets/**"
+                      disabled={busy}
+                      ariaLabel="LoomFS read-only globs"
+                      onSave={(val) => saveLoomFs({ readonlyGlobs: parseCsv(val) })}
+                      description="Comma-separated globs mounted read-only inside LoomFS workspaces."
+                    />
+                    <SettingRow
+                      title="LoomFS trunk mount"
+                      description={
+                        <>
+                          <div>
+                            {poolStorage
+                              ? formatLoomFsTrunkStatus(poolStorage.loomfs?.trunk)
+                              : 'Checking trunk mount status…'}
+                          </div>
+                          {poolStorage?.loomfs?.trunk?.mountPath && (
+                            <div
+                              className="tbl-path mono"
+                              title={poolStorage.loomfs.trunk.mountPath}
+                            >
+                              {poolStorage.loomfs.trunk.mountPath}
+                            </div>
+                          )}
+                          {loomfsTrunkEnabled &&
+                            poolStorage?.loomfs?.trunk &&
+                            !poolStorage.loomfs.trunk.mounted && (
+                              <div className="warn">{poolStorage.loomfs.trunk.reason}</div>
+                            )}
+                          <div className="note">
+                            Fail-closed: never overwrites or moves an existing unmounted NTFS trunk directory.
+                          </div>
+                        </>
+                      }
+                      control={
+                        <SettingSwitch
+                          label="LoomFS trunk mount"
+                          on={loomfsTrunkEnabled}
+                          busy={busy}
+                          title="Mount project.root on a persistent LoomFS workspace shared with Mode B slots."
+                          onToggle={() =>
+                            saveLoomFs({}, { enabled: !loomfsTrunkEnabled })
+                          }
+                        />
+                      }
+                    />
+                    {loomfsTrunkEnabled && (
+                      <>
+                        <TextPolicyRow
+                          title="Trunk workspace name"
+                          value={loomfsTrunkWorkspaceName}
+                          placeholder={`auto (trunk-${project.id})`}
+                          disabled={busy}
+                          ariaLabel="LoomFS trunk workspace name"
+                          onSave={(val) =>
+                            saveLoomFs({}, { enabled: true, workspaceName: val.trim() })
+                          }
+                          description="Optional persistent LoomFS workspace name for the trunk mount."
+                        />
+                        <TextPolicyRow
+                          title="Trunk passthrough dirs"
+                          value={loomfsTrunkPassthroughDirs.join(', ')}
+                          placeholder=".git, .jj, internal_assets"
+                          disabled={busy}
+                          ariaLabel="LoomFS trunk passthrough directories"
+                          onSave={(val) =>
+                            saveLoomFs({}, { enabled: true, passthroughDirs: parseCsv(val) })
+                          }
+                          description="Comma-separated trunk-relative directories kept on NTFS (.git and .jj are always preserved)."
+                        />
+                        <TextPolicyRow
+                          title="Trunk snapshot excludes"
+                          value={loomfsTrunkSnapshotExcludes.join(', ')}
+                          placeholder="backend/data, internal_assets, internal_docs"
+                          disabled={busy}
+                          ariaLabel="LoomFS trunk snapshot excludes"
+                          onSave={(val) =>
+                            saveLoomFs({}, { enabled: true, snapshotExcludes: parseCsv(val) })
+                          }
+                          description="Comma-separated repo-relative paths excluded from Mode B base snapshots."
+                        />
+                        <TextPolicyRow
+                          title="Trunk read-only globs"
+                          value={loomfsTrunkReadonlyGlobs.join(', ')}
+                          placeholder="frontend/assets/**"
+                          disabled={busy}
+                          ariaLabel="LoomFS trunk read-only globs"
+                          onSave={(val) =>
+                            saveLoomFs({}, { enabled: true, readonlyGlobs: parseCsv(val) })
+                          }
+                          description="Comma-separated globs mounted read-only on the trunk mount."
+                        />
+                      </>
+                    )}
+                  </>
                 )}
               </>
             )}

@@ -29,6 +29,7 @@ const FINISH_POLICY_CHOICES: &[&str] = &[
 ];
 
 const PRIORITY_CHOICES: &[&str] = &["P0", "P1", "P2", "P3"];
+const TASK_KIND_CHOICES: &[&str] = &["work", "conversation"];
 const INIT_VCS_CHOICES: &[&str] = &["none", "git", "jj"];
 const SCAFFOLDING_GIT_CHOICES: &[&str] = &["commit", "ignore", "local"];
 const WORKSPACE_LOCATION_CHOICES: &[&str] = &["managed", "custom"];
@@ -962,12 +963,13 @@ fn worker_tool_defs() -> Vec<ToolDef> {
         def(
             "task_create",
             "File a follow-up task",
-            "File work that should not be part of this task. It inherits a narrowed version of this task's authority and a share of its budget, and goes through the admission gate. Pass `not_before` (ISO-8601 timestamp, relative delay like `+2h`/`30m`/`+2d`, or Unix epoch ms) to schedule the task to start no earlier than that time. Pass `project` (project name, UUID, or root directory path; see `project_list`) to file the task into another registered project \u{2014} omitted, it defaults to this task\u{2019}s project. Pass `aggregate` only within the same project when you will review and land the piece yourself: it branches off your branch and merges back into it, and nothing reaches the trunk until you land it. Telling the piece \"do not land to main\" in its prompt cannot do this \u{2014} landing is the daemon\u{2019}s job, not the agent\u{2019}s, so the finish policy would merge it onto the trunk anyway.",
+            "File work that should not be part of this task. It inherits a narrowed version of this task's authority and a share of its budget, and goes through the admission gate. Pass `kind: \"conversation\"` for an interactive conversation task (cannot be combined with `aggregate`); omit for normal `work`. Pass `not_before` (ISO-8601 timestamp, relative delay like `+2h`/`30m`/`+2d`, or Unix epoch ms) to schedule the task to start no earlier than that time. Pass `project` (project name, UUID, or root directory path; see `project_list`) to file the task into another registered project \u{2014} omitted, it defaults to this task\u{2019}s project. Pass `aggregate` only within the same project when you will review and land the piece yourself: it branches off your branch and merges back into it, and nothing reaches the trunk until you land it. Telling the piece \"do not land to main\" in its prompt cannot do this \u{2014} landing is the daemon\u{2019}s job, not the agent\u{2019}s, so the finish policy would merge it onto the trunk anyway.",
             obj_schema(
                 json!({
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
                     "project": { "type": "string", "description": "Target project by name, UUID, or root directory path (call `project_list` to inspect registered projects). Omit to file into this task\u{2019}s project." },
+                    "kind": { "type": "string", "enum": TASK_KIND_CHOICES, "description": "Task kind (`work` default, or `conversation` for an interactive conversation thread; cannot be combined with `aggregate`)." },
                     "priority": { "type": "string", "enum": PRIORITY_CHOICES, "description": "Priority (`P0` highest through `P3`, default `P2`)." },
                     "not_before": {
                         "anyOf": [{ "type": "string" }, { "type": "number" }],
@@ -1735,6 +1737,10 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
                 Ok(v) => v,
                 Err(e) => return e,
             };
+            let kind = match opt_enum(name, args, "kind", TASK_KIND_CHOICES) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
             let priority = match opt_enum(name, args, "priority", PRIORITY_CHOICES) {
                 Ok(v) => v,
                 Err(e) => return e,
@@ -1759,6 +1765,7 @@ fn dispatch_worker(ctx: &ToolContext<'_>, name: &str, args: &Map<String, Value>)
             params.insert("title".into(), json!(title));
             insert_if_non_empty(&mut params, "prompt", prompt);
             insert_if_non_empty(&mut params, "project", project);
+            insert_if_non_empty(&mut params, "kind", kind);
             insert_if_non_empty(&mut params, "priority", priority);
             if let Some(ms) = not_before {
                 params.insert("notBefore".into(), json!(ms));
@@ -3126,5 +3133,35 @@ mod tests {
             c_calls[1].1.as_ref().unwrap()["epoch"],
             json!({ "mode": "compact" })
         );
+    }
+
+    #[test]
+    fn worker_task_create_forwards_kind_conversation_and_rejects_invalid_kind() {
+        let rpc = RecordingRpc::new(json!({ "ok": true, "seq": 1874, "kind": "conversation", "status": "ready" }));
+        let ctx = ToolContext {
+            tier: Tier::Worker,
+            session_id: "s-w1",
+            request_id: None,
+            rpc: rpc.clone(),
+            hold: &NoopHold,
+        };
+        let ok_res = call_tool(
+            &ctx,
+            "task_create",
+            Some(&json!({ "title": "Plan storage", "kind": "conversation" })),
+        );
+        assert_ne!(ok_res.is_error, Some(true));
+        let calls = rpc.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "agent.createTask");
+        assert_eq!(calls[0].1.as_ref().unwrap()["kind"], json!("conversation"));
+
+        let bad_res = call_tool(
+            &ctx,
+            "task_create",
+            Some(&json!({ "title": "Bad", "kind": "plan" })),
+        );
+        assert_eq!(bad_res.is_error, Some(true));
+        assert_eq!(rpc.calls.lock().unwrap().len(), 1);
     }
 }

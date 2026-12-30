@@ -457,4 +457,135 @@ describe('ProjectSettings pool storage, CoW, and dependency store', () => {
 
     expect(htmlMissingClaims).toContain('1 in use')
   })
+
+  it('shows LoomFS backend as Not configured when absent', () => {
+    const html = renderToStaticMarkup(
+      <ProjectSettings
+        project={makeProject({ vcs: 'git' })}
+        resources={[]}
+        refreshProjects={async () => undefined}
+        initialPoolStorage={baseStorage}
+      />
+    )
+    expect(html).toContain('LoomFS workspace backend')
+    expect(html).toContain('Not configured')
+  })
+
+  it('shows healthy Mode B LoomFS and trunk mount diagnostics without warnings', () => {
+    const html = renderToStaticMarkup(
+      <ProjectSettings
+        project={makeProject({
+          vcs: 'git',
+          config: {
+            schema_version: 1,
+            name: 'Demo',
+            workspaces: {
+              poolSize: 2,
+              loomfs: {
+                enabled: true,
+                mode: 'slot',
+                fsmonitor: true,
+                passthroughDirs: ['node_modules'],
+                trunk: {
+                  enabled: true,
+                  workspaceName: 'demo-trunk',
+                  passthroughDirs: ['.git', '.jj', 'internal_assets'],
+                  snapshotExcludes: ['backend/data', 'internal_assets']
+                }
+              }
+            }
+          }
+        })}
+        resources={[]}
+        refreshProjects={async () => undefined}
+        initialPoolStorage={{
+          ...baseStorage,
+          loomfs: {
+            configured: true,
+            enabled: true,
+            mode: 'slot',
+            daemonReachable: true,
+            mountMode: 'auto',
+            mounted: true,
+            workspaceId: 'ws-slot-1',
+            writeStats: null,
+            casBytes: 15 * 1024 * 1024 * 1024,
+            reason: 'ready',
+            trunk: {
+              configured: true,
+              enabled: true,
+              mounted: true,
+              workspaceId: 'demo-trunk',
+              mountPath: 'C:/Dev/demo',
+              mountState: 'ready',
+              reason: 'mounted'
+            }
+          }
+        }}
+      />
+    )
+    expect(html).toContain('Mode B (slot) · mounted · auto · CAS 15.0 GB')
+    expect(html).toContain('workspace: ws-slot-1')
+    expect(html).toContain('Mounted (ready)')
+    expect(html).toContain('C:/Dev/demo')
+    expect(html).toContain('value="demo-trunk"')
+    expect(html).toContain('value=".git, .jj, internal_assets"')
+    expect(html).toContain('value="backend/data, internal_assets"')
+    const loomfsStart = html.indexOf('LoomFS workspace backend')
+    const loomfsEnd = html.indexOf('<div class="panel">', loomfsStart)
+    expect(loomfsStart).toBeGreaterThan(-1)
+    expect(loomfsEnd).toBeGreaterThan(loomfsStart)
+    expect(html.slice(loomfsStart, loomfsEnd)).not.toContain('class="warn"')
+  })
+
+  it('shows warnings when LoomFS daemon is unreachable or trunk is unmounted', () => {
+    const html = renderToStaticMarkup(
+      <ProjectSettings
+        project={makeProject({
+          vcs: 'git',
+          config: {
+            schema_version: 1,
+            name: 'Demo',
+            workspaces: {
+              poolSize: 1,
+              loomfs: {
+                enabled: true,
+                mode: 'slot',
+                trunk: { enabled: true }
+              }
+            }
+          }
+        })}
+        resources={[]}
+        refreshProjects={async () => undefined}
+        initialPoolStorage={{
+          ...baseStorage,
+          loomfs: {
+            configured: true,
+            enabled: true,
+            mode: 'slot',
+            daemonReachable: false,
+            mountMode: null,
+            mounted: false,
+            workspaceId: null,
+            writeStats: null,
+            casBytes: null,
+            reason: 'loomfs daemon unreachable',
+            trunk: {
+              configured: true,
+              enabled: true,
+              mounted: false,
+              workspaceId: null,
+              mountPath: 'C:/Dev/demo',
+              mountState: 'unmounted',
+              reason: 'trunk path exists on NTFS'
+            }
+          }
+        }}
+      />
+    )
+    expect(html).toContain('class="warn"')
+    expect(html).toContain('loomfs daemon unreachable')
+    expect(html).toContain('trunk path exists on NTFS')
+  })
 })
