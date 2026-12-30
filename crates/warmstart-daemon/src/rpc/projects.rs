@@ -1462,10 +1462,7 @@ pub(crate) fn format_migration_error(raw: &str, to_vcs: &str) -> String {
             || lower.contains("permission denied")
         {
             let exclude_hint = if let Some(ref p) = failed_path {
-                let leaf = Path::new(p)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.clone());
+                let leaf = p.rsplit(['\\', '/']).next().unwrap_or(p);
                 format!(
                     "add '/{leaf}' (without a trailing slash) to .git/info/exclude or remove the broken link"
                 )

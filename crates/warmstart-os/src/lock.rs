@@ -572,7 +572,7 @@ pub fn default_probe_process(pid: u32, alive: AliveSignal) -> ProcessProbeResult
         let name = image_path
             .as_deref()
             .map(path_basename)
-            .or_else(|| if comm.is_empty() { None } else { Some(comm) });
+            .or((!comm.is_empty()).then_some(comm));
         let command_line = fs::read(format!("/proc/{pid}/cmdline"))
             .ok()
             .filter(|b| !b.is_empty())

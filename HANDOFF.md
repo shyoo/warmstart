@@ -13,8 +13,9 @@ installers and both macOS DMGs. The macOS job verifies signatures and stapled no
 Windows passed strict daemon Clippy, 1,501 frontend tests (1 skipped), 674 workspace Rust tests
 (1 ignored), and 66 Tauri host and shell tests. The local Windows x64 `0.3.19-rc.1` passed 11
 checks after extraction, and its daemon upgraded a v0.3.18 fixture to schema 108 with history intact.
-The release gate still needs green CI on the updated `origin/main`. Test installer upgrades and desktop
-re-pairing on the published RC. See [candidate checks](docs/development.md#verifying-the-release-candidate).
+The first push exposed Rust 1.101 lint errors and Linux fixture failures. The fixes keep ignored
+dependency links out of Git status and make cost catalog fixtures independent of the coverage
+output path. `v0.4.0-rc.1` still needs green CI and the [candidate checks](docs/development.md#verifying-the-release-candidate).
 
 **Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment
 was saved at 23:48:19 local, within Keylease's logged 23:48:16–23:49:07

@@ -59,7 +59,7 @@ pub fn augment_path(env_path: Option<&str>) -> String {
     }
     #[cfg(not(windows))]
     {
-        let mut dirs: Vec<String> = current
+        let dirs: Vec<String> = current
             .split(':')
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())

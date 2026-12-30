@@ -190,6 +190,7 @@ if (!browserBin) {
 const daemon = new Daemon()
 const tempRepo = mkdtempSync(join(tmpdir(), 'warmstart-l3-repo-'))
 const profileDir = mkdtempSync(join(tmpdir(), 'warmstart-l3-browser-'))
+const profileArg = `--user-data-dir=${profileDir}`
 const cdpPort = await freePort()
 let server = null
 let browser = null
@@ -202,7 +203,7 @@ const budget = startDeadline(180_000, 'ui-l3', async () => {
   daemonWs?.close()
   for (const res of sseClients) res.end()
   server?.close()
-  if (browser?.pid) killTree(browser.pid, browserBin)
+  if (browser?.pid) killTree(browser.pid, profileArg)
   await daemon.cleanup()
 })
 
@@ -284,7 +285,7 @@ try {
   const browserArgs = [
     '--headless=new',
     `--remote-debugging-port=${cdpPort}`,
-    `--user-data-dir=${profileDir}`,
+    profileArg,
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-gpu',
@@ -292,7 +293,11 @@ try {
     ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
     appUrl
   ]
-  browser = spawn(browserBin, browserArgs, { stdio: 'ignore', windowsHide: true })
+  browser = spawn(browserBin, browserArgs, {
+    stdio: 'ignore',
+    windowsHide: true,
+    detached: process.platform !== 'win32'
+  })
 
   let pageTarget = null
   const discoverBy = Date.now() + 20_000
@@ -550,7 +555,7 @@ try {
   daemonWs?.close()
   for (const res of sseClients) res.end()
   server?.close()
-  if (browser?.pid) killTree(browser.pid, browserBin)
+  if (browser?.pid) killTree(browser.pid, profileArg)
   await daemon.cleanup()
   for (const dir of [tempRepo, profileDir]) {
     if (existsSync(dir)) {

@@ -43,6 +43,7 @@ desktop app as well.
   visible window behavior needs an actual desktop verification.
 - **Ask the daemon to shut down using its RPC.** For a test window, verify the specific process's
   identity before stopping it. Never stop processes by image name or an unverified PID.
+  Give the headless browser its own process group on Unix and verify its unique profile argument.
 - **Assert that fixtures actually exercise the claim.** Check non-empty rows before asserting
   behavior on runs, workers or sessions. Skip visibly with a reason for genuine host limitations.
   A test for selection logic should supply a fixture instead of depending on installed agent CLIs.
@@ -56,6 +57,8 @@ desktop app as well.
   environment once redirected a fixture's commit to the task checkout.
 - **Keep path fixtures portable.** A Windows-looking path is relative on POSIX. Use a temp directory
   for any fixture the subject may write, and use literal file edits for Windows backslashes.
+  Resource discovery fixtures supply a representative binary path because coverage tools can place
+  test executables deeper than a normal build.
 
 ## 3. Coverage and timing
 

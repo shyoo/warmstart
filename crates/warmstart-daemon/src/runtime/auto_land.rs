@@ -296,7 +296,11 @@ fn maybe_link_temp_node_modules(root: &Path, worktree: &Path) -> Option<PathBuf>
     #[cfg(not(windows))]
     {
         if std::os::unix::fs::symlink(&root_nm, &wt_nm).is_ok() {
-            return Some(wt_nm);
+            // A directory-only ignore rule need not ignore the symlink itself.
+            if git(worktree, &["check-ignore", "-q", "node_modules"]).is_ok() {
+                return Some(wt_nm);
+            }
+            unlink_temp_node_modules(&wt_nm);
         }
         None
     }
@@ -4504,7 +4508,7 @@ mod tests {
         let tmp = TempDir::new("nm-link-ok");
         let repo = tmp.0.join("repo");
         init_repo(&repo);
-        std::fs::write(repo.join(".gitignore"), "node_modules/\n").expect("write gitignore");
+        std::fs::write(repo.join(".gitignore"), "node_modules\n").expect("write gitignore");
         std::fs::write(repo.join("package.json"), r#"{"name":"demo"}"#).expect("write pkg");
         std::fs::write(repo.join("package-lock.json"), r#"{"lockfileVersion":3}"#)
             .expect("write lock");
@@ -4535,6 +4539,17 @@ mod tests {
             std::fs::read_to_string(&sentinel).expect("sentinel must survive cleanup"),
             "keep-me"
         );
+
+        #[cfg(unix)]
+        {
+            let guard = TempWorktreeGuard::create(&repo, "feature/nm").expect("create worktree");
+            unlink_temp_node_modules(&guard.path().join("node_modules"));
+            std::fs::write(guard.path().join(".gitignore"), "node_modules/\n")
+                .expect("write directory-only rule");
+            assert!(maybe_link_temp_node_modules(&repo, guard.path()).is_none());
+            assert!(!guard.path().join("node_modules").exists());
+            assert!(sentinel.is_file());
+        }
     }
 
     #[test]

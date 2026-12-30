@@ -2565,10 +2565,7 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
                     return true;
                 }
             }
-            if trunk_configured && ws.name.as_deref() == Some(expected_trunk_name.as_str()) {
-                return true;
-            }
-            false
+            trunk_configured && ws.name.as_deref() == Some(expected_trunk_name.as_str())
         })
     });
     let trunk_mounted = matched_trunk.is_some_and(|ws| ws.mounted);

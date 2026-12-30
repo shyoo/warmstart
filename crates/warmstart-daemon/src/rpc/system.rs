@@ -889,7 +889,11 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 static BUNDLED_COST_MODELS: OnceLock<CostModelCatalog> = OnceLock::new();
 
-fn discover_bundled_costmodels_dirs() -> Vec<PathBuf> {
+fn discover_bundled_costmodels_dirs(
+    override_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |candidate: PathBuf| {
         if !candidate.is_dir() {
@@ -904,15 +908,13 @@ fn discover_bundled_costmodels_dirs() -> Vec<PathBuf> {
         dirs.push(candidate);
     };
 
-    if let Some(env_dir) = std::env::var_os("WARMSTART_COSTMODELS_DIR") {
-        if !env_dir.is_empty() {
-            push_unique(PathBuf::from(env_dir));
-        }
+    if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        push_unique(dir.to_path_buf());
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd {
         push_unique(cwd.join("costmodels"));
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe {
         let mut cursor = exe.parent();
         for _ in 0..6 {
             let Some(dir) = cursor else { break };
@@ -926,7 +928,12 @@ fn discover_bundled_costmodels_dirs() -> Vec<PathBuf> {
 }
 
 fn load_bundled_cost_models() -> CostModelCatalog {
-    let dirs = discover_bundled_costmodels_dirs();
+    let override_dir = std::env::var_os("WARMSTART_COSTMODELS_DIR");
+    let dirs = discover_bundled_costmodels_dirs(
+        override_dir.as_deref().map(Path::new),
+        std::env::current_dir().ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    );
     if dirs.is_empty() {
         return CostModelCatalog::default();
     }
@@ -1536,9 +1543,23 @@ mod tests {
 
     #[test]
     fn bundled_cost_models_are_discoverable_from_repo() {
-        let dirs = discover_bundled_costmodels_dirs();
-        assert!(!dirs.is_empty(), "expected at least one costmodels directory");
-        let catalog = load_bundled_cost_models();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let exe = repo.join("target/debug/warmstart-daemon");
+        let dirs = discover_bundled_costmodels_dirs(None, None, Some(&exe));
+        assert!(
+            dirs.contains(&repo.join("costmodels")),
+            "expected the repo catalog"
+        );
+        let catalog = CostModelCatalog::load_from_dirs(
+            dirs.into_iter()
+                .map(|d| (d, CostModelSource::Bundled))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         let all = catalog.all();
         assert!(!all.is_empty(), "expected at least one loaded cost model");
         assert!(!all[0].summary().id.is_empty());
