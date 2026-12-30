@@ -31,6 +31,8 @@ reconciles orphaned sessions, claims, tasks, consults and reviews, and starts th
 loops. It publishes `orchestratord.json` after initialization. Tauri retries discovery on a
 2s → 5s → 15s → 30s backoff and reads failed starts from the daemon log
 ([host lifecycle](../src-tauri/src/daemon.rs), [daemon lifecycle](../crates/warmstart-daemon/src/lifecycle.rs)).
+The PID lock checks the process start time and the recorded native executable. Legacy script hosts
+whose executable is shared with other processes require command-line evidence of the daemon script.
 
 | Caller | Path |
 |---|---|

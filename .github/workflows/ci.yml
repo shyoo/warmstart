@@ -75,7 +75,7 @@ jobs:
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo clippy -p warmstart-daemon --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       - run: npm run build:rust
       - run: npm run test:rust:phase1
       - run: npm run test:daemon

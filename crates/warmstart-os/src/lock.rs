@@ -571,7 +571,7 @@ pub fn default_probe_process(pid: u32, alive: AliveSignal) -> ProcessProbeResult
             .map(|p| p.to_string_lossy().into_owned());
         let name = image_path
             .as_deref()
-            .map(path_basename)
+            .map(|path| path_basename(path.strip_suffix(" (deleted)").unwrap_or(path)))
             .or((!comm.is_empty()).then_some(comm));
         let command_line = fs::read(format!("/proc/{pid}/cmdline"))
             .ok()
@@ -643,7 +643,10 @@ fn looks_like_daemon_executable(name: &str, record: &LockRecord) -> bool {
             return true;
         }
     }
-    matches!(stem.as_str(), "warmstart" | "electron" | "node" | "orchestratord")
+    matches!(
+        stem.as_str(),
+        "warmstart-daemon" | "warmstart" | "electron" | "node" | "orchestratord"
+    )
 }
 
 /// Decide whether the lock holder described by `record` is demonstrably stale.
@@ -693,7 +696,16 @@ pub fn lock_holder_verdict(
                 }
             }
             if let Some(cmd) = command_line {
-                if !looks_like_orchestratord(cmd, record) {
+                // Native daemons do not carry the legacy script name on their command line.
+                // A shared executable still needs command-line evidence to identify its script.
+                let native_match = name.as_deref().zip(record.exec.as_deref()).is_some_and(
+                    |(live, expected)| {
+                        let stem = stem_without_exe(live);
+                        !matches!(stem.as_str(), "warmstart" | "electron" | "node")
+                            && stem == stem_without_exe(expected)
+                    },
+                );
+                if !native_match && !looks_like_orchestratord(cmd, record) {
                     return LockVerdict {
                         stale: true,
                         reason: format!("{who} is not orchestratord"),
@@ -911,6 +923,29 @@ mod tests {
         // Dropping guard removes lockfile.
         drop(guard);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn verifies_native_image_but_requires_the_legacy_script_for_node() {
+        let mut record = LockRecord {
+            pid: 42,
+            started_at: Some(10_000),
+            exec: Some("warmstart-daemon".into()),
+            script: None,
+            mtime_ms: None,
+        };
+        let observed = |name: &str, cmd: &str| ProcessProbeResult::Alive {
+            name: Some(name.into()),
+            image_path: None,
+            command_line: Some(cmd.into()),
+            created_ms: Some(9_000),
+        };
+        let native = observed("warmstart-daemon", "/opt/warmstart/warmstart-daemon");
+        assert!(!lock_holder_verdict(&record, AliveSignal::Yes, &native).stale);
+
+        record.exec = Some("node".into());
+        let unrelated = observed("node", "/usr/bin/node other-script.js");
+        assert!(lock_holder_verdict(&record, AliveSignal::Yes, &unrelated).stale);
     }
 
     #[test]
