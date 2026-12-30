@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { EpochBriefBody, Thread, ThreadLoadingView } from './TaskThread'
+import type { Task } from '@shared/tasks'
+import { ChildrenFact, CommitsBox, EpochBriefBody, summarizeChildStatuses, Thread, ThreadLoadingView } from './TaskThread'
 
 describe('TaskThread loading and error recovery (t1686)', () => {
   it('shows Loading… when no load error is present', () => {
@@ -153,5 +154,92 @@ describe('TaskThread composer Complete action (t1796)', () => {
     expect(source).toContain('const completable = COMPLETABLE.has(task.status)')
     expect(source).toContain('{completable && (')
     expect(source).toContain('const resuming = (stoppedByYou || isFailed) && !hasBody && !reassigning')
+  })
+})
+
+describe('TaskThread right-pane collapsible children and commits (t1868)', () => {
+  const child = (id: string, seq: number, status: Task['status'], title = `Child ${seq}`): Task =>
+    ({
+      id,
+      seq,
+      title,
+      status,
+      holdReason: null,
+      gradingWorkerId: null,
+      landing: false,
+      idleSince: undefined
+    }) as unknown as Task
+
+  it('summarizes child statuses in priority order and folds ChildrenFact by default', () => {
+    const tasks = [
+      child('c1', 1, 'completed'),
+      child('c2', 2, 'running'),
+      child('c3', 3, 'failed'),
+      child('c4', 4, 'completed')
+    ]
+    expect(summarizeChildStatuses(tasks)).toBe('1 failed, 1 running, 2 completed')
+
+    const html = renderToStaticMarkup(<ChildrenFact tasks={tasks} />)
+    expect(html).toContain('<details class="fact-children-disclosure">')
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/)
+    expect(html).toContain('<summary class="fact-children-summary"')
+    expect(html).toContain('<span class="fact-children-caret" aria-hidden="true">▶</span>')
+    expect(html).toContain('4 tasks')
+    expect(html).toContain('1 failed, 1 running, 2 completed')
+    expect(html).toContain('t1')
+  })
+
+  it('uses singular task wording for one child', () => {
+    const html = renderToStaticMarkup(<ChildrenFact tasks={[child('c1', 1, 'completed')]} />)
+    expect(html).toContain('1 task')
+    expect(html).toContain('1 completed')
+  })
+
+  it('folds CommitsBox by default and defers mounting commit rows until opened', () => {
+    const html = renderToStaticMarkup(
+      <CommitsBox
+        taskId="t1"
+        commits={[
+          {
+            sha: 'abc12345def67890',
+            subject: 'feat: add folding',
+            target: 'main',
+            authoredAt: 1_700_000_000_000,
+            recordedAt: 1_700_000_005_000,
+            source: 'landing'
+          },
+          {
+            sha: 'fedcba9876543210',
+            subject: 'fix: caret alignment',
+            target: 'main',
+            authoredAt: 1_700_000_060_000,
+            recordedAt: 1_700_000_065_000,
+            source: 'landing'
+          }
+        ]}
+      />
+    )
+    expect(html).toContain('<details class="detail-side-box side-commits-disclosure">')
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/)
+    expect(html).toContain('<summary class="side-label side-commits-summary"')
+    expect(html).toContain('<span class="side-commits-caret" aria-hidden="true">▶</span>')
+    expect(html).toContain('commits in this task')
+    expect(html).toContain('<span class="side-commits-count">(2)</span>')
+    expect(html).not.toContain('abc12345')
+    expect(html).not.toContain('feat: add folding')
+  })
+
+  it('hides native disclosure markers and rotates carets for children and commits disclosures', () => {
+    const css = readFileSync(fileURLToPath(new URL('../styles/app.css', import.meta.url)), 'utf8')
+    expect(css).toMatch(/\.fact-children-summary\s*\{[\s\S]*list-style:\s*none;/)
+    expect(css).toMatch(/\.fact-children-summary::-webkit-details-marker\s*\{\s*display:\s*none;\s*\}/)
+    expect(css).toMatch(
+      /\.fact-children-disclosure\[open\]\s*>\s*\.fact-children-summary\s+\.fact-children-caret\s*\{\s*transform:\s*rotate\(90deg\);\s*\}/
+    )
+    expect(css).toMatch(/\.side-commits-summary\s*\{[\s\S]*list-style:\s*none;/)
+    expect(css).toMatch(/\.side-commits-summary::-webkit-details-marker\s*\{\s*display:\s*none;\s*\}/)
+    expect(css).toMatch(
+      /\.side-commits-disclosure\[open\]\s*>\s*\.side-commits-summary\s+\.side-commits-caret\s*\{\s*transform:\s*rotate\(90deg\);\s*\}/
+    )
   })
 })

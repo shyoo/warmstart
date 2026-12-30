@@ -952,12 +952,9 @@ function TaskDetail({
 
             {/* The children this plan filed, with how each one turned out. ⚠️ The whole set, failures
                 included: the resolution turn exists to deal with those, so hiding them would
-                describe a different task. */}
-            {children.length > 0 && (
-              <Fact label="children" className="fact--children">
-                <DependencyList tasks={children} fallbackCount={0} onOpenTask={onOpenTask} />
-              </Fact>
-            )}
+                describe a different task. Folded by default so large splits stay compact; the summary
+                keeps the count and status breakdown visible. */}
+            {children.length > 0 && <ChildrenFact tasks={children} onOpenTask={onOpenTask} />}
 
             {/* ⛔ What each child is filed with, read from the same two fields the daemon resolves.
                 The operator sets these on the composer's Executor row and had nowhere to check them
@@ -2331,28 +2328,117 @@ function CommitRow({
   )
 }
 
-function CommitsBox({ taskId, commits }: { taskId: string; commits: TaskCommit[] }): React.JSX.Element {
+const CHILD_STATUS_PRIORITY = [
+  'failed',
+  'awaiting_human',
+  'running',
+  'dispatching',
+  'landing',
+  'grading',
+  'queued to land',
+  'queued',
+  'blocked',
+  'waiting for workers',
+  'paused_user',
+  'paused_quota',
+  'turn ended',
+  'idle',
+  'completed',
+  'cancelled'
+]
+
+/** Concise status breakdown for a collapsed `children` ledger row (e.g. `1 failed, 12 completed`). */
+export function summarizeChildStatuses(
+  children: ReadonlyArray<Pick<Task, 'status' | 'holdReason' | 'gradingWorkerId' | 'landing' | 'idleSince'>>
+): string {
+  const counts = new Map<string, number>()
+  for (const child of children) {
+    const label = statusLabel(child)
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  const rank = (label: string): number => {
+    const i = CHILD_STATUS_PRIORITY.indexOf(label)
+    return i === -1 ? CHILD_STATUS_PRIORITY.length : i
+  }
+  return [...counts.entries()]
+    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
+    .map(([label, n]) => `${n} ${label}`)
+    .join(', ')
+}
+
+/** Collapsible ledger row for a plan's child tasks; folded by default so large splits stay compact. */
+export function ChildrenFact({
+  tasks,
+  onOpenTask
+}: {
+  tasks: Task[]
+  onOpenTask?: (taskId: string) => void
+}): React.JSX.Element {
+  const summary = summarizeChildStatuses(tasks)
   return (
-    <div className="detail-side-box">
-      <div
-        className="side-label"
+    <Fact label="children" className="fact--children">
+      <details className="fact-children-disclosure">
+        <summary
+          className="fact-children-summary"
+          title={`${tasks.length} child ${tasks.length === 1 ? 'task' : 'tasks'}${summary ? `: ${summary}` : ''}`}
+        >
+          <span className="fact-children-caret" aria-hidden="true">
+            ▶
+          </span>
+          <span>
+            {tasks.length} {tasks.length === 1 ? 'task' : 'tasks'}
+          </span>
+          {summary && <span className="fact-children-status dim"> · {summary}</span>}
+        </summary>
+        <div className="fact-children-body">
+          <DependencyList tasks={tasks} fallbackCount={0} onOpenTask={onOpenTask} />
+        </div>
+      </details>
+    </Fact>
+  )
+}
+
+/**
+ * Collapsible list of commits landed by this task, folded by default so long histories do not
+ * crowd the right status pane. Defers mounting rows (and their per-commit diff summary fetches)
+ * until expanded.
+ */
+export function CommitsBox({ taskId, commits }: { taskId: string; commits: TaskCommit[] }): React.JSX.Element {
+  const [opened, setOpened] = useState(false)
+  return (
+    <details
+      className="detail-side-box side-commits-disclosure"
+      onToggle={(e) => {
+        if (e.currentTarget.open) setOpened(true)
+      }}
+    >
+      <summary
+        className="side-label side-commits-summary"
         title={
           'Every commit this task landed on its target, oldest first. The branch is deleted when a ' +
           'task lands, so these SHAs are what identifies the work afterwards. Press one to read its ' +
           'own diff.'
         }
       >
-        commits in this task · {commits.length}
-      </div>
-      {commits.map((commit) => (
-        <CommitRow
-          key={commit.sha}
-          taskId={taskId}
-          commit={commit}
-          eager={commits.length <= EAGER_COMMIT_TOTALS}
-        />
-      ))}
-    </div>
+        <span className="side-commits-caret" aria-hidden="true">
+          ▶
+        </span>
+        <span className="side-commits-title">commits in this task</span>
+        <span className="side-commits-count">({commits.length})</span>
+      </summary>
+      {opened && (
+        <div className="side-commits-body">
+          {commits.map((commit) => (
+            <CommitRow
+              key={commit.sha}
+              taskId={taskId}
+              commit={commit}
+              eager={commits.length <= EAGER_COMMIT_TOTALS}
+            />
+          ))}
+        </div>
+      )}
+    </details>
   )
 }
 

@@ -5739,6 +5739,52 @@ textarea:focus-visible,
   padding: 0 var(--sp-3) var(--sp-2);
 }
 
+.side-commits-disclosure {
+  padding: 0;
+}
+
+.side-commits-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-bottom: 0;
+  padding: var(--sp-2) var(--sp-3);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.side-commits-summary::-webkit-details-marker {
+  display: none;
+}
+
+.side-commits-summary:hover {
+  color: var(--color-text-dim);
+}
+
+.side-commits-caret {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 8px;
+  line-height: 1;
+  transition: transform var(--motion-fast) var(--ease);
+}
+
+.side-commits-disclosure[open] > .side-commits-summary .side-commits-caret {
+  transform: rotate(90deg);
+}
+
+.side-commits-count {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--color-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.side-commits-body {
+  padding: 0 var(--sp-3) var(--sp-2);
+}
+
 /* ⛔ Stretched to the row, although its boxes are shorter than the thread beside them. The peek
    below is `position: sticky`, and a sticky element stops at the bottom of its containing block —
    an aside as tall as its own content would let the peek follow the reader for the ledger's height
@@ -5902,6 +5948,47 @@ textarea:focus-visible,
 .fact--depends .fact-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
 .fact--depends .setting-btn-select-wrap { width: auto; }
 .fact--depends .setting-btn-select { width: auto; }
+
+.fact-children-disclosure {
+  width: 100%;
+  min-width: 0;
+}
+
+.fact-children-summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  flex-wrap: wrap;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  font-size: var(--text-meta);
+  color: var(--color-text);
+}
+
+.fact-children-summary::-webkit-details-marker {
+  display: none;
+}
+
+.fact-children-summary:hover {
+  color: var(--color-accent);
+}
+
+.fact-children-caret {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 8px;
+  line-height: 1;
+  transition: transform var(--motion-fast) var(--ease);
+}
+
+.fact-children-disclosure[open] > .fact-children-summary .fact-children-caret {
+  transform: rotate(90deg);
+}
+
+.fact-children-body {
+  margin-top: var(--sp-1);
+}
 
 /* The one fact that is counting down to an action. Warning colour, not danger: the whole point of
    the minute is that nothing has happened yet and a person can still decide it. */
