@@ -25,6 +25,8 @@ npm run dev
 
 Use `npm ci` when the locked dependencies change. The build and test entry points also call
 `scripts/ensure-deps.mjs`, which resyncs missing or mismatched packages locally and fails fast in CI.
+When an installed package is missing its declared TypeScript entry file, the local guard runs
+`npm ci` to restore the locked package contents.
 
 ### The `.codex` link
 

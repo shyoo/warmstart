@@ -4,8 +4,7 @@
  * A checkout whose `node_modules` predates a landed `package.json` / `package-lock.json` addition
  * (for example, bundled `@fontsource-variable/*` fonts in t1416) fails mid-build with a Rollup
  * missing-import error instead of refreshing `node_modules` automatically. Checking every declared
- * dependency against `node_modules/<pkg>/package.json` takes ~15 ms when in sync and runs `npm
- * install` only when something is missing or out of date.
+ * dependency's manifest and declared type entry detects both stale versions and partial installs.
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -28,7 +27,7 @@ function tryReadJson(filePath) {
 
 /**
  * Return every top-level `dependencies` / `devDependencies` entry whose installed version in
- * `node_modules` is absent or differs from the version locked in `package-lock.json`.
+ * `node_modules` is absent, differs from the lockfile, or is missing its declaration file.
  */
 export function findStaleDependencies(repoDir = REPO) {
   const pkg = readJson(join(repoDir, 'package.json'))
@@ -38,10 +37,16 @@ export function findStaleDependencies(repoDir = REPO) {
 
   for (const name of Object.keys(declared).sort()) {
     const expected = lock?.packages?.[`node_modules/${name}`]?.version ?? null
-    const modPkg = tryReadJson(join(repoDir, 'node_modules', ...name.split('/'), 'package.json'))
+    const modDir = join(repoDir, 'node_modules', ...name.split('/'))
+    const modPkg = tryReadJson(join(modDir, 'package.json'))
     const installed = typeof modPkg?.version === 'string' ? modPkg.version : null
     if (!installed || (expected && installed !== expected)) {
       stale.push({ name, expected, installed })
+      continue
+    }
+    const types = modPkg.types ?? modPkg.typings
+    if (typeof types === 'string' && /\.d\.[cm]?ts$/.test(types) && !existsSync(join(modDir, types))) {
+      stale.push({ name, expected, installed, missingTypes: types })
     }
   }
   return stale
@@ -49,7 +54,10 @@ export function findStaleDependencies(repoDir = REPO) {
 
 export function formatStaleDependencies(stale) {
   return stale
-    .map(({ name, expected, installed }) => {
+    .map(({ name, expected, installed, missingTypes }) => {
+      if (missingTypes) {
+        return `${name} (missing ${missingTypes})`
+      }
       if (!installed) {
         return expected ? `${name} (missing, expected ${expected})` : `${name} (missing)`
       }
@@ -88,7 +96,7 @@ function npmInvocation(env) {
 
 /**
  * Ensure `node_modules` matches `package.json` + `package-lock.json` for `repoDir`.
- * Runs npm install when stale locally, or refuses to mutate in check-only and CI runs.
+ * Repairs stale dependencies locally, or reports the problem in check-only and CI runs.
  */
 export function ensureDeps(opts = {}) {
   const repoDir = opts.repoDir ?? REPO
@@ -104,8 +112,10 @@ export function ensureDeps(opts = {}) {
   }
 
   const summary = formatStaleDependencies(stale)
+  // npm install keeps packages that already have the right version, even if files are missing.
+  const installCommand = stale.some(({ missingTypes }) => missingTypes) ? 'ci' : 'install'
   if (checkOnly || env.CI === 'true' || env.CI === '1') {
-    const reason = `node_modules is out of date with package-lock.json: ${summary}. Run \`npm install\` (or \`npm ci\`).`
+    const reason = `node_modules is out of sync with package-lock.json: ${summary}. Run \`npm ${installCommand}\`.`
     errorLog(reason)
     return { ok: false, installed: false, stale, reason }
   }
@@ -114,12 +124,12 @@ export function ensureDeps(opts = {}) {
   const npmCmd = npmInvocation(env)
   const installRes = run(
     npmCmd.command,
-    [...npmCmd.prefixArgs, 'install', '--no-audit', '--no-fund'],
+    [...npmCmd.prefixArgs, installCommand, '--no-audit', '--no-fund'],
     { cwd: repoDir, env, shell: npmCmd.shell }
   )
   if (installRes.status !== 0) {
     const detail = installRes.error ? `: ${installRes.error.message}` : ` (exit ${installRes.status})`
-    const reason = `npm install failed while syncing stale dependencies${detail}`
+    const reason = `npm ${installCommand} failed while syncing stale dependencies${detail}`
     errorLog(reason)
     return { ok: false, installed: false, stale, reason }
   }

@@ -2,6 +2,7 @@ export interface StaleDependency {
   name: string
   expected: string | null
   installed: string | null
+  missingTypes?: string
 }
 
 export interface EnsureDepsResult {

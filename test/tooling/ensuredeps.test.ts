@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ensureDeps,
   findStaleDependencies,
@@ -104,6 +104,28 @@ describe('ensure-deps', () => {
     const res = ensureDeps({ repoDir: dir, run, log: () => {}, errorLog: () => {} })
     expect(res).toEqual({ ok: true, installed: false, stale: [] })
     expect(calls).toEqual([])
+  })
+
+  it('reinstalls from the lockfile when a matching package is missing its declared types', () => {
+    const dir = makeFixture({
+      deps: { '@xterm/xterm': '^5.5.0' },
+      locked: { '@xterm/xterm': '5.5.0' },
+      installed: { '@xterm/xterm': '5.5.0' }
+    })
+    const pkgDir = join(dir, 'node_modules', '@xterm', 'xterm')
+    const types = 'typings/xterm.d.ts'
+    writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ version: '5.5.0', types }))
+    const stale = findStaleDependencies(dir)
+    expect(formatStaleDependencies(stale)).toBe('@xterm/xterm (missing typings/xterm.d.ts)')
+
+    const run = vi.fn<EnsureDepsRunner>(() => {
+      mkdirSync(join(pkgDir, 'typings'))
+      writeFileSync(join(pkgDir, types), 'export declare class Terminal {}')
+      return { status: 0 }
+    })
+    const res = ensureDeps({ repoDir: dir, env: {}, run, log: () => {} })
+    expect(res).toEqual({ ok: true, installed: true, stale })
+    expect(run.mock.calls[0]?.[1]).toEqual(['ci', '--no-audit', '--no-fund'])
   })
 
   it('refuses without running install under checkOnly or CI', () => {

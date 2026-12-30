@@ -15,7 +15,9 @@ Warmstart process tree at 2.44–11.41% CPU, with its combined WebView processes
 and the daemon at up to 0.19%. The busiest memory sample included 6,199 MiB of private memory
 from Lean descendants. The original 78.3% peak had no per-process capture. The evidence points
 to build and verification activity. [Debugging tasks](docs/external-task-debugging.md#investigating-responsiveness)
-now documents how to attribute the grouped reading.
+now documents how to attribute the grouped reading. The landing retry fixed partial npm installs:
+the dependency guard detected xterm's missing declaration and now restores locked package contents
+with `npm ci` when a matching package is missing its declared type file.
 
 **Restore stall silence window and `SuspectedStall` thread warning (2026-12-29, t1872 ← t1792)** fixes premature ~13m silent kills during quiet external waits (e.g. `t1792`'s `gh run watch 52680648597` closed after 2,875 ms CPU / 720,612 ms): [`watchdogs.rs`](crates/warmstart-daemon/src/runtime/watchdogs.rs) now enforces `STALL_SILENCE_AFTER_MS` (12m, using in-memory `last_activity_at`/`prompted_at`/`started_at` plus SQLite `sessions.last_request_started_at` as a forward floor) before sampling/accusing, posts one `Possible stall:` system thread note on `SuspectedStall` without closing the session (leaving the ~25m path: 12m silence → baseline → 1m flat warning → 12m confirm), clears `warned_stalls` on activity/work/compaction/landing/exit, and adds `WatchdogReport.suspected_stalls`. Zero schema or tool-prefix change; updated [`wave8_watchdogs.rs`](crates/warmstart-daemon/tests/wave8_watchdogs.rs).
 
