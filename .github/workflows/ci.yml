@@ -75,8 +75,10 @@ jobs:
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo clippy -p warmstart-daemon --all-targets -- -D warnings
-      - run: cargo test --workspace --no-fail-fast
       - run: npm run build:rust
+      - run: cargo test --workspace --no-fail-fast
+        env:
+          WARMSTART_MCP_BIN: ${{ github.workspace }}/target/debug/warmstart-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: npm run test:rust:phase1
       - run: npm run test:daemon
       - run: node test/rust-rpc-coverage.test.mjs
@@ -180,4 +182,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: npm ci
       - run: npm run coverage
+      - run: cargo build -p warmstart-mcp
       - run: cargo llvm-cov --workspace --summary-only
+        env:
+          WARMSTART_MCP_BIN: ${{ github.workspace }}/target/debug/warmstart-mcp

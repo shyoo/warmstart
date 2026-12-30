@@ -621,6 +621,17 @@ async fn quality_methods_and_batch_lifecycle() {
     let claude_id = claude["id"].as_str().unwrap().to_string();
     let codex_id = codex["id"].as_str().unwrap().to_string();
 
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update workers set identity_json = ? where id = ?",
+                (r#"{"loggedIn":true}"#, &codex_id),
+            )?;
+            Ok(())
+        })
+        .expect("seed the Codex reviewer's sign-in state");
+
     // Seed: 1 graded task, 2 ungraded gradable tasks, 1 non-gradable, 1 stats_excluded.
     let (t_graded, _r_graded) = seed_completed_task(
         &daemon,

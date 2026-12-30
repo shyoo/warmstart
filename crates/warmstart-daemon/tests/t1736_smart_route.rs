@@ -20,7 +20,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
-use warmstart_adapters::AdapterRegistry;
+use warmstart_adapters::spawn::{InlineImage, PlanContext, SpawnPlan, SpawnRequest};
+use warmstart_adapters::spec::AdapterInfo;
+use warmstart_adapters::stream::{DecodeOptions, StreamDecoder};
+use warmstart_adapters::{Adapter, AdapterError, AdapterRegistry};
 use warmstart_cost::CostModelCatalog;
 use warmstart_daemon::performance::TimingMetrics;
 use warmstart_daemon::rpc::dispatch_rpc;
@@ -449,13 +452,38 @@ fn smart_route_context_excludes_models_not_in_worker_catalog() {
 
 mod common;
 
+struct RoutingFixture(AdapterInfo);
+
+impl Adapter for RoutingFixture {
+    fn info(&self) -> &AdapterInfo {
+        &self.0
+    }
+
+    fn build_plan(&self, _: &SpawnRequest, _: &PlanContext) -> Result<SpawnPlan, AdapterError> {
+        panic!("Smart Route context must not launch an adapter")
+    }
+
+    fn stream_decoder(&self, _: DecodeOptions) -> Box<dyn StreamDecoder> {
+        panic!("Smart Route context must not open a stream")
+    }
+
+    fn encode_stream_prompt(&self, _: &str, _: &[InlineImage]) -> String {
+        panic!("Smart Route context must not send a turn")
+    }
+}
+
 #[test]
 fn smart_route_context_resolves_discovered_and_orchestrator_pools() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../costmodels");
     let cost_models = Arc::new(CostModelCatalog::load_from_dir(&dir).expect("load costmodels"));
     let tmp = TempDir::new("pool-resolve");
     let db = Arc::new(Db::open(tmp.0.join("warmstart.db")).expect("open db"));
-    let adapters = Arc::new(AdapterRegistry::builtin());
+    let mut adapters = AdapterRegistry::builtin();
+    let mut info = adapters.get("antigravity-cli").unwrap().info().clone();
+    info.id = "routing-fixture".into();
+    info.command = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    adapters.register(Arc::new(RoutingFixture(info))).unwrap();
+    let adapters = Arc::new(adapters);
     let tokens = Arc::new(AgentTokenStore::new());
     let sessions = Arc::new(SessionRegistry::new(tokens, Some(Arc::clone(&db))));
     let timings = Arc::new(TimingMetrics::default());
@@ -482,7 +510,7 @@ fn smart_route_context_resolves_discovered_and_orchestrator_pools() {
         .db
         .insert_worker(&NewWorker {
             id: agy_id.into(),
-            adapter_id: "antigravity-cli".into(),
+            adapter_id: "routing-fixture".into(),
             label: "Antigravity".into(),
             isolation_root: tmp.0.join(agy_id).to_string_lossy().into_owned(),
             created_at: now,

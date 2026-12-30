@@ -30,6 +30,9 @@ desktop binary. The packaged smoke suite uses the newest host binary by default 
 smoke checks exercise host startup and the daemon API. Drive renderer interaction changes in the
 desktop app as well.
 
+Build `warmstart-mcp` before the Codex integration suite. CI supplies `WARMSTART_MCP_BIN` so the
+test resolves the helper even when Cargo or `llvm-cov` puts the test binary in a different directory.
+
 ⛔ **Only run the live-agent suite with explicit authorization.** `test:e2e` requires
 `WARMSTART_E2E=1` and spends the adopted account's quota. CI uses only token-free tests.
 
