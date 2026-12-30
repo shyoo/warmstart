@@ -166,7 +166,7 @@ fn collapse_lexical_segments(rest: &str, sep: char, is_rooted: bool) -> Vec<&str
     stack
 }
 
-fn split_unc_server_share<'a>(after_prefix: &'a str) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+fn split_unc_server_share(after_prefix: &str) -> Option<(&str, &str, Option<&str>)> {
     let trimmed = after_prefix.trim_start_matches('\\');
     let sep1 = trimmed.find('\\')?;
     let server = &trimmed[..sep1];

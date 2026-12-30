@@ -460,6 +460,8 @@ async fn seat_position_extraction_picks_full_critique_across_all_shapes() {
     let s2 = task_id_by_seq(&daemon, created["seatSeqs"][1].as_i64().unwrap());
     let s3 = task_id_by_seq(&daemon, created["seatSeqs"][2].as_i64().unwrap());
 
+    // The RPC records each opening prompt. Seed the first round after those prompts.
+    let now = now_ms();
     // Seat 1 (t1738 shape): huge prose first, short task_complete summary second.
     let s1_full = format!(
         "# Seat 1 Critique\n\n**Confidence:** High (measured WinFsp docs)\n\n{}",

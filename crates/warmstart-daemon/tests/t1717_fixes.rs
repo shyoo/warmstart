@@ -531,7 +531,10 @@ async fn dependency_waits_for_landing_and_parallel_landing_serializes_without_le
     while Instant::now() < finish_deadline {
         let a_now = env.state.db.get_task(&task_a.id).unwrap().unwrap();
         let c_now = env.state.db.get_task(&task_c.id).unwrap().unwrap();
-        if a_now.status == "completed" && c_now.status == "ready" {
+        if a_now.status == "completed"
+            && c_now.status == "ready"
+            && env.state.runtime_tracker.project_landing_holder(&proj_id).is_none()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -543,6 +546,10 @@ async fn dependency_waits_for_landing_and_parallel_landing_serializes_without_le
         env.state.db.get_task(&task_c.id).unwrap().unwrap().status,
         "ready",
         "dependent C should unblock once A's landing succeeds"
+    );
+    assert!(
+        env.state.runtime_tracker.project_landing_holder(&proj_id).is_none(),
+        "A's landing guard must release the project before B can be spawned"
     );
 
     // Now B can be spawned and lands cleanly onto main after A.

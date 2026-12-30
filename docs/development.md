@@ -93,9 +93,10 @@ prereleases that MSI cannot represent. Keep `package.json` and its lockfile at `
 
 ### macOS signing
 
-Tauri requests the hardened runtime. The release workflow maps the signing certificate and
-credentials into Tauri's Apple environment variables and adds `--notarize` when the notarization
-credentials are present. Local builds strip these notarization credentials unless you explicitly
+Tauri requests the hardened runtime. Tagged releases require a signing certificate and notarization
+credentials. The release workflow maps them into Tauri's Apple environment variables and passes
+`--notarize`. Tagged builds verify each app's signature and stapled notarization ticket before
+upload. Local builds strip these notarization credentials unless you explicitly
 run `npm run dist:mac:release`. Use `codesign --display --verbose=2` and `spctl --assess` on
 the actual bundle to verify signing and Gatekeeper acceptance.
 
@@ -132,8 +133,9 @@ refusing or improvising from memory.
 
 `.github/workflows/release.yml` fires on the tag, re-checks the same facts before `npm ci` (a
 version-shaped, annotated tag with a non-empty body, on `main`, CI green — so a mistake costs
-seconds, not a macOS build), builds Windows and macOS installers with `WARMSTART_VERSION` set from
-the tag, attests them, checksums them, and creates the GitHub Release with the tag body as the
+seconds, not a macOS build), builds x64 and ARM64 installers for Windows and macOS with
+`WARMSTART_VERSION` set from the tag, checks all four installers are present, attests them,
+checksums them, and creates the GitHub Release with the tag body as the
 first part of its notes. A `-` in the version (`0.2.0-rc.1`) publishes as a **pre-release**, and
 that decides visibility, not just a badge: GitHub's `/releases/latest` never answers with a
 pre-release, so an `-rc` is invisible to installed apps and the bare version is the first thing
@@ -164,8 +166,9 @@ bundled sidecars and resources, platform signing, and the packaged WebView.
 - On an isolated copy of a profile from the last stable release, use **Stop** to shut down the old
   daemon before upgrading. Verify the existing projects, workers, task history, and attachments.
   Keep the pre-upgrade profile for rollback because the old binary may reject a newer schema.
-  For the Electron-to-Tauri upgrade on Windows, check the installed-app entry and Start menu
-  shortcut. The two NSIS installers use different uninstall keys. See
+  For the Electron-to-Tauri upgrade on Windows, uninstall the Electron app after backing up the
+  profile. Its uninstaller preserves the profile by default. Install the RC and verify the
+  installed-app entry and Start menu shortcut. See
   [desktop pairing](remote.md#remote-desktops) for the steps to reconnect remote computers.
 - After promoting the tested commit, check the final asset list and run a previous stable build's
   update check against it. Promotion rebuilds the installers with the final version.

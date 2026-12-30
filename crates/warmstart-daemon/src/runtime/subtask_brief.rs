@@ -399,7 +399,7 @@ pub fn get_subtask_brief_alarm(
                from delegation_brief_alarms where task_id = ?",
         )?;
         let mut rows = stmt.query((task_id,))?;
-        Ok(rows.next()?.map(read_alarm).transpose()?)
+        rows.next()?.map(read_alarm).transpose()
     })
     .map_err(|e| e.to_string())
 }

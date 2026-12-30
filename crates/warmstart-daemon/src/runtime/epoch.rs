@@ -132,6 +132,7 @@ pub struct RolloutDecision {
 }
 
 /// Result of the pre-dispatch epoch gate inside `prompt_dispatch`.
+#[allow(clippy::large_enum_variant)] // Proceed is the common path and carries the epoch by value.
 pub enum PreDispatchRollout {
     Proceed(TaskEpoch),
     Hold(String),
@@ -1278,6 +1279,7 @@ fn orientation_docs_line(project: Option<&Project>, workspace_path: &Path) -> Op
 
 /// Build the zero-token deterministic Daemon Brief when cache has lapsed, daemon mode is chosen,
 /// or a graceful wrap-up fails/times out.
+#[allow(clippy::too_many_arguments)]
 pub fn build_daemon_epoch_brief(
     state: &RpcState,
     task: &Task,
@@ -2135,6 +2137,7 @@ fn spawn_dedicated_wrapup_session(
 ///
 /// Returns `true` when the caller must KEEP `session_id` open because a graceful Epoch Brief
 /// wrap-up turn (Path A) was written directly into the live `Conversation` session.
+#[allow(clippy::too_many_arguments)]
 pub fn maybe_trigger_turn_end_rollout(
     state: &RpcState,
     tracker: &RuntimeTracker,
@@ -2434,8 +2437,9 @@ pub fn manual_rollout_epoch(
     // Case 2: hybrid + warm cache + closed resting session → spawn dedicated wrap-up turn.
     if effective_mode == EpochBriefMode::Hybrid {
         if let Some(ref s) = prev_session {
-            if is_cache_warm(s, now) && task.status != "running" {
-                if spawn_dedicated_wrapup_session(
+            if is_cache_warm(s, now)
+                && task.status != "running"
+                && spawn_dedicated_wrapup_session(
                     state,
                     tracker,
                     task,
@@ -2447,19 +2451,18 @@ pub fn manual_rollout_epoch(
                     now,
                 )
                 .is_ok()
-                {
-                    let fresh_task =
-                        state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-                    let fresh_ep =
-                        state.db.get_task_epoch(&epoch.id).ok().flatten().unwrap_or(epoch);
-                    return Ok(json!({
-                        "task": task_to_json(state, &fresh_task),
-                        "epoch": epoch_to_json(&fresh_ep),
-                        "started": false,
-                        "pendingWrapUp": true,
-                        "reason": Value::Null,
-                    }));
-                }
+            {
+                let fresh_task =
+                    state.db.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+                let fresh_ep =
+                    state.db.get_task_epoch(&epoch.id).ok().flatten().unwrap_or(epoch);
+                return Ok(json!({
+                    "task": task_to_json(state, &fresh_task),
+                    "epoch": epoch_to_json(&fresh_ep),
+                    "started": false,
+                    "pendingWrapUp": true,
+                    "reason": Value::Null,
+                }));
             }
         }
     }

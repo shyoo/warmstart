@@ -194,22 +194,20 @@ pub fn parse_schedule_input(value: &Value) -> Result<RecurrenceSchedule, String>
             if let Some(v) = normalized.remove("every_minutes") {
                 normalized.entry("everyMinutes".to_string()).or_insert(v);
             }
-            if let Some(days_val) = normalized.get("days").cloned() {
-                if let Value::Array(arr) = days_val {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let d = match item {
-                            Value::Number(n) => n
-                                .as_u64()
-                                .and_then(normalize_weekday_num)
-                                .ok_or_else(|| format!("invalid weekday number {n}"))?,
-                            Value::String(s) => parse_weekday_name(&s)?,
-                            other => return Err(format!("invalid weekday value {other}")),
-                        };
-                        out.push(Value::from(d));
-                    }
-                    normalized.insert("days".to_string(), Value::Array(out));
+            if let Some(Value::Array(arr)) = normalized.get("days") {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let d = match item {
+                        Value::Number(n) => n
+                            .as_u64()
+                            .and_then(normalize_weekday_num)
+                            .ok_or_else(|| format!("invalid weekday number {n}"))?,
+                        Value::String(s) => parse_weekday_name(s)?,
+                        other => return Err(format!("invalid weekday value {other}")),
+                    };
+                    out.push(Value::from(d));
                 }
+                normalized.insert("days".to_string(), Value::Array(out));
             }
             let parsed: RecurrenceSchedule = serde_json::from_value(Value::Object(normalized))
                 .map_err(|e| format!("invalid schedule object: {e}"))?;
@@ -471,13 +469,13 @@ pub fn describe_schedule(schedule: &RecurrenceSchedule, timezone: &str) -> Strin
 
 /// Format minutes cleanly (`30m`, `2h`, `1d`, `1w`, `1h 30m`).
 pub fn format_interval_minutes(mins: u32) -> String {
-    if mins % (7 * 24 * 60) == 0 {
+    if mins.is_multiple_of(7 * 24 * 60) {
         let w = mins / (7 * 24 * 60);
         if w == 1 { "1w".to_string() } else { format!("{w}w") }
-    } else if mins % (24 * 60) == 0 {
+    } else if mins.is_multiple_of(24 * 60) {
         let d = mins / (24 * 60);
         if d == 1 { "1d".to_string() } else { format!("{d}d") }
-    } else if mins % 60 == 0 {
+    } else if mins.is_multiple_of(60) {
         let h = mins / 60;
         if h == 1 { "1h".to_string() } else { format!("{h}h") }
     } else if mins > 60 {

@@ -1890,7 +1890,8 @@ pub fn enqueue_consult(
     detail: Option<&str>,
     now: i64,
 ) -> Option<String> {
-    let existing: Option<(String, String, Option<String>, i64, Option<i64>)> = state
+    type ConsultRow = (String, String, Option<String>, i64, Option<i64>);
+    let existing: Option<ConsultRow> = state
         .db
         .read(|conn| {
             let mut stmt = conn.prepare(
@@ -2805,6 +2806,7 @@ pub fn home_dir() -> PathBuf {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_controller_session(
     state: &RpcState,
     worker: &Worker,
@@ -2915,6 +2917,7 @@ fn send_encoded_prompt(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_turn_usage(
     state: &RpcState,
     session_id: &str,
@@ -2990,6 +2993,7 @@ fn extract_stream_usage(event: &Value) -> Option<(i64, i64, i64, i64)> {
     (i > 0 || o > 0 || cr > 0 || cw > 0).then_some((i, o, cr, cw))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ask_session(
     state: &RpcState,
     adapter_id: &str,

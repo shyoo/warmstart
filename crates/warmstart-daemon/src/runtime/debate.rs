@@ -690,14 +690,14 @@ pub fn stated_confidence(text: &str) -> Option<String> {
         let lower = stripped.to_ascii_lowercase();
         if let Some(after_word) = lower.strip_prefix("confidence") {
             let orig_after = &stripped[stripped.len() - after_word.len()..];
-            let orig_after = orig_after.trim_start_matches(|c: char| matches!(c, '*' | '_' | '`'));
+            let orig_after = orig_after.trim_start_matches(['*', '_', '`']);
             let orig_after = orig_after.trim_start();
             let value = orig_after
                 .strip_prefix(':')
                 .or_else(|| orig_after.strip_prefix('：'));
             if let Some(raw_val) = value {
                 let raw_val = raw_val
-                    .trim_start_matches(|c: char| matches!(c, '*' | '_' | '`'));
+                    .trim_start_matches(['*', '_', '`']);
                 let trimmed = raw_val.trim();
                 if !trimmed.is_empty() {
                     let mut chars = trimmed.chars();
@@ -718,7 +718,7 @@ pub fn stated_confidence(text: &str) -> Option<String> {
 
 /// Strip markdown line-prefix decorations (` `, `\t`, `>`, `#`, `*`, `-`) and optional bold `**`.
 fn strip_md_line_prefix(line: &str) -> &str {
-    let s = line.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '>' | '#' | '*' | '-'));
+    let s = line.trim_start_matches([' ', '\t', '>', '#', '*', '-']);
     s.strip_prefix("**").unwrap_or(s)
 }
 
@@ -752,7 +752,7 @@ fn match_header_keyword<'a>(line: &'a str, keyword: &str, require_colon: bool) -
         if !matches!(first, ':' | '：' | ' ' | '\t' | '-') {
             return None;
         }
-        let rest = rest.trim_start_matches(|c: char| matches!(c, ':' | '：' | ' ' | '\t' | '-'));
+        let rest = rest.trim_start_matches([':', '：', ' ', '\t', '-']);
         let rest = rest.strip_prefix("**").unwrap_or(rest);
         Some(rest.trim_start_matches([' ', '\t']))
     }
@@ -822,7 +822,7 @@ fn match_seat_header(line: &str) -> Option<(i64, &str)> {
     if !matches!(first, ':' | '：' | ' ' | '\t' | '-') {
         return None;
     }
-    let rest = rest.trim_start_matches(|c: char| matches!(c, ':' | '：' | ' ' | '\t' | '-'));
+    let rest = rest.trim_start_matches([':', '：', ' ', '\t', '-']);
     let rest = rest.strip_prefix("**").unwrap_or(rest);
     Some((seat_num, rest.trim_start_matches([' ', '\t'])))
 }

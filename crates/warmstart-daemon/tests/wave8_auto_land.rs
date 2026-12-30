@@ -800,7 +800,8 @@ async fn spawn_land_completed_task_clears_slot_before_broadcast_on_early_exit_an
         3_000,
     ));
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // The terminal event follows multiple Git processes on the worker pool.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut landed_flags = Vec::new();
     while (landed_flags.len() < 2 || landed_flags.last() != Some(&false))
         && std::time::Instant::now() < deadline
@@ -906,7 +907,7 @@ async fn spawn_land_completed_task_broadcasts_landing_false_for_leave_branch_and
         2_200,
     ));
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut fail_events = Vec::new();
     while (fail_events.len() < 2 || fail_events.last().map(|(_, f)| *f) != Some(false))
         && std::time::Instant::now() < deadline

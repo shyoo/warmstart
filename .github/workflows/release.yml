@@ -64,14 +64,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A tag builds what ships. A manual run builds only what you asked for, so testing this
-        # workflow does not cost a macOS build every time.
+        # The Windows 2025 image provides the MSVC ARM64 cross-compilation tools.
+        # A manual run can select fewer platforms while iterating.
         os: ${{ fromJSON(
-          github.event_name == 'push' && '["windows-latest","macos-latest"]'
-          || inputs.platforms == 'windows' && '["windows-latest"]'
+          github.event_name == 'push' && '["windows-2025","macos-latest"]'
+          || inputs.platforms == 'windows' && '["windows-2025"]'
           || inputs.platforms == 'macos' && '["macos-latest"]'
-          || inputs.platforms == 'all' && '["windows-latest","macos-latest","ubuntu-latest"]'
-          || '["windows-latest","macos-latest"]') }}
+          || inputs.platforms == 'all' && '["windows-2025","macos-latest","ubuntu-latest"]'
+          || '["windows-2025","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -120,6 +120,9 @@ jobs:
           restore-keys: |
             release-tauri-${{ runner.os }}-${{ runner.arch }}-
       - uses: taiki-e/install-action@cargo-tauri
+      - name: Add Windows ARM64 Rust target (Tauri)
+        if: runner.os == 'Windows'
+        run: rustup target add aarch64-pc-windows-msvc
       - name: Add macOS Rust targets (Tauri)
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -136,19 +139,39 @@ jobs:
           mkdir -p dist-out
           rm -rf release
           case "${{ runner.os }}" in
-            Windows) node scripts/pack-tauri.mjs --win ;;
+            Windows)
+              node scripts/pack-tauri.mjs --win --target x86_64-pc-windows-msvc --bundles nsis
+              node scripts/pack-tauri.mjs --win --target aarch64-pc-windows-msvc --bundles nsis
+              ;;
             Linux)   node scripts/pack-tauri.mjs --linux ;;
             macOS)
               EXTRA_FLAGS=()
+              if [ "$GITHUB_EVENT_NAME" = push ] && [ -z "$APPLE_CERTIFICATE" ]; then
+                echo '::error::macOS release installers require a signing certificate.'
+                exit 1
+              fi
               if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
                 echo "Apple credentials present — building signed and notarised Tauri bundles."
                 EXTRA_FLAGS+=(--notarize)
               else
+                if [ "$GITHUB_EVENT_NAME" = push ]; then
+                  echo '::error::macOS release installers require notarization credentials.'
+                  exit 1
+                fi
                 echo "::warning::APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID not all set."
                 echo "::warning::Building Tauri without notarisation. Gatekeeper will refuse these .dmg files."
               fi
-              node scripts/pack-tauri.mjs --mac --target aarch64-apple-darwin "${EXTRA_FLAGS[@]}"
-              node scripts/pack-tauri.mjs --mac --target x86_64-apple-darwin "${EXTRA_FLAGS[@]}"
+              host=$(rustc -vV | sed -n 's/^host: //p')
+              for target in aarch64-apple-darwin x86_64-apple-darwin; do
+                node scripts/pack-tauri.mjs --mac --target "$target" "${EXTRA_FLAGS[@]}"
+                if [ "$GITHUB_EVENT_NAME" = push ]; then
+                  target_dir=src-tauri/target
+                  if [ "$target" != "$host" ]; then target_dir="$target_dir/$target"; fi
+                  app="$target_dir/release/bundle/macos/Warmstart.app"
+                  codesign --verify --deep --strict "$app"
+                  xcrun stapler validate "$app"
+                fi
+              done
               ;;
           esac
           find release -maxdepth 1 -type f \
@@ -225,6 +248,16 @@ jobs:
 
       - name: List what will be published
         run: ls -la staging
+
+      - name: Require every tagged release installer
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for platform in win-x64.exe win-arm64.exe mac-x64.dmg mac-arm64.dmg; do
+            asset="warmstart-$VERSION-$platform"
+            test -s "staging/$asset" || { echo "::error::Missing or empty installer $asset"; exit 1; }
+          done
 
       # ⛔ **Attestation needs a public repository, and that is a launch-sequencing fact, not a detail.**
       # Measured 2026-09-12 on the first run of this workflow (34667784414): the build succeeded and

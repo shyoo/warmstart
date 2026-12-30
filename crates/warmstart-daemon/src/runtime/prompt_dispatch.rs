@@ -1689,6 +1689,7 @@ struct ResumableEpochSession {
     vendor_conversation_id: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_resumable_epoch_session(
     state: &RpcState,
     task_id: &str,
@@ -1702,37 +1703,47 @@ fn find_resumable_epoch_session(
     if !info.capabilities.resume_session.value {
         return None;
     }
-    let row: Option<(String, Option<String>, String, String, String, Option<String>, Option<String>, Option<String>, Option<i64>)> =
-        state
-            .db
-            .read(|conn| {
-                let mut stmt = conn.prepare(
-                    "select s.id, s.vendor_session_id, s.worker_id, s.adapter_id, s.cwd,
-                            s.model, s.effort, r.outcome, s.context_tokens
-                       from runs r
-                       join sessions s on s.id = r.session_id
-                      where r.task_id = ? and r.epoch_id = ?
-                      order by r.started_at desc
-                      limit 1",
-                )?;
-                let mut rows = stmt.query((task_id, epoch_id))?;
-                match rows.next()? {
-                    Some(r) => Ok(Some((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))),
-                    None => Ok(None),
-                }
-            })
-            .ok()
-            .flatten();
+    type SessionRow = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
+    let row: Option<SessionRow> = state
+        .db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "select s.id, s.vendor_session_id, s.worker_id, s.adapter_id, s.cwd,
+                        s.model, s.effort, r.outcome, s.context_tokens
+                   from runs r
+                   join sessions s on s.id = r.session_id
+                  where r.task_id = ? and r.epoch_id = ?
+                  order by r.started_at desc
+                  limit 1",
+            )?;
+            let mut rows = stmt.query((task_id, epoch_id))?;
+            match rows.next()? {
+                Some(r) => Ok(Some((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten();
 
     let (sid, vendor_sid, s_worker_id, s_adapter_id, s_cwd, s_model, s_effort, r_outcome, s_ctx) =
         row?;

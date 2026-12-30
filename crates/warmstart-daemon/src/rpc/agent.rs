@@ -290,7 +290,7 @@ fn admit_agent_task(
             )
             .map_err(err_str)?;
             let consult_id = format!("consult-{}", Uuid::new_v4().simple());
-            let question = crate::runtime::controller::gate_question(state, &child, &why);
+            let question = crate::runtime::controller::gate_question(state, child, &why);
             state
                 .db
                 .write(|tx| {

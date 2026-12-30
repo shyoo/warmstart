@@ -37,7 +37,8 @@ desktop app as well.
 
 - **A suite must be able to run twice concurrently.** Give each invocation a temporary data
   directory and repository, use an OS-assigned port and isolate the native WebView profile.
-  Bound waits at the resource being exercised.
+  Bound waits at the resource being exercised. When a landing writes task status before releasing
+  its project lease, wait for the lease release before attempting the next landing.
 - **Keep the desktop smoke app headless.** Set `WARMSTART_HEADLESS=1` before launch. A change to
   visible window behavior needs an actual desktop verification.
 - **Ask the daemon to shut down using its RPC.** For a test window, verify the specific process's
