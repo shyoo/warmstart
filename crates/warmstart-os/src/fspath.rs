@@ -22,6 +22,23 @@ pub fn canonical_path(path: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(normalized)
 }
 
+/// Lexically normalize `path` without touching the filesystem or altering prefix casing.
+///
+/// - Collapses `.` and `..` segments cleanly (clamping `..` at rooted prefixes while preserving
+///   leading `..` on relative paths).
+/// - Normalizes separators to `\` on Windows (`/` on POSIX).
+/// - Preserves drive prefixes (`c:\`, `C:\`, `c:`), extended-length/device prefixes (`\\?\c:\`,
+///   `\\?\UNC\server\share\`, `\\.\`), and UNC prefixes (`\\server\share\`) verbatim.
+pub fn normalize_lexical_path(path: impl AsRef<Path>) -> PathBuf {
+    let raw = path.as_ref().to_string_lossy();
+    let normalized = if cfg!(windows) {
+        normalize_windows_lexical(&raw)
+    } else {
+        normalize_posix_lexical(&raw)
+    };
+    PathBuf::from(normalized)
+}
+
 /// Do `a` and `b` name the same path?
 pub fn same_path(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -124,6 +141,148 @@ fn collapse_segments(rest: &str, sep: char) -> Vec<&str> {
         stack.push(part);
     }
     stack
+}
+
+fn collapse_lexical_segments(rest: &str, sep: char, is_rooted: bool) -> Vec<&str> {
+    let mut stack: Vec<&str> = Vec::new();
+    for part in rest.split(sep) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if let Some(last) = stack.last() {
+                if *last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !is_rooted {
+                stack.push("..");
+            }
+            continue;
+        }
+        stack.push(part);
+    }
+    stack
+}
+
+fn split_unc_server_share<'a>(after_prefix: &'a str) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+    let trimmed = after_prefix.trim_start_matches('\\');
+    let sep1 = trimmed.find('\\')?;
+    let server = &trimmed[..sep1];
+    if server.is_empty() {
+        return None;
+    }
+    let after_server = trimmed[sep1 + 1..].trim_start_matches('\\');
+    if after_server.is_empty() {
+        return None;
+    }
+    if let Some(sep2) = after_server.find('\\') {
+        let share = &after_server[..sep2];
+        if share.is_empty() {
+            return None;
+        }
+        Some((server, share, Some(&after_server[sep2 + 1..])))
+    } else {
+        Some((server, after_server, None))
+    }
+}
+
+fn split_windows_verbatim_prefix(s: &str) -> (String, bool, &str) {
+    // Extended-length or device namespace prefix: `\\?\...` or `\\.\...`.
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        let ext = &s[..4];
+        let after = &s[4..];
+        let ab = after.as_bytes();
+        // `\\?\UNC\server\share[\rest]`
+        if ab.len() >= 4 && ab[..3].eq_ignore_ascii_case(b"UNC") && ab[3] == b'\\' {
+            let unc_tag = &after[..4];
+            if let Some((server, share, maybe_rest)) = split_unc_server_share(&after[4..]) {
+                return match maybe_rest {
+                    Some(rest) => (format!(r"{ext}{unc_tag}{server}\{share}\"), true, rest),
+                    None => (format!(r"{ext}{unc_tag}{server}\{share}"), true, ""),
+                };
+            }
+        }
+        // `\\?\c:\rest` or `\\?\c:rest`
+        if ab.len() >= 2 && ab[0].is_ascii_alphabetic() && ab[1] == b':' {
+            let drive = &after[..2];
+            if ab.len() >= 3 && ab[2] == b'\\' {
+                return (format!(r"{ext}{drive}\"), true, &after[3..]);
+            }
+            return (format!("{ext}{drive}"), false, &after[2..]);
+        }
+        return (ext.to_string(), true, after);
+    }
+
+    // Drive prefix: `c:\rest` or `c:rest` (preserving original drive-letter case).
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &s[..2];
+        if bytes.len() >= 3 && bytes[2] == b'\\' {
+            return (format!(r"{drive}\"), true, &s[3..]);
+        }
+        return (drive.to_string(), false, &s[2..]);
+    }
+
+    // UNC prefix: `\\server\share[\rest]`.
+    if let Some(after) = s.strip_prefix(r"\\") {
+        if let Some((server, share, maybe_rest)) = split_unc_server_share(after) {
+            return match maybe_rest {
+                Some(rest) => (format!(r"\\{server}\{share}\"), true, rest),
+                None => (format!(r"\\{server}\{share}"), true, ""),
+            };
+        }
+        return (r"\\".to_string(), true, after);
+    }
+
+    // Root-relative: `\rest`.
+    if let Some(rest) = s.strip_prefix('\\') {
+        return ("\\".to_string(), true, rest);
+    }
+
+    (String::new(), false, s)
+}
+
+pub(crate) fn normalize_windows_lexical(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let slashes = raw.replace('/', "\\");
+    let (prefix, is_rooted, rest) = split_windows_verbatim_prefix(&slashes);
+    let segs = collapse_lexical_segments(rest, '\\', is_rooted);
+    if segs.is_empty() {
+        if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix
+        }
+    } else if prefix.is_empty() || prefix.ends_with('\\') || prefix.ends_with(':') {
+        format!("{prefix}{}", segs.join("\\"))
+    } else {
+        format!(r"{prefix}\{}", segs.join("\\"))
+    }
+}
+
+pub(crate) fn normalize_posix_lexical(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let (prefix, is_rooted, rest) = if let Some(after) = raw.strip_prefix('/') {
+        ("/", true, after)
+    } else {
+        ("", false, raw)
+    };
+    let segs = collapse_lexical_segments(rest, '/', is_rooted);
+    if segs.is_empty() {
+        if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        }
+    } else {
+        format!("{prefix}{}", segs.join("/"))
+    }
 }
 
 pub(crate) fn canonical_windows_str(raw: &str, cwd: &str) -> String {
@@ -349,11 +508,71 @@ mod tests {
     }
 
     #[test]
+    fn lexical_windows_and_posix_normalization() {
+        // Exact regression case from LoomFS live cutover (lowercase drive preserved verbatim).
+        assert_eq!(
+            normalize_windows_lexical(r"c:\Dev\warmstart\../warmstart_loomfs_workspaces"),
+            r"c:\Dev\warmstart_loomfs_workspaces"
+        );
+        assert_eq!(
+            normalize_windows_lexical(r"C:\Dev\warmstart\.\sub\..\../warmstart_loomfs_workspaces/"),
+            r"C:\Dev\warmstart_loomfs_workspaces"
+        );
+        assert_eq!(
+            normalize_windows_lexical("c:/Dev/./warmstart/sub/../pool//ws1"),
+            r"c:\Dev\warmstart\pool\ws1"
+        );
+        assert_eq!(normalize_windows_lexical(r"c:\..\..\.."), r"c:\");
+        assert_eq!(normalize_windows_lexical(r"c:../foo/./bar"), r"c:..\foo\bar");
+        assert_eq!(
+            normalize_windows_lexical(r"../warmstart_loomfs_workspaces/./ws1"),
+            r"..\warmstart_loomfs_workspaces\ws1"
+        );
+        assert_eq!(normalize_windows_lexical(r"./."), ".");
+        assert_eq!(normalize_windows_lexical(""), "");
+        assert_eq!(
+            normalize_windows_lexical(r"\\server\share\a\.\b\..\c/d"),
+            r"\\server\share\a\c\d"
+        );
+        assert_eq!(
+            normalize_windows_lexical(r"\\server\share\a\.."),
+            r"\\server\share\"
+        );
+        assert_eq!(normalize_windows_lexical(r"\\server\share"), r"\\server\share");
+        assert_eq!(
+            normalize_windows_lexical(r"\\?\c:\Dev\warmstart\../warmstart_loomfs_workspaces"),
+            r"\\?\c:\Dev\warmstart_loomfs_workspaces"
+        );
+        assert_eq!(
+            normalize_windows_lexical(r"\\?\UNC\Server\Share\a/./b/../c"),
+            r"\\?\UNC\Server\Share\a\c"
+        );
+        assert_eq!(
+            normalize_windows_lexical(r"\\.\pipe\loomfs-daemon"),
+            r"\\.\pipe\loomfs-daemon"
+        );
+
+        assert_eq!(
+            normalize_posix_lexical("/home/user/warmstart/../warmstart_loomfs_workspaces"),
+            "/home/user/warmstart_loomfs_workspaces"
+        );
+        assert_eq!(normalize_posix_lexical("/a/./b/../c/"), "/a/c");
+        assert_eq!(normalize_posix_lexical("/../../x"), "/x");
+        assert_eq!(normalize_posix_lexical("../a/./b/../c"), "../a/c");
+        assert_eq!(normalize_posix_lexical("./."), ".");
+        assert_eq!(normalize_posix_lexical(""), "");
+    }
+
+    #[test]
     fn host_api_smoke() {
         let cwd = std::env::current_dir().expect("cwd");
         assert!(same_path(&cwd, &cwd));
         let child = cwd.join("src");
         assert!(within_path(&cwd, &child));
         assert_eq!(canonical_path(cwd.join(".")), canonical_path(&cwd));
+        assert_eq!(
+            normalize_lexical_path(cwd.join(".").join("sub").join("..")),
+            normalize_lexical_path(&cwd)
+        );
     }
 }

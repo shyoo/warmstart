@@ -932,9 +932,9 @@ pub(crate) fn project_pool_dir(project: &Project) -> PathBuf {
     if let Some(rel_or_abs) = configured.filter(|s| !s.trim().is_empty()) {
         let p = Path::new(rel_or_abs);
         if p.is_absolute() {
-            return p.to_path_buf();
+            return warmstart_os::normalize_lexical_path(p);
         }
-        return Path::new(&project.root).join(p);
+        return warmstart_os::normalize_lexical_path(Path::new(&project.root).join(p));
     }
     // Keep exact spelling of `project.root` (avoiding Windows 8.3 expansion) so git worktree
     // paths match `runtime/prompt_dispatch.rs`.
@@ -2611,5 +2611,58 @@ mod tests {
             "jj",
         );
         assert!(locked_snap.contains("another process has it open"), "{locked_snap}");
+    }
+
+    #[test]
+    fn project_pool_dir_lexically_normalizes_relative_and_forward_slash_paths() {
+        #[cfg(windows)]
+        {
+            let mut p = sample_project(r"c:\Dev\warmstart".to_string());
+            p.config_json = json!({
+                "workspaces": { "root": "../warmstart_loomfs_workspaces" }
+            })
+            .to_string();
+            assert_eq!(
+                project_pool_dir(&p),
+                PathBuf::from(r"c:\Dev\warmstart_loomfs_workspaces")
+            );
+
+            p.config_json = json!({
+                "workspaces": { "root": "./nested/../pool/./ws" }
+            })
+            .to_string();
+            assert_eq!(
+                project_pool_dir(&p),
+                PathBuf::from(r"c:\Dev\warmstart\pool\ws")
+            );
+
+            p.config_json = json!({
+                "workspaceRoot": "c:/Dev/custom/./a/../b"
+            })
+            .to_string();
+            assert_eq!(project_pool_dir(&p), PathBuf::from(r"c:\Dev\custom\b"));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let mut p = sample_project("/home/user/warmstart".to_string());
+            p.config_json = json!({
+                "workspaces": { "root": "../warmstart_loomfs_workspaces" }
+            })
+            .to_string();
+            assert_eq!(
+                project_pool_dir(&p),
+                PathBuf::from("/home/user/warmstart_loomfs_workspaces")
+            );
+
+            p.config_json = json!({
+                "workspaces": { "root": "./nested/../pool/./ws" }
+            })
+            .to_string();
+            assert_eq!(
+                project_pool_dir(&p),
+                PathBuf::from("/home/user/warmstart/pool/ws")
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use warmstart_os::fspath::same_path;
+use warmstart_os::fspath::{normalize_lexical_path, same_path};
 use warmstart_os::{hide_window, spawn_env, which};
 
 use crate::{git, Result, VcsError};
@@ -405,11 +405,12 @@ impl LoomFsClient {
         mount_path: &Path,
         opts: &LoomFsMountOptions,
     ) -> Result<Value> {
+        let normalized_mount_path = normalize_lexical_path(mount_path);
         let mut args = vec![
             "workspace".to_string(),
             "mount".to_string(),
             workspace_id.to_string(),
-            mount_path.to_string_lossy().into_owned(),
+            normalized_mount_path.to_string_lossy().into_owned(),
         ];
         if opts.bootstrap_empty {
             args.push("--bootstrap-empty".to_string());
@@ -605,6 +606,8 @@ pub fn ensure_pool_mount(
     cfg: &LoomFsConfig,
 ) -> Result<LoomFsWorkspace> {
     let cfg = cfg.validate()?;
+    let pool_dir = normalize_lexical_path(pool_dir);
+    let pool_dir = pool_dir.as_path();
     let doctor = client.doctor()?;
     validate_doctor_mount_mode(doctor.mount_mode.as_deref(), cfg!(windows))?;
 
@@ -691,6 +694,8 @@ pub fn ensure_slot_mount(
     cfg: &LoomFsConfig,
 ) -> Result<LoomFsWorkspace> {
     let cfg = cfg.validate()?;
+    let slot_dir = normalize_lexical_path(slot_dir);
+    let slot_dir = slot_dir.as_path();
     let doctor = client.doctor()?;
     validate_doctor_mount_mode(doctor.mount_mode.as_deref(), cfg!(windows))?;
 
@@ -1059,5 +1064,137 @@ mod tests {
             cmd,
             "'C:/Program Files/LoomFS/loomfs-cli.exe' --endpoint '\\\\.\\pipe\\loomfs-daemon' fsmonitor slot-1 --prefix ws"
         );
+    }
+
+    fn write_fake_loomfs_cli(dir: &Path, log_path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let script = dir.join("fake-loomfs-cli.cmd");
+            let log = log_path.to_string_lossy();
+            let body = format!(
+                "@echo off\r\n\
+                 if \"%~1\"==\"doctor\" (\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"mount_mode\":\"mountmgr-helper\",\"counts\":{{\"active_mounts\":0}}}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"list\" (\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"workspaces\":[]}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"create\" (\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-fake\",\"name\":\"%~4\",\"mounted\":false,\"mount_state\":\"unmounted\"}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"mount\" (\r\n\
+                   echo MOUNT_PATH=%~4>>\"{log}\"\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"%~3\",\"mount_state\":\"ready\"}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 echo {{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}\r\n\
+                 exit /b 1\r\n"
+            );
+            fs::write(&script, body).unwrap();
+            script
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake-loomfs-cli");
+            let log = log_path.to_string_lossy();
+            let body = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"doctor\" ]; then\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"mount_mode\":\"mountmgr\",\"counts\":{{\"active_mounts\":0}}}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"list\" ]; then\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"workspaces\":[]}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"create\" ]; then\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-fake\",\"name\":\"pool\",\"mounted\":false,\"mount_state\":\"unmounted\"}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"mount\" ]; then\n\
+                   printf 'MOUNT_PATH=%s\\n' \"$4\" >> '{log}'\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-fake\",\"mount_state\":\"ready\"}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 echo '{{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}'\n\
+                 exit 1\n"
+            );
+            fs::write(&script, body).unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+            script
+        }
+    }
+
+    #[test]
+    fn mount_workspace_and_ensure_pool_mount_normalize_relative_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "warmstart-loomfs-norm-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let project_root = base.join("warmstart");
+        fs::create_dir_all(&project_root).unwrap();
+        let log_path = base.join("args.log");
+        let fake_cli = write_fake_loomfs_cli(&base, &log_path);
+        let client = LoomFsClient::from_binary(fake_cli, None);
+
+        let raw_pool_dir = PathBuf::from(format!(
+            "{}/./sub/../../warmstart_loomfs_workspaces",
+            project_root.to_string_lossy()
+        ));
+        let expected_pool_dir = normalize_lexical_path(&raw_pool_dir);
+        let expected_str = expected_pool_dir.to_string_lossy().into_owned();
+        assert!(!expected_str.contains(".."), "expected normalized path: {expected_str}");
+        if cfg!(windows) {
+            assert!(!expected_str.contains('/'), "expected backslashes: {expected_str}");
+        }
+
+        // Direct mount_workspace call.
+        client
+            .mount_workspace("ws-direct", &raw_pool_dir, &LoomFsMountOptions::default())
+            .expect("mount_workspace succeeds");
+
+        // ensure_pool_mount call (also checks returned mount_path is normalized).
+        let cfg = LoomFsConfig {
+            enabled: true,
+            mode: LoomFsMode::Pool,
+            ..Default::default()
+        };
+        let ws = ensure_pool_mount(&client, "pool-test", &raw_pool_dir, 2, &cfg)
+            .expect("ensure_pool_mount succeeds");
+        assert_eq!(ws.mount_path.as_deref(), Some(expected_pool_dir.as_path()));
+        // Bogus intermediate `sub` directory must never have been created.
+        assert!(!project_root.join("sub").exists());
+
+        let logged = fs::read_to_string(&log_path).expect("read args.log");
+        let mount_paths: Vec<&str> = logged
+            .lines()
+            .filter_map(|line| line.strip_prefix("MOUNT_PATH="))
+            .collect();
+        assert_eq!(mount_paths.len(), 2, "expected 2 mount calls: {logged}");
+        for forwarded_mount_path in mount_paths {
+            assert_eq!(
+                forwarded_mount_path, expected_str,
+                "expected normalized mount path '{expected_str}', got '{forwarded_mount_path}'"
+            );
+            assert!(
+                !forwarded_mount_path.contains(".."),
+                "unnormalized '..' leaked into mount path: '{forwarded_mount_path}'"
+            );
+            if cfg!(windows) {
+                assert!(
+                    !forwarded_mount_path.contains('/'),
+                    "forward slash leaked into mount path on Windows: '{forwarded_mount_path}'"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

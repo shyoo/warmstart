@@ -19,7 +19,7 @@ pub mod stall;
 pub mod which;
 
 pub use cow::{probe_cow_support, CowCapability, CowMechanism, CANT_CLONE_PREFIX};
-pub use fspath::{canonical_path, same_path, within_path};
+pub use fspath::{canonical_path, normalize_lexical_path, same_path, within_path};
 pub use lock::{
     acquire_lock, acquire_lock_with, is_pid_alive, lock_holder_verdict, read_lock, release_lock,
     AcquireLockOptions, AliveSignal, LockAttempt, LockGuard, LockReadResult, LockRecord,
