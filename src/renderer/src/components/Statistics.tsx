@@ -9,21 +9,25 @@ import {
   type StatisticsReport,
   type StatisticsWindow
 } from '@shared/statistics'
+import { QUOTA_HISTORY_RANGES, type QuotaHistoryRange } from '@shared/protocol'
 import { rpc, useDaemonEvents } from '../lib/daemon'
 import { duration, money, when } from '../lib/format'
 import { compactModelLabel, effortLabel, modelLabel } from '../lib/modelname'
 import {
   readStatisticsExcludeApiMixed,
+  readStatisticsQuotaRange,
   readStatisticsShowEffort,
   readStatisticsIncludeConversations,
   readStatisticsWindow,
   writeStatisticsExcludeApiMixed,
+  writeStatisticsQuotaRange,
   writeStatisticsShowEffort,
   writeStatisticsIncludeConversations,
   writeStatisticsWindow
 } from '../lib/prefs'
 import { errorMessage } from '@shared/errors.js'
 import { AgentIcon } from './AgentIcon'
+import { QUOTA_RANGE_OPTIONS, QuotaHistoryPanel } from './QuotaHistory'
 
 /**
  * Analytics › Statistics.
@@ -45,12 +49,13 @@ import { AgentIcon } from './AgentIcon'
  * same window of finished tasks or the columns are not comparable; three calls would let a task land
  * between them.
  */
-export type StatisticsTab = 'price' | 'velocity' | 'quality'
+export type StatisticsTab = 'price' | 'velocity' | 'quality' | 'quota'
 
 export const STATISTICS_TABS: Array<{ id: StatisticsTab; label: string }> = [
   { id: 'price', label: 'Model Price per Task' },
   { id: 'velocity', label: 'Velocity per Task' },
-  { id: 'quality', label: 'Quality per Task' }
+  { id: 'quality', label: 'Quality per Task' },
+  { id: 'quota', label: '7d Usage' }
 ]
 
 /**
@@ -1184,6 +1189,9 @@ export function Statistics({
   const [includeConversations, setIncludeConversations] = useState<boolean>(() =>
     readStatisticsIncludeConversations()
   )
+  const [quotaRange, setQuotaRange] = useState<QuotaHistoryRange>(() =>
+    readStatisticsQuotaRange()
+  )
 
   const refresh = useCallback(async () => {
     try {
@@ -1204,16 +1212,22 @@ export function Statistics({
     setScope(next)
   }
 
+  const chooseQuotaRange = (next: QuotaHistoryRange): void => {
+    writeStatisticsQuotaRange(next)
+    setQuotaRange(next)
+  }
+
   useEffect(() => {
+    if (tab === 'quota') return
     void refresh()
     const timer = setInterval(() => void refresh(), 30_000)
     return () => clearInterval(timer)
-  }, [refresh])
+  }, [refresh, tab])
 
   useDaemonEvents((event) => {
     // ⚠️ `run.changed` and not `task.changed`: a run ending is what moves a price, a duration and a
     // task into the completed window, and a task row changing for any other reason moves none of it.
-    if (event.type === 'run.changed') void refresh()
+    if (tab !== 'quota' && event.type === 'run.changed') void refresh()
   })
 
   return (
@@ -1222,49 +1236,71 @@ export function Statistics({
         <div>
           <h2>Statistics</h2>
           <p className="panel-sub">
-            What this fleet&rsquo;s finished work actually cost, took and scored — per agent, per
-            model and per effort level.
+            {tab === 'quota'
+              ? 'How each worker\u2019s 7-day quota usage rises and resets over time.'
+              : 'What this fleet\u2019s finished work actually cost, took and scored \u2014 per agent, per model and per effort level.'}
           </p>
         </div>
         <div className="panel-actions">
-          {report && (
-            // ⚠️ Worded for the empty fleet too. *last 0 finished tasks* is not a sentence, and the
-            //    state it describes — a new install — is the one a stranger reads this page in first.
-            <span className="tag" title={`Read at ${when(report.generatedAt)}`}>
-              {windowSummary(report)}
-            </span>
+          {tab === 'quota' ? (
+            <label className="pager-size" title="How far back the 7d quota history chart reads">
+              <span className="dim">Range</span>
+              <select
+                value={quotaRange}
+                onChange={(e) => {
+                  const next = e.target.value as QuotaHistoryRange
+                  if (QUOTA_HISTORY_RANGES.includes(next)) chooseQuotaRange(next)
+                }}
+              >
+                {QUOTA_RANGE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <>
+              {report && (
+                // ⚠️ Worded for the empty fleet too. *last 0 finished tasks* is not a sentence, and the
+                //    state it describes — a new install — is the one a stranger reads this page in first.
+                <span className="tag" title={`Read at ${when(report.generatedAt)}`}>
+                  {windowSummary(report)}
+                </span>
+              )}
+              {/* ⭐ The window is a choice, not a constant (t361). A fleet past its two-hundredth task
+                  was reading a window that quietly dropped its oldest work. */}
+              <label className="pager-size" title="How far back every tab on this page reads">
+                <span className="dim">Window</span>
+                <select
+                  value={scope}
+                  onChange={(e) => {
+                    const next = e.target.value as StatisticsWindow
+                    if (STATISTICS_WINDOWS.includes(next)) chooseWindow(next)
+                  }}
+                >
+                  <option value="recent">last 200 finished tasks</option>
+                  <option value="p25">last 25% finished tasks</option>
+                  <option value="p50">last 50% finished tasks</option>
+                  <option value="all">all finished tasks</option>
+                </select>
+              </label>
+              {/* ⛔ Conversations are chat, not work: one long evening of it bills a whole task's cost
+                  to its model (t695, t667). Off drops conversation-kind tasks from all three tabs
+                  together — on is the old answer, so nobody's numbers move who never asked. */}
+              <label
+                className="pager-size"
+                title="When off, conversation-kind tasks are folded out of price, velocity and quality together — chat is not work, and averaging it in flatters no model fairly"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeConversations}
+                  onChange={(e) => chooseConversations(e.target.checked)}
+                />
+                <span className="dim">Include conversations</span>
+              </label>
+            </>
           )}
-          {/* ⭐ The window is a choice, not a constant (t361). A fleet past its two-hundredth task
-              was reading a window that quietly dropped its oldest work. */}
-          <label className="pager-size" title="How far back every tab on this page reads">
-            <span className="dim">Window</span>
-            <select
-              value={scope}
-              onChange={(e) => {
-                const next = e.target.value as StatisticsWindow
-                if (STATISTICS_WINDOWS.includes(next)) chooseWindow(next)
-              }}
-            >
-              <option value="recent">last 200 finished tasks</option>
-              <option value="p25">last 25% finished tasks</option>
-              <option value="p50">last 50% finished tasks</option>
-              <option value="all">all finished tasks</option>
-            </select>
-          </label>
-          {/* ⛔ Conversations are chat, not work: one long evening of it bills a whole task's cost
-              to its model (t695, t667). Off drops conversation-kind tasks from all three tabs
-              together — on is the old answer, so nobody's numbers move who never asked. */}
-          <label
-            className="pager-size"
-            title="When off, conversation-kind tasks are folded out of price, velocity and quality together — chat is not work, and averaging it in flatters no model fairly"
-          >
-            <input
-              type="checkbox"
-              checked={includeConversations}
-              onChange={(e) => chooseConversations(e.target.checked)}
-            />
-            <span className="dim">Include conversations</span>
-          </label>
         </div>
       </header>
 
@@ -1280,18 +1316,24 @@ export function Statistics({
         ))}
       </div>
 
-      {report && <TradeoffPlots report={report} />}
-
-      {error ? (
-        <div className="alert">{error}</div>
-      ) : !report ? (
-        <p className="dim">Folding what the fleet has finished…</p>
-      ) : tab === 'price' ? (
-        <PriceTab report={withoutSoleEfforts(report)} />
-      ) : tab === 'velocity' ? (
-        <VelocityTab report={withoutSoleEfforts(report)} />
+      {tab === 'quota' ? (
+        <QuotaHistoryPanel range={quotaRange} />
       ) : (
-        <QualityTab report={withoutSoleEfforts(report)} onOpenQualityReview={onOpenQualityReview} />
+        <>
+          {report && <TradeoffPlots report={report} />}
+
+          {error ? (
+            <div className="alert">{error}</div>
+          ) : !report ? (
+            <p className="dim">Folding what the fleet has finished…</p>
+          ) : tab === 'price' ? (
+            <PriceTab report={withoutSoleEfforts(report)} />
+          ) : tab === 'velocity' ? (
+            <VelocityTab report={withoutSoleEfforts(report)} />
+          ) : (
+            <QualityTab report={withoutSoleEfforts(report)} onOpenQualityReview={onOpenQualityReview} />
+          )}
+        </>
       )}
     </div>
   )

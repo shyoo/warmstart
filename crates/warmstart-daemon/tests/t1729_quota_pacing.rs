@@ -255,6 +255,110 @@ fn quota_reset_summary_computes_early_and_scheduled_resets() {
 }
 
 #[test]
+fn quota_history_filters_7d_groups_aliases_and_detects_resets() {
+    let env = TestEnv::new("history");
+    env.seed_worker("w1", "ClaudeFirst");
+    env.seed_worker("w2", "Antigravity");
+    env.seed_worker("w3", "QuietWorker");
+
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
+    let now = now_ms();
+    let t0 = now - 20 * DAY;
+    let dur = 7 * DAY;
+
+    let put = |wid: &str,
+               sampled_at: i64,
+               win_id: &str,
+               label: &str,
+               pct: f64,
+               resets_at: Option<i64>,
+               group: Option<&str>| {
+        env.state
+            .db
+            .put_quota_snapshot(&QuotaSnapshot {
+                worker_id: wid.into(),
+                sampled_at,
+                source: QuotaSource::Cli,
+                error: None,
+                vendor_silent: None,
+                windows: vec![QuotaWindow {
+                    id: win_id.into(),
+                    label: label.into(),
+                    percent: pct,
+                    resets_at,
+                    group: group.map(str::to_string),
+                    duration_ms: None,
+                }],
+            })
+            .expect("put quota snapshot");
+    };
+
+    // w1: 7d early reset + scheduled reset + missing-reset drop, plus 5h window (ignored).
+    let r1 = t0 + dur;
+    let t_early = t0 + 2 * DAY;
+    let r2 = t_early + dur;
+    let t_sched = r2 + 20 * 60_000;
+    let r3 = t_sched + dur;
+
+    put("w1", t0, "weekly_all", "Claude 7d", 12.0, Some(r1), None);
+    put("w1", t0 + DAY, "weekly_all", "Claude 7d", 44.0, Some(r1), None);
+    put("w1", t_early, "weekly_all", "Claude 7d", 0.0, Some(r2), None);
+    put("w1", t_early + 2 * DAY, "weekly_all", "Claude 7d", 68.0, Some(r2), None);
+    put("w1", t_sched, "weekly_all", "Claude 7d", 0.0, Some(r3), None);
+    put("w1", t_sched + DAY, "weekly_all", "Claude 7d", 50.0, None, None);
+    put("w1", t_sched + 2 * DAY, "weekly_all", "Claude 7d", 5.0, None, None);
+    // 5h window must be excluded.
+    put("w1", t_sched + 2 * DAY + HOUR, "5h", "Claude 5h", 90.0, Some(t_sched + 2 * DAY + 5 * HOUR), None);
+
+    // w2: Antigravity aliases `weekly` and `weekly:gemini` under the same `group: "gemini"`.
+    put("w2", t0 + DAY, "weekly", "Gemini 7d", 15.0, Some(t0 + 8 * DAY), Some("gemini"));
+    put("w2", t0 + 2 * DAY, "weekly:gemini", "Gemini 7d", 42.0, Some(t0 + 8 * DAY), Some("gemini"));
+
+    let report = env
+        .rpc(
+            "quota.history",
+            json!({ "since": now - 30 * DAY, "until": now, "maxPoints": 50 }),
+        )
+        .unwrap();
+
+    let workers = report["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 3);
+
+    let w1 = workers.iter().find(|w| w["workerId"] == "w1").unwrap();
+    let s1 = w1["series"].as_array().unwrap();
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0]["label"], "Claude 7d");
+    assert_eq!(s1[0]["totalSamples"], 7);
+    let resets = s1[0]["resets"].as_array().unwrap();
+    assert_eq!(resets.len(), 3);
+    assert_eq!(resets[0]["kind"], "early");
+    assert_eq!(resets[1]["kind"], "scheduled");
+    assert_eq!(resets[2]["kind"], "drop");
+
+    let w2 = workers.iter().find(|w| w["workerId"] == "w2").unwrap();
+    let s2 = w2["series"].as_array().unwrap();
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s2[0]["seriesId"], "7d:gemini");
+    assert_eq!(s2[0]["totalSamples"], 2);
+
+    let w3 = workers.iter().find(|w| w["workerId"] == "w3").unwrap();
+    assert!(w3["series"].as_array().unwrap().is_empty());
+
+    // Narrow range omits older readings while keeping all active workers listed.
+    let narrow = env
+        .rpc("quota.history", json!({ "since": now - 6 * HOUR, "until": now }))
+        .unwrap();
+    let narrow_w1 = narrow["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workerId"] == "w1")
+        .unwrap();
+    assert!(narrow_w1["series"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn select_target_via_persisted_worker_pacing_prefers_front_loaded_early_in_week() {
     use warmstart_core::quotapace::QuotaPacingMode;
     use warmstart_cost::stamp_quota_freshness;

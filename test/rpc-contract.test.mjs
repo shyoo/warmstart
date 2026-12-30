@@ -333,6 +333,7 @@ try {
   await callAndValidate('remote.status')
   await callAndValidate('controller.report')
   await callAndValidate('statistics.report')
+  await callAndValidate('quota.history', { since: Date.now() - 7 * 24 * 3_600_000, until: Date.now() })
   await callAndValidate('quality.report')
   await callAndValidate('quality.queue', { filter: 'all', limit: 10, offset: 0 })
   await callAndValidate('quality.batch')

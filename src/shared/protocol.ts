@@ -872,6 +872,61 @@ export interface WorkerQuotaResetSummary {
   windows: QuotaWindowResetSummary[]
 }
 
+export type QuotaResetKind = 'scheduled' | 'early' | 'drop'
+
+export type QuotaHistoryRange = '6h' | '24h' | '7d' | '14d' | '30d' | '90d' | 'all'
+
+export const QUOTA_HISTORY_RANGES: readonly QuotaHistoryRange[] = [
+  '6h',
+  '24h',
+  '7d',
+  '14d',
+  '30d',
+  '90d',
+  'all'
+]
+
+export interface QuotaHistoryPoint {
+  sampledAt: number
+  percent: number
+  resetsAt: number | null
+}
+
+export interface QuotaHistoryReset {
+  sampledAt: number
+  kind: QuotaResetKind
+  fromPercent: number
+  toPercent: number
+  prevResetsAt: number | null
+  nextResetsAt: number | null
+}
+
+export interface QuotaHistorySeries {
+  seriesId: string
+  windowId: string
+  label: string
+  group: string | null
+  durationMs: number
+  totalSamples: number
+  downsampled: boolean
+  points: QuotaHistoryPoint[]
+  resets: QuotaHistoryReset[]
+}
+
+export interface WorkerQuotaHistory {
+  workerId: string
+  workerLabel: string
+  adapterId: string
+  series: QuotaHistorySeries[]
+}
+
+export interface QuotaHistoryReport {
+  generatedAt: number
+  since: number | null
+  until: number
+  workers: WorkerQuotaHistory[]
+}
+
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
 /** One line of the daemon's log, as the log panel and the tail RPC both carry it. */
@@ -2118,6 +2173,11 @@ export interface RpcMap {
   'quota.resetSummary': {
     params?: { workerId?: string; lookbackDays?: number }
     result: WorkerQuotaResetSummary[]
+  }
+  /** Time series of 7d quota readings and detected reset events from `quota_samples`. */
+  'quota.history': {
+    params?: { workerId?: string; since?: number; until?: number; maxPoints?: number }
+    result: QuotaHistoryReport
   }
   /**
    * Spend one small turn on this account, then read its usage panel again.

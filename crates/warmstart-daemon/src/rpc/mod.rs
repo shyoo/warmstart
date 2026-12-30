@@ -263,7 +263,8 @@ pub(crate) fn rpc_handler(method: &str) -> Option<RpcHandler> {
         | "worker.warmUsage"
         | "quota.record"
         | "quota.latest"
-        | "quota.resetSummary" => workers::dispatch,
+        | "quota.resetSummary"
+        | "quota.history" => workers::dispatch,
 
         // ---- sessions
         "session.list" | "session.spawn" | "session.backscroll" | "session.close" => {

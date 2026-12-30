@@ -49,6 +49,7 @@ pub(crate) fn dispatch(
         "quota.record" => rpc_quota_record(state, params),
         "quota.latest" => rpc_quota_latest(state, params),
         "quota.resetSummary" => rpc_quota_reset_summary(state, params),
+        "quota.history" => rpc_quota_history(state, params),
         other => Err(format!("unknown worker method '{other}'")),
     }
 }
@@ -1619,6 +1620,235 @@ fn rpc_quota_reset_summary(state: &RpcState, params: Option<&Value>) -> Result<V
         }));
     }
     Ok(Value::Array(out))
+}
+
+fn rpc_quota_history(state: &RpcState, params: Option<&Value>) -> Result<Value, String> {
+    use warmstart_core::quotapace::{
+        detect_window_resets, downsample_quota_history, window_duration_ms, QuotaHistorySample,
+    };
+
+    const DAY_MS: i64 = 24 * 3_600_000;
+    const WEEK_MS: i64 = 7 * DAY_MS;
+
+    let worker_filter = opt_str(params, "workerId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let now = now_ms();
+    let until = opt_i64(params, "until").unwrap_or(now);
+    let since = opt_i64(params, "since");
+    let max_points = opt_i64(params, "maxPoints").unwrap_or(600).clamp(16, 2000) as usize;
+
+    let workers: Vec<(String, String, String)> = match worker_filter.as_deref() {
+        Some(id) => state
+            .db
+            .read(|conn| {
+                let mut stmt = conn
+                    .prepare("select id, label, adapter_id from workers where id = ?1")?;
+                let mut rows = stmt.query((id,))?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+                Ok(out)
+            })
+            .map_err(err_str)?,
+        None => state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select id, label, adapter_id from workers
+                      where retired_at is null
+                      order by sort_order asc, created_at asc",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+                Ok(out)
+            })
+            .map_err(err_str)?,
+    };
+
+    if workers.is_empty() {
+        return Ok(json!({
+            "generatedAt": now,
+            "since": since,
+            "until": until,
+            "workers": [],
+        }));
+    }
+
+    type SeriesKey = (String, String);
+    struct RawSeries {
+        window_id: String,
+        label: String,
+        group: Option<String>,
+        duration_ms: i64,
+        samples: Vec<QuotaHistorySample>,
+    }
+
+    let grouped: BTreeMap<SeriesKey, RawSeries> = state
+        .db
+        .read(|conn| {
+            let mut map: BTreeMap<SeriesKey, RawSeries> = BTreeMap::new();
+            let since_bound = since.unwrap_or(0);
+            let mut handle_row = |row: &warmstart_db::Row<'_>| -> Result<(), warmstart_db::DbError> {
+                let wid: String = row.get(0)?;
+                let win_id: String = row.get(1)?;
+                let label: String = row.get(2)?;
+                let percent: f64 = row.get(3)?;
+                let resets_at: Option<i64> = row.get(4)?;
+                let sampled_at: i64 = row.get(5)?;
+                let group: Option<String> = row.get(6)?;
+
+                let Some(duration_ms) = window_duration_ms(&win_id, &label, None) else {
+                    return Ok(());
+                };
+                // Filter strictly to 7d/weekly windows so 5h bursts and context gauges stay out.
+                if duration_ms != WEEK_MS {
+                    return Ok(());
+                }
+
+                let normalized_group = group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                // Antigravity may alias the busiest pool's window id between `weekly` and
+                // `weekly:<pool>`; grouping by `window_group` keeps each pool continuous (t273).
+                let series_id = match normalized_group.as_deref() {
+                    Some(g) => format!("7d:{g}"),
+                    None => win_id.clone(),
+                };
+
+                let entry = map
+                    .entry((wid, series_id))
+                    .or_insert_with(|| RawSeries {
+                        window_id: win_id.clone(),
+                        label: label.clone(),
+                        group: normalized_group.clone(),
+                        duration_ms,
+                        samples: Vec::new(),
+                    });
+                if !label.is_empty() {
+                    entry.label = label;
+                }
+                if !win_id.is_empty() {
+                    entry.window_id = win_id;
+                }
+                if let Some(last) = entry.samples.last_mut() {
+                    if last.sampled_at == sampled_at {
+                        last.percent = percent;
+                        last.resets_at = resets_at;
+                        return Ok(());
+                    }
+                }
+                entry.samples.push(QuotaHistorySample {
+                    sampled_at,
+                    percent,
+                    resets_at,
+                });
+                Ok(())
+            };
+
+            if let Some(wid) = worker_filter.as_deref() {
+                let mut stmt = conn.prepare(
+                    "select worker_id, window_id, label, percent, resets_at, sampled_at, window_group
+                       from quota_samples
+                      where worker_id = ?1 and sampled_at >= ?2 and sampled_at <= ?3 and window_id != ''
+                      order by worker_id, sampled_at asc, window_id asc",
+                )?;
+                let mut rows = stmt.query((wid, since_bound, until))?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "select worker_id, window_id, label, percent, resets_at, sampled_at, window_group
+                       from quota_samples
+                      where sampled_at >= ?1 and sampled_at <= ?2 and window_id != ''
+                      order by worker_id, sampled_at asc, window_id asc",
+                )?;
+                let mut rows = stmt.query((since_bound, until))?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
+                }
+            }
+            Ok(map)
+        })
+        .map_err(err_str)?;
+
+    let worker_ids: std::collections::HashSet<&str> =
+        workers.iter().map(|(id, _, _)| id.as_str()).collect();
+    let mut by_worker: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut earliest_sample: Option<i64> = None;
+    for ((wid, series_id), raw) in grouped {
+        if raw.samples.is_empty() || !worker_ids.contains(wid.as_str()) {
+            continue;
+        }
+        if let Some(first) = raw.samples.first() {
+            earliest_sample = Some(match earliest_sample {
+                Some(prev) => prev.min(first.sampled_at),
+                None => first.sampled_at,
+            });
+        }
+        let resets = detect_window_resets(&raw.samples, raw.duration_ms);
+        let reset_ts: Vec<i64> = resets.iter().map(|r| r.sampled_at).collect();
+        let total_samples = raw.samples.len();
+        let (points, downsampled) = downsample_quota_history(&raw.samples, &reset_ts, max_points);
+        let display_label = if raw.label.is_empty() {
+            raw.window_id.clone()
+        } else {
+            raw.label
+        };
+        let point_json: Vec<Value> = points
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "sampledAt": p.sampled_at,
+                    "percent": p.percent,
+                    "resetsAt": p.resets_at,
+                })
+            })
+            .collect();
+        let series_val = json!({
+            "seriesId": series_id,
+            "windowId": raw.window_id,
+            "label": display_label,
+            "group": raw.group,
+            "durationMs": raw.duration_ms,
+            "totalSamples": total_samples,
+            "downsampled": downsampled,
+            "points": point_json,
+            "resets": resets,
+        });
+        by_worker.entry(wid).or_default().push(series_val);
+    }
+
+    let mut out_workers = Vec::with_capacity(workers.len());
+    for (wid, label, adapter_id) in workers {
+        let mut series = by_worker.remove(&wid).unwrap_or_default();
+        series.sort_by(|a, b| {
+            let la = a.get("label").and_then(Value::as_str).unwrap_or("");
+            let lb = b.get("label").and_then(Value::as_str).unwrap_or("");
+            la.cmp(lb)
+        });
+        out_workers.push(json!({
+            "workerId": wid,
+            "workerLabel": label,
+            "adapterId": adapter_id,
+            "series": series,
+        }));
+    }
+
+    Ok(json!({
+        "generatedAt": now,
+        "since": since.or(earliest_sample),
+        "until": until,
+        "workers": out_workers,
+    }))
 }
 
 pub(crate) fn dated_quota_to_flat_json(dated: &warmstart_cost::DatedQuota) -> Value {

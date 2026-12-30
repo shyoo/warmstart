@@ -1,5 +1,6 @@
 import { TASK_VIEWS, type TaskSort, type TaskView } from '@shared/tasks'
 import type { StatisticsWindow } from '@shared/statistics'
+import { QUOTA_HISTORY_RANGES, type QuotaHistoryRange } from '@shared/protocol'
 import { appKey } from './storagekeys'
 
 /**
@@ -423,6 +424,54 @@ export function writeStatisticsIncludeConversations(value: boolean): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return
     window.localStorage.setItem(STATISTICS_INCLUDE_CONVERSATIONS_KEY, String(value))
+  } catch {
+    // A preference that cannot be saved is not an error worth showing anybody.
+  }
+}
+
+const STATISTICS_QUOTA_RANGE_KEY = appKey('statisticsQuotaRange')
+
+/** Time range shown by Analytics › Statistics › 7d Usage. Default is `30d` to expose saw-tooth cycles. */
+export function readStatisticsQuotaRange(): QuotaHistoryRange {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '30d'
+    const stored = window.localStorage.getItem(STATISTICS_QUOTA_RANGE_KEY) as QuotaHistoryRange | null
+    if (stored && QUOTA_HISTORY_RANGES.includes(stored)) return stored
+    return '30d'
+  } catch {
+    return '30d'
+  }
+}
+
+export function writeStatisticsQuotaRange(value: QuotaHistoryRange): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(STATISTICS_QUOTA_RANGE_KEY, value)
+  } catch {
+    // A preference that cannot be saved is not an error worth showing anybody.
+  }
+}
+
+export type QuotaHistoryLayout = 'by-worker' | 'combined'
+
+const STATISTICS_QUOTA_LAYOUT_KEY = appKey('statisticsQuotaLayout')
+
+/** Whether Analytics › Statistics › 7d Usage renders one card per worker or a combined overlay. */
+export function readStatisticsQuotaLayout(): QuotaHistoryLayout {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'by-worker'
+    return window.localStorage.getItem(STATISTICS_QUOTA_LAYOUT_KEY) === 'combined'
+      ? 'combined'
+      : 'by-worker'
+  } catch {
+    return 'by-worker'
+  }
+}
+
+export function writeStatisticsQuotaLayout(value: QuotaHistoryLayout): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(STATISTICS_QUOTA_LAYOUT_KEY, value)
   } catch {
     // A preference that cannot be saved is not an error worth showing anybody.
   }

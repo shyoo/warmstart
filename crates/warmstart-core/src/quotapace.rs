@@ -86,6 +86,32 @@ pub struct QuotaResetSample {
     pub sampled_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaResetKind {
+    Scheduled,
+    Early,
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuotaHistorySample {
+    pub sampled_at: i64,
+    pub percent: f64,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaResetEvent {
+    pub sampled_at: i64,
+    pub kind: QuotaResetKind,
+    pub from_percent: f64,
+    pub to_percent: f64,
+    pub prev_resets_at: Option<i64>,
+    pub next_resets_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowResetStats {
@@ -115,6 +141,10 @@ pub const PACE_SKEW_TOLERANCE_MS: i64 = 5 * 60_000;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 const LONG_WINDOW_THRESHOLD_MS: i64 = 24 * HOUR_MS;
+const RESET_JUMP_MS: i64 = 6 * HOUR_MS;
+const SCHEDULED_GRACE_MS: i64 = 2 * HOUR_MS;
+const REVERT_WINDOW_MS: i64 = 2 * HOUR_MS;
+const DROP_THRESHOLD_PCT: f64 = 10.0;
 
 fn is_js_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -491,10 +521,6 @@ pub fn summarize_window_resets(
         return None;
     }
 
-    const RESET_JUMP_MS: i64 = 6 * HOUR_MS;
-    const SCHEDULED_GRACE_MS: i64 = 2 * HOUR_MS;
-    const REVERT_WINDOW_MS: i64 = 2 * HOUR_MS;
-
     let mut cyc_resets_at = valid[0].resets_at;
     let mut cyc_max_pct = valid[0].percent;
     let mut scheduled_resets = 0usize;
@@ -552,6 +578,181 @@ pub fn summarize_window_resets(
         median_early_days: sorted_median(early_days),
         median_early_used_pct: sorted_median(early_used_pcts),
     })
+}
+
+/// Detect reset events from chronologically ordered samples of one long quota window.
+///
+/// Reuses the same `resets_at` jump, scheduled grace, and transient-glitch filtering as
+/// [`summarize_window_resets`], while also emitting `QuotaResetKind::Drop` when `resets_at` is
+/// absent and usage drops sharply (`>= 10pp`) without rebounding within 2 hours.
+pub fn detect_window_resets(
+    samples: &[QuotaHistorySample],
+    duration_ms: i64,
+) -> Vec<QuotaResetEvent> {
+    if samples.len() < 2 || duration_ms <= 0 {
+        return Vec::new();
+    }
+
+    let mut events = Vec::new();
+    let mut prev_percent = samples[0].percent;
+    let mut cyc_resets_at = samples[0]
+        .resets_at
+        .filter(|&r| r > samples[0].sampled_at && (r - samples[0].sampled_at) <= duration_ms + HOUR_MS);
+    let mut cyc_max_pct = samples[0].percent;
+
+    for i in 1..samples.len() {
+        let s = samples[i];
+        let valid_reset = s
+            .resets_at
+            .filter(|&r| r > s.sampled_at && (r - s.sampled_at) <= duration_ms + HOUR_MS);
+
+        if let (Some(prev_r), Some(curr_r)) = (cyc_resets_at, valid_reset) {
+            if curr_r - prev_r > RESET_JUMP_MS {
+                let end = (i + 5).min(samples.len());
+                let reverts = samples[i + 1..end].iter().any(|next| {
+                    next.resets_at
+                        .is_some_and(|nr| (nr - prev_r).abs() <= RESET_JUMP_MS)
+                        && (next.sampled_at - s.sampled_at) < REVERT_WINDOW_MS
+                });
+                if reverts {
+                    continue;
+                }
+                let scheduled_passed = s.sampled_at >= prev_r - SCHEDULED_GRACE_MS;
+                if cyc_max_pct > 0.0 {
+                    let from_percent = if prev_percent > 0.0 {
+                        prev_percent
+                    } else {
+                        cyc_max_pct
+                    };
+                    if !scheduled_passed {
+                        if s.percent < cyc_max_pct {
+                            let inferred_start = prev_r - duration_ms;
+                            let elapsed = s.sampled_at - inferred_start;
+                            if elapsed > 0 && elapsed < duration_ms - RESET_JUMP_MS {
+                                events.push(QuotaResetEvent {
+                                    sampled_at: s.sampled_at,
+                                    kind: QuotaResetKind::Early,
+                                    from_percent,
+                                    to_percent: s.percent,
+                                    prev_resets_at: Some(prev_r),
+                                    next_resets_at: Some(curr_r),
+                                });
+                            }
+                        }
+                    } else if s.sampled_at - prev_r <= duration_ms {
+                        events.push(QuotaResetEvent {
+                            sampled_at: s.sampled_at,
+                            kind: QuotaResetKind::Scheduled,
+                            from_percent,
+                            to_percent: s.percent,
+                            prev_resets_at: Some(prev_r),
+                            next_resets_at: Some(curr_r),
+                        });
+                    }
+                }
+                cyc_resets_at = Some(curr_r);
+                cyc_max_pct = s.percent;
+                prev_percent = s.percent;
+                continue;
+            }
+            if s.percent > cyc_max_pct {
+                cyc_max_pct = s.percent;
+            }
+            if cyc_max_pct == 0.0 {
+                cyc_resets_at = Some(curr_r);
+            }
+            prev_percent = s.percent;
+            continue;
+        }
+
+        // No pair of valid reset timestamps to compare — detect sharp non-reverting drops.
+        if prev_percent > 0.0 && prev_percent - s.percent >= DROP_THRESHOLD_PCT {
+            let end = (i + 5).min(samples.len());
+            let rebounds = samples[i + 1..end].iter().any(|next| {
+                next.percent >= prev_percent - (DROP_THRESHOLD_PCT * 0.5)
+                    && (next.sampled_at - s.sampled_at) < REVERT_WINDOW_MS
+            });
+            if !rebounds {
+                events.push(QuotaResetEvent {
+                    sampled_at: s.sampled_at,
+                    kind: QuotaResetKind::Drop,
+                    from_percent: prev_percent,
+                    to_percent: s.percent,
+                    prev_resets_at: cyc_resets_at,
+                    next_resets_at: valid_reset,
+                });
+                cyc_max_pct = s.percent;
+            }
+        } else if s.percent > cyc_max_pct {
+            cyc_max_pct = s.percent;
+        }
+
+        if let Some(curr_r) = valid_reset {
+            if cyc_resets_at.is_none() || cyc_max_pct == 0.0 {
+                cyc_resets_at = Some(curr_r);
+            }
+        }
+        prev_percent = s.percent;
+    }
+
+    events
+}
+
+/// Downsample a chronologically ordered quota history series while keeping first/last points,
+/// every point immediately before and after a detected reset, and per-bucket min/max extremes.
+pub fn downsample_quota_history(
+    samples: &[QuotaHistorySample],
+    reset_timestamps: &[i64],
+    max_points: usize,
+) -> (Vec<QuotaHistorySample>, bool) {
+    use std::collections::{BTreeSet, HashSet};
+
+    if samples.len() <= max_points || max_points < 4 {
+        return (samples.to_vec(), false);
+    }
+
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    keep.insert(0);
+    keep.insert(samples.len() - 1);
+
+    let reset_set: HashSet<i64> = reset_timestamps.iter().copied().collect();
+    for (idx, s) in samples.iter().enumerate() {
+        if reset_set.contains(&s.sampled_at) {
+            if idx > 0 {
+                keep.insert(idx - 1);
+            }
+            keep.insert(idx);
+        }
+    }
+
+    let remaining = max_points.saturating_sub(keep.len());
+    if remaining >= 2 && samples.len() > 2 {
+        let interior_len = samples.len() - 2;
+        let buckets = (remaining / 2).max(1).min(interior_len);
+        for b in 0..buckets {
+            let start = 1 + (b * interior_len) / buckets;
+            let end = (1 + ((b + 1) * interior_len) / buckets).min(samples.len() - 1);
+            if start >= end {
+                continue;
+            }
+            let mut min_idx = start;
+            let mut max_idx = start;
+            for idx in (start + 1)..end {
+                if samples[idx].percent < samples[min_idx].percent {
+                    min_idx = idx;
+                }
+                if samples[idx].percent > samples[max_idx].percent {
+                    max_idx = idx;
+                }
+            }
+            keep.insert(min_idx);
+            keep.insert(max_idx);
+        }
+    }
+
+    let out: Vec<QuotaHistorySample> = keep.into_iter().map(|i| samples[i]).collect();
+    let downsampled = out.len() < samples.len();
+    (out, downsampled)
 }
 
 #[cfg(test)]
@@ -779,5 +980,75 @@ mod tests {
 
         // Short 5h window always returns None.
         assert!(summarize_window_resets(&samples, 5 * HOUR).is_none());
+    }
+
+    #[test]
+    fn detect_window_resets_and_downsample_preserve_cliffs() {
+        let dur = 7 * DAY;
+        let t0 = NOW;
+        let r1 = t0 + dur;
+        let t_early = t0 + 2 * DAY;
+        let r2 = t_early + dur;
+        let t_sched = r2 + 15 * 60_000;
+        let r3 = t_sched + dur;
+
+        let samples = vec![
+            QuotaHistorySample { sampled_at: t0, percent: 5.0, resets_at: Some(r1) },
+            QuotaHistorySample { sampled_at: t0 + DAY, percent: 48.0, resets_at: Some(r1) },
+            // Transient glitch (reverts in 10m) — ignored.
+            QuotaHistorySample { sampled_at: t0 + DAY + HOUR, percent: 0.0, resets_at: Some(t0 + DAY + HOUR + dur) },
+            QuotaHistorySample { sampled_at: t0 + DAY + HOUR + 10 * 60_000, percent: 48.0, resets_at: Some(r1) },
+            // Early reset
+            QuotaHistorySample { sampled_at: t_early, percent: 0.0, resets_at: Some(r2) },
+            // Climb then scheduled reset
+            QuotaHistorySample { sampled_at: t_early + 3 * DAY, percent: 77.0, resets_at: Some(r2) },
+            QuotaHistorySample { sampled_at: t_sched, percent: 0.0, resets_at: Some(r3) },
+            // Missing resets_at sharp drop (not reverting)
+            QuotaHistorySample { sampled_at: t_sched + HOUR, percent: 35.0, resets_at: None },
+            QuotaHistorySample { sampled_at: t_sched + 2 * HOUR, percent: 2.0, resets_at: None },
+            // Rebounding drop without resets_at — ignored.
+            QuotaHistorySample { sampled_at: t_sched + 4 * HOUR, percent: 40.0, resets_at: None },
+            QuotaHistorySample { sampled_at: t_sched + 4 * HOUR + 10 * 60_000, percent: 10.0, resets_at: None },
+            QuotaHistorySample { sampled_at: t_sched + 4 * HOUR + 20 * 60_000, percent: 40.0, resets_at: None },
+        ];
+
+        let resets = detect_window_resets(&samples, dur);
+        assert_eq!(resets.len(), 3);
+        assert_eq!(resets[0].kind, QuotaResetKind::Early);
+        assert_eq!(resets[0].sampled_at, t_early);
+        assert!((resets[0].from_percent - 48.0).abs() < 1e-9);
+        assert_eq!(resets[1].kind, QuotaResetKind::Scheduled);
+        assert_eq!(resets[1].sampled_at, t_sched);
+        assert!((resets[1].from_percent - 77.0).abs() < 1e-9);
+        assert_eq!(resets[2].kind, QuotaResetKind::Drop);
+        assert_eq!(resets[2].sampled_at, t_sched + 2 * HOUR);
+        assert!((resets[2].from_percent - 35.0).abs() < 1e-9);
+
+        // Downsample a dense saw-tooth series and verify reset boundaries survive.
+        let mut dense = Vec::new();
+        for i in 0..200 {
+            let cycle = i / 50;
+            let pos = i % 50;
+            let ts = t0 + (i as i64) * HOUR;
+            dense.push(QuotaHistorySample {
+                sampled_at: ts,
+                percent: (pos * 2) as f64,
+                resets_at: Some(t0 + ((cycle + 1) as i64) * 50 * HOUR),
+            });
+        }
+        let reset_ts = vec![t0 + 50 * HOUR, t0 + 100 * HOUR, t0 + 150 * HOUR];
+        let (thinned, downsampled) = downsample_quota_history(&dense, &reset_ts, 40);
+        assert!(downsampled);
+        assert!(thinned.len() <= 40);
+        assert_eq!(thinned.first().unwrap().sampled_at, dense.first().unwrap().sampled_at);
+        assert_eq!(thinned.last().unwrap().sampled_at, dense.last().unwrap().sampled_at);
+        for rt in &reset_ts {
+            assert!(thinned.iter().any(|p| p.sampled_at == *rt));
+            assert!(thinned.iter().any(|p| p.sampled_at == *rt - HOUR));
+        }
+        // Output stays strictly sorted by sampled_at.
+        for pair in thinned.windows(2) {
+            assert!(pair[0].sampled_at < pair[1].sampled_at);
+        }
     }
 }
