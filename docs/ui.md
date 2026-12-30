@@ -96,7 +96,11 @@ a single run, `lib/threadbubble.ts` anchors each run's folded step-activity disc
 to at most one message (first prose agent bubble, else first agent event, else last system message),
 deduplicates historical exact, truncated, or contract-tailed closing-reply echoes for the same run
 (`dedupeThreadMessages`), and suppresses an active `landing.started` row while the live landing bubble is
-shown (`suppressedLandingMessageIds`).
+shown (`suppressedLandingMessageIds`). Long threads (>40 messages) fold earlier epochs and middle turns
+behind click-to-expand `.thread-fold` bars via `lib/threadfold.ts` (keeping the opening prompt, recent
+tail, pending queued messages, and live tail visible, with `Show 25 more` and `Expand all`), and closed
+`msg.detail`, `epoch.rolled_over` briefs, completed-run step disclosures, and `FoldedMarkdown` tails mount
+lazily on expansion.
 
 The renderer calls native functionality through the Tauri host.
 

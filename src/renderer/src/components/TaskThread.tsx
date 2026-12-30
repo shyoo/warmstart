@@ -55,6 +55,7 @@ import { effectiveWorkspaceMode, isTaskOrchestrating } from '../lib/finishlevel'
 import { outcomeHintStale } from '../lib/composeoutcome'
 import { codeSpans } from '../lib/codespans'
 import { bubbleSide, buildThreadItems, promptAnchors, runActivityAnchors, type ThreadItem } from '../lib/threadbubble'
+import { EXPAND_STEP_MESSAGES, foldThreadItems } from '../lib/threadfold'
 import { duration, tokens, when } from '../lib/format'
 import { Money, taskPriceTitle } from './Price'
 import { modelLabel } from '../lib/modelname'
@@ -406,7 +407,12 @@ function TaskDetail({
     commits = [],
     epochs = []
   } = detail
-  const timeline = chronologicalTimeline(runs, compactions, reviews)
+  const timeline = useMemo(
+    () => chronologicalTimeline(runs, compactions, reviews),
+    [runs, compactions, reviews]
+  )
+  const hasActiveRun = runs.some((r) => !r.endedAt)
+  const timelineNow = hasActiveRun ? now : 0
   const epochNumById = useMemo(
     () => new Map(epochs.map((e) => [e.id, e.epochNum])),
     [epochs]
@@ -772,6 +778,7 @@ function TaskDetail({
           <DebateBoard task={task} />
 
           <Thread
+            key={task.id}
             messages={messages}
             runs={runs}
             activity={activity}
@@ -1500,7 +1507,7 @@ function TaskDetail({
                     run={item.run}
                     sessions={sessions}
                     fleet={fleet}
-                    now={now}
+                    now={item.run.endedAt ? timelineNow : now}
                     epochNum={item.run.epochId ? epochNumById.get(item.run.epochId) : undefined}
                   />
                 ) : item.kind === 'compaction' ? (
@@ -1511,7 +1518,7 @@ function TaskDetail({
                     superseded={superseded.has(item.compaction.id)}
                     sessions={sessions}
                     fleet={fleet}
-                    now={now}
+                    now={item.compaction.landedAt ? timelineNow : now}
                   />
                 ) : (
                   <ReviewRow
@@ -1520,7 +1527,7 @@ function TaskDetail({
                     review={item.review}
                     runs={runs}
                     fleet={fleet}
-                    now={now}
+                    now={item.review.status === 'pending' ? now : timelineNow}
                     refresh={refresh}
                   />
                 )
@@ -1711,6 +1718,26 @@ const LiveActivityDisclosure = memo(function LiveActivityDisclosure({
   )
 })
 
+function formatFoldSpan(startTs?: number, endTs?: number): string | null {
+  if (startTs === undefined) return null
+  if (endTs === undefined || startTs === endTs) return when(startTs)
+  return `${when(startTs)} – ${when(endTs)}`
+}
+
+export function EpochBriefBody({
+  detail,
+  onOpenFile
+}: {
+  detail: string
+  onOpenFile?: (path: string) => void
+}): React.JSX.Element {
+  return (
+    <div className="epoch-divider-brief-body">
+      <Markdown text={detail} onOpenFile={onOpenFile} />
+    </div>
+  )
+}
+
 // The ledger clock belongs to TaskThread; its ticks must not reparse every old markdown message.
 // Messages, runs and activity change by reference when the thread really does need a new render.
 export const Thread = memo(function Thread({
@@ -1751,6 +1778,12 @@ export const Thread = memo(function Thread({
   const liveElapsed = liveRun && now !== undefined
     ? duration(Math.max(0, now - liveRun.startedAt), 'minute')
     : null
+  const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set())
+  const [revealedCounts, setRevealedCounts] = useState<Map<string, number>>(() => new Map())
+  const [openDetails, setOpenDetails] = useState<Set<number>>(() => new Set())
+  const [openActivity, setOpenActivity] = useState<Set<string>>(() => new Set())
+  const [openEpochBriefs, setOpenEpochBriefs] = useState<Set<number>>(() => new Set())
+
   const items = useMemo(
     () => buildThreadItems(messages, activity, showLive, landing, liveRun?.startedAt),
     [messages, activity, showLive, landing, liveRun?.startedAt]
@@ -1771,191 +1804,295 @@ export const Thread = memo(function Thread({
         .map((it) => it.message),
     [items]
   )
-  // ⛔ Computed once for the thread, not per bubble: the anchor for one run depends on which
-  // messages the runs before it already claimed, so it cannot be decided a message at a time.
+  const runsById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs])
+  // ⛔ Computed once for the thread over the full message list, not per bubble or only visible
+  // slices: folding earlier epochs/turns must never move a prompt chip or step disclosure.
   const anchors = useMemo(() => promptAnchors(visibleMessages, runs), [visibleMessages, runs])
+  const anchoredRunIds = useMemo(() => new Set(anchors.values()), [anchors])
   // One run's folded step disclosure attaches to at most one bubble, never every message with that runId.
   const activityAnchors = useMemo(() => runActivityAnchors(visibleMessages, runs), [visibleMessages, runs])
+  const segments = useMemo(
+    () => foldThreadItems(items, { expandedKeys: expandedFolds, revealedCounts }),
+    [items, expandedFolds, revealedCounts]
+  )
+  const foldSegments = useMemo(
+    () => segments.filter((seg): seg is Extract<typeof seg, { kind: 'fold' }> => seg.kind === 'fold'),
+    [segments]
+  )
+  const firstFoldKey = foldSegments[0]?.key ?? null
+  const expandFold = useCallback((key: string) => {
+    setExpandedFolds((prev) => {
+      if (prev.has(key)) return prev
+      const next = new Set(prev)
+      next.add(key)
+      return next
+    })
+  }, [])
+  const expandFoldStep = useCallback((key: string, step: number) => {
+    setRevealedCounts((prev) => {
+      const next = new Map(prev)
+      next.set(key, (prev.get(key) ?? 0) + step)
+      return next
+    })
+  }, [])
+  const expandAllFolds = useCallback(() => {
+    setExpandedFolds((prev) => {
+      const next = new Set(prev)
+      for (const seg of foldSegments) next.add(seg.key)
+      return next
+    })
+  }, [foldSegments])
+  const toggleSetId = <K,>(setter: React.Dispatch<React.SetStateAction<Set<K>>>, id: K, isOpen: boolean) => {
+    setter((prev) => {
+      if (isOpen === prev.has(id)) return prev
+      const next = new Set(prev)
+      if (isOpen) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  const renderItem = (item: ThreadItem): React.JSX.Element | null => {
+    if (item.kind === 'message') {
+      const m = item.message
+      if (m.event === 'epoch.rolled_over') {
+        const briefOpen = openEpochBriefs.has(m.id)
+        return (
+          <div key={m.id} className="epoch-divider" role="separator">
+            <div className="epoch-divider-head">
+              <span className="epoch-divider-line" aria-hidden="true" />
+              <span className="epoch-divider-badge">{m.text}</span>
+              <span className="msg-when" title={new Date(m.ts).toLocaleString()}>
+                {when(m.ts)}
+              </span>
+              <span className="epoch-divider-line" aria-hidden="true" />
+            </div>
+            {m.detail && (
+              <details
+                className="epoch-divider-brief"
+                onToggle={(e) => toggleSetId(setOpenEpochBriefs, m.id, e.currentTarget.open)}
+              >
+                <summary>Epoch brief</summary>
+                {briefOpen && <EpochBriefBody detail={m.detail} onOpenFile={onOpenFile} />}
+              </details>
+            )}
+          </div>
+        )
+      }
+      // The run whose prompt hangs under *this* bubble — the request that caused it, which is
+      // almost never a message the run itself wrote. See `promptAnchors`.
+      const anchoredRunId = anchors.get(m.id)
+      const anchoredRun = anchoredRunId !== undefined ? runsById.get(anchoredRunId) : undefined
+      const activityRun = activityAnchors.get(m.id)
+      const activityOpen = activityRun !== undefined && openActivity.has(activityRun.id)
+      const detailOpen = openDetails.has(m.id)
+      return (
+        <div key={m.id} className={`msg msg--${m.role} msg--${bubbleSide(m.role)}`}>
+          {/* ⛔ The bubble holds the words and nothing else; its clock, prompt chip and detail
+              sit in the meta line *under* it, on the same side (t374 took the clock out of the
+              bubble; t378 put it back below, which is where it was meant to go). */}
+          <div className="msg-body">
+            <div className="msg-bubble">
+              <div className="msg-text">
+                {activityRun?.activity && activityRun.activity.length > 0 && (
+                  <details
+                    className="msg-chip-disclosure"
+                    onToggle={(e) => toggleSetId(setOpenActivity, activityRun.id, e.currentTarget.open)}
+                  >
+                    <summary>
+                      <ChevronDownIcon size={11} className="disclosure-chevron" />
+                      <SparkleIcon size={12} className="activity-disclosure-sparkle" />
+                      <span>{activityRun.activity.length} step{activityRun.activity.length === 1 ? '' : 's'}</span>
+                    </summary>
+                    {activityOpen && (
+                      <ActivityDisclosure
+                        activity={activityRun.activity}
+                        label="Intermediate activity"
+                        defaultOpen
+                      />
+                    )}
+                  </details>
+                )}
+                {/* ⛔ The backticks were being printed, and then so was everything else. Every message
+                    this codebase writes names refs, branches, shas and files in them — *"Landed as
+                    `98f200ab` onto `main`"* — and an agent's reply is written in markdown throughout.
+                    ⚠️ Agent, controller and system text is read as markdown; a person's own is not.
+                    See `MessageText`. */}
+                {/* ⛔ The chip comes from the message's `event`, never from its text (t704): the
+                    text is exactly what the person typed after the command. */}
+                {m.role === 'human' && commandForEvent(m.event) && (
+                  <span className="msg-command-chip" title={commandForEvent(m.event)!.detail}>
+                    {commandForEvent(m.event)!.label}
+                  </span>
+                )}
+                <MessageText text={m.text} markdown={m.role !== 'human'} foldable={m.role === 'agent'} onOpenFile={onOpenFile} />
+                {m.attachments.length > 0 && (
+                  <span className="msg-images">
+                    {m.attachments.map((a) =>
+                      a.kind === 'image' ? (
+                        <MessageImage key={a.id} attachment={a} />
+                      ) : (
+                        <span className="chip" key={a.id} title={a.file}>
+                          {a.kind === 'folder' ? 'Folder: ' : 'File: '}{a.file}
+                        </span>
+                      )
+                    )}
+                  </span>
+                )}
+              </div>
+            </div>
+            {/* The meta line under the bubble: when it was said (bare time today, dated otherwise,
+                the full stamp on hover), the prompt this message *produced* as a `📋 1,475` chip —
+                on the request that caused the run, so it sits with the sender (see
+                `promptAnchors`) — and ⓘ for the detail a short system line keeps behind it. */}
+            <div className="msg-meta">
+              <span className="msg-when" title={new Date(m.ts).toLocaleString()}>{when(m.ts)}</span>
+              {m.queued && m.deliveredAt === null && (
+                <span
+                  className="msg-queued"
+                  title="Queued — waits until the active turn finishes before delivering"
+                >
+                  Queued
+                </span>
+              )}
+              {m.text.trim().length > 0 && <MessageCopyButton text={m.text} />}
+              {anchoredRun?.prompt && (
+                <PromptChip prompt={anchoredRun.prompt} title="The prompt this message produced" />
+              )}
+              {m.detail && (
+                <details
+                  className="msg-detail"
+                  onToggle={(e) => toggleSetId(setOpenDetails, m.id, e.currentTarget.open)}
+                >
+                  <summary title="Show details" aria-label="Show details">
+                    <InfoIcon size={12} />
+                  </summary>
+                  {detailOpen && (
+                    <div><MessageText text={m.detail} markdown onOpenFile={onOpenFile} /></div>
+                  )}
+                </details>
+              )}
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
+    if (landing && item.lines.length === 0) return null
+    const chunkEvicted = item.id === firstNonEmptyActivityId ? evictedSteps : 0
+    const stepCount = item.lines.length + chunkEvicted
+    const stepLabel = item.isLiveTail && working
+      ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
+      : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
+    const showUnanchoredPrompt = Boolean(item.isLiveTail && liveRun?.prompt && !anchoredRunIds.has(liveRun.id))
+    return (
+      <div key={item.id} className="msg msg--agent msg--left msg--live">
+        <div className="msg-body">
+          <div className="msg-bubble">
+            <span className="msg-text">
+              {item.lines.length === 0 ? (
+                <span className="msg-live-status dim">
+                  <SparkleIcon size={12} className="msg-live-sparkle" />
+                  <span>
+                    {landing
+                      ? 'Landing — rebasing, verifying and merging…'
+                      : item.isLiveTail && hasPriorActivityChunk
+                        ? 'Continuing…'
+                        : 'Thinking…'}
+                  </span>
+                  {item.isLiveTail && working && <Working />}
+                </span>
+              ) : (
+                <LiveActivityDisclosure
+                  lines={item.lines}
+                  stepLabel={stepLabel}
+                  working={item.isLiveTail && working}
+                  evictedCount={chunkEvicted}
+                />
+              )}
+            </span>
+          </div>
+          {item.isLiveTail ? (
+            (liveTimestamp !== undefined || showUnanchoredPrompt) && (
+              <div className="msg-meta">
+                {liveTimestamp !== undefined && (
+                  <span className="msg-when">
+                    {lastActivity ? 'Last activity ' : 'Started '}
+                    <time
+                      dateTime={new Date(liveTimestamp).toISOString()}
+                      title={new Date(liveTimestamp).toLocaleString()}
+                    >{when(liveTimestamp)}</time>
+                    {liveElapsed && ` · ${liveElapsed} elapsed`}
+                  </span>
+                )}
+                {showUnanchoredPrompt && liveRun?.prompt && (
+                  <PromptChip prompt={liveRun.prompt} />
+                )}
+              </div>
+            )
+          ) : (
+            lastLine && (
+              <div className="msg-meta">
+                <span className="msg-when" title={new Date(lastLine.ts).toLocaleString()}>
+                  {when(lastLine.ts)}
+                </span>
+              </div>
+            )
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="thread thread--task">
       {items.length === 0 && (
         <p className="dim">Nothing has been said on this task yet.</p>
       )}
-      {items.map((item) => {
-        if (item.kind === 'message') {
-          const m = item.message
-          if (m.event === 'epoch.rolled_over') {
-            return (
-              <div key={m.id} className="epoch-divider" role="separator">
-                <div className="epoch-divider-head">
-                  <span className="epoch-divider-line" aria-hidden="true" />
-                  <span className="epoch-divider-badge">{m.text}</span>
-                  <span className="msg-when" title={new Date(m.ts).toLocaleString()}>
-                    {when(m.ts)}
-                  </span>
-                  <span className="epoch-divider-line" aria-hidden="true" />
-                </div>
-                {m.detail && (
-                  <details className="epoch-divider-brief">
-                    <summary>Epoch brief</summary>
-                    <div className="epoch-divider-brief-body">
-                      <Markdown text={m.detail} onOpenFile={onOpenFile} />
-                    </div>
-                  </details>
-                )}
-              </div>
-            )
-          }
-          // The run whose prompt hangs under *this* bubble — the request that caused it, which is
-          // almost never a message the run itself wrote. See `promptAnchors`.
-          const anchoredRun = runs.find((r) => r.id === anchors.get(m.id))
-          const activityRun = activityAnchors.get(m.id)
-          return (
-            <div key={m.id} className={`msg msg--${m.role} msg--${bubbleSide(m.role)}`}>
-              {/* ⛔ The bubble holds the words and nothing else; its clock, prompt chip and detail
-                  sit in the meta line *under* it, on the same side (t374 took the clock out of the
-                  bubble; t378 put it back below, which is where it was meant to go). */}
-              <div className="msg-body">
-                <div className="msg-bubble">
-                  <div className="msg-text">
-                    {activityRun?.activity && activityRun.activity.length > 0 && (
-                      <details className="msg-chip-disclosure">
-                        <summary>
-                          <ChevronDownIcon size={11} className="disclosure-chevron" />
-                          <SparkleIcon size={12} className="activity-disclosure-sparkle" />
-                          <span>{activityRun.activity.length} step{activityRun.activity.length === 1 ? '' : 's'}</span>
-                        </summary>
-                        <ActivityDisclosure
-                          activity={activityRun.activity}
-                          label="Intermediate activity"
-                          defaultOpen
-                        />
-                      </details>
-                    )}
-                    {/* ⛔ The backticks were being printed, and then so was everything else. Every message
-                        this codebase writes names refs, branches, shas and files in them — *"Landed as
-                        `98f200ab` onto `main`"* — and an agent's reply is written in markdown throughout.
-                        ⚠️ Agent, controller and system text is read as markdown; a person's own is not.
-                        See `MessageText`. */}
-                    {/* ⛔ The chip comes from the message's `event`, never from its text (t704): the
-                        text is exactly what the person typed after the command. */}
-                    {m.role === 'human' && commandForEvent(m.event) && (
-                      <span className="msg-command-chip" title={commandForEvent(m.event)!.detail}>
-                        {commandForEvent(m.event)!.label}
-                      </span>
-                    )}
-                    <MessageText text={m.text} markdown={m.role !== 'human'} foldable={m.role === 'agent'} onOpenFile={onOpenFile} />
-                    {m.attachments.length > 0 && (
-                      <span className="msg-images">
-                        {m.attachments.map((a) =>
-                          a.kind === 'image' ? (
-                            <MessageImage key={a.id} attachment={a} />
-                          ) : (
-                            <span className="chip" key={a.id} title={a.file}>
-                              {a.kind === 'folder' ? 'Folder: ' : 'File: '}{a.file}
-                            </span>
-                          )
-                        )}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                {/* The meta line under the bubble: when it was said (bare time today, dated otherwise,
-                    the full stamp on hover), the prompt this message *produced* as a `📋 1,475` chip —
-                    on the request that caused the run, so it sits with the sender (see
-                    `promptAnchors`) — and ⓘ for the detail a short system line keeps behind it. */}
-                <div className="msg-meta">
-                  <span className="msg-when" title={new Date(m.ts).toLocaleString()}>{when(m.ts)}</span>
-                  {m.queued && m.deliveredAt === null && (
-                    <span
-                      className="msg-queued"
-                      title="Queued — waits until the active turn finishes before delivering"
-                    >
-                      Queued
-                    </span>
-                  )}
-                  {m.text.trim().length > 0 && <MessageCopyButton text={m.text} />}
-                  {anchoredRun?.prompt && (
-                    <PromptChip prompt={anchoredRun.prompt} title="The prompt this message produced" />
-                  )}
-                  {m.detail && (
-                    <details className="msg-detail">
-                      <summary title="Show details" aria-label="Show details">
-                        <InfoIcon size={12} />
-                      </summary>
-                      <div><MessageText text={m.detail} markdown onOpenFile={onOpenFile} /></div>
-                    </details>
-                  )}
-                </div>
-              </div>
-            </div>
-          )
+      {segments.map((seg) => {
+        if (seg.kind === 'items') {
+          return <Fragment key={seg.key}>{seg.items.map(renderItem)}</Fragment>
         }
-
-        const lastLine = item.lines.length > 0 ? item.lines[item.lines.length - 1] : null
-        if (landing && item.lines.length === 0) return null
-        const chunkEvicted = item.id === firstNonEmptyActivityId ? evictedSteps : 0
-        const stepCount = item.lines.length + chunkEvicted
-        const stepLabel = item.isLiveTail && working
-          ? `Agent is working in ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}…`
-          : `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`
-        const showUnanchoredPrompt = Boolean(item.isLiveTail && liveRun?.prompt && ![...anchors.values()].includes(liveRun.id))
+        const span = formatFoldSpan(seg.startTs, seg.endTs)
+        const showStep = seg.messageCount > EXPAND_STEP_MESSAGES
+        const showExpandAll = foldSegments.length > 1 && seg.key === firstFoldKey
         return (
-          <div key={item.id} className="msg msg--agent msg--left msg--live">
-            <div className="msg-body">
-              <div className="msg-bubble">
-                <span className="msg-text">
-                  {item.lines.length === 0 ? (
-                    <span className="msg-live-status dim">
-                      <SparkleIcon size={12} className="msg-live-sparkle" />
-                      <span>
-                        {landing
-                          ? 'Landing — rebasing, verifying and merging…'
-                          : item.isLiveTail && hasPriorActivityChunk
-                            ? 'Continuing…'
-                            : 'Thinking…'}
-                      </span>
-                      {item.isLiveTail && working && <Working />}
-                    </span>
-                  ) : (
-                    <LiveActivityDisclosure
-                      lines={item.lines}
-                      stepLabel={stepLabel}
-                      working={item.isLiveTail && working}
-                      evictedCount={chunkEvicted}
-                    />
-                  )}
-                </span>
-              </div>
-              {item.isLiveTail ? (
-                (liveTimestamp !== undefined || showUnanchoredPrompt) && (
-                  <div className="msg-meta">
-                    {liveTimestamp !== undefined && (
-                      <span className="msg-when">
-                        {lastActivity ? 'Last activity ' : 'Started '}
-                        <time
-                          dateTime={new Date(liveTimestamp).toISOString()}
-                          title={new Date(liveTimestamp).toLocaleString()}
-                        >{when(liveTimestamp)}</time>
-                        {liveElapsed && ` · ${liveElapsed} elapsed`}
-                      </span>
-                    )}
-                    {showUnanchoredPrompt && liveRun?.prompt && (
-                      <PromptChip prompt={liveRun.prompt} />
-                    )}
-                  </div>
-                )
-              ) : (
-                lastLine && (
-                  <div className="msg-meta">
-                    <span className="msg-when" title={new Date(lastLine.ts).toLocaleString()}>
-                      {when(lastLine.ts)}
-                    </span>
-                  </div>
-                )
-              )}
-            </div>
+          <div key={seg.key} className="thread-fold" role="region" aria-label={seg.label}>
+            <button
+              type="button"
+              className="thread-fold-btn"
+              aria-expanded={false}
+              onClick={() => expandFold(seg.key)}
+              title={`Click to expand ${seg.messageCount} folded ${seg.messageCount === 1 ? 'message' : 'messages'}`}
+            >
+              <ChevronDownIcon size={12} className="thread-fold-chevron" />
+              <span className="thread-fold-label">{seg.label}</span>
+              {span && <span className="thread-fold-span dim">{span}</span>}
+              <span className="thread-fold-cta">Click to expand</span>
+            </button>
+            {(showStep || showExpandAll) && (
+              <span className="thread-fold-actions">
+                {showStep && (
+                  <button
+                    type="button"
+                    className="btn btn--xs btn--ghost"
+                    onClick={() => expandFoldStep(seg.key, EXPAND_STEP_MESSAGES)}
+                  >
+                    Show {EXPAND_STEP_MESSAGES} more
+                  </button>
+                )}
+                {showExpandAll && (
+                  <button
+                    type="button"
+                    className="btn btn--xs btn--ghost"
+                    onClick={expandAllFolds}
+                  >
+                    Expand all ({foldSegments.length})
+                  </button>
+                )}
+              </span>
+            )}
           </div>
         )
       })}

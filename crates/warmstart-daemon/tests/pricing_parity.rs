@@ -819,3 +819,76 @@ async fn dispatch_planned_task_stamps_pricing_metadata_and_quota_before() {
         .await;
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prices_for_runs_batches_more_than_cache_limit_accurately() {
+    let tmp = TempDir::new("batch-80");
+    let daemon = start_test_daemon(&tmp).await;
+    let base = 1_780_000_000_000_i64;
+    let run_count = 80_usize;
+
+    daemon
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into workers (id, adapter_id, label, isolation_root, created_at)
+                 values ('w-batch', 'claude-code', 'Batch', ?, ?)",
+                (tmp.0.to_string_lossy().as_ref(), base),
+            )?;
+            tx.execute(
+                "insert into tasks (id, seq, title, status, kind, created_by_json, mandate_json, budget_json, created_at, updated_at)
+                 values ('t-batch', 1, 'Many runs', 'running', 'work', '{\"kind\":\"human\"}', '{}', '{}', ?, ?)",
+                (base, base),
+            )?;
+            for i in 0..run_count {
+                let ts = base + (i as i64) * 60_000;
+                tx.execute(
+                    "insert into quota_samples (worker_id, window_id, label, percent, source, sampled_at)
+                     values ('w-batch', 'weekly_all', 'Claude 7d', ?, 'cli', ?)",
+                    (i as f64 * 0.5, ts),
+                )?;
+                tx.execute(
+                    "insert into runs (id, task_id, worker_id, cost_model_id, model, plan_id, plan_source,
+                                       started_at, ended_at, outcome, kind)
+                     values (?, 't-batch', 'w-batch', 'anthropic.subscription.2026-08',
+                             'claude-sonnet-5', 'max_5x', 'identity', ?, ?, 'completed', 'work')",
+                    (format!("r-batch-{i}"), ts, ts + 30_000),
+                )?;
+            }
+            tx.execute(
+                "insert into quota_samples (worker_id, window_id, label, percent, source, sampled_at)
+                 values ('w-batch', 'weekly_all', 'Claude 7d', ?, 'cli', ?)",
+                (run_count as f64 * 0.5, base + (run_count as i64) * 60_000),
+            )?;
+            Ok(())
+        })
+        .expect("seed 80 runs");
+
+    let client = reqwest::Client::new();
+    let got = rpc_ok(
+        &client,
+        daemon.port,
+        &daemon.token,
+        "task.get",
+        Some(json!({ "id": "t-batch" })),
+    )
+    .await;
+    let runs = got["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), run_count);
+    for r in runs {
+        let id = r["id"].as_str().expect("run id");
+        let single = warmstart_daemon::pricing::price_for_run(&daemon.rpc_state, id)
+            .expect("single price");
+        let batched_usd = r["price"]["usd"].as_f64();
+        assert_eq!(
+            batched_usd.is_some(),
+            single.usd.is_some(),
+            "usd presence mismatch for {id}"
+        );
+        if let (Some(b), Some(s)) = (batched_usd, single.usd) {
+            assert_close(b, s, &format!("batched vs single usd for {id}"));
+        }
+    }
+
+    daemon.shutdown().await;
+}

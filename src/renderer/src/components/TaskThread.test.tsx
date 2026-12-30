@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Thread, ThreadLoadingView } from './TaskThread'
+import { EpochBriefBody, Thread, ThreadLoadingView } from './TaskThread'
 
 describe('TaskThread loading and error recovery (t1686)', () => {
   it('shows Loading… when no load error is present', () => {
@@ -72,8 +72,13 @@ describe('Thread epoch.rolled_over divider (t1728)', () => {
     expect(html).toContain('role="separator"')
     expect(html).toContain('Epoch 2 started')
     expect(html).toContain('Epoch brief')
-    expect(html).toContain('<strong>t12</strong>')
-    expect(html).not.toContain('<script>')
+    // Closed epoch brief body is lazily mounted only once expanded (t1863).
+    expect(html).not.toContain('<strong>t12</strong>')
+    const briefHtml = renderToStaticMarkup(
+      <EpochBriefBody detail={'## Next steps\n- Check **t12**\n<script>alert(1)</script>'} />
+    )
+    expect(briefHtml).toContain('<strong>t12</strong>')
+    expect(briefHtml).not.toContain('<script>')
   })
 
   it('renders full multi-section daemon brief with blockquotes, code fences, and trailing snapshot', () => {
@@ -123,16 +128,19 @@ describe('Thread epoch.rolled_over divider (t1728)', () => {
         working={false}
       />
     )
-    expect(html).toContain('Task Objective')
-    expect(html).toContain('Workspace &amp; Run State')
-    expect(html).toContain('warmstart/t1754-state-forms')
-    expect(html).toContain('abc12345')
-    expect(html).toContain('src/va.rs')
-    expect(html).toContain('notes/nm.md')
-    expect(html).toContain('Prior Thread Context')
-    expect(html).toContain('md-quote')
-    expect(html).toContain('Live Orchestration Snapshot (daemon-verified)')
-    expect(html).toContain('t1755 [running] Finish GA validation')
+    expect(html).toContain('Epoch 2 started')
+    expect(html).toContain('Epoch brief')
+    const briefHtml = renderToStaticMarkup(<EpochBriefBody detail={detail} />)
+    expect(briefHtml).toContain('Task Objective')
+    expect(briefHtml).toContain('Workspace &amp; Run State')
+    expect(briefHtml).toContain('warmstart/t1754-state-forms')
+    expect(briefHtml).toContain('abc12345')
+    expect(briefHtml).toContain('src/va.rs')
+    expect(briefHtml).toContain('notes/nm.md')
+    expect(briefHtml).toContain('Prior Thread Context')
+    expect(briefHtml).toContain('md-quote')
+    expect(briefHtml).toContain('Live Orchestration Snapshot (daemon-verified)')
+    expect(briefHtml).toContain('t1755 [running] Finish GA validation')
   })
 })
 

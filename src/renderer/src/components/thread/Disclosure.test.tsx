@@ -54,7 +54,7 @@ describe('AI agent UI kit components (t1426)', () => {
     expect(chipRule).not.toContain('width: 20px')
 
     const threadSrc = readFileSync(resolve(process.cwd(), 'src/renderer/src/components/TaskThread.tsx'), 'utf8')
-    const chipBlock = threadSrc.match(/<details className="msg-chip-disclosure">[\s\S]*?<\/details>/)?.[0] ?? ''
+    const chipBlock = threadSrc.match(/<details[\s\S]*?className="msg-chip-disclosure"[\s\S]*?<\/details>/)?.[0] ?? ''
     expect(chipBlock).toContain('SparkleIcon')
     expect(chipBlock).not.toContain('⚙')
   })

@@ -358,6 +358,7 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
 
     let run_ids: Vec<String> = raw_runs.iter().map(|run| run.id.clone()).collect();
     let waits = load_run_waits(state, &run_ids);
+    let mut run_prices = crate::pricing::prices_for_runs(state, &run_ids);
     let now = now_ms();
     let mut runs = Vec::with_capacity(raw_runs.len());
     for r in raw_runs {
@@ -371,7 +372,8 @@ pub(crate) fn load_task_runs_json(state: &RpcState, task_id: &str) -> Result<Vec
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
-        let price_json = crate::pricing::price_for_run(state, &r.id)
+        let price_json = run_prices
+            .remove(&r.id)
             .and_then(|p| serde_json::to_value(p).ok())
             .unwrap_or(Value::Null);
         let run_activity_val = {

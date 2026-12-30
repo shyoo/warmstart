@@ -261,8 +261,10 @@ describe('Thread mid-turn thinking-bubble preservation and paused run steps (t17
 
     expect(html).toContain('Paused current turn to deliver your reply')
     expect(html).toContain('<span>2 steps</span>')
-    expect(html).toContain('[Tool: read_file]')
-    expect(html).toContain('[run: cargo test]')
+    // Completed-run step lists mount lazily when the disclosure is expanded (t1863).
+    expect(html).toContain('class="msg-chip-disclosure"')
+    expect(html).not.toContain('[Tool: read_file]')
+    expect(html).not.toContain('[run: cargo test]')
   })
 })
 
@@ -421,5 +423,58 @@ describe('Thread full live activity history and omission notice (t1721)', () => 
     expect(html).toContain('Agent is working in 1 step…')
     expect(html).toContain('After checkpoint 1')
     expect(html).not.toContain('omitted')
+  })
+})
+
+describe('Thread epoch and middle-turn folding (t1863)', () => {
+  it('folds earlier epochs behind click-to-expand bars while keeping opening prompt and latest turns visible', () => {
+    const messages: TaskMessage[] = [
+      msg({ id: 1, role: 'human', text: 'Opening objective prompt', ts: 1000 }),
+      ...Array.from({ length: 16 }, (_, i) =>
+        msg({ id: i + 2, role: i % 2 === 0 ? 'agent' : 'human', text: `Early ep1 msg ${i + 2}`, ts: 1000 + (i + 1) * 1000 })
+      ),
+      msg({
+        id: 18,
+        role: 'system',
+        event: 'epoch.rolled_over',
+        text: 'Epoch 2 started — rolled over at 500k tokens',
+        detail: '## Epoch 2 Brief\nShould not mount while folded',
+        ts: 20_000
+      }),
+      ...Array.from({ length: 20 }, (_, i) =>
+        msg({ id: i + 19, role: i % 2 === 0 ? 'agent' : 'human', text: `Mid ep2 msg ${i + 19}`, ts: 21_000 + i * 1000 })
+      ),
+      msg({
+        id: 39,
+        role: 'system',
+        event: 'epoch.rolled_over',
+        text: 'Epoch 3 started — rolled over at 500k tokens',
+        detail: '## Epoch 3 Brief\nLazy body',
+        ts: 45_000
+      }),
+      ...Array.from({ length: 8 }, (_, i) =>
+        msg({ id: i + 40, role: i % 2 === 0 ? 'agent' : 'human', text: `Recent ep3 msg ${i + 40}`, ts: 46_000 + i * 1000 })
+      )
+    ]
+
+    const html = renderToStaticMarkup(
+      <Thread
+        messages={messages}
+        runs={[]}
+        activity={[]}
+        live={false}
+        landing={false}
+        working={false}
+      />
+    )
+
+    expect(html).toContain('Opening objective prompt')
+    expect(html).toContain('class="thread-fold"')
+    expect(html).toContain('Epoch 1 · 16 messages')
+    expect(html).toContain('Epoch 2 · 6 earlier messages')
+    expect(html).toContain('Recent ep3 msg 47')
+    expect(html).not.toContain('Early ep1 msg 5')
+    expect(html).not.toContain('Should not mount while folded')
+    expect(html).not.toContain('Lazy body')
   })
 })

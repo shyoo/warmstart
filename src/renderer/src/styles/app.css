@@ -11149,6 +11149,72 @@ button.scratch-tag:hover {
   overflow-wrap: break-word;
 }
 
+.thread-fold {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) 0;
+  position: relative;
+}
+.thread-fold::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--color-border);
+  pointer-events: none;
+}
+.thread-fold-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-text-dim);
+  font-size: var(--text-meta);
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+}
+.thread-fold-btn:hover,
+.thread-fold-btn:focus-visible {
+  outline: none;
+  background: var(--color-surface-2);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+.thread-fold-chevron {
+  transform: rotate(-90deg);
+  flex-shrink: 0;
+}
+.thread-fold-label {
+  font-weight: 600;
+  color: var(--color-text);
+}
+.thread-fold-span {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.thread-fold-cta {
+  color: var(--color-text-faint);
+}
+.thread-fold-actions {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 0 0.25rem;
+  background: var(--color-bg);
+}
+
 .epoch-context-wrap {
   display: inline-flex;
   align-items: center;

@@ -141,10 +141,10 @@ export function ActivityDisclosure({
   defaultOpen?: boolean
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
-  const fullText = activity.map((a) => a.text).join('\n')
   const copy = (e: React.MouseEvent) => {
     e.stopPropagation()
     e.preventDefault()
+    const fullText = activity.map((a) => a.text).join('\n')
     void navigator.clipboard.writeText(fullText).then(() => {
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)

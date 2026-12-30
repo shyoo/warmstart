@@ -34,7 +34,7 @@ export function Markdown({
 
 /**
  * `Markdown`, folded past `COLLAPSE_AFTER_LINES` behind a press — for an agent's whole closing
- * reply (t734). Open by press only, and the rest is in the DOM either way (`hidden`). See `foldAt`.
+ * reply (t734). The folded tail is parsed and mounted only once expanded (`open`). See `foldAt`.
  */
 export function FoldedMarkdown({
   text,
@@ -49,9 +49,7 @@ export function FoldedMarkdown({
   return (
     <>
       <Markdown text={folded.head} onOpenFile={onOpenFile} />
-      <div hidden={!open}>
-        <Markdown text={folded.rest} onOpenFile={onOpenFile} />
-      </div>
+      {open && <Markdown text={folded.rest} onOpenFile={onOpenFile} />}
       <button
         type="button"
         className="approval-toggle"

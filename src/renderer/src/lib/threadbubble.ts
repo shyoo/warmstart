@@ -31,35 +31,45 @@ export function bubbleSide(role: MessageRole): 'left' | 'right' {
 export function promptAnchors(messages: TaskMessage[], runs: Run[]): Map<number, string> {
   const anchors = new Map<number, string>()
   const taken = new Set<number>()
+  const candidates: Array<{ id: number; ts: number }> = []
+  const byRun = new Map<string, { lastAgentId?: number; firstSystemId?: number }>()
+
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!
+    if (!isPendingQueuedMessage(m) && m.runId === null && (m.role === 'human' || i === 0)) {
+      candidates.push({ id: m.id, ts: m.ts })
+    }
+    if (m.runId !== null) {
+      let entry = byRun.get(m.runId)
+      if (!entry) {
+        entry = {}
+        byRun.set(m.runId, entry)
+      }
+      if (m.role === 'agent') entry.lastAgentId = m.id
+      else if (m.role === 'system' && entry.firstSystemId === undefined) entry.firstSystemId = m.id
+    }
+  }
+
   for (const run of [...runs].sort((a, b) => a.startedAt - b.startedAt)) {
-    const id = anchorFor(messages, run, taken)
+    // ⚠️ `runId === null` is what makes a message a *request*: everything a run writes carries its
+    // run's id, so what is left is the opening prompt and whatever a person typed since.
+    let id: number | null = null
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const c = candidates[i]!
+      if (c.ts <= run.startedAt && !taken.has(c.id)) {
+        id = c.id
+        break
+      }
+    }
+    if (id === null) {
+      const entry = byRun.get(run.id)
+      id = entry?.lastAgentId ?? entry?.firstSystemId ?? null
+    }
     if (id === null) continue
     anchors.set(id, run.id)
     taken.add(id)
   }
   return anchors
-}
-
-function anchorFor(messages: TaskMessage[], run: Run, taken: Set<number>): number | null {
-  // ⚠️ `runId === null` is what makes a message a *request*: everything a run writes carries its
-  // run's id, so what is left is the opening prompt and whatever a person typed since.
-  const request = messages
-    .filter(
-      (m, i) =>
-        !isPendingQueuedMessage(m) &&
-        m.runId === null &&
-        (m.role === 'human' || i === 0) &&
-        m.ts <= run.startedAt &&
-        !taken.has(m.id)
-    )
-    .at(-1)
-  if (request) return request.id
-  const forRun = messages.filter((m) => m.runId === run.id)
-  return (
-    forRun.filter((m) => m.role === 'agent').at(-1)?.id ??
-    forRun.find((m) => m.role === 'system')?.id ??
-    null
-  )
 }
 
 const DUPLICATE_PREFIX_MIN_CHARS = 64
@@ -91,8 +101,16 @@ export function isDuplicateRunAgentMessage(earlier: TaskMessage, later: TaskMess
  */
 export function dedupeThreadMessages(messages: TaskMessage[]): TaskMessage[] {
   const kept: TaskMessage[] = []
+  const agentByRun = new Map<string, TaskMessage[]>()
   for (const m of messages) {
-    if (kept.some((prev) => isDuplicateRunAgentMessage(prev, m))) continue
+    if (m.role === 'agent' && m.runId !== null && !m.event) {
+      const peers = agentByRun.get(m.runId)
+      if (peers && m.attachments.length === 0 && peers.some((prev) => isDuplicateRunAgentMessage(prev, m))) {
+        continue
+      }
+      if (peers) peers.push(m)
+      else agentByRun.set(m.runId, [m])
+    }
     kept.push(m)
   }
   return kept
@@ -124,15 +142,26 @@ export function suppressedLandingMessageIds(messages: TaskMessage[], landing: bo
  */
 export function runActivityAnchors(messages: TaskMessage[], runs: Run[]): Map<number, Run> {
   const anchors = new Map<number, Run>()
+  const targetsByRun = new Map<string, { firstProse?: number; firstAgent?: number; lastSystem?: number }>()
+  for (const m of messages) {
+    if (m.runId === null) continue
+    let entry = targetsByRun.get(m.runId)
+    if (!entry) {
+      entry = {}
+      targetsByRun.set(m.runId, entry)
+    }
+    if (m.role === 'agent') {
+      if (!m.event && entry.firstProse === undefined) entry.firstProse = m.id
+      if (entry.firstAgent === undefined) entry.firstAgent = m.id
+    } else if (m.role === 'system') {
+      entry.lastSystem = m.id
+    }
+  }
   for (const run of runs) {
     if (!run.activity || run.activity.length === 0) continue
-    const forRun = messages.filter((m) => m.runId === run.id)
-    if (forRun.length === 0) continue
-    const target =
-      forRun.find((m) => m.role === 'agent' && !m.event) ??
-      forRun.find((m) => m.role === 'agent') ??
-      forRun.filter((m) => m.role === 'system').at(-1)
-    if (target) anchors.set(target.id, run)
+    const entry = targetsByRun.get(run.id)
+    const targetId = entry?.firstProse ?? entry?.firstAgent ?? entry?.lastSystem
+    if (targetId !== undefined) anchors.set(targetId, run)
   }
   return anchors
 }

@@ -223,39 +223,103 @@ pub fn run_usd(state: &RpcState, run_id: &str) -> Option<f64> {
 
 /// Look up the derived layered price for a single run (bounded detail cache, per-worker compute).
 pub fn price_for_run(state: &RpcState, run_id: &str) -> Option<RunPrice> {
+    prices_for_runs(state, &[run_id.to_string()]).remove(run_id)
+}
+
+/// Look up derived layered prices for a batch of runs, computing each missed worker at most once.
+///
+/// Tasks with more runs than `MAX_RUN_DETAIL_CACHE` (64) otherwise thrash the bounded detail cache
+/// when priced one run at a time, recomputing the worker's entire quota/run history per miss.
+pub fn prices_for_runs(state: &RpcState, run_ids: &[String]) -> HashMap<String, RunPrice> {
+    let mut out: HashMap<String, RunPrice> = HashMap::with_capacity(run_ids.len());
+    if run_ids.is_empty() {
+        return out;
+    }
+
     let epoch = state.db.pricing_epoch();
+    let mut missed: Vec<String> = Vec::new();
+    let mut seen_missed: BTreeSet<&str> = BTreeSet::new();
     {
         let guard = state
             .pricing_cache
             .run_detail_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if guard.is_fresh(epoch) {
-            if let Some(found) = guard.entries.get(run_id) {
-                return Some(found.clone());
+        let fresh = guard.is_fresh(epoch);
+        for run_id in run_ids {
+            if fresh {
+                if let Some(found) = guard.entries.get(run_id) {
+                    out.insert(run_id.clone(), found.clone());
+                    continue;
+                }
+            }
+            if seen_missed.insert(run_id.as_str()) {
+                missed.push(run_id.clone());
             }
         }
     }
 
-    let worker_id: String = state
-        .db
-        .read(|conn| {
-            let mut stmt =
-                conn.prepare("select worker_id from runs where id = ? and kind = 'work'")?;
-            let mut rows = stmt.query((run_id,))?;
-            match rows.next()? {
-                Some(r) => Ok(Some(r.get::<_, String>(0)?)),
-                None => Ok(None),
-            }
-        })
-        .ok()
-        .flatten()?;
+    if missed.is_empty() {
+        return out;
+    }
 
-    let worker_prices = compute_worker_run_prices(state, &worker_id, now_ms());
-    let found = worker_prices
-        .iter()
-        .find(|(id, _)| id == run_id)
-        .map(|(_, p)| p.clone());
+    let missed_workers: Vec<String> = {
+        let mut worker_ids: BTreeSet<String> = BTreeSet::new();
+        for chunk in missed.chunks(400) {
+            let ids_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".to_string());
+            if let Ok(found) = state.db.read(|conn| {
+                let mut stmt = conn.prepare(
+                    "select distinct worker_id
+                       from runs
+                      where kind = 'work'
+                        and id in (select value from json_each(?1))",
+                )?;
+                let mut rows = stmt.query((&ids_json,))?;
+                let mut list = Vec::new();
+                while let Some(r) = rows.next()? {
+                    list.push(r.get::<_, String>(0)?);
+                }
+                Ok(list)
+            }) {
+                worker_ids.extend(found);
+            }
+        }
+        worker_ids.into_iter().collect()
+    };
+
+    if missed_workers.is_empty() {
+        return out;
+    }
+
+    let missed_set: BTreeSet<&str> = missed.iter().map(String::as_str).collect();
+    let catalog = effective_cost_models(state);
+    let now = now_ms();
+    let mut cache_seeds: Vec<(String, RunPrice)> = Vec::new();
+
+    let _ = state.db.read(|conn| {
+        let (workers, presets_by_cost_model) = load_worker_meta_conn(conn, state);
+        for worker_id in &missed_workers {
+            let mut worker_prices = Vec::new();
+            process_worker_prices_conn(
+                conn,
+                worker_id,
+                catalog,
+                &workers,
+                &presets_by_cost_model,
+                now,
+                |r, price| {
+                    if missed_set.contains(r.id.as_str()) {
+                        out.insert(r.id.clone(), price.clone());
+                    }
+                    worker_prices.push((r.id.clone(), price));
+                },
+            );
+            // Keep newest runs first so the bounded detail cache favors recently opened tasks.
+            worker_prices.reverse();
+            cache_seeds.extend(worker_prices.into_iter().take(MAX_RUN_DETAIL_CACHE));
+        }
+        Ok(())
+    });
 
     let mut guard = state
         .pricing_cache
@@ -265,18 +329,21 @@ pub fn price_for_run(state: &RpcState, run_id: &str) -> Option<RunPrice> {
     if !guard.is_fresh(epoch) {
         guard.reset(epoch);
     }
-    let peer_limit = MAX_RUN_DETAIL_CACHE.saturating_sub(1);
-    for (rid, price) in worker_prices
-        .into_iter()
-        .filter(|(rid, _)| rid != run_id)
-        .take(peer_limit)
-    {
-        guard.insert(rid, price);
+    let seed_cap = MAX_RUN_DETAIL_CACHE;
+    // Seed newest worker runs first, then ensure requested missed runs stay hot up to the cap.
+    let remaining_for_seeds = seed_cap.saturating_sub(out.len().min(seed_cap));
+    for (rid, price) in cache_seeds.into_iter().take(remaining_for_seeds) {
+        if !out.contains_key(&rid) {
+            guard.insert(rid, price);
+        }
     }
-    if let Some(ref target) = found {
-        guard.insert(run_id.to_string(), target.clone());
+    for run_id in missed.iter().take(seed_cap) {
+        if let Some(price) = out.get(run_id) {
+            guard.insert(run_id.clone(), price.clone());
+        }
     }
-    found
+
+    out
 }
 
 /// Look up the folded derived price for a single task across its work runs.
@@ -671,33 +738,6 @@ fn process_worker_prices_conn(
         let price = combine_run_price(sub, overage, r.list_usd, on_overage);
         on_price(r, price);
     }
-}
-
-fn compute_worker_run_prices(
-    state: &RpcState,
-    worker_id: &str,
-    now: i64,
-) -> Vec<(String, RunPrice)> {
-    let catalog = effective_cost_models(state);
-    let mut out = Vec::new();
-    let _ = state.db.read(|conn| {
-        let (workers, presets_by_cost_model) = load_worker_meta_conn(conn, state);
-        process_worker_prices_conn(
-            conn,
-            worker_id,
-            catalog,
-            &workers,
-            &presets_by_cost_model,
-            now,
-            |r, price| {
-                out.push((r.id.clone(), price));
-            },
-        );
-        Ok(())
-    });
-    // Keep newest runs first so the bounded detail cache favors recently opened tasks.
-    out.reverse();
-    out
 }
 
 fn build(state: &RpcState, epoch: u64, now: i64) -> MemoizedPrices {
