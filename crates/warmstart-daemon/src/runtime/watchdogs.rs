@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
 use warmstart_cost::{stamp_quota_freshness, RunQuotaSnapshot};
-use warmstart_os::stall::{sample_process_tree, TreeSample, MIN_SAMPLE_GAP_MS};
+use warmstart_os::stall::{
+    sample_process_tree, TreeSample, MIN_SAMPLE_GAP_MS, STALL_CONFIRM_AFTER_MS,
+};
 use warmstart_protocol::{QuotaSnapshot, QuotaSource, QuotaWindow};
 use warmstart_runner::{SessionEvidence, SessionState, StallDetector, StallVerdict};
 
@@ -12,9 +14,12 @@ use super::RuntimeTracker;
 use crate::rpc::{tasks::task_to_json, workers::dated_quota_to_flat_json, RpcState};
 
 pub const DEFAULT_RUNLESS_AFTER_MS: i64 = 120_000;
+/// Quiet time without session activity before low CPU is treated as a suspected stall.
+pub const STALL_SILENCE_AFTER_MS: i64 = 12 * 60 * 1_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct WatchdogReport {
+    pub suspected_stalls: Vec<String>,
     pub stalled_sessions: Vec<String>,
     pub parked_runless_tasks: Vec<String>,
     pub parked_orphaned_run_tasks: Vec<String>,
@@ -28,6 +33,7 @@ pub struct WatchdogState {
     orphaned_run_since: HashMap<String, i64>,
     pub runless_after_ms: i64,
     last_samples: HashMap<String, (i64, Option<i64>)>,
+    warned_stalls: HashSet<String>,
 }
 
 impl Default for WatchdogState {
@@ -44,6 +50,7 @@ impl WatchdogState {
             orphaned_run_since: HashMap::new(),
             runless_after_ms: ms,
             last_samples: HashMap::new(),
+            warned_stalls: HashSet::new(),
         }
     }
 }
@@ -78,9 +85,11 @@ where
         let active = active_ids.contains(id);
         if !active {
             wd.stall_detector.forget(id);
+            wd.warned_stalls.remove(id);
         }
         active
     });
+    wd.warned_stalls.retain(|id| active_ids.contains(id));
     let mut skipped_landings = HashSet::new();
     for session in sessions {
         let id = &session.session_id;
@@ -95,47 +104,96 @@ where
             skipped_landings.insert(task_id.to_owned());
             wd.stall_detector.forget(id);
             wd.last_samples.remove(id);
+            wd.warned_stalls.remove(id);
             continue;
         }
         let Some(pid) = session.pid else { continue };
         let activity = session.last_activity_at.max(session.prompted_at);
+        let mem_quiet_since = activity.unwrap_or(session.started_at);
+        if now.saturating_sub(mem_quiet_since) < STALL_SILENCE_AFTER_MS {
+            wd.stall_detector.forget(id);
+            wd.last_samples.remove(id);
+            wd.warned_stalls.remove(id);
+            continue;
+        }
         if let Some(&(sampled_at, previous_activity)) = wd.last_samples.get(id) {
             if activity != previous_activity {
                 wd.stall_detector.forget(id);
+                wd.warned_stalls.remove(id);
             } else if now.saturating_sub(sampled_at) < MIN_SAMPLE_GAP_MS {
                 // A tick sooner than this cannot measure progress since a suspicion was raised.
                 continue;
             }
         }
+        let stored_session = state.db.get_session(id).ok().flatten();
+        let quiet_since = stored_session
+            .as_ref()
+            .and_then(|s| s.last_request_started_at)
+            .map_or(mem_quiet_since, |db_ts| mem_quiet_since.max(db_ts));
+        let silence_ms = now.saturating_sub(quiet_since);
+        if silence_ms < STALL_SILENCE_AFTER_MS {
+            wd.stall_detector.forget(id);
+            wd.last_samples.remove(id);
+            wd.warned_stalls.remove(id);
+            continue;
+        }
         let Some(sample) = sample_tree(pid) else {
             continue;
         };
-        wd.last_samples.insert(id.clone(), (now.max(sample.at_ms), activity));
+        wd.last_samples
+            .insert(id.clone(), (now.max(sample.at_ms), activity));
         let compacting = state.sessions.compaction.pending(id).is_some()
-            && state
-                .db
-                .get_session(id)
-                .ok()
-                .flatten()
-                .is_some_and(|stored| {
-                    state.sessions.compaction.is_compaction_in_flight(
-                        id,
-                        SessionEvidence {
-                            tokens_since_compact: stored.tokens_since_compact.max(0) as u64,
-                            last_request_started_at_ms: stored.last_request_started_at,
-                        },
-                        now,
-                    )
-                });
+            && stored_session.as_ref().is_some_and(|stored| {
+                state.sessions.compaction.is_compaction_in_flight(
+                    id,
+                    SessionEvidence {
+                        tokens_since_compact: stored.tokens_since_compact.max(0) as u64,
+                        last_request_started_at_ms: stored.last_request_started_at,
+                    },
+                    now,
+                )
+            });
         let verdict = wd
             .stall_detector
             .record_sample(id, sample, compacting, None, None, None);
-        let StallVerdict::ConfirmedStall {
-            cpu_gain_ms,
-            gap_ms,
-        } = verdict
-        else {
-            continue;
+        let (cpu_gain_ms, gap_ms) = match verdict {
+            StallVerdict::ConfirmedStall {
+                cpu_gain_ms,
+                gap_ms,
+            } => (cpu_gain_ms, gap_ms),
+            StallVerdict::SuspectedStall {
+                cpu_gain_ms,
+                gap_ms,
+            } => {
+                if let Some(task_id) = session
+                    .task_id
+                    .as_deref()
+                    .filter(|id| tracker.is_task_landing(id))
+                {
+                    skipped_landings.insert(task_id.to_owned());
+                    wd.stall_detector.forget(id);
+                    wd.last_samples.remove(id);
+                    wd.warned_stalls.remove(id);
+                    continue;
+                }
+                if wd.warned_stalls.insert(id.clone()) {
+                    if let Some(task_id) = session.task_id.as_deref() {
+                        let silence_label = format_duration_brief(silence_ms);
+                        let confirm_label = format_duration_brief(STALL_CONFIRM_AFTER_MS);
+                        let note = format!(
+                            "Possible stall: no session activity for {silence_label}, and the process tree used only {cpu_gain_ms} ms of CPU over {gap_ms} ms. Leaving it running in case it is waiting on a slow command or external job; Warmstart will close the session if it stays flat for another {confirm_label}."
+                        );
+                        append_system_note(state, task_id, now, &note);
+                    }
+                    report.suspected_stalls.push(session.session_id.clone());
+                }
+                continue;
+            }
+            StallVerdict::Working { .. } | StallVerdict::ExcusedCompaction => {
+                wd.warned_stalls.remove(id);
+                continue;
+            }
+            StallVerdict::InsufficientHistory | StallVerdict::Unmeasurable => continue,
         };
 
         // Sampling can take time. Check for a landing or new activity before closing.
@@ -147,6 +205,7 @@ where
             skipped_landings.insert(task_id.to_owned());
             wd.stall_detector.forget(id);
             wd.last_samples.remove(id);
+            wd.warned_stalls.remove(id);
             continue;
         }
         if !state
@@ -159,6 +218,7 @@ where
         }
         wd.stall_detector.forget(id);
         wd.last_samples.remove(id);
+        wd.warned_stalls.remove(id);
         if let Some(task_id) = session.task_id.as_deref() {
             tracker.release_all_trunks_for_task(task_id);
             let note = format!(
@@ -470,6 +530,34 @@ fn watchdog_candidates(state: &RpcState, sql: &str, deadline: Option<i64>) -> Op
             tracing::warn!(%error, "watchdog task scan failed");
             None
         }
+    }
+}
+
+fn format_duration_brief(ms: i64) -> String {
+    let mins = ms.max(0) / 60_000;
+    if mins >= 1 {
+        format!("{mins}m")
+    } else {
+        format!("{}s", ms.max(0) / 1_000)
+    }
+}
+
+fn append_system_note(state: &RpcState, task_id: &str, now: i64, note: &str) {
+    match state.db.write(|tx| {
+        tx.execute(
+            "insert into task_messages (task_id, role, text, ts) values (?, 'system', ?, ?)",
+            (task_id, note, now),
+        )?;
+        Ok(())
+    }) {
+        Ok(()) => match state.db.get_task(task_id) {
+            Ok(Some(task)) => state.broadcast(&json!({
+                "type": "task.changed", "task": task_to_json(state, &task)
+            })),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, task_id, "could not read warned task"),
+        },
+        Err(error) => tracing::warn!(%error, task_id, "could not write suspected stall warning"),
     }
 }
 

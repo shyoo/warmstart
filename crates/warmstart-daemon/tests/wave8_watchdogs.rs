@@ -12,7 +12,7 @@ use warmstart_adapters::{AdapterRegistry, StreamDecoder, StreamEvent};
 use warmstart_cost::{CostModelCatalog, RunQuotaSnapshot, RunQuotaWindow};
 use warmstart_daemon::runtime::turn_handler::{handle_runner_event, TurnTracker};
 use warmstart_daemon::runtime::watchdogs::{
-    record_polled_quota, run_watchdogs_with_sampler, WatchdogState,
+    record_polled_quota, run_watchdogs_with_sampler, WatchdogState, STALL_SILENCE_AFTER_MS,
 };
 use warmstart_daemon::runtime::RuntimeTracker;
 use warmstart_daemon::{DaemonServer, RpcState, TimingMetrics};
@@ -166,25 +166,67 @@ async fn confirmed_stall_closes_session_parks_task_and_releases_trunk() {
     let mut session_events = state.sessions.subscribe();
     let mut events = state.events_tx.subscribe();
     let session = spawn_session(state, "stalled");
+    let started_at = state.sessions.get(&session).unwrap().started_at;
     let pid = state.sessions.get(&session).unwrap().pid.unwrap();
     let tracker = RuntimeTracker::new();
     tracker.try_acquire_trunk("project", "stalled").unwrap();
     let mut wd = WatchdogState::default();
-    let confirmation = MIN_SAMPLE_GAP_MS + STALL_CONFIRM_AFTER_MS;
-    for now in [
-        0,
-        MIN_SAMPLE_GAP_MS,
-        MIN_SAMPLE_GAP_MS + 10_000,
-        confirmation - MIN_SAMPLE_GAP_MS,
-    ] {
+    let baseline = started_at + STALL_SILENCE_AFTER_MS;
+    let suspect = baseline + MIN_SAMPLE_GAP_MS;
+    let confirmation = suspect + STALL_CONFIRM_AFTER_MS;
+
+    // Before the silence window expires, watchdog must not sample, warn, or close.
+    for now in [started_at, started_at + MIN_SAMPLE_GAP_MS, baseline - 1] {
+        let report = run_watchdogs_with_sampler(state, &tracker, &mut wd, now, |_| {
+            panic!("must not sample before stall silence window expires")
+        });
+        assert!(report.suspected_stalls.is_empty());
+        assert!(report.stalled_sessions.is_empty());
+        assert!(system_notes(state, "stalled").is_empty());
+        assert_eq!(status(state, "stalled"), "running");
+    }
+
+    // First sample at the silence boundary sets baseline only.
+    let base_report = run_watchdogs_with_sampler(state, &tracker, &mut wd, baseline, |sampled_pid| {
+        assert_eq!(sampled_pid, pid);
+        Some(idle_tree(baseline, pid))
+    });
+    assert!(base_report.suspected_stalls.is_empty());
+    assert!(base_report.stalled_sessions.is_empty());
+    assert!(system_notes(state, "stalled").is_empty());
+
+    // First flat post-gap sample posts a single warning and leaves the session running.
+    let warn_report = run_watchdogs_with_sampler(state, &tracker, &mut wd, suspect, |sampled_pid| {
+        assert_eq!(sampled_pid, pid);
+        Some(idle_tree(suspect, pid))
+    });
+    assert_eq!(warn_report.suspected_stalls, std::slice::from_ref(&session));
+    assert!(warn_report.stalled_sessions.is_empty());
+    assert_eq!(status(state, "stalled"), "running");
+    assert_eq!(
+        state.sessions.get(&session).unwrap().state,
+        SessionState::Live
+    );
+    let warn_notes = system_notes(state, "stalled");
+    assert_eq!(warn_notes.len(), 1);
+    assert!(warn_notes[0].contains("Possible stall:"));
+    assert!(warn_notes[0].contains("Leaving it running"));
+    let warn_event: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+    assert_eq!(warn_event["type"], "task.changed");
+    assert_eq!(warn_event["task"]["status"], "running");
+
+    // Subsequent samples before confirmation must not duplicate the warning or close early.
+    for now in [suspect + 10_000, confirmation - MIN_SAMPLE_GAP_MS] {
         let report = run_watchdogs_with_sampler(state, &tracker, &mut wd, now, |sampled_pid| {
             assert_eq!(sampled_pid, pid);
             Some(idle_tree(now, pid))
         });
+        assert!(report.suspected_stalls.is_empty());
         assert!(report.stalled_sessions.is_empty());
-        assert!(report.parked_runless_tasks.is_empty());
+        assert_eq!(system_notes(state, "stalled").len(), 1);
         assert_eq!(status(state, "stalled"), "running");
     }
+
     let report = run_watchdogs_with_sampler(state, &tracker, &mut wd, confirmation, |pid| {
         Some(idle_tree(confirmation, pid))
     });
@@ -195,7 +237,9 @@ async fn confirmed_stall_closes_session_parks_task_and_releases_trunk() {
     );
     assert_eq!(status(state, "stalled"), "awaiting_human");
     assert_eq!(tracker.trunk_holder("project"), None);
-    assert!(system_notes(state, "stalled")[0].contains("closed the stalled session"));
+    let notes = system_notes(state, "stalled");
+    assert_eq!(notes.len(), 2);
+    assert!(notes[1].contains("closed the stalled session"));
     let changed: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
     assert_eq!(changed["type"], "task.changed");
     assert_eq!(changed["task"]["status"], "awaiting_human");
@@ -227,15 +271,16 @@ async fn landing_task_is_exempt_even_when_stall_would_be_confirmed() {
     let TestState { ref state, .. } = TestState::new();
     seed_task(state, "landing", TaskStatus::Running, None);
     let session = spawn_session(state, "landing");
+    let baseline = state.sessions.get(&session).unwrap().started_at + STALL_SILENCE_AFTER_MS;
     let tracker = RuntimeTracker::new();
     let mut wd = WatchdogState::default();
-    for now in [0, MIN_SAMPLE_GAP_MS] {
+    for now in [baseline, baseline + MIN_SAMPLE_GAP_MS] {
         run_watchdogs_with_sampler(state, &tracker, &mut wd, now, |pid| {
             Some(idle_tree(now, pid))
         });
     }
     tracker.mark_landing("landing");
-    let now = MIN_SAMPLE_GAP_MS + STALL_CONFIRM_AFTER_MS;
+    let now = baseline + MIN_SAMPLE_GAP_MS + STALL_CONFIRM_AFTER_MS;
     let report = run_watchdogs_with_sampler(state, &tracker, &mut wd, now, |_| {
         panic!("a landing session must be skipped")
     });
@@ -428,20 +473,24 @@ async fn sampling_jitter_and_run_closure_preserve_stall_confirmation_without_dup
         .unwrap();
     let tracker = RuntimeTracker::new();
     let mut wd = WatchdogState::default();
+    let t0 = state.sessions.get(&session).unwrap().started_at + STALL_SILENCE_AFTER_MS;
 
-    // Baseline at t=0 (sample completes at t=5ms).
-    let r0 = run_watchdogs_with_sampler(state, &tracker, &mut wd, 0, |p| {
-        Some(idle_tree(5, p))
+    // Baseline at t0 (sample completes at t0+5ms).
+    let r0 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t0, |p| {
+        Some(idle_tree(t0 + 5, p))
     });
+    assert!(r0.suspected_stalls.is_empty());
     assert!(r0.stalled_sessions.is_empty());
 
-    // First post-gap tick after baseline's sample.at_ms=5; reported sample completes at t_report+20.
-    let t_report = MIN_SAMPLE_GAP_MS + 5;
+    // First post-gap tick after baseline's sample.at_ms=t0+5; reported sample completes at t_report+20.
+    let t_report = t0 + MIN_SAMPLE_GAP_MS + 5;
     let reported_at = t_report + 20;
     let r1 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t_report, |p| {
         Some(idle_tree(reported_at, p))
     });
+    assert_eq!(r1.suspected_stalls, std::slice::from_ref(&session));
     assert!(r1.stalled_sessions.is_empty());
+    assert_eq!(system_notes(state, "jitter").len(), 1);
 
     // Next eligible tick fires at reported_at + MIN_SAMPLE_GAP_MS, but simulate a sample timestamp
     // arriving 10ms early relative to `reported_at`: confirmation must NOT reset.
@@ -449,7 +498,9 @@ async fn sampling_jitter_and_run_closure_preserve_stall_confirmation_without_dup
     let r2 = run_watchdogs_with_sampler(state, &tracker, &mut wd, t_jitter, |p| {
         Some(idle_tree(reported_at + MIN_SAMPLE_GAP_MS - 10, p))
     });
+    assert!(r2.suspected_stalls.is_empty());
     assert!(r2.stalled_sessions.is_empty());
+    assert_eq!(system_notes(state, "jitter").len(), 1);
 
     // At confirmation deadline relative to the reported sample, the stall is confirmed.
     let t_confirm = reported_at + STALL_CONFIRM_AFTER_MS;
@@ -486,7 +537,9 @@ async fn sampling_jitter_and_run_closure_preserve_stall_confirmation_without_dup
         .is_some_and(|n| n.contains("closed the stalled session")));
 
     let before_notes = system_notes(state, "jitter");
-    assert_eq!(before_notes.len(), 1);
+    assert_eq!(before_notes.len(), 2);
+    assert!(before_notes[0].contains("Possible stall:"));
+    assert!(before_notes[1].contains("closed the stalled session"));
 
     // Subsequent deliberate SessionExit must not duplicate the system note or overwrite hold_reason.
     let mut turns = TurnTracker::default();
@@ -506,6 +559,84 @@ async fn sampling_jitter_and_run_closure_preserve_stall_confirmation_without_dup
     let after_task = state.db.get_task("jitter").unwrap().unwrap();
     assert_eq!(after_task.status, "awaiting_human");
     assert_eq!(after_task.hold_reason, task.hold_reason);
+
+    assert!(state.sessions.close_and_wait(&session, TIMEOUT).await);
+}
+
+#[tokio::test]
+async fn db_activity_floor_resets_suspected_stall_and_warning() {
+    let TestState { ref state, .. } = TestState::new();
+    seed_worker(state);
+    seed_task(state, "ci-wait", TaskStatus::Running, None);
+    let session = spawn_session(state, "ci-wait");
+    let started_at = state.sessions.get(&session).unwrap().started_at;
+    let pid = state.sessions.get(&session).unwrap().pid.unwrap();
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "insert into sessions (id, worker_id, adapter_id, transport, state, cwd, started_at, last_request_started_at)
+                 values (?1, 'worker', 'claude-code', 'stream', 'live', '.', ?2, ?2)",
+                (&session, started_at),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let tracker = RuntimeTracker::new();
+    let mut wd = WatchdogState::default();
+
+    // At 13m (where t1792 was previously killed silently), only warn and stay live.
+    let baseline = started_at + STALL_SILENCE_AFTER_MS;
+    let suspect = baseline + MIN_SAMPLE_GAP_MS;
+    run_watchdogs_with_sampler(state, &tracker, &mut wd, baseline, |p| {
+        Some(idle_tree(baseline, p))
+    });
+    let warned = run_watchdogs_with_sampler(state, &tracker, &mut wd, suspect, |p| {
+        Some(idle_tree(suspect, p))
+    });
+    assert_eq!(warned.suspected_stalls, std::slice::from_ref(&session));
+    assert!(warned.stalled_sessions.is_empty());
+    assert_eq!(status(state, "ci-wait"), "running");
+
+    // Advancing DB `last_request_started_at` resets the silence window and clears the warning.
+    let refreshed_at = suspect + MIN_SAMPLE_GAP_MS;
+    state
+        .db
+        .write(|tx| {
+            tx.execute(
+                "update sessions set last_request_started_at = ? where id = ?",
+                (refreshed_at, &session),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let reset = run_watchdogs_with_sampler(state, &tracker, &mut wd, refreshed_at + 1_000, |_| {
+        panic!("must not sample after DB activity refreshed the silence window")
+    });
+    assert!(reset.suspected_stalls.is_empty());
+    assert!(reset.stalled_sessions.is_empty());
+
+    // Passing the original confirm deadline must not close the session.
+    let old_confirm = suspect + STALL_CONFIRM_AFTER_MS;
+    let still_waiting = run_watchdogs_with_sampler(state, &tracker, &mut wd, old_confirm, |_| {
+        panic!("must stay quiet until the refreshed silence window expires")
+    });
+    assert!(still_waiting.stalled_sessions.is_empty());
+    assert_eq!(status(state, "ci-wait"), "running");
+
+    // After a fresh 12m silence + 1m flat sample, a new warning is posted cleanly.
+    let next_base = refreshed_at + STALL_SILENCE_AFTER_MS;
+    let next_suspect = next_base + MIN_SAMPLE_GAP_MS;
+    run_watchdogs_with_sampler(state, &tracker, &mut wd, next_base, |p| {
+        assert_eq!(p, pid);
+        Some(idle_tree(next_base, p))
+    });
+    let rewarned = run_watchdogs_with_sampler(state, &tracker, &mut wd, next_suspect, |p| {
+        Some(idle_tree(next_suspect, p))
+    });
+    assert_eq!(rewarned.suspected_stalls, std::slice::from_ref(&session));
+    assert!(rewarned.stalled_sessions.is_empty());
+    assert_eq!(system_notes(state, "ci-wait").len(), 2);
 
     assert!(state.sessions.close_and_wait(&session, TIMEOUT).await);
 }
