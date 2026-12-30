@@ -111,7 +111,13 @@ For historical-data profiling, use SQLite's online `backup()` API through a read
 connection, then profile the isolated copy. Preserve real history and include cold pricing
 epochs: a warm `task.get` can be cheap while its first read after a quota/run change recomputes
 account-wide pricing. Compare the raw query with full task hydration and response bytes.
-Sample the daemon and WebView separately when profiling a live delay.
+On Windows, expand the Warmstart group in Task Manager before interpreting its CPU or memory.
+The group can include agent shells, compilers, test runners and landing verification commands.
+Sample the desktop host, its WebView processes and the daemon separately from those descendants
+over the same interval. Correlate busy descendants with active runs and the timestamped
+`check … passed in …ms` entries in the daemon log. The end timestamp minus the reported
+duration gives the interval for a successful check. Compare another sample after the check or
+build finishes when investigating sustained app usage.
 
 Count task/run event bursts and the reads each view starts. Repeated full `task.list` reads from
 sidebar refreshes can contend with the visible page even though `task.page` itself is fast.

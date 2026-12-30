@@ -8,6 +8,15 @@ worker watch columns, Migration 105's opening prompt backfill, Migration 104's
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment
+was saved at 23:48:19 local, within Keylease's logged 23:48:16–23:49:07
+`cargo test --workspace` landing check. Eight four-second samples starting at 23:50 showed the
+Warmstart process tree at 2.44–11.41% CPU, with its combined WebView processes at 0.68–1.36%
+and the daemon at up to 0.19%. The busiest memory sample included 6,199 MiB of private memory
+from Lean descendants. The original 78.3% peak had no per-process capture. The evidence points
+to build and verification activity. [Debugging tasks](docs/external-task-debugging.md#investigating-responsiveness)
+now documents how to attribute the grouped reading.
+
 **Restore stall silence window and `SuspectedStall` thread warning (2026-12-29, t1872 ← t1792)** fixes premature ~13m silent kills during quiet external waits (e.g. `t1792`'s `gh run watch 52680648597` closed after 2,875 ms CPU / 720,612 ms): [`watchdogs.rs`](crates/warmstart-daemon/src/runtime/watchdogs.rs) now enforces `STALL_SILENCE_AFTER_MS` (12m, using in-memory `last_activity_at`/`prompted_at`/`started_at` plus SQLite `sessions.last_request_started_at` as a forward floor) before sampling/accusing, posts one `Possible stall:` system thread note on `SuspectedStall` without closing the session (leaving the ~25m path: 12m silence → baseline → 1m flat warning → 12m confirm), clears `warned_stalls` on activity/work/compaction/landing/exit, and adds `WatchdogReport.suspected_stalls`. Zero schema or tool-prefix change; updated [`wave8_watchdogs.rs`](crates/warmstart-daemon/tests/wave8_watchdogs.rs).
 
 **Fold children tasks and commits in this task by default (2026-12-29, t1868)** wraps the right-pane `CHILDREN` ledger row in a collapsed-by-default `ChildrenFact` `<details className="fact-children-disclosure">` (displaying task count and priority-ordered `summarizeChildStatuses` breakdown) and turns `CommitsBox` into a collapsed-by-default `<details className="detail-side-box side-commits-disclosure">` matching `SideTimeline` (deferring `CommitRow` mount and `task.commitDiff` fetches until expanded). Updated [`TaskThread.tsx`](src/renderer/src/components/TaskThread.tsx), [`app.css`](src/renderer/src/styles/app.css), [`TaskThread.test.tsx`](src/renderer/src/components/TaskThread.test.tsx), and [`docs/ui.md`](docs/ui.md).
