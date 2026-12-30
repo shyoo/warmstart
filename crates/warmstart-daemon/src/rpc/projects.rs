@@ -8,10 +8,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use warmstart_db::{NewProject, Project};
 use warmstart_vcs::{
-    attach_base_snapshot, ensure_base_snapshot, ensure_pool_mount, ensure_slot_mount, git,
-    parse_and_validate_loomfs_value, pool_workspace_name, prepare_windows_junction_excludes,
-    slot_workspace_name, GitBackend, JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode, VcsBackend,
-    WorktreePool,
+    attach_base_snapshot, ensure_base_snapshot_with_excludes, ensure_pool_mount,
+    ensure_slot_mount, ensure_trunk_mount, git, parse_and_validate_loomfs_value,
+    pool_workspace_name, prepare_windows_junction_excludes, slot_workspace_name,
+    trunk_workspace_name, GitBackend, JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode,
+    VcsBackend, WorktreePool,
 };
 
 use super::{err_str, opt_bool, opt_str, req_str, RpcState};
@@ -970,6 +971,14 @@ pub(crate) fn prepare_loomfs_pool(
     };
     let cfg = cfg.validate().map_err(err_str)?;
     let client = LoomFsClient::from_config(&cfg).map_err(err_str)?;
+    if let Some(trunk) = cfg.trunk.as_ref().filter(|t| t.enabled) {
+        let trunk_ws_name = trunk
+            .workspace_name
+            .clone()
+            .unwrap_or_else(|| trunk_workspace_name(&project.id));
+        ensure_trunk_mount(&client, &trunk_ws_name, Path::new(&project.root), &cfg)
+            .map_err(err_str)?;
+    }
     match cfg.mode {
         LoomFsMode::Pool => {
             let ws_name = pool_workspace_name(&project.id);
@@ -984,6 +993,14 @@ pub(crate) fn prepare_loomfs_pool(
                 ));
             }
             let root = Path::new(&project.root);
+            let mut extra_excludes = cfg.passthrough_dirs.clone();
+            if let Some(trunk) = cfg.trunk.as_ref().filter(|t| t.enabled) {
+                for ex in &trunk.snapshot_excludes {
+                    if !extra_excludes.iter().any(|existing| existing == ex) {
+                        extra_excludes.push(ex.clone());
+                    }
+                }
+            }
             let mut snapshot_name: Option<String> = None;
             for index in 1..=pool_size {
                 let slot_dir = pool_dir.join(format!("ws{index}"));
@@ -994,7 +1011,13 @@ pub(crate) fn prepare_loomfs_pool(
                     let snap = match snapshot_name.as_deref() {
                         Some(s) => s.to_string(),
                         None => {
-                            let s = ensure_base_snapshot(&client, root, base).map_err(err_str)?;
+                            let s = ensure_base_snapshot_with_excludes(
+                                &client,
+                                root,
+                                base,
+                                &extra_excludes,
+                            )
+                            .map_err(err_str)?;
                             snapshot_name = Some(s.clone());
                             s
                         }

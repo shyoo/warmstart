@@ -38,6 +38,75 @@ fn default_passthrough_dirs() -> Vec<String> {
     vec!["target".to_string()]
 }
 
+fn default_trunk_passthrough_dirs() -> Vec<String> {
+    vec![".git".to_string(), ".jj".to_string()]
+}
+
+const DEFAULT_SNAPSHOT_EXCLUDES: [&str; 4] = [".git", ".jj", "target", "node_modules"];
+
+/// Optional `workspaces.loomfs.trunk` configuration block for managing `project.root` on LoomFS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoomFsTrunkConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default = "default_trunk_passthrough_dirs")]
+    pub passthrough_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readonly_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_excludes: Vec<String>,
+}
+
+impl Default for LoomFsTrunkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workspace_name: None,
+            passthrough_dirs: default_trunk_passthrough_dirs(),
+            readonly_globs: Vec::new(),
+            snapshot_excludes: Vec::new(),
+        }
+    }
+}
+
+impl LoomFsTrunkConfig {
+    /// Validate and normalize trunk fields, always preserving `.git` and `.jj` passthrough dirs.
+    pub fn validate(&self) -> Result<Self> {
+        let workspace_name = normalize_opt_str(self.workspace_name.as_deref());
+
+        let mut passthrough_dirs = default_trunk_passthrough_dirs();
+        for raw in &self.passthrough_dirs {
+            let norm = normalize_relative_dir_for(raw, "loomfs.trunk.passthroughDirs")?;
+            push_unique_str(&mut passthrough_dirs, norm);
+        }
+
+        let mut readonly_globs = Vec::with_capacity(self.readonly_globs.len());
+        for raw in &self.readonly_globs {
+            let trimmed = raw.trim().replace('\\', "/");
+            if !trimmed.is_empty() {
+                push_unique_str(&mut readonly_globs, trimmed);
+            }
+        }
+
+        let mut snapshot_excludes = Vec::with_capacity(self.snapshot_excludes.len());
+        for raw in &self.snapshot_excludes {
+            let norm = normalize_relative_dir_for(raw, "loomfs.trunk.snapshotExcludes")?;
+            push_unique_str(&mut snapshot_excludes, norm);
+        }
+
+        Ok(Self {
+            enabled: self.enabled,
+            workspace_name,
+            passthrough_dirs,
+            readonly_globs,
+            snapshot_excludes,
+        })
+    }
+}
+
 /// Optional `workspaces.loomfs` configuration block from `.warmstart/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +125,8 @@ pub struct LoomFsConfig {
     pub readonly_globs: Vec<String>,
     #[serde(default)]
     pub fsmonitor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk: Option<LoomFsTrunkConfig>,
 }
 
 impl Default for LoomFsConfig {
@@ -68,6 +139,7 @@ impl Default for LoomFsConfig {
             passthrough_dirs: default_passthrough_dirs(),
             readonly_globs: Vec::new(),
             fsmonitor: false,
+            trunk: None,
         }
     }
 }
@@ -94,10 +166,8 @@ impl LoomFsConfig {
 
         let mut passthrough_dirs = Vec::with_capacity(self.passthrough_dirs.len());
         for raw in &self.passthrough_dirs {
-            let norm = normalize_relative_dir(raw)?;
-            if !passthrough_dirs.iter().any(|existing| existing == &norm) {
-                passthrough_dirs.push(norm);
-            }
+            let norm = normalize_relative_dir_for(raw, "loomfs passthroughDir")?;
+            push_unique_str(&mut passthrough_dirs, norm);
         }
         if passthrough_dirs.is_empty() {
             passthrough_dirs = default_passthrough_dirs();
@@ -106,10 +176,12 @@ impl LoomFsConfig {
         let mut readonly_globs = Vec::with_capacity(self.readonly_globs.len());
         for raw in &self.readonly_globs {
             let trimmed = raw.trim().replace('\\', "/");
-            if !trimmed.is_empty() && !readonly_globs.iter().any(|existing| existing == &trimmed) {
-                readonly_globs.push(trimmed);
+            if !trimmed.is_empty() {
+                push_unique_str(&mut readonly_globs, trimmed);
             }
         }
+
+        let trunk = self.trunk.as_ref().map(LoomFsTrunkConfig::validate).transpose()?;
 
         Ok(Self {
             enabled: self.enabled,
@@ -119,6 +191,7 @@ impl LoomFsConfig {
             passthrough_dirs,
             readonly_globs,
             fsmonitor: self.fsmonitor,
+            trunk,
         })
     }
 
@@ -233,6 +306,54 @@ pub fn parse_and_validate_loomfs_value(raw: &Value) -> Result<Option<LoomFsConfi
         }
     };
 
+    let trunk = match obj.get("trunk") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(trunk_obj)) => {
+            let trunk_enabled = match trunk_obj.get("enabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(VcsError::Message(
+                        "loomfs.trunk.enabled must be a boolean".into(),
+                    ));
+                }
+            };
+            let workspace_name = match trunk_obj.get("workspaceName") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err(VcsError::Message(
+                        "loomfs.trunk.workspaceName must be a string or null".into(),
+                    ));
+                }
+            };
+            let trunk_passthrough_dirs = match trunk_obj.get("passthroughDirs") {
+                None | Some(Value::Null) => default_trunk_passthrough_dirs(),
+                Some(val) => parse_string_array_value(val, "loomfs.trunk.passthroughDirs")?,
+            };
+            let trunk_readonly_globs = match trunk_obj.get("readonlyGlobs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(val) => parse_string_array_value(val, "loomfs.trunk.readonlyGlobs")?,
+            };
+            let trunk_snapshot_excludes = match trunk_obj.get("snapshotExcludes") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(val) => parse_string_array_value(val, "loomfs.trunk.snapshotExcludes")?,
+            };
+            Some(LoomFsTrunkConfig {
+                enabled: trunk_enabled,
+                workspace_name,
+                passthrough_dirs: trunk_passthrough_dirs,
+                readonly_globs: trunk_readonly_globs,
+                snapshot_excludes: trunk_snapshot_excludes,
+            })
+        }
+        Some(_) => {
+            return Err(VcsError::Message(
+                "loomfs.trunk must be an object or null".into(),
+            ));
+        }
+    };
+
     let cfg = LoomFsConfig {
         enabled,
         mode,
@@ -241,6 +362,7 @@ pub fn parse_and_validate_loomfs_value(raw: &Value) -> Result<Option<LoomFsConfi
         passthrough_dirs,
         readonly_globs,
         fsmonitor,
+        trunk,
     }
     .validate()?;
 
@@ -792,11 +914,127 @@ pub fn attach_base_snapshot(
     client.attach_snapshot(slot_name, snapshot_name, subdir)
 }
 
-/// Mode B helper: ensure a base snapshot exists for `rev` in `repo_root` and return its name.
-pub fn ensure_base_snapshot(
+/// Ensure a persistent LoomFS trunk mount is ready at `trunk_dir` (`project.root`).
+///
+/// - Validates `cfg` and `doctor.mount_mode` (rejects `user-directory` on Windows).
+/// - Normalizes `trunk_dir` lexically.
+/// - Reuses an already-mounted workspace registered at `trunk_dir`.
+/// - Errors if a workspace is registered at `trunk_dir` in a non-mounted state.
+/// - Fails closed via `ensure_mount_target_absent` if `trunk_dir` already exists on disk
+///   as an unmounted directory, file, or reparse point (never moves, deletes, or overwrites files).
+/// - Otherwise creates/mounts the workspace WITHOUT `--owner-pid` so the trunk mount persists
+///   across Warmstart daemon restarts and `--auto-remount`, merging `[".git", ".jj"]` +
+///   `trunk.passthrough_dirs` + `cfg.passthrough_dirs` and merging `readonly_globs`.
+pub fn ensure_trunk_mount(
+    client: &LoomFsClient,
+    workspace_name: &str,
+    trunk_dir: &Path,
+    cfg: &LoomFsConfig,
+) -> Result<LoomFsWorkspace> {
+    let cfg = cfg.validate()?;
+    let trunk_dir = normalize_lexical_path(trunk_dir);
+    let trunk_dir = trunk_dir.as_path();
+    let doctor = client.doctor()?;
+    validate_doctor_mount_mode(doctor.mount_mode.as_deref(), cfg!(windows))?;
+
+    let existing = client.list_workspaces()?;
+    if let Some(ws) = existing.iter().find(|ws| {
+        ws.mount_path
+            .as_deref()
+            .is_some_and(|p| same_path(p, trunk_dir))
+    }) {
+        if ws.mounted {
+            return Ok(ws.clone());
+        }
+        return Err(VcsError::Message(format!(
+            "LoomFS trunk workspace '{}' is registered at '{}' in state '{}'; recover or unmount it first",
+            ws.workspace_id,
+            trunk_dir.display(),
+            ws.mount_state
+        )));
+    }
+
+    let named = existing
+        .iter()
+        .find(|ws| ws.name.as_deref() == Some(workspace_name) || ws.workspace_id == workspace_name);
+    if let Some(ws) = named {
+        if ws.mounted {
+            if let Some(mp) = ws.mount_path.as_deref() {
+                if same_path(mp, trunk_dir) {
+                    return Ok(ws.clone());
+                }
+                return Err(VcsError::Message(format!(
+                    "LoomFS trunk workspace '{}' is already mounted at '{}', not '{}'",
+                    workspace_name,
+                    mp.display(),
+                    trunk_dir.display()
+                )));
+            }
+        }
+    }
+
+    ensure_mount_target_absent(trunk_dir, "LoomFS trunk mount path").map_err(|err| {
+        VcsError::Message(format!(
+            "{err}; explicit absent-leaf migration is required before mounting the project trunk on LoomFS"
+        ))
+    })?;
+    if let Some(parent) = trunk_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let ws = match named {
+        Some(existing_ws) => existing_ws.clone(),
+        None => client.create_workspace(workspace_name)?,
+    };
+
+    let mut passthrough_dirs = default_trunk_passthrough_dirs();
+    if let Some(trunk) = cfg.trunk.as_ref() {
+        for dir in &trunk.passthrough_dirs {
+            push_unique_str(&mut passthrough_dirs, dir.clone());
+        }
+    }
+    for dir in &cfg.passthrough_dirs {
+        push_unique_str(&mut passthrough_dirs, dir.clone());
+    }
+
+    let mut readonly_globs = Vec::new();
+    if let Some(trunk) = cfg.trunk.as_ref() {
+        for g in &trunk.readonly_globs {
+            push_unique_str(&mut readonly_globs, g.clone());
+        }
+    }
+    for g in &cfg.readonly_globs {
+        push_unique_str(&mut readonly_globs, g.clone());
+    }
+
+    client.mount_workspace(
+        &ws.workspace_id,
+        trunk_dir,
+        &LoomFsMountOptions {
+            bootstrap_empty: true,
+            passthrough_dirs,
+            readonly_globs,
+            owner_pid: None,
+            ..Default::default()
+        },
+    )?;
+
+    Ok(LoomFsWorkspace {
+        workspace_id: ws.workspace_id,
+        name: ws.name,
+        mounted: true,
+        mount_state: "ready".to_string(),
+        mount_path: Some(trunk_dir.to_path_buf()),
+    })
+}
+
+/// Mode B helper: ensure a base snapshot exists for `rev` in `repo_root` with extra exclude
+/// paths merged (normalized and deduplicated) onto the defaults, and return its name.
+pub fn ensure_base_snapshot_with_excludes(
     client: &LoomFsClient,
     repo_root: &Path,
     rev: &str,
+    extra_excludes: &[String],
 ) -> Result<String> {
     let short_sha_bytes = git(repo_root, &["rev-parse", "--short", rev])?;
     let short_sha = String::from_utf8_lossy(&short_sha_bytes).trim().to_string();
@@ -804,14 +1042,28 @@ pub fn ensure_base_snapshot(
     if client.list_snapshots()?.iter().any(|s| s == &snap_name) {
         return Ok(snap_name);
     }
-    let excludes = vec![
-        ".git".to_string(),
-        ".jj".to_string(),
-        "target".to_string(),
-        "node_modules".to_string(),
-    ];
+    let mut excludes: Vec<String> = DEFAULT_SNAPSHOT_EXCLUDES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for raw in extra_excludes {
+        let normalized = raw.trim().replace('\\', "/");
+        let trimmed = normalized.trim_matches('/');
+        if !trimmed.is_empty() {
+            push_unique_str(&mut excludes, trimmed.to_string());
+        }
+    }
     client.create_snapshot(repo_root, &snap_name, &excludes)?;
     Ok(snap_name)
+}
+
+/// Mode B helper: ensure a base snapshot exists for `rev` in `repo_root` and return its name.
+pub fn ensure_base_snapshot(
+    client: &LoomFsClient,
+    repo_root: &Path,
+    rev: &str,
+) -> Result<String> {
+    ensure_base_snapshot_with_excludes(client, repo_root, rev, &[])
 }
 
 /// Mode B helper: reset a mounted slot workspace (`--scope workspace` by default) and refresh Git's index.
@@ -829,6 +1081,20 @@ pub fn recycle_slot(
         }
     }
     Ok(res)
+}
+
+/// Derive a deterministic LoomFS workspace name for a project's main trunk.
+pub fn trunk_workspace_name(project_id: &str) -> String {
+    let short: String = project_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .collect();
+    if short.is_empty() {
+        "warmstart-trunk".to_string()
+    } else {
+        format!("warmstart-trunk-{short}")
+    }
 }
 
 /// Derive a deterministic Mode A LoomFS workspace name for a project.
@@ -896,23 +1162,41 @@ fn normalize_opt_str(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn normalize_relative_dir(raw: &str) -> Result<String> {
+fn push_unique_str(out: &mut Vec<String>, value: String) {
+    if !out.iter().any(|existing| existing == &value) {
+        out.push(value);
+    }
+}
+
+fn parse_string_array_value(val: &Value, field: &str) -> Result<Vec<String>> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| VcsError::Message(format!("{field} must be an array of strings")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| VcsError::Message(format!("{field} must contain only strings")))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn normalize_relative_dir_for(raw: &str, field: &str) -> Result<String> {
     let normalized = raw.trim().replace('\\', "/");
     let trimmed = normalized.trim_matches('/');
     if trimmed.is_empty() {
-        return Err(VcsError::Message(
-            "loomfs passthroughDir must not be empty".into(),
-        ));
+        return Err(VcsError::Message(format!("{field} must not be empty")));
     }
     if normalized.starts_with('/') || Path::new(raw.trim()).is_absolute() {
         return Err(VcsError::Message(format!(
-            "loomfs passthroughDir must be relative: '{raw}'"
+            "{field} must be relative: '{raw}'"
         )));
     }
     for seg in trimmed.split('/') {
         if seg == ".." || seg == "." || seg.is_empty() {
             return Err(VcsError::Message(format!(
-                "loomfs passthroughDir contains invalid segment: '{raw}'"
+                "{field} contains invalid segment: '{raw}'"
             )));
         }
     }
@@ -1193,6 +1477,469 @@ mod tests {
                     "forward slash leaked into mount path on Windows: '{forwarded_mount_path}'"
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn write_scripted_loomfs_cli(
+        dir: &Path,
+        log_path: &Path,
+        doctor_json: &Path,
+        list_json: &Path,
+        snap_list_json: &Path,
+    ) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let script = dir.join("scripted-loomfs-cli.cmd");
+            let log = log_path.to_string_lossy();
+            let doctor = doctor_json.to_string_lossy();
+            let list = list_json.to_string_lossy();
+            let snaps = snap_list_json.to_string_lossy();
+            let body = format!(
+                "@echo off\r\n\
+                 echo CMD=%*>>\"{log}\"\r\n\
+                 if \"%~1\"==\"doctor\" (\r\n\
+                   type \"{doctor}\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"list\" (\r\n\
+                   type \"{list}\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"create\" (\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-trunk-new\",\"name\":\"%~4\",\"mounted\":false,\"mount_state\":\"unmounted\"}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" if \"%~2\"==\"mount\" (\r\n\
+                   echo MOUNT_PATH=%~4>>\"{log}\"\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"%~3\",\"mount_state\":\"ready\"}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"snapshot\" if \"%~2\"==\"list\" (\r\n\
+                   type \"{snaps}\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"snapshot\" if \"%~2\"==\"create\" (\r\n\
+                   echo {{\"version\":1,\"ok\":true,\"payload\":{{\"snapshot_id\":\"snap-fake\"}}}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 echo {{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}\r\n\
+                 exit /b 1\r\n"
+            );
+            fs::write(&script, body).unwrap();
+            script
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("scripted-loomfs-cli");
+            let log = log_path.to_string_lossy();
+            let doctor = doctor_json.to_string_lossy();
+            let list = list_json.to_string_lossy();
+            let snaps = snap_list_json.to_string_lossy();
+            let body = format!(
+                "#!/bin/sh\n\
+                 printf 'CMD=%s\\n' \"$*\" >> '{log}'\n\
+                 if [ \"$1\" = \"doctor\" ]; then\n\
+                   cat '{doctor}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"list\" ]; then\n\
+                   cat '{list}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"create\" ]; then\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-trunk-new\",\"name\":\"trunk\",\"mounted\":false,\"mount_state\":\"unmounted\"}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"mount\" ]; then\n\
+                   printf 'MOUNT_PATH=%s\\n' \"$4\" >> '{log}'\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"workspace_id\":\"ws-trunk-new\",\"mount_state\":\"ready\"}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"snapshot\" ] && [ \"$2\" = \"list\" ]; then\n\
+                   cat '{snaps}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"snapshot\" ] && [ \"$2\" = \"create\" ]; then\n\
+                   echo '{{\"version\":1,\"ok\":true,\"payload\":{{\"snapshot_id\":\"snap-fake\"}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 echo '{{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}'\n\
+                 exit 1\n"
+            );
+            fs::write(&script, body).unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+            script
+        }
+    }
+
+    fn init_fake_fixture(tag: &str, workspaces_json: serde_json::Value) -> (PathBuf, PathBuf, LoomFsClient) {
+        let base = std::env::temp_dir().join(format!(
+            "warmstart-loomfs-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let log_path = base.join("args.log");
+        let doctor_json = base.join("doctor.json");
+        let list_json = base.join("list.json");
+        let snaps_json = base.join("snaps.json");
+        fs::write(
+            &doctor_json,
+            serde_json::json!({
+                "version": 1,
+                "ok": true,
+                "payload": { "mount_mode": "mountmgr-helper", "counts": { "active_mounts": 0 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &list_json,
+            serde_json::json!({
+                "version": 1,
+                "ok": true,
+                "payload": { "workspaces": workspaces_json }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &snaps_json,
+            serde_json::json!({
+                "version": 1,
+                "ok": true,
+                "payload": { "snapshots": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cli = write_scripted_loomfs_cli(&base, &log_path, &doctor_json, &list_json, &snaps_json);
+        (base, log_path, LoomFsClient::from_binary(cli, None))
+    }
+
+    #[test]
+    fn validate_trunk_config_defaults_deduplicates_and_rejects_bad_paths() {
+        let cfg = parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "mode": "pool",
+            "trunk": {
+                "enabled": true,
+                "workspaceName": "  my-trunk  ",
+                "passthroughDirs": ["target\\", "target", ".git", ".warmstart/logs/"],
+                "readonlyGlobs": [" .githooks/** ", "", ".githooks/**"],
+                "snapshotExcludes": ["dist\\", "dist", "node_modules/cache/"]
+            }
+        }))
+        .unwrap()
+        .expect("enabled config");
+
+        let trunk = cfg.trunk.expect("trunk config");
+        assert!(trunk.enabled);
+        assert_eq!(trunk.workspace_name.as_deref(), Some("my-trunk"));
+        assert_eq!(
+            trunk.passthrough_dirs,
+            vec![".git", ".jj", "target", ".warmstart/logs"]
+        );
+        assert_eq!(trunk.readonly_globs, vec![".githooks/**"]);
+        assert_eq!(trunk.snapshot_excludes, vec!["dist", "node_modules/cache"]);
+
+        // Defaults when omitted inside trunk object.
+        let defaulted = parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": {}
+        }))
+        .unwrap()
+        .expect("enabled config")
+        .trunk
+        .expect("trunk defaults");
+        assert!(!defaulted.enabled);
+        assert_eq!(defaulted.workspace_name, None);
+        assert_eq!(defaulted.passthrough_dirs, vec![".git", ".jj"]);
+        assert!(defaulted.readonly_globs.is_empty());
+        assert!(defaulted.snapshot_excludes.is_empty());
+
+        // Reject traversal and absolute paths in trunk.passthroughDirs and trunk.snapshotExcludes.
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": { "enabled": true, "passthroughDirs": ["../escape"] }
+        }))
+        .is_err());
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": { "enabled": true, "passthroughDirs": ["./local"] }
+        }))
+        .is_err());
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": { "enabled": true, "passthroughDirs": ["/abs/path"] }
+        }))
+        .is_err());
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": { "enabled": true, "snapshotExcludes": ["a/../b"] }
+        }))
+        .is_err());
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": { "enabled": true, "snapshotExcludes": ["/abs/exclude"] }
+        }))
+        .is_err());
+        if cfg!(windows) {
+            assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+                "enabled": true,
+                "trunk": { "enabled": true, "passthroughDirs": ["C:\\Windows\\System32"] }
+            }))
+            .is_err());
+        }
+        assert!(parse_and_validate_loomfs_value(&serde_json::json!({
+            "enabled": true,
+            "trunk": "not-an-object"
+        }))
+        .is_err());
+
+        assert_eq!(trunk_workspace_name("proj_123/abc!"), "warmstart-trunk-proj123abc");
+        assert_eq!(trunk_workspace_name("!!!"), "warmstart-trunk");
+    }
+
+    #[test]
+    fn ensure_trunk_mount_fails_closed_on_existing_unmounted_directory() {
+        let (base, log_path, client) = init_fake_fixture("trunk-fail-closed", serde_json::json!([]));
+        let trunk_dir = base.join("existing-trunk");
+        fs::create_dir_all(&trunk_dir).unwrap();
+        let sentinel = trunk_dir.join("keep-me.txt");
+        fs::write(&sentinel, b"do not touch").unwrap();
+
+        let cfg = LoomFsConfig {
+            enabled: true,
+            trunk: Some(LoomFsTrunkConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = ensure_trunk_mount(&client, "warmstart-trunk-test", &trunk_dir, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unmounted path"), "{err}");
+        assert!(err.contains("absent-leaf migration"), "{err}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(!logged.contains("workspace mount"), "must never invoke mount: {logged}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_trunk_mount_reuses_mounted_and_rejects_unmounted_registered_workspace() {
+        let base_mounted = std::env::temp_dir().join(format!(
+            "warmstart-loomfs-trunk-reuse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_mounted);
+        let trunk_dir = normalize_lexical_path(base_mounted.join("project"));
+
+        let (base, log_path, client) = init_fake_fixture(
+            "trunk-reuse",
+            serde_json::json!([
+                {
+                    "workspace_id": "ws-existing-trunk",
+                    "name": "warmstart-trunk-proj",
+                    "mounted": true,
+                    "mount_state": "ready",
+                    "mount_path": trunk_dir.to_string_lossy()
+                }
+            ]),
+        );
+
+        let cfg = LoomFsConfig {
+            enabled: true,
+            trunk: Some(LoomFsTrunkConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ws = ensure_trunk_mount(&client, "warmstart-trunk-proj", &trunk_dir, &cfg)
+            .expect("should reuse mounted trunk workspace");
+        assert_eq!(ws.workspace_id, "ws-existing-trunk");
+        assert!(ws.mounted);
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(!logged.contains("workspace create"), "must not create: {logged}");
+        assert!(!logged.contains("workspace mount"), "must not remount: {logged}");
+        let _ = fs::remove_dir_all(&base);
+
+        // Registered but unmounted -> clear recovery error.
+        let (base2, _log2, client2) = init_fake_fixture(
+            "trunk-stale",
+            serde_json::json!([
+                {
+                    "workspace_id": "ws-stale-trunk",
+                    "name": "warmstart-trunk-proj",
+                    "mounted": false,
+                    "mount_state": "detached",
+                    "mount_path": trunk_dir.to_string_lossy()
+                }
+            ]),
+        );
+        let err = ensure_trunk_mount(&client2, "warmstart-trunk-proj", &trunk_dir, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ws-stale-trunk"), "{err}");
+        assert!(err.contains("detached"), "{err}");
+        assert!(err.contains("recover or unmount"), "{err}");
+        let _ = fs::remove_dir_all(&base2);
+        let _ = fs::remove_dir_all(&base_mounted);
+    }
+
+    #[test]
+    fn ensure_trunk_mount_mounts_absent_normalized_leaf_without_owner_pid() {
+        let (base, log_path, client) = init_fake_fixture("trunk-mount", serde_json::json!([]));
+        let raw_trunk_dir = PathBuf::from(format!(
+            "{}/./sub/../proj-trunk",
+            base.to_string_lossy()
+        ));
+        let expected_trunk_dir = normalize_lexical_path(&raw_trunk_dir);
+        let expected_str = expected_trunk_dir.to_string_lossy().into_owned();
+
+        let cfg = LoomFsConfig {
+            enabled: true,
+            mode: LoomFsMode::Slot,
+            passthrough_dirs: vec!["target".to_string(), "out".to_string()],
+            readonly_globs: vec![".githooks/**".to_string(), "shared.lock".to_string()],
+            trunk: Some(LoomFsTrunkConfig {
+                enabled: true,
+                workspace_name: Some("custom-trunk".to_string()),
+                passthrough_dirs: vec![".git".to_string(), "target".to_string(), ".warmstart/logs".to_string()],
+                readonly_globs: vec!["trunk.lock".to_string(), ".githooks/**".to_string()],
+                snapshot_excludes: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let ws = ensure_trunk_mount(&client, "custom-trunk", &raw_trunk_dir, &cfg)
+            .expect("ensure_trunk_mount succeeds");
+        assert_eq!(ws.workspace_id, "ws-trunk-new");
+        assert!(ws.mounted);
+        assert_eq!(ws.mount_path.as_deref(), Some(expected_trunk_dir.as_path()));
+        assert!(!base.join("sub").exists());
+
+        let logged = fs::read_to_string(&log_path).expect("read args.log");
+        let mount_path_line = logged
+            .lines()
+            .find_map(|l| l.strip_prefix("MOUNT_PATH="))
+            .expect("MOUNT_PATH logged");
+        assert_eq!(mount_path_line, expected_str);
+
+        let mount_cmd = logged
+            .lines()
+            .find(|l| l.starts_with("CMD=workspace mount "))
+            .expect("workspace mount command logged");
+        assert!(
+            !mount_cmd.contains("--owner-pid"),
+            "trunk mount must NOT pass --owner-pid: {mount_cmd}"
+        );
+        assert!(mount_cmd.contains("--bootstrap-empty"), "{mount_cmd}");
+        assert!(
+            mount_cmd.contains("--passthrough-dir .git"),
+            "missing .git passthrough: {mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--passthrough-dir .jj"),
+            "missing .jj passthrough: {mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--passthrough-dir target"),
+            "missing target passthrough: {mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--passthrough-dir .warmstart/logs"),
+            "missing trunk passthrough: {mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--passthrough-dir out"),
+            "missing cfg passthrough: {mount_cmd}"
+        );
+        assert_eq!(
+            mount_cmd.matches("--passthrough-dir target").count(),
+            1,
+            "target must be deduplicated: {mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--readonly-glob trunk.lock"),
+            "{mount_cmd}"
+        );
+        assert!(
+            mount_cmd.contains("--readonly-glob shared.lock"),
+            "{mount_cmd}"
+        );
+        assert_eq!(
+            mount_cmd.matches("--readonly-glob .githooks/**").count(),
+            1,
+            ".githooks/** must be deduplicated: {mount_cmd}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_base_snapshot_with_excludes_merges_and_deduplicates() {
+        let (base, log_path, client) = init_fake_fixture("snap-excludes", serde_json::json!([]));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@warmstart.local"]);
+        run_git(&["config", "user.name", "Warmstart Test"]);
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let extra = vec![
+            "target".to_string(),
+            "node_modules\\".to_string(),
+            "dist/cache/".to_string(),
+            "dist/cache".to_string(),
+            ".warmstart/tmp".to_string(),
+            "".to_string(),
+        ];
+        let snap = ensure_base_snapshot_with_excludes(&client, &repo, "HEAD", &extra)
+            .expect("ensure_base_snapshot_with_excludes succeeds");
+        assert!(snap.starts_with("base-"), "{snap}");
+
+        let logged = fs::read_to_string(&log_path).expect("read args.log");
+        let snap_cmd = logged
+            .lines()
+            .find(|l| l.starts_with("CMD=snapshot create "))
+            .expect("snapshot create logged");
+        for expected in [
+            ".git",
+            ".jj",
+            "target",
+            "node_modules",
+            "dist/cache",
+            ".warmstart/tmp",
+        ] {
+            let needle = format!("--exclude {expected}");
+            assert_eq!(
+                snap_cmd.matches(&needle).count(),
+                1,
+                "expected exactly one '{needle}' in: {snap_cmd}"
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

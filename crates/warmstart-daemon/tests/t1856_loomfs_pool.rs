@@ -424,6 +424,250 @@ async fn standard_ntfs_pool_untouched_when_loomfs_absent_or_disabled() {
     assert!(pool_dir.join("ws2").is_dir());
     let storage = call_rpc(&daemon, "project.poolStorage", json!({ "id": pid }));
     assert_eq!(storage["loomfs"]["enabled"], false, "{storage}");
+    assert_eq!(storage["loomfs"]["trunk"]["configured"], false, "{storage}");
+    assert_eq!(storage["loomfs"]["trunk"]["enabled"], false, "{storage}");
+    assert_eq!(storage["loomfs"]["trunk"]["mounted"], false, "{storage}");
+
+    let _ = daemon.shutdown().await;
+}
+
+fn write_fake_loomfs_storage_cli(
+    dir: &Path,
+    doctor_json: &Path,
+    list_json: &Path,
+    stats_json: &Path,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let script = dir.join("fake-loomfs-storage.cmd");
+        let body = format!(
+            "@echo off\r\n\
+             if \"%~1\"==\"doctor\" (\r\n\
+               type \"{}\"\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"%~1\"==\"workspace\" if \"%~2\"==\"list\" (\r\n\
+               type \"{}\"\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"%~1\"==\"stats\" (\r\n\
+               type \"{}\"\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             echo {{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}\r\n\
+             exit /b 1\r\n",
+            doctor_json.to_string_lossy(),
+            list_json.to_string_lossy(),
+            stats_json.to_string_lossy(),
+        );
+        fs::write(&script, body).expect("write fake cli");
+        script
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-loomfs-storage");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"doctor\" ]; then\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"list\" ]; then\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"stats\" ]; then\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo '{{\"version\":1,\"ok\":false,\"error\":{{\"code\":\"unexpected\",\"message\":\"unexpected args\"}}}}'\n\
+             exit 1\n",
+            doctor_json.to_string_lossy(),
+            list_json.to_string_lossy(),
+            stats_json.to_string_lossy(),
+        );
+        fs::write(&script, body).expect("write fake cli");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+}
+
+#[tokio::test]
+async fn loomfs_trunk_persists_and_reports_pool_storage_diagnostics() {
+    let tmp = TempDir::new("trunk");
+    let repo = tmp.0.join("repo");
+    let pool_dir = tmp.0.join("pool");
+    init_git_repo(&repo);
+    let daemon = start_test_daemon(&tmp).await;
+    let (project_id, session_id) = seed_session(&daemon, &repo);
+
+    // 1. Persist workspaces.loomfs.trunk via agent.projectUpdateSettings with a missing CLI first.
+    let missing_cli = tmp.0.join("missing-loomfs-cli.exe");
+    let enable = call_rpc(
+        &daemon,
+        "agent.projectUpdateSettings",
+        json!({
+            "sessionId": session_id,
+            "loomfs": {
+                "enabled": true,
+                "mode": "pool",
+                "cliPath": missing_cli.to_string_lossy(),
+                "trunk": {
+                    "enabled": true,
+                    "workspaceName": "  warmstart-trunk-custom  ",
+                    "passthroughDirs": ["target\\", "target", ".warmstart/logs/"],
+                    "readonlyGlobs": [" .githooks/** ", ""],
+                    "snapshotExcludes": ["dist\\", "dist"]
+                }
+            }
+        }),
+    );
+    assert_eq!(enable["ok"], true, "{enable}");
+
+    let disk = read_config(&repo);
+    let trunk_cfg = &disk["workspaces"]["loomfs"]["trunk"];
+    assert_eq!(trunk_cfg["enabled"], true, "{disk}");
+    assert_eq!(trunk_cfg["workspaceName"], "warmstart-trunk-custom", "{disk}");
+    assert_eq!(
+        trunk_cfg["passthroughDirs"],
+        json!([".git", ".jj", "target", ".warmstart/logs"]),
+        "{disk}"
+    );
+    assert_eq!(trunk_cfg["readonlyGlobs"], json!([".githooks/**"]), "{disk}");
+    assert_eq!(trunk_cfg["snapshotExcludes"], json!(["dist"]), "{disk}");
+
+    // Invalid trunk.snapshotExcludes fails atomically.
+    let bad_trunk = call_rpc(
+        &daemon,
+        "agent.projectUpdateSettings",
+        json!({
+            "sessionId": session_id,
+            "loomfs": {
+                "enabled": true,
+                "trunk": {
+                    "enabled": true,
+                    "snapshotExcludes": ["../nope"]
+                }
+            }
+        }),
+    );
+    assert_eq!(bad_trunk["ok"], false, "{bad_trunk}");
+    assert_eq!(
+        read_config(&repo)["workspaces"]["loomfs"]["trunk"]["snapshotExcludes"],
+        json!(["dist"])
+    );
+
+    // poolStorage with missing CLI reports trunk configured+enabled+unmounted gracefully.
+    let missing_storage = call_rpc(&daemon, "project.poolStorage", json!({ "id": project_id }));
+    let missing_trunk = &missing_storage["loomfs"]["trunk"];
+    assert_eq!(missing_trunk["configured"], true, "{missing_storage}");
+    assert_eq!(missing_trunk["enabled"], true, "{missing_storage}");
+    assert_eq!(missing_trunk["mounted"], false, "{missing_storage}");
+    assert!(missing_trunk["workspaceId"].is_null(), "{missing_storage}");
+    assert!(missing_trunk["mountPath"].is_null(), "{missing_storage}");
+    assert!(missing_trunk["mountState"].is_null(), "{missing_storage}");
+    assert!(
+        missing_trunk["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("not found")),
+        "{missing_storage}"
+    );
+
+    // 2. Point cliPath to a fake CLI reporting a mounted trunk at project.root.
+    let doctor_json = tmp.0.join("doctor.json");
+    let list_json = tmp.0.join("list.json");
+    let stats_json = tmp.0.join("stats.json");
+    let canonical_repo = warmstart_os::canonical_path(&repo);
+    let canonical_pool = warmstart_os::canonical_path(&pool_dir);
+    fs::write(
+        &doctor_json,
+        json!({
+            "version": 1,
+            "ok": true,
+            "payload": { "mount_mode": "mountmgr-helper", "counts": { "active_mounts": 2 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &list_json,
+        json!({
+            "version": 1,
+            "ok": true,
+            "payload": {
+                "workspaces": [
+                    {
+                        "workspace_id": "ws-pool-1",
+                        "name": "warmstart-pool-other",
+                        "mounted": true,
+                        "mount_state": "ready",
+                        "mount_path": canonical_pool.to_string_lossy()
+                    },
+                    {
+                        "workspace_id": "ws-trunk-1",
+                        "name": "warmstart-trunk-custom",
+                        "mounted": true,
+                        "mount_state": "ready",
+                        "mount_path": canonical_repo.to_string_lossy()
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &stats_json,
+        json!({
+            "version": 1,
+            "ok": true,
+            "payload": { "cas": { "total_pack_bytes": 4096 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fake_cli = write_fake_loomfs_storage_cli(&tmp.0, &doctor_json, &list_json, &stats_json);
+
+    let update_fake = call_rpc(
+        &daemon,
+        "agent.projectUpdateSettings",
+        json!({
+            "sessionId": session_id,
+            "loomfs": {
+                "enabled": true,
+                "mode": "pool",
+                "cliPath": fake_cli.to_string_lossy(),
+                "trunk": {
+                    "enabled": true,
+                    "workspaceName": "warmstart-trunk-custom"
+                }
+            }
+        }),
+    );
+    assert_eq!(update_fake["ok"], true, "{update_fake}");
+
+    let storage = call_rpc(&daemon, "project.poolStorage", json!({ "id": project_id }));
+    let trunk_status = &storage["loomfs"]["trunk"];
+    assert_eq!(storage["loomfs"]["daemonReachable"], true, "{storage}");
+    assert_eq!(trunk_status["configured"], true, "{storage}");
+    assert_eq!(trunk_status["enabled"], true, "{storage}");
+    assert_eq!(trunk_status["mounted"], true, "{storage}");
+    assert_eq!(trunk_status["workspaceId"], "ws-trunk-1", "{storage}");
+    assert_eq!(
+        trunk_status["mountPath"],
+        canonical_repo.to_string_lossy().as_ref(),
+        "{storage}"
+    );
+    assert_eq!(trunk_status["mountState"], "ready", "{storage}");
+    assert!(
+        trunk_status["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("mounted")),
+        "{storage}"
+    );
 
     let _ = daemon.shutdown().await;
 }

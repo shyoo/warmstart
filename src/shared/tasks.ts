@@ -375,6 +375,14 @@ export interface CowCloneConfig {
 
 export type LoomFsMode = 'pool' | 'slot'
 
+export interface LoomFsTrunkConfig {
+  enabled: boolean
+  workspaceName?: string
+  passthroughDirs?: string[]
+  readonlyGlobs?: string[]
+  snapshotExcludes?: string[]
+}
+
 export interface LoomFsConfig {
   enabled: boolean
   mode?: LoomFsMode
@@ -383,6 +391,17 @@ export interface LoomFsConfig {
   passthroughDirs?: string[]
   readonlyGlobs?: string[]
   fsmonitor?: boolean
+  trunk?: LoomFsTrunkConfig
+}
+
+export interface LoomFsTrunkStatus {
+  configured: boolean
+  enabled: boolean
+  mounted: boolean
+  workspaceId: string | null
+  mountPath: string | null
+  mountState: string | null
+  reason: string
 }
 
 export interface LoomFsStatus {
@@ -396,6 +415,7 @@ export interface LoomFsStatus {
   writeStats: Record<string, unknown> | null
   casBytes: number | null
   reason: string
+  trunk?: LoomFsTrunkStatus
 }
 
 /** Combined read-only disk report for a project's pool slots, volume CoW probe, and shared dependency store. */

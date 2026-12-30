@@ -15,8 +15,9 @@ use uuid::Uuid;
 use warmstart_db::{NewProject, Project, Task};
 use warmstart_os::{canonical_path, probe_cow_support, same_path, which, within_path};
 use warmstart_vcs::{
-    commits_only_on, git, landed_ref, pool_workspace_name, slot_workspace_name, GitBackend,
-    JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode, VcsBackend,
+    commits_only_on, git, landed_ref, pool_workspace_name, slot_workspace_name,
+    trunk_workspace_name, GitBackend, JjBackend, LoomFsClient, LoomFsConfig, LoomFsMode,
+    VcsBackend,
 };
 use warmstart_workflow::landing::{
     dismiss_loose_end, filter_undismissed_loose_ends, loose_end_id, LooseEnd, LooseEndKind,
@@ -2422,6 +2423,18 @@ fn rpc_project_pool_storage(state: &RpcState, params: Option<&Value>) -> Result<
     }))
 }
 
+fn empty_loomfs_trunk_status(configured: bool, enabled: bool, reason: impl Into<String>) -> Value {
+    json!({
+        "configured": configured,
+        "enabled": enabled,
+        "mounted": false,
+        "workspaceId": Value::Null,
+        "mountPath": Value::Null,
+        "mountState": Value::Null,
+        "reason": reason.into(),
+    })
+}
+
 fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -> Value {
     let Some(loomfs_cfg) = LoomFsConfig::from_project_config(cfg) else {
         return json!({
@@ -2435,11 +2448,21 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
             "writeStats": Value::Null,
             "casBytes": Value::Null,
             "reason": "not configured",
+            "trunk": empty_loomfs_trunk_status(false, false, "not configured"),
         });
     };
 
+    let trunk_cfg = loomfs_cfg.trunk.as_ref();
+    let trunk_configured = trunk_cfg.is_some();
+    let trunk_enabled = trunk_cfg.is_some_and(|t| t.enabled);
+
     let mode_str = loomfs_cfg.mode.as_str();
     if !loomfs_cfg.enabled {
+        let trunk_reason = if trunk_configured {
+            "loomfs configured but disabled"
+        } else {
+            "not configured"
+        };
         return json!({
             "configured": true,
             "enabled": false,
@@ -2451,12 +2474,14 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
             "writeStats": Value::Null,
             "casBytes": Value::Null,
             "reason": "configured but disabled",
+            "trunk": empty_loomfs_trunk_status(trunk_configured, false, trunk_reason),
         });
     }
 
     let client = match LoomFsClient::from_config(&loomfs_cfg) {
         Ok(c) => c,
         Err(err) => {
+            let reason = err.to_string();
             return json!({
                 "configured": true,
                 "enabled": true,
@@ -2467,7 +2492,8 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
                 "workspaceId": Value::Null,
                 "writeStats": Value::Null,
                 "casBytes": Value::Null,
-                "reason": err.to_string(),
+                "reason": reason,
+                "trunk": empty_loomfs_trunk_status(trunk_configured, trunk_enabled, reason),
             });
         }
     };
@@ -2475,6 +2501,7 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
     let doctor = match client.doctor() {
         Ok(d) => d,
         Err(err) => {
+            let reason = format!("loomfs daemon unreachable: {err}");
             return json!({
                 "configured": true,
                 "enabled": true,
@@ -2485,7 +2512,8 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
                 "workspaceId": Value::Null,
                 "writeStats": Value::Null,
                 "casBytes": Value::Null,
-                "reason": format!("loomfs daemon unreachable: {err}"),
+                "reason": reason,
+                "trunk": empty_loomfs_trunk_status(trunk_configured, trunk_enabled, reason),
             });
         }
     };
@@ -2503,8 +2531,9 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
         }
     };
 
-    let matched = client.list_workspaces().ok().and_then(|list| {
-        list.into_iter().find(|ws| {
+    let workspaces = client.list_workspaces().ok();
+    let matched = workspaces.as_deref().and_then(|list| {
+        list.iter().find(|ws| {
             if let Some(mp) = ws.mount_path.as_deref() {
                 if same_path(mp, ws_root) {
                     return true;
@@ -2525,8 +2554,65 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
         })
     });
 
-    let mounted = matched.as_ref().is_some_and(|ws| ws.mounted);
-    let workspace_id = matched.as_ref().map(|ws| ws.workspace_id.clone());
+    let project_root = Path::new(&project.root);
+    let expected_trunk_name = trunk_cfg
+        .and_then(|t| t.workspace_name.clone())
+        .unwrap_or_else(|| trunk_workspace_name(&project.id));
+    let matched_trunk = workspaces.as_deref().and_then(|list| {
+        list.iter().find(|ws| {
+            if let Some(mp) = ws.mount_path.as_deref() {
+                if same_path(mp, project_root) {
+                    return true;
+                }
+            }
+            if trunk_configured && ws.name.as_deref() == Some(expected_trunk_name.as_str()) {
+                return true;
+            }
+            false
+        })
+    });
+    let trunk_mounted = matched_trunk.is_some_and(|ws| ws.mounted);
+    let trunk_workspace_id = matched_trunk.map(|ws| ws.workspace_id.clone());
+    let trunk_mount_path = matched_trunk
+        .and_then(|ws| ws.mount_path.as_ref())
+        .map(|p| p.to_string_lossy().into_owned());
+    let trunk_mount_state = matched_trunk.map(|ws| ws.mount_state.clone());
+    let trunk_reason = if trunk_mounted {
+        if trunk_enabled {
+            match mount_mode.as_deref() {
+                Some(mm) => format!("mounted ({mm})"),
+                None => "mounted".to_string(),
+            }
+        } else if trunk_configured {
+            "mounted; trunk config disabled".to_string()
+        } else {
+            "mounted; trunk not configured".to_string()
+        }
+    } else if !trunk_configured {
+        "not configured".to_string()
+    } else if !trunk_enabled {
+        if trunk_workspace_id.is_some() {
+            "configured but disabled; workspace registered".to_string()
+        } else {
+            "configured but disabled".to_string()
+        }
+    } else if let Some(state) = trunk_mount_state.as_deref() {
+        format!("workspace registered in state '{state}'; not currently mounted")
+    } else {
+        "daemon reachable; trunk not mounted yet".to_string()
+    };
+    let trunk = json!({
+        "configured": trunk_configured,
+        "enabled": trunk_enabled,
+        "mounted": trunk_mounted,
+        "workspaceId": trunk_workspace_id,
+        "mountPath": trunk_mount_path,
+        "mountState": trunk_mount_state,
+        "reason": trunk_reason,
+    });
+
+    let mounted = matched.is_some_and(|ws| ws.mounted);
+    let workspace_id = matched.map(|ws| ws.workspace_id.clone());
 
     let stats = client.stats(workspace_id.as_deref()).ok();
     let cas_bytes = stats
@@ -2563,6 +2649,7 @@ fn build_loomfs_storage_status(project: &Project, ws_root: &Path, cfg: &Value) -
         "writeStats": write_stats,
         "casBytes": cas_bytes,
         "reason": reason,
+        "trunk": trunk,
     })
 }
 
