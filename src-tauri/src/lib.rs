@@ -1482,6 +1482,9 @@ async fn start_daemon_attempt(app: &AppHandle) -> DaemonUiStatus {
             state.replace_events_stream(handle);
         }
         Err(message) => {
+            if is_headless() {
+                eprintln!("Warmstart daemon startup failed: {message}");
+            }
             state.clear_local_endpoint(Some(format!("{message} - retrying")));
         }
     }
@@ -2270,6 +2273,9 @@ pub fn run() {
             // Start/attach daemon in background so the window paints immediately.
             let startup_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
+                if headless {
+                    eprintln!("Starting the Warmstart daemon from the headless desktop host");
+                }
                 let _ = start_daemon_inner(&startup_handle).await;
             });
             Ok(())

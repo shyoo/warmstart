@@ -161,7 +161,9 @@ jobs:
         run: npm run pack:tauri
       - name: Smoke-test packaged Tauri app (Linux, under a virtual display)
         if: github.event_name != 'pull_request' && runner.os == 'Linux'
-        run: xvfb-run --auto-servernum npm run test:pack
+        env:
+          NO_AT_BRIDGE: '1'
+        run: dbus-run-session -- xvfb-run --auto-servernum npm run test:pack
       - name: Smoke-test packaged Tauri app
         if: github.event_name != 'pull_request' && runner.os != 'Linux'
         run: npm run test:pack

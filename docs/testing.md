@@ -43,7 +43,8 @@ test resolves the helper even when Cargo or `llvm-cov` puts the test binary in a
   Bound waits at the resource being exercised. When a landing writes task status before releasing
   its project lease, wait for the lease release before attempting the next landing.
 - **Keep the desktop smoke app headless.** Set `WARMSTART_HEADLESS=1` before launch. A change to
-  visible window behavior needs an actual desktop verification.
+  visible window behavior needs an actual desktop verification. CI provides a virtual display and
+  an isolated D-Bus session for the Linux desktop smoke.
 - **Ask the daemon to shut down using its RPC.** For a test window, verify the specific process's
   identity before stopping it. Never stop processes by image name or an unverified PID.
   Give the headless browser its own process group on Unix and verify its unique profile argument.

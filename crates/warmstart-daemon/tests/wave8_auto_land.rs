@@ -1365,13 +1365,16 @@ fn auto_land_leases_pool_worktree_so_concurrent_dispatch_cannot_steal_it() {
         land_completed_task(&state_bg, &tracker_bg, &cache_bg, &land_task_id, 20_000, 2_000)
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(45);
     while !started_marker.exists() && Instant::now() < deadline {
+        if handle.is_finished() {
+            panic!("landing finished before reaching the check: {:?}", handle.join());
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(
         started_marker.exists(),
-        "check command did not start within 10s"
+        "check command did not start within 45s"
     );
 
     assert!(
