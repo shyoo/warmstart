@@ -14,7 +14,7 @@ Windows passed strict daemon Clippy, 1,501 frontend tests (1 skipped), 674 works
 (1 ignored), and 66 Tauri host and shell tests. The local Windows x64 `0.3.19-rc.1` passed 11
 checks after extraction, and its daemon upgraded a v0.3.18 fixture to schema 108 with history intact.
 The release checks fixed Rust 1.101 lint errors, Linux links and native daemon locks, and portable
-test fixtures. Linux desktop smoke now uses a private D-Bus session. `v0.4.0-rc.1`
+test fixtures. Linux desktop smoke passed under a private D-Bus session. `v0.4.0-rc.1`
 still needs green CI and the [candidate checks](docs/development.md#verifying-the-release-candidate).
 
 **Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment

@@ -752,7 +752,7 @@ async fn l2_rpc_surface_covers_projects_tasks_workers_sessions_workflow_split_an
     .await;
     assert_eq!(land_none["ok"], false);
 
-    // Session spawn refusal when human-occupied + live short-lived spawn & backscroll
+    // Session spawn refusal when human-occupied, then spawn, read and close a live session.
     let _occ = rpc_ok(
         &client,
         port,
@@ -784,9 +784,9 @@ async fn l2_rpc_surface_covers_projects_tasks_workers_sessions_workflow_split_an
     )
     .await;
     let argv = if cfg!(windows) {
-        json!(["cmd.exe", "/d", "/c", "echo hi-from-rust-session"])
+        json!(["cmd.exe", "/d", "/c", "echo hi-from-rust-session & ping -n 10 127.0.0.1 >nul"])
     } else {
-        json!(["sh", "-c", "echo hi-from-rust-session"])
+        json!(["sh", "-c", "echo hi-from-rust-session; exec sleep 10"])
     };
     let spawned = rpc_ok(
         &client,
