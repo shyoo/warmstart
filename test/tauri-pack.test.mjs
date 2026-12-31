@@ -116,6 +116,14 @@ check(
 
 // 3. Tracked src-tauri/tauri.conf.json remains free of externalBin and carries production bundle metadata.
 const tauriConf = JSON.parse(readFileSync(TAURI_CONF, 'utf8'))
+const macIconPath = 'icons/icon.icns'
+check('Tauri config includes the macOS app icon', tauriConf.bundle.icon.includes(macIconPath))
+const macIcon = readFileSync(join(dirname(TAURI_CONF), macIconPath))
+check(
+  'macOS app icon has a valid ICNS header and payload',
+  macIcon.length > 8 && macIcon.toString('ascii', 0, 4) === 'icns' &&
+    macIcon.readUInt32BE(4) === macIcon.length
+)
 check(
   'tracked src-tauri/tauri.conf.json has no externalBin entry',
   tauriConf?.externalBin === undefined && tauriConf?.bundle?.externalBin === undefined

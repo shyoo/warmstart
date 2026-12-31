@@ -48,7 +48,8 @@ test resolves the helper even when Cargo or `llvm-cov` puts the test binary in a
   an isolated D-Bus session for the Linux desktop smoke.
 - **Ask the daemon to shut down using its RPC.** For a test window, verify the specific process's
   identity before stopping it. Never stop processes by image name or an unverified PID.
-  Give the headless browser its own process group on Unix and verify its unique profile argument.
+  Give the headless browser its own process group on Unix. Close it over DevTools before removing
+  its profile, and verify its unique profile argument if a forced stop is needed.
 - **Assert that fixtures actually exercise the claim.** Check non-empty rows before asserting
   behavior on runs, workers or sessions. Skip visibly with a reason for genuine host limitations.
   A test for selection logic should supply a fixture instead of depending on installed agent CLIs.

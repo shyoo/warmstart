@@ -2,8 +2,7 @@
 /**
  * Regenerate the app icons from the two SVG masters in `resources/`.
  *
- * ⛔ Not part of `npm run build`, and the output is **committed**. This needs ImageMagick, which no
- * CI runner here has and no contributor should need to install to build the app. Run it by hand when
+ * The output is committed. Regeneration uses ImageMagick and the Tauri CLI. Run it by hand when
  * a master changes:
  *
  *     node scripts/icons.mjs
@@ -13,7 +12,7 @@
  * mud. Feeding one master to every size is what makes an icon look right in the About box and like a
  * grey smudge in the taskbar - and separate layers per size is exactly what the .ico format is for.
  *
- * Tauri uses the ICO for Windows and the PNG for bundle and tray icons.
+ * Tauri uses the ICO for Windows, ICNS for macOS, and PNG for bundle and tray icons.
  * The renderer and phone also get their public icons from these masters.
  */
 import { execFileSync } from 'node:child_process'
@@ -74,6 +73,12 @@ try {
   const tauriIcons = join(repo, 'src-tauri', 'icons')
   mkdirSync(tauriIcons, { recursive: true })
   copyFileSync(join(repo, 'resources', 'icon.png'), join(tauriIcons, 'icon.png'))
+  mkdirSync(join(work, 'tauri'))
+  execFileSync('cargo', ['tauri', 'icon', 'resources/icon.png', '--output', scratch('tauri')], {
+    cwd: repo,
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  copyFileSync(join(work, 'tauri', 'icon.icns'), join(tauriIcons, 'icon.icns'))
 
   // Vite copies `public/` to the renderer root verbatim.
   const pub = join(repo, 'src', 'renderer', 'public')
@@ -88,7 +93,7 @@ try {
 
   console.log(`src-tauri/icons/icon.ico       ${ICO_SIZES.join(', ')}`)
   console.log('resources/icon.png             1024x1024')
-  console.log('src-tauri/icons/icon.{ico,png}')
+  console.log('src-tauri/icons/icon.{ico,icns,png}')
   console.log('src/renderer/public/favicon.svg')
   console.log('src/mobile/public/favicon.svg, icon-1024.png')
 } finally {

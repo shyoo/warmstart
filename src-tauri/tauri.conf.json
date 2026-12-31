@@ -32,6 +32,7 @@
     "copyright": "Copyright © 2026 Sunghwan Yoo",
     "icon": [
       "icons/icon.ico",
+      "icons/icon.icns",
       "icons/icon.png"
     ],
     "macOS": {

@@ -198,12 +198,27 @@ let cdpSocket = null
 let daemonWs = null
 const sseClients = new Set()
 
-const budget = startDeadline(180_000, 'ui-l3', async () => {
+function browserRunning() {
+  return browser?.pid && browser.exitCode === null && browser.signalCode === null
+}
+
+async function closeBrowser() {
+  if (cdpSocket?.readyState === WebSocket.OPEN) {
+    cdpSocket.send(JSON.stringify({ id: 0, method: 'Browser.close' }))
+    const deadline = Date.now() + 5_000
+    while ((cdpSocket.readyState === WebSocket.OPEN || browserRunning()) && Date.now() < deadline) {
+      await wait(50)
+    }
+  }
   cdpSocket?.close()
+  if (browserRunning()) killTree(browser.pid, profileArg)
+}
+
+const budget = startDeadline(180_000, 'ui-l3', async () => {
+  await closeBrowser()
   daemonWs?.close()
   for (const res of sseClients) res.end()
   server?.close()
-  if (browser?.pid) killTree(browser.pid, profileArg)
   await daemon.cleanup()
 })
 
@@ -551,11 +566,10 @@ try {
   check('seeded task still exists cleanly', Boolean(task?.id))
 } finally {
   budget.clear()
-  cdpSocket?.close()
+  await closeBrowser()
   daemonWs?.close()
   for (const res of sseClients) res.end()
   server?.close()
-  if (browser?.pid) killTree(browser.pid, profileArg)
   await daemon.cleanup()
   for (const dir of [tempRepo, profileDir]) {
     if (existsSync(dir)) {

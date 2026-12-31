@@ -84,6 +84,8 @@ its binary.
 benchmarks and mobile UI as bundle resources. `--no-bundle` puts the sidecars beside the executable.
 Normal builds write `warmstart-<version>-<os>-<arch>.<ext>` installers to `release/`.
 `npm run dist:win`, `npm run dist:mac` and `npm run dist:linux` select the target platform.
+`node scripts/icons.mjs` regenerates the committed Windows ICO, macOS ICNS and PNG icons from the
+artwork in `resources/`. Regeneration uses ImageMagick and the Tauri CLI.
 
 `scripts/version.mjs` derives the version from the latest git tag and commit, or from
 `WARMSTART_VERSION` when building a release. The frontend and Rust build scripts use the same
