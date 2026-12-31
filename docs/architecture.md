@@ -99,6 +99,9 @@ the 10s zero-token idle loop unchanged and remaining a no-op when the loop is st
 
 ### What the watchdogs read as silence
 
+The CPU-based stall watchdog samples native process trees on Windows and Linux. On macOS, where
+the sampler returns no reading, the watchdog leaves that run's CPU state unknown.
+
 ⛔ **Every watchdog that judges a quiet run goes through `quietSince` (`stall.ts`), and the clock it
 used to read only ticks when a turn *ends*.** `last_request_started_at` is written by `recordTurn` /
 `creditStreamTurn`, so on an adapter that takes one prompt and then works for as long as the task

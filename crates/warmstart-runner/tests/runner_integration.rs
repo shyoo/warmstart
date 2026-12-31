@@ -305,7 +305,7 @@ async fn pty_session_emits_data_and_exit() {
 }
 
 #[tokio::test]
-async fn close_and_wait_kills_grandchild_inheriting_stdout() {
+async fn close_and_wait_finishes_with_inherited_stdout() {
     let tokens = Arc::new(AgentTokenStore::new());
     let registry = Arc::new(SessionRegistry::new(tokens, None));
     let (command, args) = if cfg!(windows) {
@@ -345,8 +345,6 @@ async fn close_and_wait_kills_grandchild_inheriting_stdout() {
         })
         .expect("spawn nested stream session");
 
-    let root_pid = registry.get(&sid).and_then(|r| r.pid).expect("root pid");
-
     // Wait until the grandchild prints READY so we know it is running with inherited stdout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut ready = false;
@@ -363,24 +361,30 @@ async fn close_and_wait_kills_grandchild_inheriting_stdout() {
     assert!(ready, "grandchild should emit READY with inherited stdout");
 
     // Poll briefly for the spawned child/grandchild process to appear in the process snapshot.
-    let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let descendant_pids: Vec<u32> = loop {
-        let before = warmstart_os::stall::sample_process_tree(root_pid).expect("sample before close");
-        let found: Vec<u32> = before
-            .processes
-            .iter()
-            .filter(|p| p.pid != root_pid && !p.name.eq_ignore_ascii_case("conhost.exe"))
-            .map(|p| p.pid)
-            .collect();
-        if !found.is_empty() {
-            break found;
+    let descendant_pids = if cfg!(any(windows, target_os = "linux")) {
+        let root_pid = registry.get(&sid).and_then(|r| r.pid).expect("root pid");
+        let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let before =
+                warmstart_os::stall::sample_process_tree(root_pid).expect("sample before close");
+            let found: Vec<u32> = before
+                .processes
+                .iter()
+                .filter(|p| p.pid != root_pid && !p.name.eq_ignore_ascii_case("conhost.exe"))
+                .map(|p| p.pid)
+                .collect();
+            if !found.is_empty() {
+                break found;
+            }
+            assert!(
+                tokio::time::Instant::now() < spawn_deadline,
+                "expected non-conhost descendant under {root_pid}, got {:?}",
+                before.processes
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < spawn_deadline,
-            "expected non-conhost descendant under {root_pid}, got {:?}",
-            before.processes
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    } else {
+        Vec::new()
     };
 
     let closed = registry.close_and_wait(&sid, Duration::from_secs(5)).await;

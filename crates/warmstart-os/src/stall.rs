@@ -8,6 +8,7 @@
 //! - **Never kills any process or modifies task state.**
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,7 @@ impl TreeSample {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -427,6 +429,7 @@ mod tests {
         assert_eq!(pids, BTreeSet::from([10, 20, 30]));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn live_self_process_tree_samples_cpu_and_children() {
         let self_pid = std::process::id();
