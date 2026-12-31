@@ -53,6 +53,7 @@ test resolves the helper even when Cargo or `llvm-cov` puts the test binary in a
 - **Assert that fixtures actually exercise the claim.** Check non-empty rows before asserting
   behavior on runs, workers or sessions. Skip visibly with a reason for genuine host limitations.
   A test for selection logic should supply a fixture instead of depending on installed agent CLIs.
+  Supply process metadata to lock eviction fixtures so they exercise the same verdicts on every OS.
 - **Prove a new guard can fail.** Mutate the implementation temporarily and watch the check go
   red. A check that depends on case folding must use a fixture with letters that change case.
 - **Disable workers whose runner events are injected.** An isolated database still runs the

@@ -989,10 +989,30 @@ mod tests {
         };
         drop(guard);
 
-        // Case 2: PID alive (self), but lockfile claims an old `startedAt` -> PID reuse detected.
-        let old_payload = format_lock_payload(std::process::id(), 1_000, "warmstart.exe", None);
+        // A live probe can supply process identity independently of the host's metadata support.
+        let process_started_at = now_unix_ms();
+        let live_signal = |_pid: u32| AliveSignal::Yes;
+        let live_probe = |_pid: u32, _alive: AliveSignal| ProcessProbeResult::Alive {
+            name: Some("editor-helper".into()),
+            image_path: None,
+            command_line: None,
+            created_ms: Some(process_started_at),
+        };
+        let live_opts = AcquireLockOptions {
+            signal_alive: Some(&live_signal),
+            probe_process: Some(&live_probe),
+            ..AcquireLockOptions::default()
+        };
+
+        // Case 2: Same executable, but the process started after the lock was written.
+        let old_payload = format_lock_payload(
+            std::process::id(),
+            process_started_at - 60_000,
+            "editor-helper",
+            None,
+        );
         fs::write(&lock_path, old_payload).expect("write reused-pid lock");
-        let guard = match acquire_lock(&lock_path) {
+        let guard = match acquire_lock_with(&lock_path, &live_opts) {
             LockAttempt::Acquired(g) => g,
             LockAttempt::Contended { reason, .. } => {
                 panic!("expected stale PID-reuse reclaim via start time: {reason}")
@@ -1000,10 +1020,15 @@ mod tests {
         };
         drop(guard);
 
-        // Case 3: PID alive (self), recent timestamp, but different executable name.
-        let wrong_exec = format_lock_payload(std::process::id(), now_unix_ms(), "svchost.exe", None);
+        // Case 3: Matching start time, but a different executable name.
+        let wrong_exec = format_lock_payload(
+            std::process::id(),
+            process_started_at,
+            "warmstart-daemon",
+            None,
+        );
         fs::write(&lock_path, wrong_exec).expect("write mismatched-exec lock");
-        let guard = match acquire_lock(&lock_path) {
+        let guard = match acquire_lock_with(&lock_path, &live_opts) {
             LockAttempt::Acquired(g) => g,
             LockAttempt::Contended { reason, .. } => {
                 panic!("expected stale lock reclaim via exec mismatch: {reason}")

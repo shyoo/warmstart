@@ -253,6 +253,11 @@ mod tests {
     fn live_sample_on_self_pid_never_panics() {
         let det = StallDetector::new();
         let v = det.sample_live("self", std::process::id(), false);
-        assert_eq!(v, StallVerdict::InsufficientHistory);
+        let expected = if cfg!(any(windows, target_os = "linux")) {
+            StallVerdict::InsufficientHistory
+        } else {
+            StallVerdict::Unmeasurable
+        };
+        assert_eq!(v, expected);
     }
 }

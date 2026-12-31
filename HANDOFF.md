@@ -14,8 +14,8 @@ Windows passed strict daemon Clippy, 1,501 frontend tests (1 skipped), 674 works
 (1 ignored), and 66 Tauri host and shell tests. The local Windows x64 `v0.4.0-rc.2` passed 11
 checks after extraction, and its daemon upgraded a v0.3.18 fixture to schema 108 with history intact.
 The release checks fixed Rust 1.101 lint errors, Linux links and native daemon locks, and portable
-test fixtures. The [next candidate](docs/development.md#verifying-the-release-candidate) uses system
-tar, includes a macOS icon, and tests native CPU sampling on the platforms that provide it.
+test fixtures. `v0.4.0-rc.3` passed tagged macOS signing and notarization. Supplemental CI exposed
+fixtures that assumed Windows/Linux process metadata. [Candidate checks](docs/development.md#verifying-the-release-candidate).
 
 **Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment
 was saved at 23:48:19 local, within Keylease's logged 23:48:16–23:49:07
