@@ -11,11 +11,11 @@ migration step documented in [Data model](docs/data-model.md).
 **Release candidate (2026-12-30, t1881).** Tagged builds now require Windows x64 and ARM64 NSIS
 installers and both macOS DMGs. The macOS job verifies signatures and stapled notarization tickets.
 Windows passed strict daemon Clippy, 1,501 frontend tests (1 skipped), 674 workspace Rust tests
-(1 ignored), and 66 Tauri host and shell tests. The local Windows x64 `0.3.19-rc.1` passed 11
+(1 ignored), and 66 Tauri host and shell tests. The local Windows x64 `v0.4.0-rc.2` passed 11
 checks after extraction, and its daemon upgraded a v0.3.18 fixture to schema 108 with history intact.
 The release checks fixed Rust 1.101 lint errors, Linux links and native daemon locks, and portable
-test fixtures. All eight CI jobs passed on `6e18d522`. `v0.4.0-rc.1` failed on a missing Tauri CLI
-action ref. The [next candidate](docs/development.md#verifying-the-release-candidate) pins the upstream CLI.
+test fixtures. All eight CI jobs passed on `7e9ade02`. The Windows release runner lacked `unzip`.
+The [next candidate](docs/development.md#verifying-the-release-candidate) uses the runner's system archive tool.
 
 **Attribute the Windows Task Manager CPU spike (2026-12-29, t1878).** The screenshot attachment
 was saved at 23:48:19 local, within Keylease's logged 23:48:16–23:49:07

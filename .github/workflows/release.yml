@@ -143,13 +143,11 @@ jobs:
             const actual = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(file)).digest("hex")
             if (actual !== expected) throw new Error(`SHA-256 mismatch for ${file}: ${actual}`)
           ' "$archive" "$digest"
-          case "$ext" in
-            zip) unzip -q "$archive" ;;
-            tgz) tar -xzf "$archive" ;;
-          esac
           if [ "$RUNNER_OS" = Windows ]; then
+            "$SYSTEMROOT/System32/tar.exe" -xf "$archive"
             cygpath -w "$PWD" >> "$GITHUB_PATH"
           else
+            tar -xf "$archive"
             printf '%s\n' "$PWD" >> "$GITHUB_PATH"
           fi
           PATH="$PWD:$PATH" cargo tauri --version
