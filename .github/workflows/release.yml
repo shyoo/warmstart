@@ -44,6 +44,7 @@ on:
         default: true
 
 permissions:
+  actions: read          # verify CI on the tagged commit
   contents: write        # create the release
   id-token: write        # attestations
   attestations: write    # attestations
@@ -119,7 +120,39 @@ jobs:
           key: release-tauri-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock') }}
           restore-keys: |
             release-tauri-${{ runner.os }}-${{ runner.arch }}-
-      - uses: taiki-e/install-action@cargo-tauri
+      - name: Install the pinned Tauri CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAURI_CLI_VERSION: '2.12.4'
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$host" in
+            x86_64-pc-windows-msvc) ext=zip; digest=3e8687fb184bd7f10ebd8642f7715f79f4a605c0694c142a21507e8a24dc0f8b ;;
+            aarch64-apple-darwin) ext=zip; digest=f71a34ada728ca2d1a51c28d6d21639e1e080898ec69ec8d49c5da3b7e8bc1be ;;
+            x86_64-apple-darwin) ext=zip; digest=164d184c0e50800dcae7bb31f0815066ebd27efc3e3bb73117974bcd2e982192 ;;
+            x86_64-unknown-linux-gnu) ext=tgz; digest=820ae3c7580ca637cad15f65638960ee2a96e5a491e224691c86d6f25e6c9e8a ;;
+            *) echo "::error::No pinned Tauri CLI for $host"; exit 1 ;;
+          esac
+          archive="cargo-tauri-$host.$ext"
+          mkdir -p "$RUNNER_TEMP/tauri-cli"
+          cd "$RUNNER_TEMP/tauri-cli"
+          gh release download "tauri-cli-v$TAURI_CLI_VERSION" --repo tauri-apps/tauri --pattern "$archive"
+          node -e '
+            const [file, expected] = process.argv.slice(1)
+            const actual = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(file)).digest("hex")
+            if (actual !== expected) throw new Error(`SHA-256 mismatch for ${file}: ${actual}`)
+          ' "$archive" "$digest"
+          case "$ext" in
+            zip) unzip -q "$archive" ;;
+            tgz) tar -xzf "$archive" ;;
+          esac
+          if [ "$RUNNER_OS" = Windows ]; then
+            cygpath -w "$PWD" >> "$GITHUB_PATH"
+          else
+            printf '%s\n' "$PWD" >> "$GITHUB_PATH"
+          fi
+          PATH="$PWD:$PATH" cargo tauri --version
       - name: Add Windows ARM64 Rust target (Tauri)
         if: runner.os == 'Windows'
         run: rustup target add aarch64-pc-windows-msvc

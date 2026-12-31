@@ -133,9 +133,10 @@ refusing or improvising from memory.
 
 `.github/workflows/release.yml` fires on the tag, re-checks the same facts before `npm ci` (a
 version-shaped, annotated tag with a non-empty body, on `main`, CI green — so a mistake costs
-seconds, not a macOS build), builds x64 and ARM64 installers for Windows and macOS with
-`WARMSTART_VERSION` set from the tag, checks all four installers are present, attests them,
-checksums them, and creates the GitHub Release with the tag body as the
+seconds, not a macOS build), installs the pinned Tauri CLI from upstream GitHub Releases, verifies
+its archive against the workflow's SHA-256 for the runner host, and builds x64 and ARM64 installers
+for Windows and macOS with `WARMSTART_VERSION` set from the tag. It checks all four installers are
+present, attests them, checksums them, and creates the GitHub Release with the tag body as the
 first part of its notes. A `-` in the version (`0.2.0-rc.1`) publishes as a **pre-release**, and
 that decides visibility, not just a badge: GitHub's `/releases/latest` never answers with a
 pre-release, so an `-rc` is invisible to installed apps and the bare version is the first thing
