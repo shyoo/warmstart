@@ -41,7 +41,8 @@ test resolves the helper even when Cargo or `llvm-cov` puts the test binary in a
 - **A suite must be able to run twice concurrently.** Give each invocation a temporary data
   directory and repository, use an OS-assigned port and isolate the native WebView profile.
   Bound waits at the resource being exercised. When a landing writes task status before releasing
-  its project lease, wait for the lease release before attempting the next landing.
+  its project lease, wait for the lease release before attempting the next landing. Wait for
+  `question.opened` before answering a live question. The event follows waiter registration.
 - **Keep the desktop smoke app headless.** Set `WARMSTART_HEADLESS=1` before launch. A change to
   visible window behavior needs an actual desktop verification. CI provides a virtual display and
   an isolated D-Bus session for the Linux desktop smoke.

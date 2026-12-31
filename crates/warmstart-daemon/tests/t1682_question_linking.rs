@@ -430,6 +430,7 @@ async fn live_mcp_question_ask_sets_deadline_waits_and_resumes_running_on_answer
     let session_id = "sess-mcp-live";
     let run_id = seed_running_run(&daemon, &project_id, &task_id, &worker_id, session_id);
 
+    let mut events = daemon.rpc_state.events_tx.subscribe();
     let ask_client = client.clone();
     let ask_tok = dtok.clone();
     let ask_handle = tokio::spawn(async move {
@@ -454,28 +455,39 @@ async fn live_mcp_question_ask_sets_deadline_waits_and_resumes_running_on_answer
         .await
     });
 
-    let mut q_id = None;
-    for _ in 0..100 {
-        let qs = rpc_ok(
-            &client,
-            port,
-            &dtok,
-            "question.forTask",
-            Some(json!({ "taskId": task_id })),
-        )
-        .await;
-        if let Some(q) = qs.as_array().and_then(|a| a.first()) {
-            assert_eq!(q["taskId"], task_id);
-            assert_eq!(q["runId"], run_id);
-            assert_eq!(q["projectId"], project_id);
-            assert!(q["deadlineAt"].is_i64(), "expected non-null deadlineAt: {q}");
-            assert!(q["parkedAt"].is_null());
-            q_id = q["id"].as_str().map(ToOwned::to_owned);
-            break;
+    // The question row is visible before the task state and live waiter are ready.
+    let opened = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let message = events.recv().await.expect("daemon event");
+            let event: Value = serde_json::from_str(&message).expect("event JSON");
+            if event["type"] == "question.opened" && event["question"]["taskId"] == task_id {
+                break event;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let q_id = q_id.expect("live MCP question linked to task");
+    })
+    .await
+    .expect("live MCP question opened");
+    let q_id = opened["question"]["id"].as_str().expect("question ID");
+    let qs = rpc_ok(
+        &client,
+        port,
+        &dtok,
+        "question.forTask",
+        Some(json!({ "taskId": task_id })),
+    )
+    .await;
+    let q = qs
+        .as_array()
+        .and_then(|questions| questions.iter().find(|q| q["id"] == q_id))
+        .expect("live MCP question linked to task");
+    assert_eq!(q["taskId"], task_id);
+    assert_eq!(q["runId"], run_id);
+    assert_eq!(q["projectId"], project_id);
+    assert!(
+        q["deadlineAt"].is_i64(),
+        "expected non-null deadlineAt: {q}"
+    );
+    assert!(q["parkedAt"].is_null());
 
     // Task is awaiting_human while run stays open.
     let detail_wait = rpc_ok(
