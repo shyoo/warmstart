@@ -280,6 +280,27 @@ impl Adapter for AntigravityCli {
         candidates.push(PathBuf::from("/usr/local/bin/agy"));
         candidates
     }
+
+    fn install_hint(&self) -> Option<&'static str> {
+        if cfg!(windows) {
+            Some("Run in PowerShell: irm https://antigravity.google/cli/install.ps1 | iex (optional: agy install to add to PATH)")
+        } else {
+            Some("Run in terminal: curl -fsSL https://antigravity.google/cli/install.sh | bash (optional: agy install to add to PATH)")
+        }
+    }
+
+    fn first_run(&self) -> Option<crate::spec::AdapterFirstRun> {
+        Some(crate::spec::AdapterFirstRun {
+            argv: Vec::new(),
+            completed_key: "onboardingComplete".into(),
+            reason: "Antigravity CLI has not finished its first-run questions on this machine. \
+                     They only appear in a real terminal and only a person can answer them, and \
+                     until they are answered the CLI swallows anything typed at it — which is why \
+                     a usage probe reports nothing while scheduled work on the same account carries \
+                     on fine."
+                .into(),
+        })
+    }
 }
 
 fn user_home_dir() -> Option<PathBuf> {

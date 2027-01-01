@@ -73,6 +73,15 @@ pub enum AdapterLogin {
     External { reason: String },
 }
 
+/// Declarative specification for opening a bare interactive session to finish CLI onboarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterFirstRun {
+    pub argv: Vec<String>,
+    pub completed_key: String,
+    pub reason: String,
+}
+
 /// How a CLI publishes the answer to its interactive usage refresh command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

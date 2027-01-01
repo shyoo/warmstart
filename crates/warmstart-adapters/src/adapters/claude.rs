@@ -132,6 +132,24 @@ impl Adapter for ClaudeCode {
         &self.info
     }
 
+    fn install_hint(&self) -> Option<&'static str> {
+        Some("Run: npm install -g @anthropic-ai/claude-code")
+    }
+
+    fn first_run(&self) -> Option<crate::spec::AdapterFirstRun> {
+        Some(crate::spec::AdapterFirstRun {
+            argv: Vec::new(),
+            completed_key: "hasCompletedOnboarding".into(),
+            reason: "This account is signed in, but the CLI has not finished its first-run \
+                     questions in this worker's own directory: a theme, a login method, and \
+                     whether it trusts the folder the session opened in. They only appear in a \
+                     real terminal, only a person can answer them, and until they are answered the \
+                     CLI swallows anything typed at it — which is why a quota probe reports \
+                     nothing while scheduled work carries on fine."
+                .into(),
+        })
+    }
+
     fn build_plan(&self, req: &SpawnRequest, ctx: &PlanContext) -> Result<SpawnPlan, AdapterError> {
         let launch = ctx.launchable(&self.info.command)?;
         let mut env = ctx.scrubbed_env();

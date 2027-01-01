@@ -228,15 +228,11 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
             arr.iter()
                 .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                 .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
+        });
 
     let minted_session_id = uuid::Uuid::new_v4().to_string();
-    let adapter_info = state
-        .adapters
-        .get(&worker.adapter_id)
-        .ok()
-        .map(|a| a.info().clone());
+    let adapter = state.adapters.get(&worker.adapter_id).ok();
+    let adapter_info = adapter.map(|a| a.info().clone());
     let mints_session_id = adapter_info
         .as_ref()
         .map(|info| info.capabilities.mints_session_id.value)
@@ -252,12 +248,18 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
     };
 
     let route_argv_through_adapter = custom_argv.as_ref().is_some_and(|argv| {
+        if argv.is_empty() {
+            return true;
+        }
         let matches_login = adapter_info.as_ref().is_some_and(|info| match &info.login {
             warmstart_adapters::spec::AdapterLogin::Cli { argv: login_argv } => {
                 login_argv == argv
             }
             _ => false,
         });
+        let matches_first_run = adapter
+            .and_then(|a| a.first_run())
+            .is_some_and(|fr| fr.argv == *argv);
         let flag_or_slash = argv.first().is_some_and(|s| {
             if s.starts_with('-') {
                 true
@@ -271,7 +273,7 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
                 false
             }
         });
-        matches_login || flag_or_slash
+        matches_login || matches_first_run || flag_or_slash
     });
 
     let (command, args, env_overrides) = if let Some(argv) = custom_argv {
@@ -283,7 +285,9 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
                 transport,
             );
             req.argv = Some(argv);
-            let ctx = PlanContext::host();
+            let ctx = adapter
+                .map(PlanContext::host_for)
+                .unwrap_or_else(PlanContext::host);
             let plan = state
                 .adapters
                 .plan(&worker.adapter_id, &req, &ctx)
@@ -310,7 +314,9 @@ fn rpc_session_spawn(state: &RpcState, params: Option<&Value>) -> Result<Value, 
             &cwd,
             transport,
         );
-        let ctx = PlanContext::host();
+        let ctx = adapter
+            .map(PlanContext::host_for)
+            .unwrap_or_else(PlanContext::host);
         let plan = state
             .adapters
             .plan(&worker.adapter_id, &req, &ctx)

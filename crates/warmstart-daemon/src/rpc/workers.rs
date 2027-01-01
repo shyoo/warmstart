@@ -1091,26 +1091,6 @@ fn user_home_dir() -> Option<PathBuf> {
         })
 }
 
-fn resolve_agy_bin() -> Option<PathBuf> {
-    if let Some(bin) = which("agy") {
-        return Some(bin);
-    }
-    let mut candidates = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(local).join("agy").join("bin");
-        candidates.push(base.join("agy.exe"));
-        candidates.push(base.join("agy"));
-    }
-    if let Some(home) = user_home_dir() {
-        candidates.push(home.join("AppData").join("Local").join("agy").join("bin").join("agy.exe"));
-        candidates.push(home.join(".agy").join("bin").join("agy"));
-        candidates.push(home.join(".local").join("bin").join("agy"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
-    candidates.push(PathBuf::from("/usr/local/bin/agy"));
-    candidates.into_iter().find(|p| p.is_file())
-}
-
 fn read_antigravity_identity(gemini_dir: &std::path::Path) -> (Option<bool>, Option<String>, Option<String>) {
     let mut account: Option<String> = None;
     let mut logged_in: Option<bool> = None;
@@ -1255,7 +1235,11 @@ fn parse_agy_models(stdout: &str) -> Vec<DiscoveredModelEntry> {
         .collect()
 }
 
-fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredModelEntry>)> {
+fn discover_agy_models(
+    agy_bin: Option<&std::path::Path>,
+    force: bool,
+    now: i64,
+) -> Option<(i64, Vec<DiscoveredModelEntry>)> {
     if !force {
         if let Ok(guard) = AGY_DISCOVERY_CACHE.lock() {
             if let Some((at, ref models)) = *guard {
@@ -1265,9 +1249,9 @@ fn discover_agy_models(force: bool, now: i64) -> Option<(i64, Vec<DiscoveredMode
             }
         }
     }
-    let bin = resolve_agy_bin()?;
+    let bin = agy_bin?;
     let result = run_command_bounded(
-        &bin,
+        bin,
         &["models"],
         &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
         AGY_DISCOVERY_TIMEOUT,
@@ -1305,7 +1289,12 @@ fn prior_discovery_from_worker(worker: &Worker) -> Option<(i64, Vec<DiscoveredMo
     Some((at, models))
 }
 
-fn probe_antigravity_identity(worker: &Worker, checked_at: i64, force_discovery: bool) -> Value {
+fn probe_antigravity_identity(
+    worker: &Worker,
+    agy_bin: Option<&std::path::Path>,
+    checked_at: i64,
+    force_discovery: bool,
+) -> Value {
     let Some(home) = user_home_dir() else {
         return json!({
             "loggedIn": Value::Null,
@@ -1317,7 +1306,7 @@ fn probe_antigravity_identity(worker: &Worker, checked_at: i64, force_discovery:
     let gemini_dir = home.join(".gemini");
     let cli_home = gemini_dir.join("antigravity-cli");
     let (logged_in, account, subscription_type) = read_antigravity_identity(&gemini_dir);
-    let discovery = discover_agy_models(force_discovery, checked_at)
+    let discovery = discover_agy_models(agy_bin, force_discovery, checked_at)
         .or_else(|| prior_discovery_from_worker(worker));
 
     let setup_complete = std::fs::read_to_string(cli_home.join("cache").join("onboarding.json"))
@@ -1379,7 +1368,8 @@ fn probe_identity_for_worker_opts(
     };
     let info = adapter.info();
     if info.command == "agy" {
-        return probe_antigravity_identity(worker, checked_at, force_discovery);
+        let agy_bin = adapter.resolve_command().map(|(p, _)| p);
+        return probe_antigravity_identity(worker, agy_bin.as_deref(), checked_at, force_discovery);
     }
     if info.command == "codex" {
         return probe_codex_identity(worker, checked_at, force_discovery);

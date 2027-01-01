@@ -28,8 +28,8 @@ pub use spawn::{
     SpawnRequest,
 };
 pub use spec::{
-    AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, UsageRefresh, UsageRefreshAnswer,
-    WrapUpProtocol,
+    AdapterFirstRun, AdapterInfo, AdapterLogin, AdapterPolicy, HeadlessAuthority, UsageRefresh,
+    UsageRefreshAnswer, WrapUpProtocol,
 };
 pub use stream::{turn_reply, DecodeOptions, StreamDecoder, StreamEvent, StreamParser, StreamUsage, TurnReply};
 pub use trust::{detect_for, detect_trust_prompt, TrustPrompt};

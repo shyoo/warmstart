@@ -1667,9 +1667,14 @@ pub fn granted_writable_roots(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn build_plan_context(opts: &DispatchOptions) -> PlanContext {
+fn build_plan_context(
+    opts: &DispatchOptions,
+    adapter: Option<&dyn warmstart_adapters::Adapter>,
+) -> PlanContext {
     let Some(binary_override) = opts.binary_override.clone() else {
-        return PlanContext::host();
+        return adapter
+            .map(PlanContext::host_for)
+            .unwrap_or_else(PlanContext::host);
     };
     let extra = opts.extra_args.clone();
     PlanContext {
@@ -2162,7 +2167,7 @@ pub fn dispatch_planned_task(
         }
     }
 
-    let ctx = build_plan_context(&opts);
+    let ctx = build_plan_context(&opts, state.adapters.get(&worker.adapter_id).ok());
     let mut plan = match state.adapters.plan(&worker.adapter_id, &req, &ctx) {
         Ok(p) => p,
         Err(err) => {

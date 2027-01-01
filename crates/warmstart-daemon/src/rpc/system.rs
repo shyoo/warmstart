@@ -271,8 +271,9 @@ fn adapter_to_json(ad: &dyn warmstart_adapters::Adapter) -> Value {
         "verification": info.verification,
         "login": info.login,
         "usageRefresh": info.usage_refresh,
-        "firstRun": Value::Null,
+        "firstRun": ad.first_run(),
         "trustPromptMarkers": info.trust_prompt_markers,
+        "installHint": ad.install_hint(),
     })
 }
 
@@ -344,17 +345,25 @@ fn rpc_adapter_detect(state: &RpcState) -> Result<Value, String> {
     let mut out = Vec::new();
     for ad in state.adapters.iter() {
         let info = ad.info();
-        match warmstart_os::which(&info.command) {
-            Some(path) => {
+        match ad.resolve_command() {
+            Some((path, on_path)) => {
                 let version = probe_cli_version(&path, &info.command)
                     .map(Value::String)
                     .unwrap_or(Value::Null);
-                out.push(json!({
+                let mut entry = json!({
                     "adapterId": info.id,
                     "found": true,
                     "path": path.to_string_lossy().into_owned(),
                     "version": version,
-                }));
+                });
+                if !on_path {
+                    entry["error"] = Value::String(format!(
+                        "'{}' is not on PATH (found at {})",
+                        info.command,
+                        path.display()
+                    ));
+                }
+                out.push(entry);
             }
             None => out.push(json!({
                 "adapterId": info.id,
@@ -362,6 +371,7 @@ fn rpc_adapter_detect(state: &RpcState) -> Result<Value, String> {
                 "path": Value::Null,
                 "version": Value::Null,
                 "error": format!("'{}' is not on PATH", info.command),
+                "installHint": ad.install_hint(),
             })),
         }
     }

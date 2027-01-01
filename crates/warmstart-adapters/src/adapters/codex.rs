@@ -122,6 +122,10 @@ impl Adapter for OpenAiCompatible {
         &self.info
     }
 
+    fn install_hint(&self) -> Option<&'static str> {
+        Some("Run: npm install -g @openai/codex")
+    }
+
     fn build_plan(&self, req: &SpawnRequest, ctx: &PlanContext) -> Result<SpawnPlan, AdapterError> {
         let launch = ctx.launchable(&self.info.command)?;
         let mut env = ctx.scrubbed_env();

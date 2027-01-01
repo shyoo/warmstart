@@ -82,6 +82,28 @@ pub trait Adapter: Send + Sync {
     fn fallback_command_paths(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+
+    /// Human-readable install command/hint shown when the CLI binary is not found on this machine.
+    fn install_hint(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Declarative first-run setup terminal flow when the CLI has interactive onboarding screens.
+    fn first_run(&self) -> Option<crate::spec::AdapterFirstRun> {
+        None
+    }
+
+    /// Resolve the adapter's executable: `PATH` first, then `fallback_command_paths()`.
+    /// Returns `(path, on_path)` so callers can distinguish PATH hits from fallback install dirs.
+    fn resolve_command(&self) -> Option<(std::path::PathBuf, bool)> {
+        if let Some(p) = warmstart_os::which(&self.info().command) {
+            return Some((p, true));
+        }
+        self.fallback_command_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| (p, false))
+    }
 }
 
 /// Validate and build a plan, enforcing the invariants every adapter shares.
