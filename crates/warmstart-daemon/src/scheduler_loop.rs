@@ -221,7 +221,7 @@ pub fn build_account_eligibility(
                 cap_set.insert("mintsSessionId".to_string());
             }
 
-            let installed = warmstart_os::which(&info.command).is_some();
+            let installed = ad.resolve_command().is_some();
             AdapterEligibility {
                 label: info.label.clone(),
                 installed,
@@ -1958,7 +1958,7 @@ mod tests {
         let claude_installed = adapters
             .get("claude-code")
             .ok()
-            .is_some_and(|a| warmstart_os::which(&a.info().command).is_some());
+            .is_some_and(|a| a.resolve_command().is_some());
 
         let unprobed = sample_worker("claude-code", true, None);
         let acc = build_dispatch_eligibility(&unprobed, &adapters);
@@ -2004,5 +2004,92 @@ mod tests {
                 refusal.why
             );
         }
+    }
+
+    #[test]
+    fn account_eligibility_honors_fallback_command_paths() {
+        use warmstart_adapters::capabilities::{AdapterCapabilities, Verification};
+        use warmstart_adapters::registry::Adapter;
+        use warmstart_adapters::spawn::{InlineImage, PlanContext, SpawnPlan, SpawnRequest};
+        use warmstart_adapters::spec::{AdapterInfo, AdapterLogin, AdapterPolicy};
+        use warmstart_adapters::stream::{DecodeOptions, StreamDecoder};
+        use warmstart_adapters::AdapterError;
+
+        struct FallbackTestAdapter {
+            info: AdapterInfo,
+            fallbacks: Vec<std::path::PathBuf>,
+        }
+
+        impl Adapter for FallbackTestAdapter {
+            fn info(&self) -> &AdapterInfo {
+                &self.info
+            }
+            fn build_plan(
+                &self,
+                _req: &SpawnRequest,
+                _ctx: &PlanContext,
+            ) -> Result<SpawnPlan, AdapterError> {
+                unreachable!()
+            }
+            fn stream_decoder(&self, _opts: DecodeOptions) -> Box<dyn StreamDecoder> {
+                unreachable!()
+            }
+            fn encode_stream_prompt(&self, text: &str, _images: &[InlineImage]) -> String {
+                text.into()
+            }
+            fn fallback_command_paths(&self) -> Vec<std::path::PathBuf> {
+                self.fallbacks.clone()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "warmstart-elig-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fallback = dir.join("fake-fallback-cli.exe");
+        std::fs::write(&fallback, b"stub").unwrap();
+
+        let info = AdapterInfo {
+            id: "fallback-elig-test".into(),
+            label: "Fallback Elig Test".into(),
+            command: "warmstart-definitely-nonexistent-elig-bin-xyz".into(),
+            isolation_env_var: None,
+            capabilities: AdapterCapabilities::default(),
+            policy: AdapterPolicy::default(),
+            verification: Verification::default(),
+            login: AdapterLogin::External {
+                reason: "external".into(),
+            },
+            usage_refresh: None,
+            trust_prompt_markers: Vec::new(),
+            headless_markers: Vec::new(),
+        };
+
+        let mut adapters = AdapterRegistry::builtin();
+        adapters
+            .register(Arc::new(FallbackTestAdapter {
+                info,
+                fallbacks: vec![fallback.clone()],
+            }))
+            .unwrap();
+
+        let worker = sample_worker("fallback-elig-test", true, None);
+        let acc = build_account_eligibility(&worker, &adapters);
+        assert!(acc.adapter.installed, "expected fallback path to satisfy installed check");
+        let refusal = check_eligibility(&acc, EligibilityPurpose::Work);
+        if let Some(r) = refusal {
+            assert!(
+                !r.why.contains("is not installed"),
+                "unexpected not-installed refusal: {}",
+                r.why
+            );
+        }
+
+        let _ = std::fs::remove_file(&fallback);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

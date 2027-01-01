@@ -2834,7 +2834,12 @@ fn spawn_controller_session(
     req.effort = effort.map(str::to_string);
     req.permission_mode = permission_mode;
 
-    let ctx = PlanContext::host();
+    let ctx = state
+        .adapters
+        .get(&worker.adapter_id)
+        .ok()
+        .map(PlanContext::host_for)
+        .unwrap_or_else(PlanContext::host);
     let plan = state
         .adapters
         .plan(&worker.adapter_id, &req, &ctx)

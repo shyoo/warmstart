@@ -92,7 +92,10 @@ export function Doctor({ now, view = 'status' }: { now: number; view?: 'notice' 
                       )}
                     </td>
                     <td className="num">{a.version ?? '--'}</td>
-                    <td className="mono kv-path">{a.path ?? a.error ?? ''}</td>
+                    <td className="mono kv-path">
+                      {a.path ? (a.error ? `${a.path} (${a.error})` : a.path) : (a.error ?? '')}
+                      {!a.found && a.installHint && <div className="dim">{a.installHint}</div>}
+                    </td>
                   </tr>
                 ))}
               </tbody>

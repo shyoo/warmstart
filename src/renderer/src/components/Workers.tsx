@@ -160,6 +160,17 @@ function PricingOverride({ worker, save }: { worker: Worker; save: (value: Worke
   )
 }
 
+export function formatMissingCliText(
+  reason: string,
+  cliName: string,
+  installHint?: string | null
+): string {
+  const hint = installHint?.trim()
+  return hint
+    ? `${reason}. ${hint}. Then re-check.`
+    : `${reason}. Install '${cliName}' on this machine so Warmstart can probe quota and run tasks, then re-check.`
+}
+
 /**
  * Settings → Workers, and the commissioning wizard.
  *
@@ -241,9 +252,9 @@ export function Workers({
   }, [modelCatalogKey])
 
   useEffect(() => {
-    void rpc('adapter.list').then(setAdapters)
+    void rpc('adapter.list').then(setAdapters).catch(() => {})
     void rpc('settings.get').then(setSettings).catch(() => setSettings(null))
-    void rpc('adapter.detect').then(setDetections)
+    void rpc('adapter.detect').then(setDetections).catch(() => setDetections([]))
   }, [])
 
   const resetSummaryKey = fleet.map((e) => e.worker.id).join(',')
@@ -367,6 +378,26 @@ export function Workers({
       )
     })
 
+  const recheckCli = (workerId: string, adapterId: string, label: string) =>
+    guard(`detect:${workerId}`, async () => {
+      const next = await rpc('adapter.detect')
+      setDetections(next)
+      const det = next.find((d) => d.adapterId === adapterId)
+      const info = adapters.find((a) => a.id === adapterId)
+      const cliName = info?.command ?? adapterId
+      if (det?.found) {
+        setNotice(
+          det.error
+            ? `${label}: found ${det.path} (${det.error}).`
+            : `${label}: found ${det.path}${det.version ? ` · v${det.version}` : ''}.`
+        )
+      } else {
+        setNotice(
+          `${label}: '${cliName}' is still not found (${det?.error ?? 'not on PATH'}). Install it on this machine, then re-check.`
+        )
+      }
+    })
+
   const startLogin = (workerId: string, adapterId: string) =>
     guard(`login:${workerId}`, async () => {
       const info = adapters.find((a) => a.id === adapterId)
@@ -451,6 +482,21 @@ export function Workers({
           onDone={async (workerId, adapterId) => {
             setAdding(false)
             await refresh()
+            const info = adapters.find((a) => a.id === adapterId)
+            if (info?.login.kind === 'external') {
+              const det = detections.find((d) => d.adapterId === adapterId)
+              if (det && !det.found) {
+                const hint = (det.installHint ?? info.installHint)?.trim()
+                setNotice(
+                  hint
+                    ? `${info.label} was commissioned, but '${info.command}' was not found (${det.error ?? 'not on PATH'}). ${hint}. Then press Probe. ${info.login.reason}`
+                    : `${info.label} was commissioned, but '${info.command}' was not found (${det.error ?? 'not on PATH'}). Install it first, then press Probe. ${info.login.reason}`
+                )
+              } else {
+                setNotice(`${info.label}: ${info.login.reason} Press Probe to read its quota.`)
+              }
+              return
+            }
             await startLogin(workerId, adapterId)
           }}
           onError={setError}
@@ -532,7 +578,11 @@ export function Workers({
             </tr>
           </thead>
           <tbody>
-            {fleet.map(({ worker, quota, sessions, statusFacts }, index) => {
+            {fleet.map(({ worker, quota, sessions, unavailable, statusFacts }, index) => {
+              const adapterInfo = adapters.find((a) => a.id === worker.adapterId)
+              const detection = detections.find((d) => d.adapterId === worker.adapterId)
+              const isExternalLogin =
+                adapterInfo?.login.kind === 'external' || statusFacts?.loginKind === 'external'
               // ⛔ The stored field, not a substring of `raw`. This is the same mistake the
               // scheduler's dispatch gate made and had fixed: grepping the probe's raw output for
               // `"loggedIn": true` depends on one adapter's exact JSON spacing, so a worker that
@@ -580,6 +630,52 @@ export function Workers({
               // above saying so — not on every worker whose adapter happens to declare a warm-up.
               // A button that spends a turn must not be sitting on an account that already has a
               // reading, where pressing it buys nothing at all.
+              const cliMissing =
+                (detection != null && !detection.found) ||
+                (detection == null && unavailable != null && /\bis not installed\b/i.test(unavailable))
+              if (cliMissing) {
+                const cliName = adapterInfo?.command ?? worker.adapterId
+                const reason = detection?.error ?? unavailable ?? `'${cliName}' is not on PATH`
+                notes.push({
+                  key: 'cli-missing',
+                  tone: 'danger',
+                  label: 'CLI not installed',
+                  text: formatMissingCliText(
+                    reason,
+                    cliName,
+                    detection?.installHint ?? adapterInfo?.installHint
+                  ),
+                  ...(detection != null
+                    ? {
+                        fix: {
+                          label: 'Re-check CLI',
+                          busyKey: `detect:${worker.id}`,
+                          run: () => void recheckCli(worker.id, worker.adapterId, worker.label),
+                          title: 'Re-scans PATH and known install locations for this CLI.'
+                        }
+                      }
+                    : {})
+                })
+              }
+              if (isExternalLogin && (worker.identity?.loggedIn === false || suspect?.needsReauth)) {
+                const reason =
+                  adapterInfo?.login.kind === 'external'
+                    ? adapterInfo.login.reason
+                    : 'Sign in with the vendor application on this machine; Warmstart cannot run a CLI login for this adapter.'
+                const fixLabel = suspect ? 'Recheck' : 'Probe'
+                notes.push({
+                  key: 'external-login',
+                  tone: 'warn',
+                  label: 'External sign-in',
+                  text: `${reason} After signing in, press ${fixLabel}.`,
+                  fix: {
+                    label: fixLabel,
+                    busyKey: `probe:${worker.id}`,
+                    run: () => void probe(worker.id, worker.label),
+                    title: 'Re-reads account identity and quota after signing in outside Warmstart.'
+                  }
+                })
+              }
               if (warmup && gap?.label === 'no usage data yet') {
                 notes.push({
                   key: 'warmup',
@@ -600,18 +696,27 @@ export function Workers({
                 })
               }
               if (needsFirstRun) {
+                const canFinishInApp = adapterInfo == null || adapterInfo.firstRun != null
+                const cliName = adapterInfo?.command ?? worker.adapterId
                 notes.push({
                   key: 'setup',
                   tone: 'warn',
                   label: 'Setup unfinished',
-                  text:
-                    'First-run onboarding has not completed for this CLI account. ' +
-                    'Interactive terminal sessions may stall on initial setup prompts. Complete onboarding once to resolve.',
-                  fix: {
-                    label: 'Finish setup',
-                    busyKey: `setup:${worker.id}`,
-                    run: () => void startFirstRun(worker.id, worker.adapterId)
-                  }
+                  text: canFinishInApp
+                    ? 'First-run onboarding has not completed for this CLI account. Interactive terminal sessions may stall on initial setup prompts. Complete onboarding once to resolve.'
+                    : `First-run onboarding has not completed for this CLI account. Run '${cliName}' once in a terminal to complete onboarding, then press Probe.`,
+                  fix: canFinishInApp
+                    ? {
+                        label: 'Finish setup',
+                        busyKey: `setup:${worker.id}`,
+                        run: () => void startFirstRun(worker.id, worker.adapterId)
+                      }
+                    : {
+                        label: suspect ? 'Recheck' : 'Probe',
+                        busyKey: `probe:${worker.id}`,
+                        run: () => void probe(worker.id, worker.label),
+                        title: 'Re-reads account identity and onboarding state after running the CLI.'
+                      }
                 })
               }
               if (suspect) {
@@ -1050,7 +1155,9 @@ export function Workers({
                         keeps all three together, each only as wide as its own word. */}
                     <td className="tbl-action-cell">
                       <div className="worker-actions">
-                        <button className="btn" disabled={busy === `login:${worker.id}`} onClick={() => void startLogin(worker.id, worker.adapterId)}>Sign in</button>
+                        {!isExternalLogin && (
+                          <button className="btn" disabled={busy === `login:${worker.id}`} onClick={() => void startLogin(worker.id, worker.adapterId)}>Sign in</button>
+                        )}
                         <button className="btn" disabled={busy === `probe:${worker.id}`} onClick={() => void probe(worker.id, worker.label)}>{suspect ? 'Recheck' : 'Probe'}</button>
                         <button className="btn btn--danger" disabled={busy === `ret:${worker.id}`} onClick={() => void guard(`ret:${worker.id}`, () => rpc('worker.retire', { id: worker.id }))}>Retire</button>
                       </div>
@@ -1292,7 +1399,10 @@ function AddWorker({
             </>
           ) : (
             <span className="warn">
-              {detection?.error ?? 'not on PATH — install it, or point Warmstart at it (M6)'}
+              {detection?.error ?? 'not on PATH — install it first'}
+              {(detection?.installHint ?? selected?.installHint) && (
+                <div className="dim">{detection?.installHint ?? selected?.installHint}</div>
+              )}
             </span>
           )}
         </span>
@@ -1322,6 +1432,11 @@ function AddWorker({
           <span className="form-hint">
             The base URL of your llama.cpp or OpenAI-compatible server (default: http://127.0.0.1:8080).
           </span>
+        </div>
+      ) : selected?.isolationEnvVar === null && selected.login.kind === 'external' ? (
+        <div className="form-row">
+          <label>Credentials</label>
+          <span className="form-hint">{selected.login.reason}</span>
         </div>
       ) : (
         <div className="form-row">
@@ -1356,7 +1471,7 @@ function AddWorker({
           over to the other machine instead, and a warning read after the click is a report. ⛔ A
           `local-llm` worker has no interactive login at all — it is an endpoint URL — so warning
           about a browser that will never open would train the operator to skip this box. */}
-      {adapterId !== 'local-llm' && <SignInLocationWarning />}
+      {selected?.login.kind === 'cli' && <SignInLocationWarning />}
 
       <div className="form-actions">
         <button className="btn btn--primary" disabled={saving} onClick={() => void submit()}>

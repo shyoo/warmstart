@@ -322,6 +322,27 @@ impl Adapter for MuseCode {
             let _ = std::fs::write(&file, serialized);
         }
     }
+
+    fn install_hint(&self) -> Option<&'static str> {
+        if cfg!(windows) {
+            Some("Run in PowerShell: irm https://dev.meta.ai/install.ps1 | iex")
+        } else {
+            None
+        }
+    }
+
+    fn first_run(&self) -> Option<crate::spec::AdapterFirstRun> {
+        Some(crate::spec::AdapterFirstRun {
+            argv: Vec::new(),
+            completed_key: "projects".into(),
+            reason: "This account is signed in, but Muse Code has not been told it trusts the \
+                     folder this worker's projectless sessions open in. That question only appears \
+                     in a real terminal, it swallows anything typed at it until it is answered, \
+                     and until then the /usage probe reads nothing while scheduled work carries on \
+                     unaffected."
+                .into(),
+        })
+    }
 }
 
 fn muse_trust_key(dir: &Path) -> String {

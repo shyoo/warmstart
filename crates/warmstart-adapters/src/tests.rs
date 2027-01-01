@@ -154,6 +154,105 @@ fn registry_lists_builtins_and_refuses_unknown_and_shadowing() {
 }
 
 #[test]
+fn resolve_command_uses_fallback_paths_when_not_on_path() {
+    struct FallbackAdapter {
+        info: AdapterInfo,
+        fallbacks: Vec<std::path::PathBuf>,
+    }
+
+    impl Adapter for FallbackAdapter {
+        fn info(&self) -> &AdapterInfo {
+            &self.info
+        }
+        fn build_plan(&self, _r: &SpawnRequest, _ctx: &PlanContext) -> Result<SpawnPlan, AdapterError> {
+            unreachable!()
+        }
+        fn stream_decoder(&self, _o: DecodeOptions) -> Box<dyn StreamDecoder> {
+            unreachable!()
+        }
+        fn encode_stream_prompt(&self, t: &str, _i: &[InlineImage]) -> String {
+            t.into()
+        }
+        fn fallback_command_paths(&self) -> Vec<std::path::PathBuf> {
+            self.fallbacks.clone()
+        }
+    }
+
+    let missing_name = "warmstart-definitely-nonexistent-cli-bin-xyz";
+    let dir = std::env::temp_dir().join(format!(
+        "warmstart-resolve-cmd-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fallback = dir.join("fake-cli.exe");
+
+    let info = AdapterInfo {
+        id: "fallback-test".into(),
+        label: "Fallback Test".into(),
+        command: missing_name.into(),
+        isolation_env_var: None,
+        capabilities: AdapterCapabilities::default(),
+        policy: Default::default(),
+        verification: Verification::default(),
+        login: crate::spec::AdapterLogin::Cli { argv: sv(&["login"]) },
+        usage_refresh: None,
+        trust_prompt_markers: Vec::new(),
+        headless_markers: Vec::new(),
+    };
+    let ad = FallbackAdapter {
+        info,
+        fallbacks: vec![fallback.clone()],
+    };
+
+    assert_eq!(ad.resolve_command(), None);
+
+    std::fs::write(&fallback, b"stub").unwrap();
+    assert_eq!(ad.resolve_command(), Some((fallback.clone(), false)));
+
+    let _ = std::fs::remove_file(&fallback);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builtin_adapters_declare_install_hints() {
+    let r = reg();
+    let agy_hint = r.get("antigravity-cli").unwrap().install_hint().expect("antigravity-cli install hint");
+    assert!(agy_hint.contains("antigravity.google/cli/install"), "got: {agy_hint}");
+    assert!(
+        r.get("claude-code")
+            .unwrap()
+            .install_hint()
+            .is_some_and(|h| h.contains("@anthropic-ai/claude-code"))
+    );
+    assert!(
+        r.get("openai-compatible")
+            .unwrap()
+            .install_hint()
+            .is_some_and(|h| h.contains("@openai/codex"))
+    );
+    assert_eq!(r.get("local-llm").unwrap().install_hint(), None);
+}
+
+#[test]
+fn builtin_adapters_declare_first_run_setup() {
+    let r = reg();
+    let agy = r.get("antigravity-cli").unwrap().first_run().expect("antigravity-cli first_run");
+    assert!(agy.argv.is_empty());
+    assert_eq!(agy.completed_key, "onboardingComplete");
+    let claude = r.get("claude-code").unwrap().first_run().expect("claude-code first_run");
+    assert!(claude.argv.is_empty());
+    assert_eq!(claude.completed_key, "hasCompletedOnboarding");
+    let muse = r.get("muse-code").unwrap().first_run().expect("muse-code first_run");
+    assert!(muse.argv.is_empty());
+    assert_eq!(muse.completed_key, "projects");
+    assert_eq!(r.get("openai-compatible").unwrap().first_run(), None);
+    assert_eq!(r.get("local-llm").unwrap().first_run(), None);
+}
+
+#[test]
 fn external_adapters_load_validate_and_cannot_shadow_builtins() {
     let dir = std::env::temp_dir().join(format!(
         "warmstart-ext-adapters-{}",

@@ -2034,7 +2034,12 @@ fn spawn_dedicated_wrapup_session(
             )
         });
 
-    let ctx = warmstart_adapters::PlanContext::host();
+    let ctx = state
+        .adapters
+        .get(&worker.adapter_id)
+        .ok()
+        .map(warmstart_adapters::PlanContext::host_for)
+        .unwrap_or_else(warmstart_adapters::PlanContext::host);
     let plan = state
         .adapters
         .plan(&worker.adapter_id, &req, &ctx)

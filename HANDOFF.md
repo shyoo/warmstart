@@ -8,6 +8,8 @@ worker watch columns, Migration 105's opening prompt backfill, Migration 104's
 `task_epochs`, `runs.epoch_id`, and `tasks.epoch_policy_json`). Older schemas need the v0.3.18
 migration step documented in [Data model](docs/data-model.md).
 
+**Fix external-login Sign in UX, first-run setup, missing-CLI hints & fallback binary detection (2026-12-31)** fixes clicking **Sign in** on `antigravity-cli` appearing to do nothing, missing `agy` going unflagged, and **Finish setup** throwing `declares no first-run setup`: `Adapter::resolve_command()` ([registry.rs](crates/warmstart-adapters/src/registry.rs)) checks `PATH` then `fallback_command_paths()` and backs `adapter.detect` (reporting off-`PATH` fallback paths in `error`), `build_account_eligibility`, `review_runner`, `probe_antigravity_identity` (removing duplicated `resolve_agy_bin`), and `PlanContext::host_for` across `sessions.rs`/`controller.rs`/`epoch.rs`/`prompt_dispatch.rs`; `Adapter::first_run()` (`AdapterFirstRun`) restores `firstRun` for `antigravity-cli`, `claude-code`, and `muse-code`, and `sessions.rs` preserves explicit empty `argv: []` for bare interactive onboarding; `Workers.tsx` hides **Sign in** for `login.kind === 'external'` adapters, surfaces **CLI not installed** (+ `Adapter::install_hint()` and **Re-check CLI**) and **External sign-in** note rows, avoids broken **Finish setup** buttons when `firstRun` is absent, guards mount RPCs, and uses capability-driven `AddWorker` fields; `Doctor.tsx` displays fallback-path notes and install hints. Verified on Windows (`rustc 1.101.0`, 2026-12-31): `lint`, `build`, `npm test` (138/139 files, 1,507 passed, 1 skipped), `warmstart-adapters`+`warmstart-daemon` clippy (0 warnings in touched files), `cargo test --workspace` with `WARMSTART_MCP_BIN` (96 suites, 677 passed, 1 ignored; 2 `pwsh.exe`-only `conpty_integration` tests skipped on this PowerShell 5.1 host), `src-tauri` (4 suites, 66 passed), `test:daemon` (57/57), `test:contract` (66/66), `test:ui` (12/12), `test:perf` (6/6), `test:pack` debug & release (11/11 each), `test:rust:phase1`, `rust-rpc-coverage` (6/6), and `test:tauri:pack` (17/17).
+
 **Release candidate (2026-12-30, t1881).** Tagged builds now require Windows x64 and ARM64 NSIS
 installers and both macOS DMGs. The macOS job verifies signatures and stapled notarization tickets.
 Windows passed strict daemon Clippy, 1,501 frontend tests (1 skipped), 674 workspace Rust tests
@@ -133,38 +135,7 @@ the alarm disarms. On Windows (2026-12-28): `typecheck`, `lint`, `npm test` (1,4
 `t1762_subtask_brief_wakeups` (5/5), `t1764_conversation_landing` (4/4), and `test:contract` (65/65)
 all passed.
 
-**Conversation landing, conflict reporting & error surfacing (t1764 ← t1761)** unified `task.landConversation` and `agent.land` on `land_conversation_task` (`auto_land.rs`): fresh config, `mandate`/`origin_refusal`, untracked-tolerant cleanliness, canonical `is_same_checkout`, rebase conflict reporting, structured `{ ok: false, landed: false, reason }` refusals (with `hold_reason` + `landing.failed`), no post-merge `jj new`/`jj git import`, `Decide.tsx` error surfacing (`role="alert"`), and aligned `isTrunkBlockedReason` (`cargo test --workspace` 611 passed, `t1764` 4/4, `npm test` 1,459 passed).
-
-**Stale `jj` pooled-slot recovery (t1781)** adds `jj workspace update-stale` + single retry for pooled-slot mutating ops (`rescue_dirty`, `switch_branch`, `catch_up_empty_branch`, `detach_workspace`) in [`jj.rs`](crates/warmstart-vcs/src/jj.rs), leaving read-only queries and trunk untouched (`warmstart-vcs` 4+18, clippy `-D warnings`, `t1752` 5/5).
-
-**Tauri/Rust seams & test coverage recovery (t1771)** fixes live regressions uncovered by reviewing
-post-`620d3ebb` Tauri/Rust code paths and restores zero-token contract, E2E, L3 UI, shell, edge,
-and perf coverage: (1) `controller.rs` records human prompt before no-controller/spawn refusals
-(`test:daemon` green); `src-tauri` extracts `{ error: { message } }` & `{ error: "..." }`;
-`scheduler_loop.rs` wires all 10 severed scheduler inputs plus pure `prepaid.rs` and live
-`rate_limit_samples`; `debate.rs`/RPC/prompt dispatch fix citations, flip reports, convergence
-validation, attachment/lens inheritance, parked `task.message`, `discuss` verdict retention, and
-`DebateBoard` live seat refresh + singular/plural warning; `review_runner.rs` runs cross-adapter
-peer reviews (Windows `.cmd` spaced-path quoting fixed). (2) Runtime wire validation caught and
-fixed 10 drifts across `doctor.run` (`path`/`version`, `tailscale`), capability-driven
-`worker.unattendedAuthority`, `fleet.list` (`unavailable`/`atCapacity`/`reservedSlots`),
-`project.config.schema_version`, `task.estimate`/`estimatePreview`, canonical `CancelRecord`,
-`question.answer` normalization, and `DaemonEvent` (`settings.changed`, `approval.ruleChanged`,
-`approval.ruleRemoved`). (3) Added golden parity fixtures, `routing_e2e`/`debate_e2e`/
-`runtime_lifecycle_e2e`, `rpc-contract.test.mjs`, headless-CDP `ui-l3.test.mjs`,
-`rust-performance.test.mjs`, `shell_integration.rs`, upgraded `tauri-smoke.test.mjs`, recovered
-8 adapter fixtures (`adapters_suite.rs`), `cost_edge_cases.rs`, `workflow_edge_cases.rs`, 4 Vitest
-suites, and CI gates (`ui`, `contract`, `perf`, `WARMSTART_REQUIRE_DAEMON=1`, `coverage`). On
-Windows (2026-12-28): `typecheck`, `lint`, `npm test` (136/137 files, 1,454 passed, 1 skipped),
-`src-tauri` clippy `-D warnings` (0 warnings), `cargo test --workspace` (670 passed, 0 failed,
-1 ignored across 94 targets), `src-tauri` with `WARMSTART_REQUIRE_DAEMON=1` (63 unit + 2
-`shell_integration`), `test:rust:phase1`, `test:daemon` (57/57), `rust-rpc-coverage` (6/6),
-`test:contract` (65/65, 61 RPCs + 26 WS events), `test:ui -- --require-browser` (12/12, 0 JS
-errors), `test:perf` (6/6; 500t/5kq seed 27ms, p95=79ms, `/health` p95=4ms, rebuilds=1), and
-`tauri-smoke` (11/11) all passed. Workspace clippy reports 0 warnings in `t1771` files (16
-pre-existing warnings in untouched `warmstart-daemon` code under `rustc 1.99.1`).
-
-**Prior milestones (t1724–t1763):** `t1763` opening `task_messages` + Migration 105 backfill; `t1762` `subtask_brief.rs` wakeups + `delegation::on_task_settled`; `t1761` `MergeBranch` + `task_split`/`delegation_status` parity; `t1753` Muse auth gate; `t1752` claim/slot settlement cleanup; `t1746` UTF-8 slicing + `TASK COMPLETE:` fallback; `t1745` `migrateVcs` slot preservation; `t1744` `runtime/debate.rs` + `PromptToolCaps`; `t1743` `workspace held` recovery; `t1741` `session.streamlog`; `t1740` unborn-HEAD `jj` workspaces; `t1736` Smart Route; `t1735` unified pickers/tokens ([UI](docs/ui.md#5-styling)); `t1734` `runtime/controller.rs`; `t1729–t1733` quota pacing, history, per-pool efforts, DPI restore; `t1728` Auto Rollout / Epochs (`500k`/`65%` cap); `t1724–t1727` Auto Model, utility tabs, themes.
+**Prior milestones (t1724–t1764):** `t1764` unified `land_conversation_task` (`auto_land.rs`); `t1763` opening `task_messages` + Migration 105 backfill; `t1762` `subtask_brief.rs` wakeups + `delegation::on_task_settled`; `t1761` `MergeBranch` + `task_split`/`delegation_status` parity; `t1753` Muse auth gate; `t1752` claim/slot settlement cleanup; `t1746` UTF-8 slicing + `TASK COMPLETE:` fallback; `t1745` `migrateVcs` slot preservation; `t1744` `runtime/debate.rs` + `PromptToolCaps`; `t1743` `workspace held` recovery; `t1741` `session.streamlog`; `t1740` unborn-HEAD `jj` workspaces; `t1736` Smart Route; `t1735` unified pickers/tokens ([UI](docs/ui.md#5-styling)); `t1734` `runtime/controller.rs`; `t1729–t1733` quota pacing, history, per-pool efforts, DPI restore; `t1728` Auto Rollout / Epochs (`500k`/`65%` cap); `t1724–t1727` Auto Model, utility tabs, themes.
 
 ## Remaining work — ordered by payoff
 

@@ -311,7 +311,7 @@ pub fn drain_pending_reviews_once(state: &RpcState, now: i64) -> usize {
                 .adapters
                 .get(&adapter_id)
                 .ok()
-                .and_then(|a| warmstart_os::which(&a.info().command))
+                .and_then(|a| a.resolve_command().map(|(p, _)| p))
             {
                 Some(found) => found,
                 None => continue,

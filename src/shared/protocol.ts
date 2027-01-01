@@ -1750,6 +1750,8 @@ export interface AdapterInfo {
    * (t961). Absent means this adapter has none, and its holds lift the way they always have.
    */
   accountCheck?: AccountCheck
+  /** Plain-text install command/hint shown when this adapter's CLI is missing on the host. */
+  installHint?: string | null
 }
 
 /**
@@ -1934,6 +1936,7 @@ export interface AdapterDetection {
   path: string | null
   version: string | null
   error?: string
+  installHint?: string | null
 }
 
 // ---------------------------------------------------------------------------- cost models
